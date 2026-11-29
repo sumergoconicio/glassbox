@@ -6,7 +6,7 @@
 
 use crate::shape::ast::{
     AstBudget, CanonicalType, CapHit, NodeAcc, Reservoir64, ShapeNode, ShapeProfile, ShapeResult,
-    finalize, merge_node,
+    finalize, merge_node, shape_warning,
 };
 use crate::shape::io::{
     BoundedReader, STREAM_SCAN_CAP_BYTES, is_scan_cap_error, open_regular_readonly,
@@ -84,7 +84,7 @@ pub(crate) fn profile_yaml_reader<R: Read>(
                     Some(StreamReadError::AnchorNameCapExceeded)
                 ) {
                     stream_error.borrow_mut().take();
-                    state.record_anchor_cap();
+                    state.record_anchor_name_cap();
                     break;
                 }
                 state.handle_event(event);
@@ -129,7 +129,7 @@ fn apply_stream_error(
             Ok(())
         }
         StreamReadError::AnchorNameCapExceeded => {
-            state.record_anchor_cap();
+            state.record_anchor_name_cap();
             Ok(())
         }
         StreamReadError::InvalidUtf8 => Err("invalid UTF-8 in YAML stream".into()),
@@ -146,19 +146,6 @@ enum StreamReadError {
     Io(io::Error),
 }
 
-/// Returns `true` when `ch` can immediately precede a YAML `&anchor` or `*alias` token in `saphyr_parser`.
-///
-/// Accepts a decoded Unicode scalar value. Matches whitespace, line breaks,
-/// BOM, YAML flow/mapping indicators (`,`, `[`, `]`, `{`, `}`, `:`), and quote
-/// terminators (`'`, `"`). Mid-token characters (such as digits/letters inside
-/// URLs like `https://example.com?a=1&b=2`) return `false`. Cannot fail.
-fn is_anchor_prefix_delimiter(ch: char) -> bool {
-    matches!(
-        ch,
-        ' ' | '\t' | '\n' | '\r' | ',' | '[' | ']' | '{' | '}' | ':' | '\'' | '"' | '\u{FEFF}'
-    )
-}
-
 /// Returns `true` when `ch` is a valid YAML 1.2 anchor/alias name character (matching `saphyr_parser`).
 ///
 /// Accepts a decoded Unicode scalar value. Matches every non-space,
@@ -171,51 +158,690 @@ fn is_yaml_anchor_char(ch: char) -> bool {
     )
 }
 
-/// Lightweight pre-scanner state guarding against multi-megabyte `&anchor` / `*alias` names.
+/// Pending single-character YAML indicator awaiting a following whitespace or break check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingIndicator {
+    None,
+    Colon,
+    BlockSeqOrKey,
+}
+
+/// Progress tracking for column-0 YAML document markers (`---` and `...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocMarkerProgress {
+    None,
+    Dashes(u8),
+    Dots(u8),
+}
+
+/// Lexical context maintained across `Normal` YAML scanning with zero heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NormalCtx {
+    flow_depth: usize,
+    at_line_start: bool,
+    line_indent: usize,
+    node_start: bool,
+    prev_ws_or_line_start: bool,
+    pending_indicator: PendingIndicator,
+    doc_marker: DocMarkerProgress,
+    has_indicator_on_line: bool,
+    just_closed_json_like: bool,
+    pending_block_parent_indent: Option<usize>,
+}
+
+impl NormalCtx {
+    /// Creates a fresh [`NormalCtx`] positioned at the start of a YAML stream or line.
+    ///
+    /// Accepts no parameters. Returns a context with `at_line_start = true` and
+    /// `node_start = true` at indent `0`. Cannot fail.
+    const fn new() -> Self {
+        Self {
+            flow_depth: 0,
+            at_line_start: true,
+            line_indent: 0,
+            node_start: true,
+            prev_ws_or_line_start: true,
+            pending_indicator: PendingIndicator::None,
+            doc_marker: DocMarkerProgress::None,
+            has_indicator_on_line: false,
+            just_closed_json_like: false,
+            pending_block_parent_indent: None,
+        }
+    }
+
+    /// Creates a [`NormalCtx`] after exiting a block scalar on a dedented line at `cur_indent`.
+    ///
+    /// Accepts `cur_indent`, the count of leading spaces already consumed on the current line.
+    /// Returns a context positioned before the first non-space character on that line. Cannot fail.
+    const fn from_block_scalar_exit(cur_indent: usize) -> Self {
+        Self {
+            flow_depth: 0,
+            at_line_start: true,
+            line_indent: cur_indent,
+            node_start: true,
+            prev_ws_or_line_start: true,
+            pending_indicator: PendingIndicator::None,
+            doc_marker: DocMarkerProgress::None,
+            has_indicator_on_line: false,
+            just_closed_json_like: false,
+            pending_block_parent_indent: None,
+        }
+    }
+
+    /// Resets per-line lexical flags upon observing `\n` or `\r`.
+    ///
+    /// Accepts `&mut self`. Preserves `flow_depth` and remembers any open block
+    /// mapping/sequence parent indent when a line ends ready for a block value.
+    /// Cannot fail.
+    fn on_newline(&mut self) {
+        if self.flow_depth == 0 {
+            if self.at_line_start {
+                // Blank line: keep any pending block parent indent from a prior `key:\n`.
+            } else if (self.has_indicator_on_line && self.node_start)
+                || self.pending_indicator != PendingIndicator::None
+            {
+                self.pending_block_parent_indent = Some(self.line_indent);
+            } else {
+                self.pending_block_parent_indent = None;
+            }
+        } else {
+            self.pending_block_parent_indent = None;
+        }
+        self.at_line_start = true;
+        self.line_indent = 0;
+        self.node_start = true;
+        self.prev_ws_or_line_start = true;
+        self.pending_indicator = PendingIndicator::None;
+        self.doc_marker = DocMarkerProgress::None;
+        self.has_indicator_on_line = false;
+        self.just_closed_json_like = false;
+    }
+
+    /// Computes the enclosing block indentation baseline for a `|` or `>` block scalar.
+    ///
+    /// Accepts `&self`. Returns `line_indent` when a mapping/sequence indicator appeared
+    /// on the current line, the remembered prior-line indicator indent when starting on a
+    /// new line after `key:`, or `line_indent - 1` (`-1` at column 0 for root-level scalars).
+    /// Cannot fail.
+    fn block_scalar_parent_indent(&self) -> isize {
+        if self.has_indicator_on_line {
+            self.line_indent as isize
+        } else if let Some(parent) = self.pending_block_parent_indent {
+            parent as isize
+        } else {
+            (self.line_indent as isize).saturating_sub(1)
+        }
+    }
+}
+
+/// State tracked while scanning a YAML 1.2 block scalar header (`|` or `>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockHeaderState {
+    parent_indent: isize,
+    explicit_indent: Option<usize>,
+    saw_chomping: bool,
+    prev_was_ws: bool,
+    in_comment: bool,
+}
+
+impl BlockHeaderState {
+    /// Creates a fresh block scalar header state anchored at `parent_indent`.
+    ///
+    /// Accepts `parent_indent` (`-1` for root-level block scalars or `>= 0` for
+    /// indented block entries). Returns a [`BlockHeaderState`]. Cannot fail.
+    const fn new(parent_indent: isize) -> Self {
+        Self {
+            parent_indent,
+            explicit_indent: None,
+            saw_chomping: false,
+            prev_was_ws: false,
+            in_comment: false,
+        }
+    }
+
+    /// Converts a completed block scalar header into its [`BlockBodyState`].
+    ///
+    /// Accepts `self`. Resolves any explicit indentation digit `1..=9` relative to
+    /// `max(parent_indent, 0)`. Returns a [`BlockBodyState`] at column 0. Cannot fail.
+    fn into_body(self) -> BlockBodyState {
+        let base_indent = self.parent_indent.max(0) as usize;
+        let min_indent = self
+            .explicit_indent
+            .map(|digit| base_indent.saturating_add(digit));
+        BlockBodyState {
+            parent_indent: self.parent_indent,
+            min_indent,
+            at_line_start: true,
+            cur_indent: 0,
+            doc_marker: DocMarkerProgress::None,
+        }
+    }
+}
+
+/// State tracked while skipping literal content lines inside a YAML 1.2 block scalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockBodyState {
+    parent_indent: isize,
+    min_indent: Option<usize>,
+    at_line_start: bool,
+    cur_indent: usize,
+    doc_marker: DocMarkerProgress,
+}
+
+/// Zero-allocation, O(1)-per-char YAML 1.2 context-aware lexical guard for `&anchor` / `*alias` lengths.
+///
+/// Tracks quotes, comments, block scalars, node tags, flow nesting, and YAML 1.2
+/// node-start positions so `&` and `*` enter `InAnchorName` only at genuine anchor/alias
+/// token positions without false-triggering on quoted strings, block scalars, comments,
+/// URLs, or plain-scalar interiors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnchorNameGuard {
-    /// Outside an anchor/alias name; tracks whether the previous char can precede `&`/`*`.
-    Scanning { prev_was_delimiter: bool },
-    /// Currently counting UTF-8 bytes of a candidate `&anchor` or `*alias` name.
-    InAnchorName { bytes: usize },
+    /// Normal YAML token stream outside quotes, comments, block scalars, tags, and anchors.
+    Normal(NormalCtx),
+    /// Inside a `#` comment (or column-0 `%` directive) until `\n` or `\r`.
+    Comment(NormalCtx),
+    /// Inside a double-quoted scalar `"..."` with backslash escape tracking.
+    DoubleQuoted { ctx: NormalCtx, escaped: bool },
+    /// Inside a single-quoted scalar `'...'` with `''` doubled-quote escape tracking.
+    SingleQuoted { ctx: NormalCtx, pending_quote: bool },
+    /// Inside a block scalar header (`|` / `>` with optional chomping, indent digit, and comment).
+    BlockScalarHeader(BlockHeaderState),
+    /// Inside literal block scalar content lines until dedent or column-0 document marker.
+    BlockScalarBody(BlockBodyState),
+    /// Inside a YAML `!tag` or verbatim `!<...>` node property.
+    InTag {
+        ctx: NormalCtx,
+        verbatim: bool,
+        saw_first: bool,
+    },
+    /// Counting UTF-8 bytes of a genuine YAML `&anchor` or `*alias` name.
+    InAnchorName {
+        ctx: NormalCtx,
+        is_alias: bool,
+        bytes: usize,
+    },
 }
 
 impl AnchorNameGuard {
-    /// Creates a fresh guard positioned at the start of a YAML stream.
+    /// Creates a fresh guard positioned at the start of a YAML 1.2 stream.
     ///
-    /// Accepts no parameters. Treats start-of-stream as a token delimiter so a
-    /// leading `&anchor` is guarded. Cannot fail.
+    /// Accepts no parameters. Treats start-of-stream as `node_start = true` so a
+    /// leading `&anchor` or `*alias` is guarded immediately. Cannot fail.
     const fn new() -> Self {
-        Self::Scanning {
-            prev_was_delimiter: true,
-        }
+        Self::Normal(NormalCtx::new())
     }
 
     /// Advances the guard by one decoded `char`, returning `false` if `MAX_YAML_ANCHOR_NAME_BYTES` is exceeded.
     ///
-    /// Accepts `&mut self` and the next UTF-8 `char`. Performs O(1) work with zero allocation.
+    /// Accepts `&mut self` and the next UTF-8 `char`. Performs strictly O(1) work with zero heap allocation.
     fn observe(&mut self, ch: char) -> bool {
-        match self {
-            Self::Scanning { prev_was_delimiter } => {
-                if *prev_was_delimiter && matches!(ch, '&' | '*') {
-                    *self = Self::InAnchorName { bytes: 0 };
-                } else {
-                    *prev_was_delimiter = is_anchor_prefix_delimiter(ch);
+        match *self {
+            Self::Normal(ctx) => self.observe_normal(ctx, ch),
+            Self::Comment(mut ctx) => {
+                if matches!(ch, '\n' | '\r') {
+                    ctx.on_newline();
+                    *self = Self::Normal(ctx);
                 }
                 true
             }
-            Self::InAnchorName { bytes } => {
-                if is_yaml_anchor_char(ch) {
-                    *bytes = bytes.saturating_add(ch.len_utf8());
-                    *bytes <= MAX_YAML_ANCHOR_NAME_BYTES
-                } else {
-                    *self = Self::Scanning {
-                        prev_was_delimiter: is_anchor_prefix_delimiter(ch),
+            Self::DoubleQuoted { mut ctx, escaped } => {
+                if escaped {
+                    *self = Self::DoubleQuoted {
+                        ctx,
+                        escaped: false,
                     };
+                } else if ch == '\\' {
+                    *self = Self::DoubleQuoted { ctx, escaped: true };
+                } else if ch == '"' {
+                    ctx.at_line_start = false;
+                    ctx.node_start = false;
+                    ctx.prev_ws_or_line_start = false;
+                    ctx.just_closed_json_like = true;
+                    ctx.pending_indicator = PendingIndicator::None;
+                    ctx.doc_marker = DocMarkerProgress::None;
+                    ctx.pending_block_parent_indent = None;
+                    *self = Self::Normal(ctx);
+                }
+                true
+            }
+            Self::SingleQuoted {
+                mut ctx,
+                pending_quote,
+            } => {
+                if ch == '\'' {
+                    *self = Self::SingleQuoted {
+                        ctx,
+                        pending_quote: !pending_quote,
+                    };
+                    true
+                } else if pending_quote {
+                    ctx.at_line_start = false;
+                    ctx.node_start = false;
+                    ctx.prev_ws_or_line_start = false;
+                    ctx.just_closed_json_like = true;
+                    ctx.pending_indicator = PendingIndicator::None;
+                    ctx.doc_marker = DocMarkerProgress::None;
+                    ctx.pending_block_parent_indent = None;
+                    self.observe_normal(ctx, ch)
+                } else {
                     true
                 }
             }
+            Self::BlockScalarHeader(hdr) => self.observe_block_header(hdr, ch),
+            Self::BlockScalarBody(body) => self.observe_block_body(body, ch),
+            Self::InTag {
+                mut ctx,
+                verbatim,
+                saw_first,
+            } => {
+                if verbatim {
+                    if ch == '>' {
+                        ctx.node_start = true;
+                        ctx.prev_ws_or_line_start = false;
+                        ctx.just_closed_json_like = false;
+                        *self = Self::Normal(ctx);
+                        true
+                    } else if matches!(ch, '\n' | '\r') {
+                        ctx.node_start = true;
+                        self.observe_normal(ctx, ch)
+                    } else {
+                        *self = Self::InTag {
+                            ctx,
+                            verbatim: true,
+                            saw_first: true,
+                        };
+                        true
+                    }
+                } else if !saw_first && ch == '<' {
+                    *self = Self::InTag {
+                        ctx,
+                        verbatim: true,
+                        saw_first: true,
+                    };
+                    true
+                } else if is_yaml_anchor_char(ch) {
+                    *self = Self::InTag {
+                        ctx,
+                        verbatim: false,
+                        saw_first: true,
+                    };
+                    true
+                } else {
+                    ctx.node_start = true;
+                    ctx.prev_ws_or_line_start = false;
+                    ctx.just_closed_json_like = false;
+                    self.observe_normal(ctx, ch)
+                }
+            }
+            Self::InAnchorName {
+                mut ctx,
+                is_alias,
+                mut bytes,
+            } => {
+                if is_yaml_anchor_char(ch) {
+                    bytes = bytes.saturating_add(ch.len_utf8());
+                    if bytes > MAX_YAML_ANCHOR_NAME_BYTES {
+                        return false;
+                    }
+                    *self = Self::InAnchorName {
+                        ctx,
+                        is_alias,
+                        bytes,
+                    };
+                    true
+                } else {
+                    ctx.node_start = !is_alias;
+                    ctx.prev_ws_or_line_start = false;
+                    ctx.just_closed_json_like = false;
+                    ctx.pending_indicator = PendingIndicator::None;
+                    ctx.doc_marker = DocMarkerProgress::None;
+                    self.observe_normal(ctx, ch)
+                }
+            }
         }
+    }
+
+    /// Processes one `char` in `Normal` YAML context.
+    ///
+    /// Accepts `&mut self`, current `ctx`, and `ch`. Transitions into quotes, comments,
+    /// block scalars, tags, or `InAnchorName` only at YAML 1.2-valid lexical boundaries.
+    /// Always returns `true` (anchor length is enforced inside `InAnchorName`).
+    fn observe_normal(&mut self, mut ctx: NormalCtx, ch: char) -> bool {
+        if matches!(ch, '\n' | '\r') {
+            ctx.on_newline();
+            *self = Self::Normal(ctx);
+            return true;
+        }
+
+        if ch == '\u{FEFF}' && ctx.at_line_start && ctx.line_indent == 0 && ctx.flow_depth == 0 {
+            *self = Self::Normal(ctx);
+            return true;
+        }
+
+        if matches!(ch, ' ' | '\t') {
+            if ctx.at_line_start {
+                if ch == ' ' {
+                    ctx.line_indent = ctx.line_indent.saturating_add(1);
+                } else {
+                    ctx.at_line_start = false;
+                }
+                ctx.prev_ws_or_line_start = true;
+                *self = Self::Normal(ctx);
+                return true;
+            }
+            if matches!(
+                ctx.doc_marker,
+                DocMarkerProgress::Dashes(3) | DocMarkerProgress::Dots(3)
+            ) {
+                ctx.doc_marker = DocMarkerProgress::None;
+                ctx.pending_indicator = PendingIndicator::None;
+                ctx.node_start = true;
+                ctx.has_indicator_on_line = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                ctx.prev_ws_or_line_start = true;
+                *self = Self::Normal(ctx);
+                return true;
+            }
+            ctx.doc_marker = DocMarkerProgress::None;
+            if ctx.pending_indicator != PendingIndicator::None {
+                ctx.pending_indicator = PendingIndicator::None;
+                ctx.node_start = true;
+                ctx.has_indicator_on_line = true;
+                ctx.just_closed_json_like = false;
+            }
+            ctx.prev_ws_or_line_start = true;
+            *self = Self::Normal(ctx);
+            return true;
+        }
+
+        if ch == '#' && ctx.prev_ws_or_line_start {
+            *self = Self::Comment(ctx);
+            return true;
+        }
+
+        if ch == '%' && ctx.at_line_start && ctx.line_indent == 0 && ctx.flow_depth == 0 {
+            ctx.pending_block_parent_indent = None;
+            *self = Self::Comment(ctx);
+            return true;
+        }
+
+        // Track column-0 document start/end markers (`---` / `...`) in block context.
+        if ctx.at_line_start && ctx.line_indent == 0 && ctx.flow_depth == 0 {
+            if ch == '-' {
+                ctx.at_line_start = false;
+                ctx.prev_ws_or_line_start = false;
+                ctx.node_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                ctx.pending_indicator = PendingIndicator::BlockSeqOrKey;
+                ctx.doc_marker = DocMarkerProgress::Dashes(1);
+                *self = Self::Normal(ctx);
+                return true;
+            }
+            if ch == '.' {
+                ctx.at_line_start = false;
+                ctx.prev_ws_or_line_start = false;
+                ctx.node_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                ctx.pending_indicator = PendingIndicator::None;
+                ctx.doc_marker = DocMarkerProgress::Dots(1);
+                *self = Self::Normal(ctx);
+                return true;
+            }
+        } else if let DocMarkerProgress::Dashes(n) = ctx.doc_marker
+            && n < 3
+            && ch == '-'
+        {
+            ctx.doc_marker = DocMarkerProgress::Dashes(n + 1);
+            ctx.pending_indicator = PendingIndicator::None;
+            ctx.prev_ws_or_line_start = false;
+            ctx.node_start = false;
+            *self = Self::Normal(ctx);
+            return true;
+        } else if let DocMarkerProgress::Dots(n) = ctx.doc_marker
+            && n < 3
+            && ch == '.'
+        {
+            ctx.doc_marker = DocMarkerProgress::Dots(n + 1);
+            ctx.pending_indicator = PendingIndicator::None;
+            ctx.prev_ws_or_line_start = false;
+            ctx.node_start = false;
+            *self = Self::Normal(ctx);
+            return true;
+        }
+
+        ctx.doc_marker = DocMarkerProgress::None;
+        ctx.at_line_start = false;
+        ctx.pending_indicator = PendingIndicator::None;
+
+        match ch {
+            '&' | '*' if ctx.node_start => {
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                *self = Self::InAnchorName {
+                    ctx,
+                    is_alias: ch == '*',
+                    bytes: 0,
+                };
+            }
+            '"' if ctx.node_start => {
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::DoubleQuoted {
+                    ctx,
+                    escaped: false,
+                };
+            }
+            '\'' if ctx.node_start => {
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::SingleQuoted {
+                    ctx,
+                    pending_quote: false,
+                };
+            }
+            '!' if ctx.node_start => {
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                *self = Self::InTag {
+                    ctx,
+                    verbatim: false,
+                    saw_first: false,
+                };
+            }
+            '|' | '>' if ctx.node_start && ctx.flow_depth == 0 => {
+                let parent_indent = ctx.block_scalar_parent_indent();
+                *self = Self::BlockScalarHeader(BlockHeaderState::new(parent_indent));
+            }
+            '[' | '{' if ctx.node_start || ctx.flow_depth > 0 => {
+                ctx.flow_depth = ctx.flow_depth.saturating_add(1);
+                ctx.node_start = true;
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+            ']' | '}' if ctx.flow_depth > 0 => {
+                ctx.flow_depth = ctx.flow_depth.saturating_sub(1);
+                ctx.node_start = false;
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = true;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+            ',' if ctx.flow_depth > 0 => {
+                ctx.node_start = true;
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+            ':' => {
+                if ctx.just_closed_json_like {
+                    ctx.node_start = true;
+                    ctx.has_indicator_on_line = true;
+                    ctx.just_closed_json_like = false;
+                } else {
+                    ctx.node_start = false;
+                    ctx.pending_indicator = PendingIndicator::Colon;
+                }
+                ctx.prev_ws_or_line_start = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+            '-' if ctx.node_start && ctx.flow_depth == 0 => {
+                ctx.node_start = false;
+                ctx.pending_indicator = PendingIndicator::BlockSeqOrKey;
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+            '?' if ctx.node_start => {
+                ctx.node_start = false;
+                ctx.pending_indicator = PendingIndicator::BlockSeqOrKey;
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+            _ => {
+                ctx.node_start = false;
+                ctx.prev_ws_or_line_start = false;
+                ctx.just_closed_json_like = false;
+                ctx.pending_block_parent_indent = None;
+                *self = Self::Normal(ctx);
+            }
+        }
+        true
+    }
+
+    /// Processes one `char` inside a YAML 1.2 block scalar header (`|` / `>`).
+    ///
+    /// Accepts `&mut self`, `hdr`, and `ch`. Skips chomping (`+`/`-`), optional explicit
+    /// indentation digit (`1..=9`), spaces, and optional `# comment` until line break.
+    /// Bails back to `Normal` on unexpected non-header characters.
+    fn observe_block_header(&mut self, mut hdr: BlockHeaderState, ch: char) -> bool {
+        if matches!(ch, '\n' | '\r') {
+            *self = Self::BlockScalarBody(hdr.into_body());
+            return true;
+        }
+        if hdr.in_comment {
+            *self = Self::BlockScalarHeader(hdr);
+            return true;
+        }
+        match ch {
+            ' ' | '\t' => {
+                hdr.prev_was_ws = true;
+                *self = Self::BlockScalarHeader(hdr);
+                true
+            }
+            '#' if hdr.prev_was_ws => {
+                hdr.in_comment = true;
+                *self = Self::BlockScalarHeader(hdr);
+                true
+            }
+            '+' | '-' if !hdr.saw_chomping && !hdr.prev_was_ws => {
+                hdr.saw_chomping = true;
+                *self = Self::BlockScalarHeader(hdr);
+                true
+            }
+            '1'..='9' if hdr.explicit_indent.is_none() && !hdr.prev_was_ws => {
+                hdr.explicit_indent = Some((ch as u8 - b'0') as usize);
+                *self = Self::BlockScalarHeader(hdr);
+                true
+            }
+            _ => {
+                let mut ctx = NormalCtx::new();
+                ctx.at_line_start = false;
+                ctx.node_start = false;
+                ctx.prev_ws_or_line_start = hdr.prev_was_ws;
+                self.observe_normal(ctx, ch)
+            }
+        }
+    }
+
+    /// Processes one `char` inside a YAML 1.2 block scalar body.
+    ///
+    /// Accepts `&mut self`, `body`, and `ch`. Keeps blank lines and sufficiently indented
+    /// lines as literal text; exits cleanly back to `Normal` and re-observes the first
+    /// character of any dedented non-blank line or column-0 document marker (`---`/`...`).
+    fn observe_block_body(&mut self, mut body: BlockBodyState, ch: char) -> bool {
+        if matches!(ch, '\n' | '\r') {
+            if matches!(
+                body.doc_marker,
+                DocMarkerProgress::Dashes(3) | DocMarkerProgress::Dots(3)
+            ) {
+                *self = Self::Normal(NormalCtx::new());
+                return true;
+            }
+            body.at_line_start = true;
+            body.cur_indent = 0;
+            body.doc_marker = DocMarkerProgress::None;
+            *self = Self::BlockScalarBody(body);
+            return true;
+        }
+
+        if body.at_line_start {
+            if ch == ' ' {
+                body.cur_indent = body.cur_indent.saturating_add(1);
+                *self = Self::BlockScalarBody(body);
+                return true;
+            }
+            let exited = match body.min_indent {
+                Some(min) => body.cur_indent < min,
+                None => {
+                    if (body.cur_indent as isize) <= body.parent_indent {
+                        true
+                    } else {
+                        body.min_indent = Some(body.cur_indent);
+                        false
+                    }
+                }
+            };
+            if exited {
+                let ctx = NormalCtx::from_block_scalar_exit(body.cur_indent);
+                return self.observe_normal(ctx, ch);
+            }
+            body.at_line_start = false;
+            if body.cur_indent == 0 {
+                body.doc_marker = match ch {
+                    '-' => DocMarkerProgress::Dashes(1),
+                    '.' => DocMarkerProgress::Dots(1),
+                    _ => DocMarkerProgress::None,
+                };
+            }
+            *self = Self::BlockScalarBody(body);
+            return true;
+        }
+
+        match body.doc_marker {
+            DocMarkerProgress::Dashes(n) if n < 3 && ch == '-' => {
+                body.doc_marker = DocMarkerProgress::Dashes(n + 1);
+            }
+            DocMarkerProgress::Dots(n) if n < 3 && ch == '.' => {
+                body.doc_marker = DocMarkerProgress::Dots(n + 1);
+            }
+            DocMarkerProgress::Dashes(3) | DocMarkerProgress::Dots(3)
+                if matches!(ch, ' ' | '\t') =>
+            {
+                let mut ctx = NormalCtx::new();
+                ctx.at_line_start = false;
+                ctx.node_start = true;
+                ctx.prev_ws_or_line_start = true;
+                *self = Self::Normal(ctx);
+                return true;
+            }
+            _ => {
+                body.doc_marker = DocMarkerProgress::None;
+            }
+        }
+        *self = Self::BlockScalarBody(body);
+        true
     }
 }
 
@@ -462,6 +1088,7 @@ struct YamlProfilerState {
     first_doc_sig: Option<u64>,
     uniform: bool,
     halted: bool,
+    anchor_name_cap_hit: bool,
 }
 
 impl YamlProfilerState {
@@ -482,6 +1109,7 @@ impl YamlProfilerState {
             first_doc_sig: None,
             uniform: true,
             halted: false,
+            anchor_name_cap_hit: false,
         }
     }
 
@@ -520,11 +1148,21 @@ impl YamlProfilerState {
         self.halted = true;
     }
 
-    /// Records an anchor count or anchor-name cap hit and halts further event ingestion cleanly.
+    /// Records an anchor count cap hit and halts further event ingestion cleanly.
     ///
     /// Accepts `&mut self`. Marks [`CapHit::AnchorCount`] and sets `self.halted`. Cannot fail.
     fn record_anchor_cap(&mut self) {
         self.budget.record_cap(CapHit::AnchorCount);
+        self.halted = true;
+    }
+
+    /// Records an oversized anchor or alias name cap hit and halts further event ingestion cleanly.
+    ///
+    /// Accepts `&mut self`. Marks `self.anchor_name_cap_hit` and `self.halted` so finalization
+    /// sets `truncated = true`, `metadata_cap_hit = true`, and emits a dedicated
+    /// `metadata_cap_exceeded` diagnostic for anchor/alias name length. Cannot fail.
+    fn record_anchor_name_cap(&mut self) {
+        self.anchor_name_cap_hit = true;
         self.halted = true;
     }
 
@@ -1034,7 +1672,7 @@ impl YamlProfilerState {
             self.unwind_open_frames();
             self.finish_document();
         }
-        let truncated = self.budget.truncated();
+        let truncated = self.budget.truncated() || self.anchor_name_cap_hit;
         let profile = match self.document_count {
             0 => ShapeProfile::Tree {
                 root: ShapeNode::Scalar {
@@ -1066,7 +1704,15 @@ impl YamlProfilerState {
             }
         };
         let total_scalars = self.budget.total_scalars();
-        let shape = ShapeResult::from_budget(profile, &self.budget);
+        let mut shape = ShapeResult::from_budget(profile, &self.budget);
+        if self.anchor_name_cap_hit {
+            shape.truncated = true;
+            shape.metadata_cap_hit = true;
+            shape.diagnostics.push(shape_warning(
+                "metadata_cap_exceeded",
+                "YAML anchor or alias name exceeded maximum length",
+            ));
+        }
         YamlShapeOutput {
             shape,
             document_count: self.document_count,
@@ -1558,6 +2204,40 @@ i: &i [*h, *h, *h, *h, *h, *h, *h, *h, *h]
         ));
     }
 
+    /// Asserts that `out` halted cleanly on the anchor/alias name cap with the dedicated diagnostic.
+    fn assert_anchor_name_cap_diagnostic(out: &YamlShapeOutput, label: &str) {
+        assert!(out.shape.truncated, "{label}: expected truncated = true");
+        assert!(
+            out.shape.metadata_cap_hit,
+            "{label}: expected metadata_cap_hit = true"
+        );
+        assert!(
+            !out.shape.scan_cap_hit,
+            "{label}: expected scan_cap_hit = false"
+        );
+        let matching: Vec<_> = out
+            .shape
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "metadata_cap_exceeded")
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "{label}: expected metadata_cap_exceeded diagnostic, got {:?}",
+            out.shape.diagnostics
+        );
+        assert!(
+            matching
+                .iter()
+                .any(|d| d.message.contains("anchor or alias name")),
+            "{label}: expected diagnostic mentioning 'anchor or alias name', got {matching:?}"
+        );
+        assert!(
+            matching.iter().all(|d| !d.message.contains("anchor count")),
+            "{label}: diagnostic must not misreport 'anchor count', got {matching:?}"
+        );
+    }
+
     /// Verifies an oversized 100 KiB `&anchor` or `*alias` name halts inside `Utf8CharStream`
     /// at `<= MAX_YAML_ANCHOR_NAME_BYTES + STREAM_CHUNK_BYTES` before parser allocation.
     #[test]
@@ -1574,15 +2254,7 @@ i: &i [*h, *h, *h, *h, *h, *h, *h, *h, *h]
             "stream read {} bytes before halting",
             anchor_bytes.get()
         );
-        assert!(out.shape.truncated);
-        assert!(out.shape.metadata_cap_hit);
-        assert!(!out.shape.scan_cap_hit);
-        assert!(
-            out.shape
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "metadata_cap_exceeded")
-        );
+        assert_anchor_name_cap_diagnostic(&out, "mapping value anchor");
 
         // Oversized alias name is blocked identically before Scanner::scan_anchor allocates it.
         let huge_alias = format!("ok: 1\nbad: *{}\n", "b".repeat(100_000));
@@ -1597,15 +2269,183 @@ i: &i [*h, *h, *h, *h, *h, *h, *h, *h, *h]
             "alias stream read {} bytes before halting",
             alias_bytes.get()
         );
-        assert!(alias_out.shape.truncated);
-        assert!(alias_out.shape.metadata_cap_hit);
-        assert!(
-            alias_out
-                .shape
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "metadata_cap_exceeded")
-        );
+        assert_anchor_name_cap_diagnostic(&alias_out, "mapping value alias");
+    }
+
+    /// Verifies valid YAML documents containing >10 KiB `&`/`*` spans inside double quotes,
+    /// single quotes, block scalars, comments, plain scalars, and URLs complete cleanly with
+    /// zero truncation and zero diagnostics.
+    #[test]
+    fn anchor_guard_positive_contexts_do_not_false_trigger() {
+        let payload = "x".repeat(10_000);
+        let stars = "*".repeat(10_500);
+        let amps = "&".repeat(10_500);
+
+        let cases: Vec<(&str, String)> = vec![
+            ("double-quoted leading &", format!("val: \"&{payload}\"\n")),
+            (
+                "double-quoted interior & and escaped quote",
+                format!(
+                    "a: \"prefix &{payload}\"\n\
+                     b: \"escaped \\\" &{payload}\"\n\
+                     c: \"multi\n  &{payload}\n  *{payload}\"\n"
+                ),
+            ),
+            (
+                "single-quoted leading * and doubled-quote escape",
+                format!(
+                    "glob: '*{payload}'\n\
+                     val: 'it''s &{payload}'\n\
+                     multi: 'line 1\n  &{payload}\n  *{payload}'\n"
+                ),
+            ),
+            (
+                "literal block scalar with & and * lines",
+                format!("text: |\n  &{payload}\n  *{payload}\nafter: ok\n"),
+            ),
+            (
+                "folded, explicit indent, and chomped block scalars",
+                format!(
+                    "folded: >\n  &{payload}\n  *{payload}\n\
+                     explicit: |2\n    &{payload}\n  *{payload}\n\
+                     chomped: |- # header comment {stars}\n  &{payload}\n\
+                     done: true\n"
+                ),
+            ),
+            (
+                "full-line and inline >10 KiB comments",
+                format!("# {stars}\nkey: val # {amps}\nnext: 1\n"),
+            ),
+            (
+                "plain-scalar interior & and *",
+                format!(
+                    "plain: prefix &{payload}\n\
+                     plain2: prefix *{payload}\n\
+                     apostrophe: it's &{payload}\n\
+                     brackets: see [1, &{payload}\n"
+                ),
+            ),
+            (
+                "URL with colon, comma, and ampersand",
+                format!("url: https://example.com/path?a=1,&b={payload}\n"),
+            ),
+            (
+                "BOM and CRLF line endings with block scalar and quotes",
+                format!(
+                    "\u{FEFF}val: \"&{payload}\"\r\n\
+                     text: |\r\n  &{payload}\r\n  *{payload}\r\n\
+                     after: ok\r\n"
+                ),
+            ),
+            (
+                "anchor and tag preceding quoted/block values with &",
+                format!(
+                    "a: &short_ok \"&{payload}\"\n\
+                     b: !custom \"&{payload}\"\n\
+                     c: &blk_ok |\n  &{payload}\n\
+                     ref_a: *short_ok\n"
+                ),
+            ),
+        ];
+
+        for (label, yaml) in cases {
+            let out = profile_yaml_reader(Cursor::new(yaml.as_bytes()), STREAM_SCAN_CAP_BYTES)
+                .unwrap_or_else(|err| panic!("{label}: unexpected parse error: {err}"));
+            assert_eq!(out.document_count, 1, "{label}: expected 1 document");
+            assert!(!out.shape.truncated, "{label}: expected truncated = false");
+            assert!(
+                !out.shape.metadata_cap_hit,
+                "{label}: expected metadata_cap_hit = false"
+            );
+            assert!(
+                !out.shape.scan_cap_hit,
+                "{label}: expected scan_cap_hit = false"
+            );
+            assert!(
+                out.shape.diagnostics.is_empty(),
+                "{label}: expected zero diagnostics, got {:?}",
+                out.shape.diagnostics
+            );
+        }
+    }
+
+    /// Verifies genuine oversized YAML `&anchor` and `*alias` tokens across all YAML 1.2
+    /// node-start positions halt cleanly in O(1) memory with the dedicated anchor-name diagnostic.
+    #[test]
+    fn anchor_guard_negative_genuine_oversized_anchors_and_aliases_halt() {
+        let huge_100k = "a".repeat(100_000);
+        let huge_10k = "z".repeat(10_000);
+
+        // Top-level 100 KiB &anchor and *alias prove O(1) early stream stop.
+        for (label, input) in [
+            ("top-level &<100k>", format!("&{huge_100k} val\n")),
+            ("top-level *<100k>", format!("*{huge_100k}\n")),
+            ("BOM top-level &<100k>", format!("\u{FEFF}&{huge_100k} 1\n")),
+        ] {
+            let bytes_read = Rc::new(std::cell::Cell::new(0usize));
+            let reader = CountingReader {
+                inner: Cursor::new(input.as_bytes()),
+                bytes_read: Rc::clone(&bytes_read),
+            };
+            let out = profile_yaml_reader(reader, STREAM_SCAN_CAP_BYTES).unwrap();
+            assert!(
+                bytes_read.get() <= MAX_YAML_ANCHOR_NAME_BYTES + STREAM_CHUNK_BYTES,
+                "{label}: read {} bytes before halting",
+                bytes_read.get()
+            );
+            assert_anchor_name_cap_diagnostic(&out, label);
+        }
+
+        let cases: Vec<(&str, String)> = vec![
+            ("mapping value &<10k>", format!("k: &{huge_10k} v\n")),
+            ("sequence item - &<10k>", format!("- &{huge_10k} v\n")),
+            (
+                "flow sequence [a, &<10k> b]",
+                format!("[a, &{huge_10k} b]\n"),
+            ),
+            (
+                "flow mapping {{a: &<10k> b}}",
+                format!("{{a: &{huge_10k} b}}\n"),
+            ),
+            (
+                "compact JSON-like flow mapping {{\"a\":&<10k> b}}",
+                format!("{{\"a\":&{huge_10k} b}}\n"),
+            ),
+            (
+                "tagged node k: !mytag &<10k> v",
+                format!("k: !mytag &{huge_10k} v\n"),
+            ),
+            (
+                "verbatim tag k: !<tag:example.com,2000:t> &<10k> v",
+                format!("k: !<tag:example.com,2000:t> &{huge_10k} v\n"),
+            ),
+            (
+                "anchor immediately after block scalar dedent",
+                format!("text: |\n  &{huge_10k}\nnext: &{huge_10k} boom\n"),
+            ),
+            (
+                "anchor immediately after indented block scalar dedent",
+                format!("root:\n  text: |\n    &{huge_10k}\n  next: &{huge_10k} boom\n"),
+            ),
+            (
+                "anchor immediately after empty block scalar",
+                format!("empty: |\nnext: &{huge_10k} boom\n"),
+            ),
+            (
+                "anchor after CRLF block scalar dedent",
+                format!("text: |\r\n  &{huge_10k}\r\nnext: &{huge_10k} boom\r\n"),
+            ),
+            (
+                "anchor after root block scalar closed by document marker",
+                format!("--- |\n&{huge_10k}\n---\n&{huge_10k} v\n"),
+            ),
+        ];
+
+        for (label, yaml) in cases {
+            let out = profile_yaml_reader(Cursor::new(yaml.as_bytes()), STREAM_SCAN_CAP_BYTES)
+                .unwrap_or_else(|err| panic!("{label}: unexpected parse error: {err}"));
+            assert_anchor_name_cap_diagnostic(&out, label);
+        }
     }
 
     /// Verifies long URLs, quoted strings with `&`, block-scalar prose, and normal anchors/aliases
