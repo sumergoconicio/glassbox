@@ -322,26 +322,10 @@ pub(crate) fn inspect(path: &Path, report: &mut InspectReport, options: &Inspect
     }
 }
 
-/// Profiles JSON schema identifiers without retaining or hashing scalar values.
-///
-/// Accepts a JSON file path. Returns the bounded profile plus whether the
-/// cumulative retained-path byte cap stopped the stream. When it did, the
-/// retained schema names are the valid observed prefix and the scalar count
-/// is a lower bound; callers publish that prefix with a structured cap
-/// diagnostic and partial status. Source, UTF-8, syntax, and other cap
-/// failures are returned as errors with no profile; no body string or sample
-/// ever enters the public v2 report.
-pub(crate) fn metadata(path: &Path) -> xml::Result<(JsonProfile, bool)> {
-    let mut source = Source::open(path)?;
-    let bytes = source.range(0, source.len as usize)?;
-    profile_metadata(&bytes, JsonProfile::default())
-}
-
-/// Shared metadata-only streaming core; split from `metadata` so reduced-cap
-/// unit tests share the exact profile path. The retained-path byte-cap error
-/// carries the single static message "JSON retained-path byte cap exceeded";
-/// here it is converted to an explicit truncation flag with the valid schema
-/// prefix retained. Every other failure keeps its error semantics unchanged.
+/// Shared metadata-only streaming core; retained for unit-test coverage of the
+/// legacy retained-path byte cap. Production `inspect` now routes through
+/// [`crate::shape::json::profile_json`].
+#[cfg(test)]
 fn profile_metadata(bytes: &[u8], mut profile: JsonProfile) -> xml::Result<(JsonProfile, bool)> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let result = Seed {

@@ -1,17 +1,15 @@
 // Module: glassbox-cli Parquet boundary tests.
 // File: parquet_cli.rs.
-// Responsibility: Prove v2 identification-only inspection and unchanged explicit legacy Parquet deferral.
+// Responsibility: Prove v3 Thrift-footer metadata inspection, malformed footer rejection, and deferred Parquet extraction boundaries (ADR-002 / ADR-004).
 use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const DEFERRAL: &str = "Parquet extraction is deferred; identification only";
-
-/// Builds a valid empty Parquet footer with two primitive schema leaves.
+/// Builds a valid empty Parquet footer with two primitive schema leaves (`id`, `name`).
 ///
 /// Accepts no parameters. Returns deterministic Compact-Thrift test bytes.
-/// No row groups or data pages exist; v2 inspect must not parse even this footer.
+/// No row groups or data pages exist; v3 inspect decodes only the bounded footer.
 fn valid_parquet_bytes() -> Vec<u8> {
     let footer: &[u8] = b"\x15\x02\x19\x3c\x48\x06schema\x15\x04\x00\x15\x04\x25\x00\x18\x02id\x00\x15\x0c\x25\x02\x18\x04name\x00\x16\x00\x19\x0c\x00";
     let mut bytes = b"PAR1".to_vec();
@@ -59,19 +57,21 @@ fn litx(args: &[&str]) -> Command {
     command
 }
 
-/// Asserts canonical extraction keeps its static Parquet deferral.
+/// Asserts canonical extraction keeps its Parquet extraction deferral while retaining footer metadata.
 ///
 /// Accepts a v3 extraction report. Returns unit after checking empty content,
-/// absent footer profile, and one static diagnostic. Any row preview panics.
+/// `status: "unsupported"`, `selection.omitted: "unsupported"`, and populated
+/// `metadata.structure.shape`. Any extracted row preview panics.
 fn assert_extract_deferred(report: &Value) {
     assert_eq!(report["schema_version"], 3);
     assert_eq!(report["kind"], "extract");
     assert_eq!(report["status"], "unsupported");
-    assert_eq!(report["metadata"]["status"], "unsupported");
-    let errors = report["diagnostics"].as_array().unwrap();
-    assert_eq!(errors.len(), 1, "one static diagnostic: {errors:?}");
-    assert_eq!(errors[0]["stage"], "metadata");
-    assert_eq!(errors[0]["message"], DEFERRAL);
+    assert_eq!(report["metadata"]["status"], "complete");
+    assert_eq!(
+        report["metadata"]["readiness"]["extractable"],
+        "identification_only"
+    );
+    assert_eq!(report["metadata"]["structure"]["shape"]["kind"], "table");
     assert!(report["metadata"].get("parquet").is_none());
     assert!(report["metadata"].get("dataset").is_none());
     assert_eq!(report["content"]["units"], serde_json::json!([]));
@@ -83,21 +83,34 @@ fn assert_extract_deferred(report: &Value) {
     );
 }
 
-/// Asserts v3 Parquet inspection identifies bytes without footer or row parsing.
+/// Asserts v3 Parquet inspection profiles the Thrift footer without reading data pages.
 ///
 /// Accepts a metadata JSON report. Returns unit after checking schema, support,
-/// complete status, diagnostic, digest, and absence of legacy body/profile keys.
-fn assert_metadata_deferred(report: &Value) {
+/// complete status, `id`/`name` columns in `structure.shape`, digest, and absence
+/// of legacy body keys.
+fn assert_valid_parquet_metadata(report: &Value) {
     assert_eq!(report["schema_version"], 3);
     assert_eq!(report["kind"], "inspect");
     assert_eq!(report["status"], "complete");
     assert_eq!(report["format"]["type"], "tabular_data");
     assert_eq!(report["format"]["mime"], "application/vnd.apache.parquet");
     assert_eq!(report["readiness"]["extractable"], "identification_only");
+    assert_eq!(report["structure"]["counts"]["rows"], 0);
+    assert_eq!(report["structure"]["counts"]["columns"], 2);
     assert_eq!(
-        report["diagnostics"][0]["code"],
-        "parquet_identification_only"
+        report["structure"]["names"]["columns"],
+        serde_json::json!(["id", "name"])
     );
+    assert_eq!(report["structure"]["shape"]["kind"], "table");
+    assert_eq!(report["structure"]["shape"]["table"]["column_count"], 2);
+    let cols = report["structure"]["shape"]["table"]["columns"]
+        .as_array()
+        .unwrap();
+    let names: Vec<&str> = cols
+        .iter()
+        .map(|col| col["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["id", "name"]);
     assert_eq!(report["file"]["sha256"].as_str().unwrap().len(), 64);
     assert!(report.get("parquet").is_none());
     assert!(report.get("dataset").is_none());
@@ -105,43 +118,78 @@ fn assert_metadata_deferred(report: &Value) {
     assert!(report.get("markdown").is_none());
 }
 
-/// Verifies inspect v2 and explicit extract retain their separate Parquet contracts.
+/// Asserts malformed Parquet inspection fails cleanly while retaining file identity and digest.
+///
+/// Accepts a metadata JSON report. Returns unit after checking failed status,
+/// `metadata_reader_failed` diagnostic, trustworthy digest, and absent shape.
+fn assert_malformed_parquet_metadata(report: &Value) {
+    assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["kind"], "inspect");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["format"]["type"], "tabular_data");
+    assert_eq!(report["file"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(report["structure"].get("shape").is_none());
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag["code"] == "metadata_reader_failed"),
+        "expected metadata_reader_failed diagnostic: {diagnostics:?}"
+    );
+}
+
+/// Verifies inspect v3 profiles the Parquet footer while explicit extract stays deferred.
 ///
 /// Accepts no parameters. Returns unit after one report from each operation.
-/// Inspect exits 0; extract exits 2. Footer profiles, rows, or wrong statuses panic.
+/// Inspect exits 0 with populated `structure.shape`; extract exits 2 with empty units.
 #[test]
 fn parquet_inspect_and_extract_keep_separate_boundaries() {
     let directory = workdir("parity");
     let path = write(&directory, "empty.parquet", &valid_parquet_bytes());
     let path = path.to_str().unwrap();
     let inspected = litx(&["inspect", path]).output().unwrap();
-    assert_eq!(inspected.status.code(), Some(0));
+    assert_eq!(
+        inspected.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
     let extracted = litx(&["extract", path, "--no-ocr"]).output().unwrap();
-    assert_eq!(extracted.status.code(), Some(2));
-    assert_metadata_deferred(&serde_json::from_slice(&inspected.stdout).unwrap());
+    assert_eq!(
+        extracted.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+    assert_valid_parquet_metadata(&serde_json::from_slice(&inspected.stdout).unwrap());
     assert_extract_deferred(&serde_json::from_slice(&extracted.stdout).unwrap());
 }
 
-/// Verifies malformed Parquet is not footer-parsed and remains identification-only.
+/// Verifies malformed Parquet fails cleanly with exit 1 while retaining a trustworthy digest.
 ///
 /// Accepts no parameters. Returns unit after inspecting hostile trailing bytes.
-/// The process exits 0 with the same v2 boundary and a trustworthy streamed digest.
+/// The process exits 1 with `status: "failed"` and `metadata_reader_failed`.
 #[test]
-fn malformed_parquet_defers_without_footer_parsing() {
+fn malformed_parquet_fails_cleanly_on_invalid_footer() {
     let directory = workdir("malformed");
     let mut bytes = b"PAR1".to_vec();
     bytes.extend_from_slice(&[0xff; 200]);
     let path = write(&directory, "broken.parquet", &bytes);
     let output = litx(&["inspect", path.to_str().unwrap()]).output().unwrap();
-    assert_eq!(output.status.code(), Some(0));
-    assert_metadata_deferred(&serde_json::from_slice(&output.stdout).unwrap());
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_malformed_parquet_metadata(&serde_json::from_slice(&output.stdout).unwrap());
 }
 
-/// Verifies metadata batch recovers across valid, malformed, and text inputs.
+/// Verifies metadata batch recovers across valid Parquet, malformed Parquet, and text inputs.
 ///
 /// Accepts no parameters. Returns unit after three ordered JSONL responses.
-/// Aggregate status is 0 for complete inspection; the text report is complete and
-/// content-free, proving that deferred Parquet inputs do not poison the session.
+/// Aggregate status is 1 because the malformed Parquet item fails, while the valid
+/// Parquet and plain-text reports complete cleanly without poisoning the session.
 #[test]
 fn parquet_batch_recovers_across_valid_malformed_and_text_inputs() {
     let directory = workdir("batch");
@@ -164,7 +212,7 @@ fn parquet_batch_recovers_across_valid_malformed_and_text_inputs() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(
         output.status.code(),
-        Some(0),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -174,10 +222,11 @@ fn parquet_batch_recovers_across_valid_malformed_and_text_inputs() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(responses.len(), 3);
-    assert_metadata_deferred(&responses[0]["report"]);
-    assert_metadata_deferred(&responses[1]["report"]);
+    assert_valid_parquet_metadata(&responses[0]["report"]);
+    assert_malformed_parquet_metadata(&responses[1]["report"]);
     assert_eq!(responses[2]["report"]["schema_version"], 3);
     assert_eq!(responses[2]["report"]["status"], "complete");
     assert_eq!(responses[2]["report"]["structure"]["counts"]["lines"], 1);
+    assert!(responses[2]["report"]["structure"].get("shape").is_none());
     assert!(responses[2]["report"].get("text").is_none());
 }

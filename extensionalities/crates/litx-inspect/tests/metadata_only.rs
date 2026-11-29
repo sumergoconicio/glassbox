@@ -63,12 +63,32 @@ fn zip_fixture(directory: &Path, name: &str, entries: &[(&str, &[u8])]) -> PathB
     path
 }
 
+/// Builds a valid minimal Compact-Thrift Parquet file with two primitive columns (`id`, `name`).
+///
+/// Accepts no parameters. Returns deterministic Parquet bytes without row groups.
+fn valid_parquet_bytes() -> Vec<u8> {
+    let footer: &[u8] = b"\x15\x02\x19\x3c\x48\x06schema\x15\x04\x00\x15\x04\x25\x00\x18\x02id\x00\x15\x0c\x25\x02\x18\x04name\x00\x16\x00\x19\x0c\x00";
+    let mut bytes = b"PAR1".to_vec();
+    bytes.extend_from_slice(footer);
+    bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"PAR1");
+    bytes
+}
+
 /// Recursively rejects legacy content fields anywhere in a serialized v2 report.
 ///
 /// Accepts a JSON value. Returns unit when no body/content/row/OCR-output fields
-/// exist. Assertion failures identify the forbidden key; metadata's OCR advice
-/// enum remains legal because it contains no OCR result payload.
+/// exist. Numeric/null `"rows"` count metadata inside `shape` is permitted per
+/// ADR-001, while array/object `"rows"` payloads and all other content keys
+/// remain strictly forbidden.
 fn assert_no_content_fields(value: &Value) {
+    assert_no_content_fields_inner(value, false);
+}
+
+/// Recursive helper for [`assert_no_content_fields`] tracking whether we are inside `shape`.
+///
+/// Accepts a JSON value and `in_shape` flag. Panics on any forbidden content key.
+fn assert_no_content_fields_inner(value: &Value, in_shape: bool) {
     const FORBIDDEN: &[&str] = &[
         "text",
         "content",
@@ -81,15 +101,22 @@ fn assert_no_content_fields(value: &Value) {
     ];
     match value {
         Value::Object(object) => {
-            for (key, value) in object {
+            for (key, child) in object {
+                if key == "rows" && in_shape && (child.is_number() || child.is_null()) {
+                    continue;
+                }
                 assert!(
                     !FORBIDDEN.contains(&key.as_str()),
                     "forbidden content key: {key}"
                 );
-                assert_no_content_fields(value);
+                assert_no_content_fields_inner(child, in_shape || key == "shape");
             }
         }
-        Value::Array(values) => values.iter().for_each(assert_no_content_fields),
+        Value::Array(values) => {
+            for item in values {
+                assert_no_content_fields_inner(item, in_shape);
+            }
+        }
         _ => {}
     }
 }
@@ -157,7 +184,7 @@ fn supported_families_publish_structure_without_body_values() {
         "tree.xml",
         format!("<root attribute=\"{sentinel}\"><child>{sentinel}</child></root>").as_bytes(),
     );
-    let parquet = fixture(&directory, "identity.parquet", b"PAR1body-sentinelPAR1");
+    let parquet = fixture(&directory, "identity.parquet", &valid_parquet_bytes());
     let pages = zip_fixture(
         &directory,
         "sample.pages",
@@ -363,7 +390,7 @@ fn pdf_signals_use_native_geometry_and_bounded_object_kinds() {
 fn identification_only_formats_do_not_gain_extraction_support() {
     for path in [fixtures().join("single.djvu"), {
         let directory = scratch();
-        fixture(&directory, "identity.parquet", b"PAR1unknown-bodyPAR1")
+        fixture(&directory, "identity.parquet", &valid_parquet_bytes())
     }] {
         let report = inspect(&path, &InspectOptions::default());
         assert_common(&path, &report);

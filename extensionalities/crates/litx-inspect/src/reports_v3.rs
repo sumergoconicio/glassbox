@@ -196,6 +196,8 @@ pub struct StructureBlockV3 {
     pub pdf: Option<PdfStructureV3>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<RasterDimensions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<crate::shape::ShapeProfile>,
 }
 
 /// Single-hop extraction readiness summary in schema v3.
@@ -513,7 +515,9 @@ fn native_unit_count_key(unit: &NativeUnit) -> Option<&'static str> {
         NativeUnit::Image => Some("images"),
         NativeUnit::JsonScalar => Some("scalars"),
         NativeUnit::XmlElement => Some("elements"),
-        NativeUnit::MobiTextRecord => Some("records"),
+        NativeUnit::MobiTextRecord | NativeUnit::Record => Some("records"),
+        NativeUnit::Column => Some("columns"),
+        NativeUnit::Document => Some("documents"),
         NativeUnit::PageBreak => Some("page_breaks"),
         NativeUnit::TimeInterval => Some("time_intervals"),
         NativeUnit::Byte | NativeUnit::PdfObject(_) | NativeUnit::Unknown => None,
@@ -650,6 +654,7 @@ fn build_structure(metadata: &DocumentMetadata) -> StructureBlockV3 {
         names: (!names.is_empty()).then_some(names),
         pdf,
         image: metadata.raster,
+        shape: metadata.shape.clone(),
     }
 }
 
@@ -1110,4 +1115,73 @@ fn parse_iso_timezone(tz: &[u8]) -> Option<String> {
         return None;
     }
     Some(format!("{sign}{tz_h:02}:{tz_m:02}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reports::{Completeness, FactSource, QualifiedCount};
+    use crate::shape::{CanonicalType, LeafTelemetry, MagnitudeBand, ShapeNode, ShapeProfile};
+
+    /// Verifies v3 JSON omits `structure.shape` completely when `metadata.shape` is `None`.
+    #[test]
+    fn structure_block_omits_shape_when_none_and_emits_when_some() {
+        let mut report = MetadataReport::default();
+        let v3_without_shape = report.to_v3(false);
+        let json_without = serde_json::to_value(&v3_without_shape).unwrap();
+        assert!(json_without["structure"].get("shape").is_none());
+
+        let profile = ShapeProfile::Tree {
+            root: ShapeNode::Scalar {
+                value_type: CanonicalType::String,
+                telemetry: LeafTelemetry {
+                    count: 1,
+                    null_count: 0,
+                    min_bytes: 5,
+                    max_bytes: 5,
+                    median_bytes: 5,
+                    magnitude: MagnitudeBand::Short,
+                },
+            },
+            truncated: false,
+        };
+        report.metadata.shape = Some(profile.clone());
+        let v3_with_shape = report.to_v3(false);
+        let json_with = serde_json::to_value(&v3_with_shape).unwrap();
+        assert_eq!(json_with["structure"]["shape"]["kind"], "tree");
+        assert_eq!(json_with["structure"]["shape"]["root"]["type"], "scalar");
+        assert!(json_with["structure"]["shape"].get("truncated").is_none());
+
+        let round_trip: InspectReportV3 = serde_json::from_value(json_with).unwrap();
+        assert_eq!(round_trip.structure.shape, Some(profile));
+    }
+
+    /// Verifies `NativeUnit::{Column, Record, Document}` project to plural v3 count keys.
+    #[test]
+    fn native_unit_count_keys_include_column_record_and_document() {
+        let mut report = MetadataReport::default();
+        report.metadata.counts.push(QualifiedCount {
+            unit: NativeUnit::Column,
+            value: Some(7),
+            source: FactSource::NativeStructure,
+            completeness: Completeness::Exact,
+        });
+        report.metadata.counts.push(QualifiedCount {
+            unit: NativeUnit::Record,
+            value: Some(42),
+            source: FactSource::NativeStructure,
+            completeness: Completeness::Exact,
+        });
+        report.metadata.counts.push(QualifiedCount {
+            unit: NativeUnit::Document,
+            value: Some(3),
+            source: FactSource::NativeStructure,
+            completeness: Completeness::Exact,
+        });
+
+        let v3 = report.to_v3(false);
+        assert_eq!(v3.structure.counts.get("columns"), Some(&7));
+        assert_eq!(v3.structure.counts.get("records"), Some(&42));
+        assert_eq!(v3.structure.counts.get("documents"), Some(&3));
+    }
 }

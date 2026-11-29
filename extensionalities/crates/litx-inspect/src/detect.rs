@@ -71,7 +71,7 @@ pub fn format_type_for_extension(ext: &str) -> &'static str {
         "xls" | "xlsx" | "xlsm" | "ods" | "numbers" => "spreadsheets",
         "txt" | "md" | "rst" | "tex" => "text",
         "csv" | "tsv" | "parquet" | "arrow" => "tabular_data",
-        "json" | "jsonl" | "xml" | "yaml" | "yml" | "toml" => "structured_data",
+        "json" | "jsonl" | "ndjson" | "xml" | "yaml" | "yml" | "toml" => "structured_data",
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "avif" | "tif" | "tiff" | "bmp" => {
             "images"
         }

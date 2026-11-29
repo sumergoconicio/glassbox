@@ -29,6 +29,7 @@ pub(crate) struct Archive {
     read_bytes: u64,
 }
 
+/// Appends a bounded Markdown archive listing when no content has been emitted yet.
 pub(crate) fn summarize(report: &mut InspectReport, options: &InspectOptions) {
     if !report.markdown.content.is_empty() {
         return;
@@ -56,8 +57,12 @@ impl Archive {
     /// Accepts a source file path and mutable inspection report. Returns an
     /// [`Archive`] handle after verifying regular-file type, physical byte cap,
     /// central directory integrity, entry-count/size caps, and duplicate-name
-    /// checks. Non-regular inputs, symlink targets, I/O errors, ZIP parsing
-    /// failures, or safety-cap violations return [`ArchiveError`].
+    /// checks. Entry enumeration reads central-directory records only
+    /// (`by_index_data`) without seeking to per-entry local file headers;
+    /// per-member local-header and CRC verification occurs when a member is
+    /// opened via [`Archive::read`]. Non-regular inputs, symlink targets, I/O
+    /// errors, ZIP parsing failures, or safety-cap violations return
+    /// [`ArchiveError`].
     pub fn open(path: &Path, report: &mut InspectReport) -> Result<Self, ArchiveError> {
         let mut file = crate::hashing::open_no_follow(path)?;
         let metadata = file.metadata()?;
@@ -68,7 +73,7 @@ impl Archive {
             return Err(ArchiveError::Limit("ZIP physical byte cap exceeded"));
         }
         check_directory(&mut file)?;
-        let mut inner = ZipArchive::new(file)?;
+        let inner = ZipArchive::new(file)?;
         if inner.len() > MAX_ENTRIES {
             return Err(ArchiveError::Limit("ZIP entry-count cap exceeded"));
         }
@@ -84,7 +89,7 @@ impl Archive {
         let mut names = Vec::new();
         let mut seen = HashSet::new();
         for i in 0..inner.len() {
-            let entry = inner.by_index_raw(i)?;
+            let entry = inner.by_index_data(i)?;
             let name = entry.name()?.into_owned();
             total = total
                 .checked_add(entry.size())
@@ -136,6 +141,12 @@ impl Archive {
         })
     }
 
+    /// Reads and decompresses a single listed ZIP member within per-entry and cumulative byte caps.
+    ///
+    /// Returns `Ok(None)` when `name` is absent from the audited central
+    /// directory. Opening the member through `by_name` verifies its local file
+    /// header and CRC during decompression. Returns [`ArchiveError`] on
+    /// missing or corrupt local headers, I/O failures, or byte-cap violations.
     pub fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, ArchiveError> {
         if !self.names.iter().any(|n| n == name) {
             return Ok(None);
@@ -503,5 +514,153 @@ mod tests {
         assert_eq!(second.len(), zeros);
         assert_eq!(archive.read_bytes, 2 * zeros as u64);
         assert!(archive.read("missing.bin").unwrap().is_none());
+    }
+
+    /// `Read + Seek` instrumentation wrapper counting bytes read and seek calls.
+    struct CountingSeek<R> {
+        inner: R,
+        bytes_read: std::rc::Rc<std::cell::Cell<u64>>,
+        seek_calls: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl<R> CountingSeek<R> {
+        fn new(
+            inner: R,
+            bytes_read: std::rc::Rc<std::cell::Cell<u64>>,
+            seek_calls: std::rc::Rc<std::cell::Cell<u64>>,
+        ) -> Self {
+            Self {
+                inner,
+                bytes_read,
+                seek_calls,
+            }
+        }
+    }
+
+    impl<R: Read> Read for CountingSeek<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buf)?;
+            self.bytes_read
+                .set(self.bytes_read.get().saturating_add(count as u64));
+            Ok(count)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingSeek<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.seek_calls.set(self.seek_calls.get().saturating_add(1));
+            self.inner.seek(pos)
+        }
+    }
+
+    fn scratch_report_named(file_name: &str) -> crate::InspectReport {
+        let path = fixtures_dir().join(file_name);
+        std::fs::write(&path, b"scratch").unwrap();
+        crate::extract_transitional(&path, &crate::InspectOptions::default())
+    }
+
+    /// Overwrites every local file header signature (`PK\x03\x04`) preceding
+    /// the central directory with `XXXX` and returns how many were overwritten.
+    fn corrupt_all_local_headers(zip: &mut [u8]) -> usize {
+        let cd_start = zip
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .expect("central directory header present");
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i + 4 <= cd_start {
+            if &zip[i..i + 4] == b"PK\x03\x04" {
+                zip[i..i + 4].copy_from_slice(b"XXXX");
+                count += 1;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        count
+    }
+
+    /// ADR-003 / V-QLS-01: `Archive::open` reads central-directory records via
+    /// `by_index_data` so a corrupted local file header does not block listing,
+    /// while `Archive::read` still rejects the damaged member through `by_name`
+    /// local-header verification.
+    #[test]
+    fn open_lists_damaged_local_header_and_read_rejects_it() {
+        let payload = deflate_zeros(1);
+        let zeros = 259usize;
+        let crc = crc32fast::hash(&vec![0u8; zeros]);
+        let mut zip = bomb_zip(2, &payload, crc, zeros as u32);
+        assert_eq!(&zip[0..4], b"PK\x03\x04");
+        zip[0..4].copy_from_slice(b"XXXX");
+
+        let path = fixtures_dir().join("zip-damaged-local-header.zip");
+        std::fs::write(&path, &zip).unwrap();
+        let mut report = scratch_report_named("archive-damaged-local-scratch.txt");
+        let mut archive = Archive::open(&path, &mut report).unwrap();
+
+        assert_eq!(archive.names, vec!["b0.bin", "b1.bin"]);
+        assert_eq!(report.counts.entries, Some(2));
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].name, "b0.bin");
+        assert_eq!(report.entries[0].size, zeros as u64);
+        assert_eq!(report.entries[0].compressed_size, payload.len() as u64);
+
+        let err = archive.read("b0.bin").unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Zip(_)),
+            "expected local-header ZipError on damaged entry, got: {err}"
+        );
+
+        let sibling = archive.read("b1.bin").unwrap().unwrap();
+        assert_eq!(sibling.len(), zeros);
+        assert!(sibling.iter().all(|&b| b == 0));
+    }
+
+    /// ADR-003 / V-QLS-01: enumerating a 2,050-entry ZIP through central
+    /// directory records performs zero extra seeks or local-header reads, and
+    /// `Archive::open` lists all entries even when every local header is damaged.
+    #[test]
+    fn open_lists_2050_entries_from_central_directory_with_zero_local_seeks() {
+        let payload = deflate_zeros(1);
+        let zeros = 259usize;
+        let crc = crc32fast::hash(&vec![0u8; zeros]);
+        let mut zip = bomb_zip(2050, &payload, crc, zeros as u32);
+
+        let bytes_read = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let seek_calls = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let reader = CountingSeek::new(
+            std::io::Cursor::new(zip.clone()),
+            std::rc::Rc::clone(&bytes_read),
+            std::rc::Rc::clone(&seek_calls),
+        );
+        let inner = ZipArchive::new(reader).unwrap();
+        let open_bytes = bytes_read.get();
+        let open_seeks = seek_calls.get();
+        for i in 0..inner.len() {
+            let entry = inner.by_index_data(i).unwrap();
+            let _ = entry.name().unwrap();
+            let _ = entry.size();
+            let _ = entry.compressed_size();
+            let _ = entry.enclosed_name();
+            let _ = entry.last_modified();
+        }
+        assert_eq!(bytes_read.get() - open_bytes, 0);
+        assert_eq!(seek_calls.get() - open_seeks, 0);
+
+        let corrupted = corrupt_all_local_headers(&mut zip);
+        assert_eq!(corrupted, 2050);
+
+        let path = fixtures_dir().join("zip-2050-cd-only.zip");
+        std::fs::write(&path, &zip).unwrap();
+        let mut report = scratch_report_named("archive-2050-cd-only-scratch.txt");
+        let mut archive = Archive::open(&path, &mut report).unwrap();
+
+        assert_eq!(archive.names.len(), 2050);
+        assert_eq!(report.counts.entries, Some(2050));
+        assert_eq!(report.entries[0].name, "b0.bin");
+        assert_eq!(report.entries[2049].name, "b2049.bin");
+        assert_eq!(report.entries[2049].size, zeros as u64);
+        assert!(archive.read("b0.bin").is_err());
+        assert!(archive.read("b2049.bin").is_err());
     }
 }

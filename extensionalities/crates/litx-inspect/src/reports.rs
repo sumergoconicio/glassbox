@@ -75,6 +75,9 @@ pub enum NativeUnit {
     Byte,
     PdfObject(PdfObjectKind),
     TimeInterval,
+    Column,
+    Record,
+    Document,
     #[default]
     Unknown,
 }
@@ -434,6 +437,10 @@ pub struct DocumentMetadata {
     /// absent for every other format, so other v2 JSON outputs are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster: Option<RasterDimensions>,
+    /// Zero-content structural shape profile for structured formats; omitted for
+    /// non-structured files so existing outputs stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<crate::shape::ShapeProfile>,
     pub status: OperationStatus,
     pub completeness: Completeness,
     pub diagnostics: Vec<Diagnostic>,

@@ -27,7 +27,7 @@ Unknown or missing suffixes map to `other`.
 - `spreadsheets` (`xls`, `xlsx`, `xlsm`, `ods`, `numbers`)
 - `text` (`txt`, `md`, `rst`, `tex`)
 - `tabular_data` (`csv`, `tsv`, `parquet`, `arrow`)
-- `structured_data` (`json`, `jsonl`, `xml`, `yaml`, `yml`, `toml`)
+- `structured_data` (`json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml`)
 - `images` (`jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `tif`, `tiff`, `bmp`)
 - `vector_graphics` (`svg`, `eps`)
 - `ebooks` (`epub`, `mobi`, `azw`, `azw3`, `prc`, `djvu`, `djv`)
@@ -58,20 +58,24 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 | Plain text, Markdown, source code | Exact line count | Yes | Logical line | UTF-8 only; 16 MiB read window; 65536 emitted units |
 | DOCX | Package parts, properties, counts | Yes | Top-level paragraph, table (`<table>`), or explicit `<w:br w:type="page"/>` (`<page-break>`) | 4096 blocks; 65536 chars/unit; ignores `<w:lastRenderedPageBreak/>` |
 | PPTX | Slides, properties, counts | Yes | Slide (`<slide>`) | Relationship order; 65536 characters per slide |
-| XLSX, XLSM | Sheets, columns, headers | Yes | Worksheet (`<sheet name="...">` + GFM table) | 262144 cells; 64 MiB cell values; 4096 sheets |
+| XLSX, XLSM | Streaming sheet visibility, dimensions, headers, and canonical column types in `structure.shape` | Yes | Worksheet (`<sheet name="...">` + GFM table) | 262,144 profiled cells; 64 MiB XML stream; 16,384 columns; 4,096 sheets |
 | ODT | Properties, counts | Yes | Top-level paragraph or table (`<table>`) | Same atomic block rules as DOCX; no page-break inference |
 | ODP | Slides, properties | Yes | Slide (`<slide>`) | Document order |
-| ODS | Sheets, columns, headers | Yes | Worksheet (`<sheet name="...">` + GFM table) | Same spreadsheet caps as XLSX |
+| ODS | Streaming sheet visibility, dimensions, headers, and canonical column types in `structure.shape` | Yes | Worksheet (`<sheet name="...">` + GFM table) | Same streaming spreadsheet caps as XLSX |
 | EPUB | Spine, manifest, OPF properties | Yes | Spine item (`<chapter href="...">`) | 4096 manifest and spine entries; XHTML parts only |
 | MOBI, AZW, AZW3, PRC | Headers, EXTH properties | Yes | Decoded text record | Uncompressed or PalmDOC only; 64 KiB/record; 32 MiB expanded |
-| CSV, TSV | Headers, bounded row profile | Preview only | Dataset row (`<sheet>` + GFM table) | 1 MiB reader cap |
-| JSON | Key names, scalar counts | Preview only | Dataset preview | 1 MiB schema-path budget; partial status on cap hit |
-| XML | Element paths and counts | Preview only | Dataset preview | 16 MiB input; 200000 elements; depth 128; 1 MiB path budget |
-| ZIP, CBZ | Entry names and counts; CBZ image count | Identification only | Archive entry | 4096 entries; 16 MiB per entry; 256 MiB total |
+| CSV, TSV | Streaming 256 MiB scan with headers, canonical column types, and byte telemetry | Preview only | Dataset row (`<sheet>` + GFM table) | 256 MiB inspect scan; 16,384 columns; 1 MiB header; 1 MiB extract preview |
+| JSON | Streaming 256 MiB scan with `structure.shape`, wildcard `json_pointers`, and scalar counts | Preview only | Dataset preview | 256 MiB scan; >64-key map collapse; 1,024 heterogeneous keys; 16,384 AST nodes; 1 MiB key/path budget |
+| JSONL, NDJSON | Streaming 256 MiB `record_stream` shape, record counts, and wildcard `json_pointers` | Identification only | Record | 256 MiB scan; 16 MiB line buffer; same AST and pointer budgets as JSON |
+| XML | Element paths, namespaces, and `structure.shape` tree with `@attr` keys | Preview only | Dataset preview | 16 MiB input; 200,000 elements; depth 128; 16,384 AST nodes; 1 MiB path budget |
+| YAML, YML | Streaming 256 MiB YAML 1.2 `tree` or `multi_doc` shape and scalar counts | Identification only | Document | 256 MiB scan; 1,024 anchors; 4,096 alias expansions; 64 multi-docs; depth 64 |
+| TOML | Bounded `tree` shape and scalar counts | Identification only | None | 16 MiB UTF-8 slice cap; depth 64; 16,384 AST nodes; 1 MiB key budget |
+| ZIP, CBZ | Central-directory-only entry names and counts; CBZ image count | Identification only | Archive entry | Zero per-entry local-header seeks; `"central-directory-declared"` provenance; local headers verified on member read; 4,096 entries; 16 MiB/entry; 256 MiB total |
 | RAR, CBR | Header listing only | Not supported | None | No decompression; 16384 headers |
 | Apple iWork (Pages, Numbers, Key) | Embedded previews | Preview only | Derived preview | No complete native decoder |
 | DjVu (`djvu`, `djv`) | Identification | Identification only | None | No text, image, OCR, or page-count extraction |
-| Parquet | Footer identification | Identification only | None | Extraction is deferred |
+| Parquet | Thrift footer schema, row count, row-group count, and `structure.shape` table | Identification only | Dataset row | 4 MiB footer seek cap; encrypted `PARE` footers rejected; extraction deferred |
+| SQLite | Read-only `O_RDONLY` page-1 `sqlite_schema` tables, views, and DDL columns | Identification only | Table | 16 MiB read cap; 256 pages; `rows` omitted; zero WAL/SHM sidecars; non-SQLite `.db` unsupported |
 | Audio (`mp3`, `m4a`, `aac`, `flac`, `wav`, `ogg`, `opus`, `aiff`) | Metadata-only identification | Opt-in (`--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) | Requires FFmpeg; `--asr` needs an ASR backend; `--extract-audio` requires `--output-dir` |
 | Video (`mp4`, `mkv`, `mov`, `avi`, `webm`, `m4v`, `mpeg`) | Metadata-only identification | Opt-in (`--imagegrid`, `--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) for `--asr` | `--imagegrid` requires motion video and `-o` or `--output-dir` (250-tile custom cap); `--asr` and `--extract-audio` require an audio track |
 | Other formats | Identification | Not supported | None | Report marks `status: "unsupported"` |
@@ -96,16 +100,19 @@ See [Content extraction](extract.md) for GFM table rendering.
 
 ## Schema-path budgets
 
-JSON and XML inspection publishes schema paths in `structure.names`, never values.
-Both run under a 1 MiB cumulative path budget.
-When the budget stops collection, Glassbox publishes the observed prefix and emits a `metadata_cap_exceeded` warning with `partial` status.
-XML element counts stay exact; JSON scalar counts become a lower bound at the cap.
+JSON, JSONL/NDJSON, and XML inspection publishes schema names in `structure.names` and structural profiles in `structure.shape`.
+Inspection never emits scalar or attribute values.
+JSON and JSONL emit RFC 6901 `json_pointers` with `*` wildcards for arrays and collapsed maps under a 1 MiB cap.
+XML keeps `xml_paths` and `xml_namespaces` alongside `structure.shape` under a 1 MiB path budget.
+When a scan or AST cap stops collection, Glassbox emits the observed prefix with `partial` status.
+Cap hits record a `shape_scan_cap_exceeded` or `metadata_cap_exceeded` warning diagnostic.
 
 ## Encryption
 
 PDF security state appears in `structure.pdf` (`security_handler_revision` and `permissions`) and `readiness.encrypted`.
 Accessible encrypted PDFs open with PDFium and report `readiness.encrypted: "accessible"`.
 Locked encrypted files report `readiness.encrypted: "locked"`.
+Encrypted Parquet files using `PARE` footer magic fail inspection cleanly and report `readiness.encrypted: "locked"`.
 Encrypted MOBI text stays unavailable while embedded metadata is retained.
 Glassbox never bypasses passwords or DRM.
 
@@ -113,20 +120,29 @@ Glassbox never bypasses passwords or DRM.
 
 Unknown formats still report `file`, `format`, and hashing facts with `readiness.extractable: "unsupported"` and exit 2.
 Unreadable files report `status: "failed"` and exit 1.
-Identification-only formats (generic ZIP, CBZ, DjVu, Parquet) report `readiness.extractable: "identification_only"` and complete inspection with exit 0.
+Generic ZIP, CBZ, Parquet, SQLite, JSONL, NDJSON, YAML, and TOML complete inspection with exit 0 and `readiness.extractable: "identification_only"`.
+Non-SQLite `.db` files lack the 16-byte SQLite 3 header and return `status: "unsupported"` with exit 2.
+DjVu reports `readiness.extractable: "identification_only"` with `status: "unsupported"` and exit 2.
 
 ## Safety cap inventory
 
 All reader caps are fixed; no flag raises them:
 
-- PDF: 4096 pages, 64 MiB decoded text, 128 MiB shared OCR staging.
+- PDF: 4,096 pages, 64 MiB decoded text, 128 MiB shared OCR staging.
 - Container reader: 256 MiB physical input, 16 MiB per range, 64 MiB cumulative.
-- Archives: 4096 entries, 16 MiB per entry, 256 MiB total.
-- Spreadsheets: 1,048,576 rows, 262,144 cells, 64 MiB values, 4096 sheets.
+- Archives: 4,096 entries, 16 MiB per entry, 256 MiB total; zero per-entry local-header seeks during ZIP listing.
+- Spreadsheets: 1,048,576 rows, 262,144 profiled cells, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers.
+- Streaming shape scans (CSV, TSV, JSON, JSONL, NDJSON, YAML): 256 MiB scanned bytes per file. JSONL buffers up to 16 MiB per line.
+- CSV and TSV records: 16,384 columns, 1 MiB header cap, and 2 MiB per data row.
+- TOML slice reader: 16 MiB UTF-8 input.
+- Parquet Thrift footer: 4 MiB footer seek cap and 8 seeks.
+- SQLite catalog reader: 16 MiB total reads, 256 B-tree pages, 512 seeks, and 4,096 tables or views.
+- Shape AST limits: 16,384 unique AST nodes, 1 MiB retained key bytes, and depth 64 (128 for XML).
+- Object map collapse: objects above 64 keys collapse one-way into `map` at `>= 90%` homogeneity. Heterogeneous objects cap at 1,024 keys.
+- YAML stream limits: 1,024 anchors (4 KiB max name), 4,096 alias expansions, and 64 distinct multi-document shapes.
 - Images: 16,384 x 16,384 pixels, 128 MiB allocation.
 - Plain text: 16 MiB read window, 65,536 emitted selected units.
 - DOCX and PPTX: 65,536 characters per unit; Word tables nest at most 16 levels.
-- JSON and XML schema paths: 1 MiB cumulative retained bytes.
 - Media extraction: 250-tile custom `--imagegrid` cap, 600-second lead-in VAD scan cap for `--asr short`, and 15 s / 30 s per-call FFmpeg subprocess timeouts.
 
 Every cap hit discloses the omission through a diagnostic, truncation marker, or partial status.
