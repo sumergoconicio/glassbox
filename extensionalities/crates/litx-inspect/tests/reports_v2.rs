@@ -67,6 +67,7 @@ fn metadata_fixture() -> DocumentMetadata {
         native_page_signals: vec![],
         pdf: None,
         raster: None,
+        shape: None,
         status: OperationStatus::Complete,
         completeness: Completeness::Exact,
         diagnostics: vec![],

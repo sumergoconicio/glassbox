@@ -35,6 +35,7 @@ mod rar;
 pub mod reports;
 pub mod reports_v3;
 pub mod selection;
+pub mod shape;
 mod spreadsheet;
 mod tables;
 mod tabular;

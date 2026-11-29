@@ -518,24 +518,12 @@ fn dispatch(
     } else if mime == "application/vnd.apache.parquet"
         || (metadata.format.basis == "extension" && extension == "parquet")
     {
-        metadata.extraction_support = SupportStatus::IdentificationOnly;
-        metadata.status = OperationStatus::Unsupported;
-        metadata.completeness = Completeness::Exact;
-        add_diagnostic(
-            metadata,
-            DiagnosticStage::Metadata,
-            DiagnosticSeverity::Info,
-            "parquet_identification_only",
-            "Parquet extraction is deferred; identification only",
-            None,
-        );
-        add_provenance(
-            metadata,
-            "parquet-identity",
-            "static-boundary",
-            FactSource::NativeStructure,
-        );
-        Ok(())
+        inspect_parquet(path, metadata)
+    } else if matches!(mime, "application/vnd.sqlite3" | "application/x-sqlite3")
+        || (matches!(extension.as_str(), "sqlite" | "sqlite3" | "db")
+            && crate::shape::sqlite::is_sqlite_header(path))
+    {
+        inspect_sqlite(path, metadata)
     } else if (metadata.format.basis == "extension" && matches!(extension.as_str(), "csv" | "tsv"))
         || matches!(mime, "text/csv" | "text/tab-separated-values")
     {
@@ -544,10 +532,28 @@ fn dispatch(
         || (metadata.format.basis == "extension" && extension == "json")
     {
         inspect_json(path, metadata)
+    } else if matches!(
+        mime,
+        "application/jsonl" | "application/x-ndjson" | "application/ndjson"
+    ) || (metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "jsonl" | "ndjson"))
+    {
+        inspect_jsonl(path, metadata)
     } else if matches!(mime, "application/xml" | "text/xml")
         || (metadata.format.basis == "extension" && extension == "xml")
     {
         inspect_xml(path, metadata)
+    } else if matches!(
+        mime,
+        "application/yaml" | "text/yaml" | "application/x-yaml"
+    ) || (metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "yaml" | "yml"))
+    {
+        inspect_yaml(path, metadata)
+    } else if matches!(mime, "application/toml" | "text/toml")
+        || (metadata.format.basis == "extension" && extension == "toml")
+    {
+        inspect_toml(path, metadata)
     } else if metadata.format.basis == "extension"
         && matches!(metadata.format.bucket.as_str(), "Text" | "Source Code")
     {
@@ -659,7 +665,7 @@ fn inspect_archive(
             FactSource::ContainerIndex,
         );
     }
-    if inspect_office_package(&mut archive, options, metadata)? {
+    if inspect_office_package(path, &mut archive, options, metadata)? {
         return Ok(());
     }
     if inspect_epub(&mut archive, options, metadata)? {
@@ -698,7 +704,7 @@ fn inspect_archive(
     add_provenance(
         metadata,
         "zip-directory",
-        "central-directory",
+        "central-directory-declared",
         FactSource::ContainerIndex,
     );
     if let Some(thumbnail) = &options.thumbnail {
@@ -778,11 +784,13 @@ fn office_properties(
 
 /// Inspects OOXML and ODF package structure without extracting document text.
 ///
-/// Accepts archive, options, and metadata. Returns `true` when a supported
-/// package was identified, `false` for another ZIP family, or a structural
-/// error. Counts come from elements and workbook/slide declarations, never
-/// rendered text, table cells, formulas, or LibreOffice conversion.
+/// Accepts the validated source `path`, open `archive`, `options`, and `metadata`.
+/// Returns `true` when a supported package was identified, `false` for another
+/// ZIP family, or a structural error. Counts come from elements and workbook/slide
+/// declarations, and XLSX/XLSM/ODS spreadsheets additionally attach a bounded
+/// zero-content `ShapeProfile::MultiTable` without extracting body cell values.
 fn inspect_office_package(
+    path: &Path,
     archive: &mut crate::archive::Archive,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
@@ -878,6 +886,10 @@ fn inspect_office_package(
                         );
                     }
                 }
+                attach_spreadsheet_shape(
+                    metadata,
+                    crate::shape::spreadsheet::profile_ods_file(path),
+                );
             }
             _ => unreachable!(),
         }
@@ -1031,6 +1043,7 @@ fn inspect_office_package(
                     );
                 }
             }
+            attach_spreadsheet_shape(metadata, crate::shape::spreadsheet::profile_xlsx_file(path));
         }
         _ => unreachable!(),
     }
@@ -1681,63 +1694,132 @@ fn inspect_image(
     Ok(())
 }
 
-/// Streams CSV/TSV headers and row counts without retaining row values.
+/// Attaches a finalized [`crate::shape::ast::ShapeResult`] to `metadata`,
+/// propagating cap diagnostics and marking the report partial when truncated.
 ///
-/// Accepts path and metadata. Returns unit after schema names and an exact or
-/// partial dataset-row count. Opens the input with no-follow semantics and
-/// rejects non-regular files before reading. The established 1 MiB reader cap
-/// is preserved; cap coverage is disclosed and full-file hashing remains
-/// independent.
-fn inspect_csv(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    const MAX_BYTES: u64 = 1 << 20;
-    let file = crate::hashing::open_no_follow(path)?;
-    if !file.metadata()?.is_file() {
-        return Err("CSV input is not a regular file".into());
+/// Accepts mutable `metadata` and `result`. Stores `result.profile`, appends any
+/// deduplicated diagnostics from `result.diagnostics`, guarantees a warning
+/// diagnostic when `result.truncated` is `true`, and calls [`mark_partial`] when
+/// truncated. Performs no I/O and cannot fail.
+fn attach_shape_result(metadata: &mut DocumentMetadata, result: crate::shape::ast::ShapeResult) {
+    let truncated = result.truncated;
+    let scan_cap_hit = result.scan_cap_hit;
+    metadata.shape = Some(result.profile);
+    for diagnostic in result.diagnostics {
+        if !metadata.diagnostics.iter().any(|existing| {
+            existing.code == diagnostic.code && existing.message == diagnostic.message
+        }) {
+            metadata.diagnostics.push(diagnostic);
+        }
     }
-    let delimiter = if metadata.format.extension == "tsv" {
+    if truncated {
+        let has_cap_diagnostic = metadata.diagnostics.iter().any(|diagnostic| {
+            matches!(
+                diagnostic.code.as_str(),
+                "shape_scan_cap_exceeded" | "metadata_cap_exceeded"
+            )
+        });
+        if !has_cap_diagnostic {
+            let (code, message) = if scan_cap_hit {
+                (
+                    "shape_scan_cap_exceeded",
+                    "streaming shape scan byte cap exceeded; profile reflects observed prefix",
+                )
+            } else {
+                (
+                    "metadata_cap_exceeded",
+                    "structural shape metadata cap exceeded; profile reflects observed prefix",
+                )
+            };
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Warning,
+                code,
+                message,
+                None,
+            );
+        }
+        mark_partial(metadata);
+    }
+}
+
+/// Attaches a streaming spreadsheet shape profiling result onto workbook metadata.
+///
+/// Accepts mutable `metadata` and the outcome of `profile_xlsx_file` or
+/// `profile_ods_file`. On `Ok`, attaches `shape` and propagates any cap
+/// diagnostics via [`attach_shape_result`]. On `Err`, records a content-free
+/// warning diagnostic and marks the report partial without discarding valid
+/// workbook-level counts or sheet names. Performs no I/O and cannot fail.
+fn attach_spreadsheet_shape(
+    metadata: &mut DocumentMetadata,
+    result: ReaderResult<crate::shape::spreadsheet::SpreadsheetShapeOutput>,
+) {
+    match result {
+        Ok(out) => attach_shape_result(metadata, out.shape),
+        Err(error) => {
+            let message = error.to_string();
+            let code = if message.contains("cap exceeded") || message.contains("budget exceeded") {
+                "metadata_cap_exceeded"
+            } else {
+                "spreadsheet_shape_warning"
+            };
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Warning,
+                code,
+                message,
+                None,
+            );
+            mark_partial(metadata);
+        }
+    }
+}
+
+/// Streams CSV/TSV headers, row counts, and zero-content column shape profiles.
+///
+/// Accepts path and metadata. Uses [`crate::shape::tabular::profile_delimited`]
+/// under the 256 MiB streaming scan cap to collect column headers, exact or
+/// partial row counts, canonical column types, and byte-length telemetry without
+/// retaining cell values. Cap hits emit `shape_scan_cap_exceeded` and mark the
+/// report partial; full-file hashing remains independent.
+fn inspect_csv(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let delimiter = if metadata.format.extension == "tsv"
+        || metadata.format.detected_mime.as_deref() == Some("text/tab-separated-values")
+    {
         b'\t'
     } else {
         b','
     };
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .from_reader(file.take(MAX_BYTES + 1));
-    let headers = reader.headers()?.clone();
-    if headers.len() > 16_384 || reader.position().byte() > MAX_BYTES {
-        return Err("CSV header byte/column cap exceeded".into());
-    }
-    for header in headers.iter() {
+    let out = crate::shape::tabular::profile_delimited(path, delimiter)?;
+    for header in &out.headers {
         add_schema(
             metadata,
             SchemaKind::Column,
-            header,
+            header.clone(),
             FactSource::NativeStructure,
         );
     }
-    let mut record = csv::StringRecord::new();
-    let mut rows = 0_u64;
-    let mut partial = false;
-    loop {
-        if !reader.read_record(&mut record)? {
-            break;
-        }
-        if reader.position().byte() > MAX_BYTES {
-            partial = true;
-            break;
-        }
-        rows = rows.checked_add(1).ok_or("CSV row count overflow")?;
-    }
+    add_count(
+        metadata,
+        NativeUnit::Column,
+        Some(out.columns as u64),
+        FactSource::NativeStructure,
+        Completeness::Exact,
+    );
     add_count(
         metadata,
         NativeUnit::DatasetRow,
-        Some(rows),
+        Some(out.rows),
         FactSource::NativeStructure,
-        if partial {
+        if out.shape.truncated {
             Completeness::Partial
         } else {
             Completeness::Exact
         },
     );
+    attach_shape_result(metadata, out.shape);
     metadata.extraction_support = SupportStatus::Supported;
     add_provenance(
         metadata,
@@ -1745,34 +1827,23 @@ fn inspect_csv(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()>
         "headers-and-record-count",
         FactSource::NativeStructure,
     );
-    if partial {
-        add_diagnostic(
-            metadata,
-            DiagnosticStage::Metadata,
-            DiagnosticSeverity::Warning,
-            "csv_read_cap",
-            "CSV structure exceeds the 1 MiB reader cap; row count is partial",
-            None,
-        );
-        mark_partial(metadata);
-    }
     Ok(())
 }
 
-/// Publishes JSON schema keys and scalar counts without values or samples.
+/// Publishes JSON wildcarded schema pointers, scalar counts, and `ShapeProfile::Tree` without values.
 ///
-/// Accepts path and metadata. Returns unit after a full bounded profile or a
-/// parser error. When the cumulative retained-path byte cap stops the stream,
-/// the valid observed schema prefix is published, the scalar count is marked
-/// partial, and a structured cap diagnostic marks the operation partial.
-/// User-defined keys are legal identifiers; scalar strings, numbers, booleans,
-/// nulls, samples, hashes, and prose are never published.
+/// Accepts path and metadata. Streams the input through
+/// [`crate::shape::json::profile_json`] under the 256 MiB scan cap and AST
+/// node/key bounds. Emits scalar counts, RFC 6901 wildcarded `json_pointers`,
+/// and `metadata.shape`; cap hits disclose structured warning diagnostics and
+/// mark the report partial without retaining scalar values.
 fn inspect_json(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let (profile, truncated) = crate::json_profile::metadata(path)?;
+    let out = crate::shape::json::profile_json(path)?;
+    let truncated = out.shape.truncated || out.pointers_truncated;
     add_count(
         metadata,
         NativeUnit::JsonScalar,
-        Some(profile.total_leaves as u64),
+        Some(out.total_scalars),
         FactSource::NativeStructure,
         if truncated {
             Completeness::Partial
@@ -1780,26 +1851,27 @@ fn inspect_json(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()
             Completeness::Exact
         },
     );
-    for name in profile.leaf_stats.keys() {
+    for pointer in out.json_pointers {
         add_schema(
             metadata,
             SchemaKind::JsonPointer,
-            name.clone(),
+            pointer,
             FactSource::NativeStructure,
         );
     }
-    metadata.extraction_support = SupportStatus::Supported;
-    if truncated {
+    attach_shape_result(metadata, out.shape);
+    if out.pointers_truncated {
         add_diagnostic(
             metadata,
             DiagnosticStage::Metadata,
             DiagnosticSeverity::Warning,
             "metadata_cap_exceeded",
-            "JSON retained-path byte cap exceeded",
+            "JSON pointer projection byte cap exceeded",
             None,
         );
         mark_partial(metadata);
     }
+    metadata.extraction_support = SupportStatus::Supported;
     add_provenance(
         metadata,
         "json-structure",
@@ -1809,12 +1881,174 @@ fn inspect_json(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()
     Ok(())
 }
 
-/// Publishes XML element paths and counts without text or attribute values.
+/// Publishes JSONL/NDJSON record counts, scalar counts, wildcarded pointers, and `ShapeProfile::RecordStream`.
+///
+/// Accepts path and metadata. Streams line-by-line via
+/// [`crate::shape::json::profile_jsonl`] under the 256 MiB scan cap and AST
+/// bounds without retaining scalar values. Sets `extraction_support` to
+/// [`SupportStatus::IdentificationOnly`] per ADR-004 while allowing inspection
+/// to finalize as `Complete` (or `Partial` on cap hit).
+fn inspect_jsonl(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let out = crate::shape::json::profile_jsonl(path)?;
+    let truncated = out.shape.truncated || out.pointers_truncated;
+    let completeness = if truncated {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+    add_count(
+        metadata,
+        NativeUnit::Record,
+        Some(out.record_count.unwrap_or(0)),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    add_count(
+        metadata,
+        NativeUnit::JsonScalar,
+        Some(out.total_scalars),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    for pointer in out.json_pointers {
+        add_schema(
+            metadata,
+            SchemaKind::JsonPointer,
+            pointer,
+            FactSource::NativeStructure,
+        );
+    }
+    attach_shape_result(metadata, out.shape);
+    if out.pointers_truncated {
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Warning,
+            "metadata_cap_exceeded",
+            "JSONL pointer projection byte cap exceeded",
+            None,
+        );
+        mark_partial(metadata);
+    }
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    add_provenance(
+        metadata,
+        "jsonl-structure",
+        "value-free-stream-profile",
+        FactSource::NativeStructure,
+    );
+    Ok(())
+}
+
+/// Profiles a Parquet file via bounded header, trailer, and Thrift footer seeks.
+///
+/// Accepts path and metadata. Uses [`crate::shape::parquet::profile_parquet`]
+/// without scanning row-group data pages. Emits row count, column count, leaf
+/// column names, and `ShapeProfile::Table` with `extraction_support` set to
+/// [`SupportStatus::IdentificationOnly`] per ADR-002/ADR-004. Malformed or
+/// encrypted (`PARE`) footers return an error so the report fails cleanly.
+fn inspect_parquet(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let out = match crate::shape::parquet::profile_parquet(path) {
+        Ok(out) => out,
+        Err(error) => {
+            if error.to_string().contains("encrypted Parquet footer") {
+                metadata.encryption = EncryptionStatus::EncryptedInaccessible;
+                metadata.extraction_support = SupportStatus::IdentificationOnly;
+            }
+            return Err(error);
+        }
+    };
+    identify(
+        metadata,
+        "parquet",
+        "application/vnd.apache.parquet",
+        "Apache Parquet",
+        "Tabular Data",
+        "parquet-footer",
+    );
+    metadata.encryption = EncryptionStatus::NotEncrypted;
+    let completeness = if out.shape.truncated {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+    add_count(
+        metadata,
+        NativeUnit::DatasetRow,
+        Some(out.rows),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    add_count(
+        metadata,
+        NativeUnit::Column,
+        Some(out.column_names.len() as u64),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    for col in out.column_names {
+        add_schema(
+            metadata,
+            SchemaKind::Column,
+            col,
+            FactSource::NativeStructure,
+        );
+    }
+    attach_shape_result(metadata, out.shape);
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    add_provenance(
+        metadata,
+        "parquet-footer",
+        "thrift-footer-schema",
+        FactSource::NativeStructure,
+    );
+    Ok(())
+}
+
+/// Profiles a verified SQLite 3 database strictly read-only from its page-1 `sqlite_schema` B-tree.
+///
+/// Accepts path and metadata. Invokes [`crate::shape::sqlite::profile_sqlite`]
+/// without scanning table data pages or creating WAL/SHM/journal sidecars.
+/// Identifies the file as SQLite 3, records table count and `ShapeProfile::MultiTable`,
+/// and sets `extraction_support` to [`SupportStatus::IdentificationOnly`] per ADR-004.
+fn inspect_sqlite(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let out = crate::shape::sqlite::profile_sqlite(path)?;
+    identify(
+        metadata,
+        "sqlite",
+        "application/vnd.sqlite3",
+        "SQLite 3 database",
+        "Databases",
+        "sqlite-header",
+    );
+    let completeness = if out.shape.truncated {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+    add_count(
+        metadata,
+        NativeUnit::Table,
+        Some(out.table_count),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    attach_shape_result(metadata, out.shape);
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    add_provenance(
+        metadata,
+        "sqlite-catalog",
+        "page-1-schema-btree",
+        FactSource::NativeStructure,
+    );
+    Ok(())
+}
+
+/// Publishes XML element paths, counts, namespaces, and `ShapeProfile::Tree` without values.
 ///
 /// Accepts path and metadata. Returns unit after a complete bounded profile or
-/// a parser error. The total element count stays exact. When the cumulative
-/// schema-path byte cap clips expansion, the genuine expanded paths are
-/// published and a structured cap diagnostic marks the operation partial.
+/// a parser error. Preserves existing `xml_paths`, `xml_namespaces`, and exact
+/// element counts while projecting the unified zero-content `ShapeProfile::Tree`.
 /// Element and attribute values never enter the report.
 fn inspect_xml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
     let profile = crate::xml_profile::metadata(path)?;
@@ -1839,6 +2073,8 @@ fn inspect_xml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()>
             FactSource::NativeStructure,
         );
     }
+    let xml_shape = crate::shape::xml::project_xml_profile(&profile);
+    attach_shape_result(metadata, xml_shape);
     metadata.extraction_support = SupportStatus::Supported;
     if truncated {
         add_diagnostic(
@@ -1855,6 +2091,78 @@ fn inspect_xml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()>
         metadata,
         "xml-structure",
         "value-free-event-profile",
+        FactSource::NativeStructure,
+    );
+    Ok(())
+}
+
+/// Publishes YAML 1.2 scalar/document counts and `ShapeProfile` (`Tree` or `MultiDoc`) without values.
+///
+/// Accepts path and metadata. Streams YAML events through
+/// [`crate::shape::yaml::profile_yaml`] with anchor/alias-bomb bounds and a
+/// 256 MiB scan cap. Sets `extraction_support` to
+/// [`SupportStatus::IdentificationOnly`] per ADR-004 while finalizing as
+/// `Complete` (or `Partial` on cap hit).
+fn inspect_yaml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let out = crate::shape::yaml::profile_yaml(path)?;
+    let completeness = if out.shape.truncated {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+    add_count(
+        metadata,
+        NativeUnit::JsonScalar,
+        Some(out.total_scalars),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    if out.document_count > 0 {
+        add_count(
+            metadata,
+            NativeUnit::Document,
+            Some(out.document_count),
+            FactSource::NativeStructure,
+            completeness,
+        );
+    }
+    attach_shape_result(metadata, out.shape);
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    add_provenance(
+        metadata,
+        "yaml-structure",
+        "value-free-stream-profile",
+        FactSource::NativeStructure,
+    );
+    Ok(())
+}
+
+/// Publishes TOML scalar counts and `ShapeProfile::Tree` without values.
+///
+/// Accepts path and metadata. Streams bounded TOML inputs (`<= 16 MiB`) through
+/// [`crate::shape::toml_profile::profile_toml`] without retaining scalar values.
+/// Sets `extraction_support` to [`SupportStatus::IdentificationOnly`] per ADR-004
+/// while finalizing as `Complete` (or `Partial` on cap hit).
+fn inspect_toml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let out = crate::shape::toml_profile::profile_toml(path)?;
+    let completeness = if out.shape.truncated {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+    add_count(
+        metadata,
+        NativeUnit::JsonScalar,
+        Some(out.total_scalars),
+        FactSource::NativeStructure,
+        completeness,
+    );
+    attach_shape_result(metadata, out.shape);
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    add_provenance(
+        metadata,
+        "toml-structure",
+        "value-free-stream-profile",
         FactSource::NativeStructure,
     );
     Ok(())
@@ -2123,6 +2431,10 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
         ));
     }
 
+    if let Some(shape) = &v3.structure.shape {
+        render_shape_summary(&mut out, style, shape);
+    }
+
     if !v3.diagnostics.is_empty() {
         style.push_section(&mut out, "Diagnostics");
         for diagnostic in &v3.diagnostics {
@@ -2166,6 +2478,187 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
     }
 
     out
+}
+
+/// Returns the canonical lowercase label for a [`crate::shape::CanonicalType`].
+///
+/// Accepts a canonical type variant. Returns its snake_case identifier string.
+/// Performs no I/O and cannot fail.
+fn canonical_type_label(kind: crate::shape::CanonicalType) -> &'static str {
+    use crate::shape::CanonicalType;
+    match kind {
+        CanonicalType::String => "string",
+        CanonicalType::Integer => "integer",
+        CanonicalType::Float => "float",
+        CanonicalType::Boolean => "boolean",
+        CanonicalType::Null => "null",
+        CanonicalType::Object => "object",
+        CanonicalType::Array => "array",
+        CanonicalType::Map => "map",
+        CanonicalType::Mixed => "mixed",
+    }
+}
+
+/// Reports whether `node` or any descendant inside a bounded shape AST is a collapsed `Map`.
+///
+/// Accepts a reference to a finalized [`crate::shape::ShapeNode`]. Walks iteratively
+/// using an explicit stack so deep ASTs never risk stack overflow. Performs no I/O
+/// and cannot fail.
+fn contains_map_node(node: &crate::shape::ShapeNode) -> bool {
+    use crate::shape::ShapeNode;
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            ShapeNode::Map { .. } => return true,
+            ShapeNode::Object { fields, .. } => {
+                for entry in fields.values() {
+                    stack.push(&entry.shape);
+                }
+            }
+            ShapeNode::Array {
+                element_shape: Some(child),
+                ..
+            } => stack.push(child),
+            ShapeNode::Scalar { .. }
+            | ShapeNode::Array {
+                element_shape: None,
+                ..
+            }
+            | ShapeNode::Mixed { .. } => {}
+        }
+    }
+    false
+}
+
+/// Appends one compact, content-free root node cardinality line to `out`.
+///
+/// Accepts destination buffer `out`, `item` prefix, and root [`crate::shape::ShapeNode`].
+/// Emits only top-level counts or canonical type labels — never scalar values or deep
+/// recursive dumps. Performs no I/O and cannot fail.
+fn push_root_shape_line(out: &mut String, item: &str, root: &crate::shape::ShapeNode) {
+    use crate::shape::ShapeNode;
+    match root {
+        ShapeNode::Object { fields, .. } => {
+            out.push_str(&format!("{item}Top-level fields: {}\n", fields.len()));
+        }
+        ShapeNode::Map { key_count, .. } => {
+            out.push_str(&format!("{item}Top-level map keys: {key_count}\n"));
+        }
+        ShapeNode::Array { element_count, .. } => {
+            out.push_str(&format!(
+                "{item}Top-level array elements: {element_count}\n"
+            ));
+        }
+        ShapeNode::Scalar { value_type, .. } => {
+            out.push_str(&format!(
+                "{item}Root type: {}\n",
+                canonical_type_label(*value_type)
+            ));
+        }
+        ShapeNode::Mixed { .. } => {
+            out.push_str(&format!("{item}Root type: mixed\n"));
+        }
+    }
+}
+
+/// Appends a compact, strictly content-free `Shape` section to an inspection summary.
+///
+/// Accepts destination buffer `out`, [`SummaryStyle`], and [`crate::shape::ShapeProfile`].
+/// Summarizes profile kind, top-level fields/columns/tables count, rows/records/documents
+/// count, map-collapse detection, and truncation status without ever emitting scalar values
+/// or recursive AST dumps. Performs no I/O and cannot fail.
+fn render_shape_summary(out: &mut String, style: SummaryStyle, shape: &crate::shape::ShapeProfile) {
+    use crate::shape::ShapeProfile;
+    let item = style.item_prefix();
+    style.push_section(out, "Shape");
+    match shape {
+        ShapeProfile::Tree { root, truncated } => {
+            out.push_str(&format!("{item}Kind: tree\n"));
+            push_root_shape_line(out, item, root);
+            if contains_map_node(root) {
+                out.push_str(&format!(
+                    "{item}Map collapse: present (homogeneous high-cardinality object collapsed)\n"
+                ));
+            }
+            if *truncated {
+                out.push_str(&format!("{item}Truncated: yes\n"));
+            }
+        }
+        ShapeProfile::RecordStream {
+            record_count,
+            uniform,
+            root,
+            truncated,
+        } => {
+            out.push_str(&format!("{item}Kind: record_stream\n"));
+            out.push_str(&format!(
+                "{item}Records: {record_count} (uniform={uniform})\n"
+            ));
+            push_root_shape_line(out, item, root);
+            if contains_map_node(root) {
+                out.push_str(&format!(
+                    "{item}Map collapse: present (homogeneous high-cardinality object collapsed)\n"
+                ));
+            }
+            if *truncated {
+                out.push_str(&format!("{item}Truncated: yes\n"));
+            }
+        }
+        ShapeProfile::MultiDoc {
+            document_count,
+            uniform,
+            documents,
+            truncated,
+        } => {
+            out.push_str(&format!("{item}Kind: multi_doc\n"));
+            out.push_str(&format!(
+                "{item}Documents: {document_count} (uniform={uniform})\n"
+            ));
+            if documents.iter().any(contains_map_node) {
+                out.push_str(&format!(
+                    "{item}Map collapse: present (homogeneous high-cardinality object collapsed)\n"
+                ));
+            }
+            if *truncated {
+                out.push_str(&format!("{item}Truncated: yes\n"));
+            }
+        }
+        ShapeProfile::Table { table, truncated } => {
+            out.push_str(&format!("{item}Kind: table\n"));
+            out.push_str(&format!("{item}Columns: {}\n", table.column_count));
+            if let Some(rows) = table.rows {
+                out.push_str(&format!("{item}Rows: {rows}\n"));
+            }
+            if let Some(row_groups) = table.row_groups {
+                out.push_str(&format!("{item}Row groups: {row_groups}\n"));
+            }
+            if table.root.as_ref().is_some_and(contains_map_node) {
+                out.push_str(&format!(
+                    "{item}Map collapse: present (homogeneous high-cardinality object collapsed)\n"
+                ));
+            }
+            if *truncated || table.truncated {
+                out.push_str(&format!("{item}Truncated: yes\n"));
+            }
+        }
+        ShapeProfile::MultiTable { tables, truncated } => {
+            out.push_str(&format!("{item}Kind: multi_table\n"));
+            out.push_str(&format!("{item}Tables: {}\n", tables.len()));
+            let total_columns: usize = tables.iter().map(|table| table.column_count).sum();
+            out.push_str(&format!("{item}Total columns: {total_columns}\n"));
+            if tables
+                .iter()
+                .any(|table| table.root.as_ref().is_some_and(contains_map_node))
+            {
+                out.push_str(&format!(
+                    "{item}Map collapse: present (homogeneous high-cardinality object collapsed)\n"
+                ));
+            }
+            if *truncated || tables.iter().any(|table| table.truncated) {
+                out.push_str(&format!("{item}Truncated: yes\n"));
+            }
+        }
+    }
 }
 
 /// Renders a v3 inspection summary in Markdown format.

@@ -342,11 +342,16 @@ fn batch_and_directory_modes_emit_v3_and_honor_verbose_full_hash_and_no_markers(
     let root = workdir("v3-flags");
     let large = root.join("oversized.parquet");
     let total_len = DEFAULT_FULL_HASH_MAX_BYTES + 1;
+    let footer: &[u8] = b"\x15\x02\x19\x3c\x48\x06schema\x15\x04\x00\x15\x04\x25\x00\x18\x02id\x00\x15\x0c\x25\x02\x18\x04name\x00\x16\x00\x19\x0c\x00";
     {
         let mut file = std::fs::File::create(&large).unwrap();
         file.set_len(total_len).unwrap();
         file.write_all(b"PAR1BATCH-SPARSE").unwrap();
-        file.seek(SeekFrom::Start(total_len - 4)).unwrap();
+        let tail_len = (footer.len() + 8) as u64;
+        file.seek(SeekFrom::Start(total_len - tail_len)).unwrap();
+        file.write_all(footer).unwrap();
+        file.write_all(&(footer.len() as u32).to_le_bytes())
+            .unwrap();
         file.write_all(b"PAR1").unwrap();
         file.sync_all().unwrap();
     }

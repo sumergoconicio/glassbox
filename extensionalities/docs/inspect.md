@@ -23,7 +23,7 @@ It contains `status` (`complete`, `partial`, `unsupported`, or `failed`) and fiv
 - **`file`**: `path`, `name`, `bytes`, optional `sha256`, optional `fingerprint`, and optional `file_id`.
 - **`format`**: `type`, optional `mime`, optional `extension`, and optional `extension_mismatch: true`.
 - **`description`**: embedded properties (`title`, `authors`, `subject`, `keywords`, `language`, `created_at`, `modified_at`, and `software`). Serializes as `{}` when empty.
-- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` geometry, and optional `image` geometry.
+- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` geometry, optional `image` geometry, and optional `shape` profile.
 - **`readiness`**: single-hop routing flags (`extractable`, `encrypted`, `text_layer`, and `ocr`).
 
 Glassbox omits `diagnostics` and `artifacts` when empty.
@@ -52,7 +52,7 @@ Unsupported raster formats such as PSD classify as `images` and return `unsuppor
 | `spreadsheets` | `xls`, `xlsx`, `xlsm`, `ods`, `numbers` |
 | `text` | `txt`, `md`, `rst`, `tex` |
 | `tabular_data` | `csv`, `tsv`, `parquet`, `arrow` |
-| `structured_data` | `json`, `jsonl`, `xml`, `yaml`, `yml`, `toml` |
+| `structured_data` | `json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml` |
 | `images` | `jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `tif`, `tiff`, `bmp` |
 | `vector_graphics` | `svg`, `eps` |
 | `ebooks` | `epub`, `mobi`, `azw`, `azw3`, `prc`, `djvu`, `djv` |
@@ -85,18 +85,43 @@ Glassbox normalizes embedded `created_at` and `modified_at` timestamps without e
 ## Structure and readiness
 
 `structure.counts` maps plural unit names to integer totals.
-Keys include `pages`, `sheets`, `slides`, `tables`, `chapters`, `paragraphs`, `blocks`, `lines`, `entries`, `rows`, `columns`, `previews`, `images`, `scalars`, `elements`, `records`, and `page_breaks`.
+Keys include `pages`, `sheets`, `slides`, `tables`, `chapters`, `paragraphs`, `blocks`, `lines`, `entries`, `rows`, `columns`, `previews`, `images`, `scalars`, `elements`, `records`, `documents`, and `page_breaks`.
 `structure.names` appears only when non-empty.
 It groups names under `sheets`, `columns`, `entries`, `xml_paths`, `xml_namespaces`, `json_pointers`, `documents`, and `embedded`.
 These entries contain schema names and namespace URIs only, never cell or body values.
 
-- **`json_pointers`**: slash-delimited schema pointers using RFC 6901 token escaping (`~` as `~0`, `/` as `~1`). Each array step uses `*` as an element wildcard (for example, `/items/*/id` and `/a.b` versus `/a/b`).
+- **`json_pointers`**: slash-delimited schema pointers using RFC 6901 token escaping (`~` as `~0`, `/` as `~1`). Arrays and collapsed maps use `*` as a wildcard step (for example, `/items/*/id`, `/users/*/score`, and `/a.b` versus `/a/b`).
 - **`xml_paths` and `xml_namespaces`**: slash-delimited element paths using generated `ns0`, `ns1`, ... prefixes for namespaced tags. `structure.names.xml_namespaces` maps each prefix to its exact namespace URI when an XML document declares namespaces.
 
 For PDFs, `structure.pdf` reports page count, page size in points, security revision, permissions, and `uniform_page_size`.
 Glassbox sets `uniform_page_size` to `true` only after scanning every page and finding matching sizes.
 It sets `false` when observed sizes differ, and omits the field when scanning stops early.
 For raster images, `structure.image` reports `width_pixels` and `height_pixels` without inferring DPI.
+
+### Structural shape (`structure.shape`)
+
+Structured formats automatically emit `structure.shape` without exposing scalar, cell, or sample values.
+Non-structured formats omit `structure.shape` completely.
+
+Five `kind` values organize structured profiles:
+
+- `tree`: JSON, XML, TOML, and single-document YAML (`root`).
+- `record_stream`: JSONL and NDJSON (`record_count`, `uniform`, and folded `root`).
+- `multi_doc`: multi-document YAML (`document_count`, `uniform`, and `documents`).
+- `table`: CSV, TSV, and Parquet (`table`, plus optional nested `root` for nested Parquet schemas).
+- `multi_table`: XLSX, XLSM, ODS, and SQLite (`tables`).
+
+Canonical types use `string`, `integer`, `float`, `boolean`, `null`, `object`, `array`, `map`, and `mixed`.
+Observing both `integer` and `float` widens the type to `float`.
+Null observations increment `null_count` and preserve any single non-null type.
+
+Leaf telemetry records `count`, optional `null_count`, `min_bytes`, `max_bytes`, `median_bytes`, and `magnitude`.
+A deterministic 64-sample Algorithm R reservoir (`SplitMix64`) computes identical `median_bytes` across runs.
+Contiguous byte-length bands classify `max_bytes` as `short` (`<= 32 B`), `medium` (`33..=512 B`), or `text_dump` (`> 512 B`).
+
+Objects with more than 64 distinct keys and at least 90% identical child structure collapse permanently into `map` nodes.
+Collapsed maps emit `*` wildcards in `structure.names.json_pointers`.
+Heterogeneous objects stop at 1,024 keys, set `truncated: true`, and mark the report `partial`.
 
 `readiness` summarizes extraction signals in four fields:
 
@@ -137,8 +162,10 @@ These checks do not create an immutable snapshot against concurrent writes.
 | `failed` | Input or reader failure | 1 |
 | Invalid invocation | Bad flags or arguments | 64 |
 
-Identification-only formats still complete inspection cleanly.
-Generic ZIP, CBZ, DjVu, and Parquet report `readiness.extractable: "identification_only"` and exit 0.
+Identification-only formats complete inspection cleanly with exit 0 and `readiness.extractable: "identification_only"`.
+This group includes generic ZIP, CBZ, Parquet, SQLite, JSONL, NDJSON, YAML, and TOML.
+Non-SQLite `.db` files lack a SQLite 3 header and return `status: "unsupported"` with exit 2.
+DjVu reports `readiness.extractable: "identification_only"` with `status: "unsupported"` and exit 2.
 
 ## Read a report
 
@@ -151,6 +178,8 @@ Add `--pretty` for indented JSON, or `--verbose` to include reader `provenance`.
 `--format text` prints a content-free summary starting with `Schema: 3`.
 `--format markdown` prints a content-free summary starting with `# Glassbox inspection`.
 Both summaries display `SHA-256` or `Fingerprint (glassbox-sampled-sha256/v1)` and omit empty sections.
+When `structure.shape` is present, `--format text` and `--format markdown` include a compact `Shape` section.
+The `Shape` section prints kind, top-level field, column, or table counts, map-collapse presence, and truncation status.
 
 ## Thumbnails are opt-in
 

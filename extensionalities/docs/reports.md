@@ -74,6 +74,89 @@ Key v3 inspect rules:
 - **Format fields**: `format.type` uses one of the 23 lowercase identifiers in [Metadata inspection](inspect.md#format-classification). `format.extension` is omitted when a filename has no suffix. `format.extension_mismatch: true` appears only on family disagreement.
 - **Conditional top-level keys**: `diagnostics` and `artifacts` are omitted when empty. `provenance` is omitted unless you pass `--verbose`. No `next_step` or `advice` block exists.
 - **Geometry**: PDFs add optional `structure.pdf`; raster images add optional `structure.image` (`{"width_pixels": 640, "height_pixels": 400}`) with no inferred DPI.
+- **Structural shape**: structured formats (JSON, JSONL/NDJSON, CSV/TSV, XLSX/XLSM/ODS, Parquet, SQLite, XML, YAML, TOML) add optional `structure.shape`. Non-structured formats omit `structure.shape` completely.
+
+### Structured shape example (`structure.shape`)
+
+Structured files emit `structure.shape` alongside `structure.counts` and `structure.names`:
+
+```json
+{
+  "schema_version": 3,
+  "kind": "inspect",
+  "status": "complete",
+  "file": {
+    "path": "/in/events.jsonl",
+    "name": "events.jsonl",
+    "bytes": 54,
+    "sha256": "4b1a..."
+  },
+  "format": {
+    "type": "structured_data",
+    "extension": "jsonl"
+  },
+  "description": {},
+  "structure": {
+    "counts": {
+      "records": 2,
+      "scalars": 4
+    },
+    "names": {
+      "json_pointers": ["/id", "/note"]
+    },
+    "shape": {
+      "kind": "record_stream",
+      "record_count": 2,
+      "uniform": true,
+      "root": {
+        "type": "object",
+        "field_order": ["id", "note"],
+        "fields": {
+          "id": {
+            "presence_count": 2,
+            "shape": {
+              "type": "scalar",
+              "value_type": "integer",
+              "telemetry": {
+                "count": 2,
+                "min_bytes": 1,
+                "max_bytes": 1,
+                "median_bytes": 1,
+                "magnitude": "short"
+              }
+            }
+          },
+          "note": {
+            "presence_count": 2,
+            "shape": {
+              "type": "scalar",
+              "value_type": "string",
+              "telemetry": {
+                "count": 2,
+                "min_bytes": 2,
+                "max_bytes": 11,
+                "median_bytes": 2,
+                "magnitude": "short"
+              }
+            }
+          }
+        },
+        "total_instances": 2
+      }
+    }
+  },
+  "readiness": {
+    "extractable": "identification_only",
+    "encrypted": "unknown",
+    "text_layer": "unknown",
+    "ocr": "unknown"
+  }
+}
+```
+
+The `kind` tag selects `tree`, `record_stream`, `multi_doc`, `table`, or `multi_table`.
+Serialization omits false `truncated` flags and zero `null_count` values.
+See [Metadata inspection](inspect.md#structural-shape-structureshape) for canonical types, magnitude bands, and map-collapse rules.
 
 See [Metadata inspection](inspect.md) for every field rule and the 23-format table.
 
@@ -193,6 +276,7 @@ Main public modules and symbols:
 - `Inspector::with_budget(&SessionBudget)`, `Inspector::with_shared_budget(SharedWorkBudget)`, `Inspector::with_full_hash(bool)`, and `Inspector::with_hash_policy(HashPolicy)`.
 - `reports` module: `REPORT_SCHEMA_VERSION` (`3`), `LEGACY_REPORT_SCHEMA_VERSION` (`2`), `InspectOptions`, `ExtractOptions`, `MediaReceipt`, `ContactSheetReceipt`, `AsrReceipt`, and `AudioExtractReceipt`.
 - `reports_v3` module: `InspectReportV3`, `ExtractReportV3`, `REPORT_SCHEMA_VERSION_V3` (`3`), `inspect_to_v3`, `extract_to_v3`, `normalize_metadata_date`, and `ALL_FORMAT_TYPES`.
+- `shape` module: `ShapeProfile`, `ShapeNode`, `CanonicalType`, `LeafTelemetry`, `MagnitudeBand`, `FieldEntry`, `TabShape`, `ColumnShape`, `TabObjectKind`, `SheetVisibility`, `project_json_pointers`, and `structural_signature`.
 - `hashing` module: `HashPolicy`, `DEFAULT_FULL_HASH_MAX_BYTES`, `SAMPLED_FINGERPRINT_SCHEME`, and `hash_file_with_policy`.
 - `bodymatter` module: `BodymatterMarker` (including `Time`), `format_marker`, `escape_attr`, `sanitize_body`, `escape_table_cell`, and `render_gfm_table`.
 - `transcript_markdown` module: `GLASSBOX_TRANSCRIPT_SCHEMA` (`"glassbox:v1"`), `TranscriptRenderOptions`, `render_transcript_markdown`, and `generate_ulid`.
