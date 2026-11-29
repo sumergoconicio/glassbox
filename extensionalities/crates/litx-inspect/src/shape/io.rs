@@ -331,6 +331,17 @@ impl<R: Read + Seek> SeekBudget<R> {
 }
 
 #[cfg(test)]
+/// Resolves the host temporary directory without symlinked ancestor components.
+///
+/// Accepts no arguments. Returns the canonical temporary directory path (for
+/// example `/private/var/folders/...` on macOS where `/var` is a symlink),
+/// falling back to `std::env::temp_dir()` if canonicalization fails.
+pub(crate) fn canonical_temp_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir();
+    std::fs::canonicalize(&dir).unwrap_or(dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
@@ -405,7 +416,7 @@ mod tests {
     #[test]
     fn open_regular_readonly_accepts_regular_file_and_rejects_non_regular() {
         let dir =
-            std::env::temp_dir().join(format!("glassbox_shape_io_test_{}", std::process::id()));
+            canonical_temp_dir().join(format!("glassbox_shape_io_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file_path = dir.join("sample.dat");
         std::fs::write(&file_path, b"hello-shape-io").unwrap();

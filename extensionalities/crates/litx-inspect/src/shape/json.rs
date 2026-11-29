@@ -1285,8 +1285,8 @@ mod tests {
         );
 
         // Regular file entrypoints via open_regular_readonly.
-        let dir =
-            std::env::temp_dir().join(format!("glassbox_shape_json_test_{}", std::process::id()));
+        let dir = crate::shape::io::canonical_temp_dir()
+            .join(format!("glassbox_shape_json_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let json_path = dir.join("sample.json");
         let jsonl_path = dir.join("sample.ndjson");

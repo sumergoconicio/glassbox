@@ -657,7 +657,7 @@ region = "eu-west"
     /// Verifies `profile_toml` reads a regular file on disk cleanly.
     #[test]
     fn profile_toml_reads_regular_file_from_disk() {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::shape::io::canonical_temp_dir().join(format!(
             "glassbox_shape_toml_disk_{}.toml",
             std::process::id()
         ));

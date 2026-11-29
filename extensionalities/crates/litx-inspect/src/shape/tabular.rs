@@ -699,7 +699,7 @@ mod tests {
     /// Verifies `profile_delimited` opens a regular file on disk and profiles it end-to-end.
     #[test]
     fn profile_delimited_reads_regular_file() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::shape::io::canonical_temp_dir().join(format!(
             "glassbox_tabular_shape_test_{}",
             std::process::id()
         ));

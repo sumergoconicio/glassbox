@@ -993,7 +993,7 @@ mod tests {
     /// Verifies `profile_parquet` works end-to-end on a regular file on disk.
     #[test]
     fn profile_parquet_reads_regular_file_from_disk() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::shape::io::canonical_temp_dir().join(format!(
             "glassbox_shape_parquet_test_{}",
             std::process::id()
         ));

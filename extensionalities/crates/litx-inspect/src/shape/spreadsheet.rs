@@ -2803,7 +2803,7 @@ mod tests {
     /// Verifies `profile_xlsx_file` and `profile_ods_file` read regular files from disk cleanly.
     #[test]
     fn file_entrypoints_read_regular_xlsx_and_ods_files() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::shape::io::canonical_temp_dir().join(format!(
             "glassbox_spreadsheet_shape_test_{}",
             std::process::id()
         ));

@@ -1701,8 +1701,8 @@ mod tests {
     /// Verifies `is_sqlite_header` and invalid SQLite headers/page sizes are handled safely.
     #[test]
     fn sqlite_header_check_and_invalid_page_size_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("glassbox_shape_sqlite_hdr_{}", std::process::id()));
+        let dir = crate::shape::io::canonical_temp_dir()
+            .join(format!("glassbox_shape_sqlite_hdr_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("valid.db");
         let fake_path = dir.join("not_sqlite.db");
@@ -1731,8 +1731,8 @@ mod tests {
     fn profile_sqlite_in_readonly_0555_directory_creates_zero_sidecars() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir =
-            std::env::temp_dir().join(format!("glassbox_shape_sqlite_ro_{}", std::process::id()));
+        let dir = crate::shape::io::canonical_temp_dir()
+            .join(format!("glassbox_shape_sqlite_ro_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("catalog.sqlite");

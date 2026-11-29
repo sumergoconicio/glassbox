@@ -380,7 +380,7 @@ mod tests {
     fn temp_xml_path(tag: &str) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        crate::shape::io::canonical_temp_dir().join(format!(
             "glassbox_shape_xml_{}_{}_{}.xml",
             tag,
             std::process::id(),
