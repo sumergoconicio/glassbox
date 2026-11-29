@@ -702,15 +702,19 @@ fn decode_sqlite_text(bytes: &[u8], encoding: TextEncoding) -> String {
         TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
         TextEncoding::Utf16Le => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
         TextEncoding::Utf16Be => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
