@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -18,53 +17,14 @@ from unittest import mock
 import warnings
 import zipfile
 
+try:
+    from ._install_helpers_test_support import FakeOpener, load_install_helpers
+except ImportError:
+    from _install_helpers_test_support import FakeOpener, load_install_helpers
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "install-helpers.py"
+
 COMMIT_A = "1" * 40
 COMMIT_B = "2" * 40
-
-
-def load_install_helpers():
-    """Load ``extensionalities/scripts/install-helpers.py`` as an isolated module."""
-    spec = importlib.util.spec_from_file_location("install_helpers_llamacpp_under_test", SCRIPT_PATH)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load module spec from {SCRIPT_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-class _FakeResponse:
-    """In-memory HTTPS response stub for offline GitHub API and asset tests."""
-
-    def __init__(self, data: bytes, url: str = "https://example.com/a"):
-        self._stream = io.BytesIO(data)
-        self._url = url
-        self.headers = {"Content-Length": str(len(data))}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def geturl(self) -> str:
-        return self._url
-
-    def read(self, size: int = -1) -> bytes:
-        return self._stream.read(size)
-
-
-class _FakeOpener:
-    """URL-routed opener returning fresh ``_FakeResponse`` objects per request."""
-
-    def __init__(self, payloads: dict[str, bytes]):
-        self._payloads = payloads
-        self.opened_urls: list[str] = []
-
-    def open(self, url, timeout=30):
-        self.opened_urls.append(url)
-        return _FakeResponse(self._payloads[url], url=url)
 
 
 @dataclass(frozen=True)
@@ -336,7 +296,7 @@ class LlamaPlanningTests(unittest.TestCase):
         )
         for nvcc in ("/usr/bin/nvcc", "/usr/local/cuda/bin/nvcc", "/opt/cuda/bin/nvcc"):
             with self.subTest(nvcc=nvcc), tempfile.TemporaryDirectory() as tmp:
-                opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
+                opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
                 probe = self._full_tools_probe(cuda_driver=(12, 8), nvcc_path=nvcc)
                 with mock.patch.object(self.mod, "probe_llama_env", return_value=probe):
                     step = self.mod.llama_plan(ubuntu, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=opener)
@@ -352,7 +312,7 @@ class LlamaPlanningTests(unittest.TestCase):
         debian = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian")
         probe = self._full_tools_probe(cuda_driver=(12, 8), nvcc_path=None, vulkan_loader=False)
         with tempfile.TemporaryDirectory() as tmp:
-            opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
+            opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
             with mock.patch.object(self.mod, "probe_llama_env", return_value=probe):
                 step = self.mod.llama_plan(debian, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=opener)
         self.assertEqual(step.source, "build")
@@ -378,7 +338,7 @@ class LlamaPlanningTests(unittest.TestCase):
         arch = self.mod.Host("Linux", "x86_64", "arch", "pacman", True, "/usr/bin/pacman", "arch")
         probe = self._full_tools_probe(cuda_driver=(13, 5), nvcc_path=None, vulkan_loader=False)
         with tempfile.TemporaryDirectory() as tmp:
-            opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
+            opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
             with mock.patch.object(self.mod, "probe_llama_env", return_value=probe):
                 step = self.mod.llama_plan(arch, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=opener)
         self.assertEqual(step.source, "build")
@@ -395,8 +355,8 @@ class LlamaPlanningTests(unittest.TestCase):
         probe = self._full_tools_probe(cuda_driver=(12, 8), nvcc_path=None, vulkan_loader=False)
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(self.mod, "probe_llama_env", return_value=probe):
-                step = self.mod.llama_plan(fedora, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
-                other_step = self.mod.llama_plan(other, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
+                step = self.mod.llama_plan(fedora, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
+                other_step = self.mod.llama_plan(other, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
         self.assertEqual(step.source, "manual")
         self.assertIn("Fedora requires NVIDIA's external repository", step.action)
         self.assertNotIn("Fedora", other_step.action)
@@ -420,7 +380,7 @@ class LlamaPlanningTests(unittest.TestCase):
         mac_rpath = ("-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON", "-DCMAKE_INSTALL_RPATH=@loader_path", "-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON")
         with tempfile.TemporaryDirectory() as tmp:
             for host, expected_cmd in hosts:
-                opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
+                opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
                 with mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe()):
                     step = self.mod.llama_plan(host, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=opener)
                 self.assertEqual(step.commands[-1], expected_cmd)
@@ -429,16 +389,16 @@ class LlamaPlanningTests(unittest.TestCase):
             mac_arm = self.mod.Host("Darwin", "arm64", None, "brew", False, "/opt/homebrew/bin/brew")
             mac_x64 = self.mod.Host("Darwin", "x86_64", None, "brew", False, "/usr/local/bin/brew")
             with mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe()):
-                no_clt = self.mod.llama_plan(mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
+                no_clt = self.mod.llama_plan(mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
             self.assertEqual(no_clt.source, "manual")
             self.assertIn("xcode-select --install", no_clt.action)
             clt_probe = self.mod.LlamaProbe(compiler_path="/usr/bin/clang++")
             with mock.patch.object(self.mod, "probe_llama_env", return_value=clt_probe):
-                arm_step = self.mod.llama_plan(mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
-                x64_step = self.mod.llama_plan(mac_x64, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
+                arm_step = self.mod.llama_plan(mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
+                x64_step = self.mod.llama_plan(mac_x64, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
                 vk_step = self.mod.llama_plan(
                     mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp), llama_backend="vulkan", llama_backend_explicit=True),
-                    opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())),
+                    opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())),
                 )
             self.assertEqual(arm_step.commands, (("/opt/homebrew/bin/brew", "install", "cmake", "git"),))
             self.assertEqual(arm_step.build.cmake_flags, ("-DCMAKE_BUILD_TYPE=Release", *mac_rpath))
@@ -449,17 +409,17 @@ class LlamaPlanningTests(unittest.TestCase):
         """Confirm tags with leading '-', URL metacharacters, or bad SHAs fail closed and '+' is URL-encoded."""
         ubuntu = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
         with tempfile.TemporaryDirectory() as tmp:
-            bad_tag_opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(tag="-evil")))
+            bad_tag_opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(tag="-evil")))
             with self.assertRaisesRegex(ValueError, "starting with '-'"):
                 self.mod.llama_plan(ubuntu, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=bad_tag_opener)
             for bad_tag in ("v1?x=1", "v1#frag", "v1%2f", "v1&y=2", "v1=2", "v1 2"):
                 with self.subTest(bad_tag=bad_tag), self.assertRaises(ValueError):
                     self.mod._validate_llama_tag(bad_tag)
             plus_url = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.LLAMACPP_REPO}/commits/v1.1.0%2B1"
-            plus_opener = _FakeOpener({plus_url: json.dumps({"sha": COMMIT_A}).encode("utf-8")})
+            plus_opener = FakeOpener({plus_url: json.dumps({"sha": COMMIT_A}).encode("utf-8")})
             self.assertEqual(self.mod.resolve_llama_commit("v1.1.0+1", opener=plus_opener), COMMIT_A)
             self.assertEqual(plus_opener.opened_urls, [plus_url])
-            bad_sha_opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(commit="not-a-sha")))
+            bad_sha_opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(commit="not-a-sha")))
             with (
                 mock.patch.object(self.mod, "probe_llama_env", return_value=self._full_tools_probe()),
                 self.assertRaisesRegex(ValueError, "invalid commit SHA"),
@@ -492,7 +452,7 @@ class LlamaPromptAndCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tools, receipt = root / "tools", root / "helpers.json"
-            opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
+            opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
                 mock.patch.object(self.mod, "resolve_host", return_value=spec.host),
@@ -756,7 +716,7 @@ class LlamaPrebuiltTests(unittest.TestCase):
         )
         routes[f"{base_dl}/128.zip"] = main_zip
         routes[f"{base_dl}/cudart128.zip"] = cudart_zip
-        opener = _FakeOpener(routes)
+        opener = FakeOpener(routes)
         calls: list[tuple[tuple[str, ...], dict]] = []
         with tempfile.TemporaryDirectory() as tmp:
             tools, receipt = Path(tmp) / "tools", Path(tmp) / "helpers.json"
@@ -786,7 +746,7 @@ class LlamaPrebuiltTests(unittest.TestCase):
                     mock.patch.object(self.mod, "probe_llama_env", return_value=probe),
                     self.assertRaisesRegex(ValueError, err_re),
                 ):
-                    self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=_FakeOpener(_stable_routes(self.mod, spec)))
+                    self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(_stable_routes(self.mod, spec)))
 
             routes = _stable_routes(self.mod, _StableRoutesSpec())
             b_url = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.LLAMACPP_REPO}/releases/tags/b12774"
@@ -799,13 +759,13 @@ class LlamaPrebuiltTests(unittest.TestCase):
                 mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe(cuda_driver=(12, 8))),
                 self.assertRaisesRegex(ValueError, "cudart"),
             ):
-                self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=_FakeOpener(routes))
+                self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(routes))
             with (
                 mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe()),
                 self.assertRaisesRegex(ValueError, "NVIDIA driver CUDA version"),
             ):
                 self.mod.llama_plan(
-                    win, self.mod.PlanOptions(tools_dir=tools, llama_backend="cuda", llama_backend_explicit=True), opener=_FakeOpener(routes)
+                    win, self.mod.PlanOptions(tools_dir=tools, llama_backend="cuda", llama_backend_explicit=True), opener=FakeOpener(routes)
                 )
 
     def test_linux_prebuilt_override_ubuntu_cuda_with_cudart_symlinks(self):
@@ -826,7 +786,7 @@ class LlamaPrebuiltTests(unittest.TestCase):
         )
         routes[f"{dl_base}/m.tar.gz"] = main_tgz
         routes[f"{dl_base}/c.tar.gz"] = cudart_tgz
-        opener = _FakeOpener(routes)
+        opener = FakeOpener(routes)
         with tempfile.TemporaryDirectory() as tmp:
             tools, receipt = Path(tmp) / "tools", Path(tmp) / "helpers.json"
             opts = self.mod.PlanOptions(tools_dir=tools, llama_source="prebuilt")
@@ -846,7 +806,7 @@ class LlamaPrebuiltTests(unittest.TestCase):
         main_zip = _zip_bytes([("llama-cli", big_payload, 0o755)])
         asset_url = f"https://github.com/{self.mod.LLAMACPP_REPO}/releases/download/b12774/llama-b12774-bin-ubuntu-x64.zip"
         asset = self.mod.ReleaseAsset("llama-b12774-bin-ubuntu-x64.zip", asset_url, _sha(main_zip), size=600 * 1024 * 1024)
-        opener = _FakeOpener({asset_url: main_zip})
+        opener = FakeOpener({asset_url: main_zip})
         with tempfile.TemporaryDirectory() as tmp:
             tools, receipt = Path(tmp) / "tools", Path(tmp) / "helpers.json"
             plan = self.mod.LlamaPrebuiltPlan("v1.1.0", COMMIT_A, "b12774", "cpu", (asset,), tools)
@@ -896,8 +856,8 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
                 [_asset_entry("llama-b12774-bin-ubuntu-vulkan-x64.tar.gz", "https://example.com/vk.tar.gz", b"tgz")],
                 prerelease=True,
             )
-            same_opener = _FakeOpener(routes)
-            new_opener = _FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(tag="v1.2.0", commit=COMMIT_B)))
+            same_opener = FakeOpener(routes)
+            new_opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(tag="v1.2.0", commit=COMMIT_B)))
             with mock.patch.object(self.mod, "probe_llama_env", return_value=cuda_probe):
                 up_to_date = self.mod.llama_plan(ubuntu, self.mod.PlanOptions(update=True, tools_dir=tools, receipt=receipt), opener=same_opener)
                 preserved = self.mod.llama_plan(ubuntu, self.mod.PlanOptions(update=True, tools_dir=tools, receipt=receipt), opener=new_opener)
@@ -934,10 +894,10 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
                 mock.patch.object(self.mod, "_probe_version", return_value=(True, "12774")),
                 mock.patch.object(self.mod, "probe_llama_env", return_value=probe),
             ):
-                reused = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(tools_dir=tools, receipt=receipt, opener=_FakeOpener({})))
+                reused = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(tools_dir=tools, receipt=receipt, opener=FakeOpener({})))
                 rebuilt = self.mod.plan_helper(
                     ubuntu, helper,
-                    self.mod.PlanOptions(tools_dir=tools, receipt=receipt, llama_backend="vulkan", llama_backend_explicit=True, opener=_FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))),
+                    self.mod.PlanOptions(tools_dir=tools, receipt=receipt, llama_backend="vulkan", llama_backend_explicit=True, opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))),
                 )
         self.assertTrue(reused.action.startswith("Available at "))
         self.assertEqual(rebuilt.source, "build")
@@ -949,8 +909,8 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
         helper = self.mod.CATALOG["llamacpp"]
         receipt = {"schema": 2, "helpers": {"llamacpp": {"path": "/usr/local/bin/llama-cli", "source": "detected"}}}
         with mock.patch.object(self.mod, "detect", return_value=self.mod.Detected("/usr/local/bin/llama-cli", "12774")):
-            install_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(opener=_FakeOpener({})))
-            update_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(update=True, receipt=receipt, opener=_FakeOpener({})))
+            install_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(opener=FakeOpener({})))
+            update_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(update=True, receipt=receipt, opener=FakeOpener({})))
         self.assertEqual(install_step.source, "detected")
         self.assertEqual(install_step.action, "Available at /usr/local/bin/llama-cli")
         self.assertEqual(update_step.source, "detected")

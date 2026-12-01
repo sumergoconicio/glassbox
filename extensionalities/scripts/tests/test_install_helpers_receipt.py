@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -12,18 +11,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "install-helpers.py"
-
-
-def load_install_helpers():
-    """Load ``extensionalities/scripts/install-helpers.py`` as an isolated module."""
-    spec = importlib.util.spec_from_file_location("install_helpers_receipt_under_test", SCRIPT_PATH)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load module spec from {SCRIPT_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+try:
+    from ._install_helpers_test_support import load_install_helpers
+except ImportError:
+    from _install_helpers_test_support import load_install_helpers
 
 
 def _make_executable(path: Path) -> Path:

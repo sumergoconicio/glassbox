@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import gzip
 import hashlib
 import http.client
-import importlib.util
 import io
 import json
 import os
@@ -20,62 +19,10 @@ from unittest import mock
 import warnings
 import zipfile
 
-
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "install-helpers.py"
-
-
-def load_install_helpers():
-    """Load ``extensionalities/scripts/install-helpers.py`` as an isolated module."""
-    spec = importlib.util.spec_from_file_location("install_helpers_sources_under_test", SCRIPT_PATH)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load module spec from {SCRIPT_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-class _FakeResponse:
-    """In-memory file-like HTTP response for offline download and API tests."""
-
-    def __init__(
-        self,
-        data: bytes = b"",
-        url: str = "https://example.com/asset.bin",
-        headers: dict[str, str] | None = None,
-        raise_on_read: BaseException | None = None,
-    ):
-        self._stream = io.BytesIO(data)
-        self._url = url
-        self.headers = {} if headers is None else headers
-        self._raise_on_read = raise_on_read
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def geturl(self) -> str:
-        return self._url
-
-    def read(self, size: int = -1) -> bytes:
-        if self._raise_on_read is not None:
-            raise self._raise_on_read
-        return self._stream.read(size)
-
-
-class _FakeOpener:
-    """URL opener returning queued or URL-routed ``_FakeResponse`` objects."""
-
-    def __init__(self, responses):
-        self._responses = responses
-        self.opened_urls: list[str] = []
-
-    def open(self, url, timeout=30):
-        self.opened_urls.append(url)
-        if isinstance(self._responses, dict):
-            return self._responses[url]
-        return self._responses
+try:
+    from ._install_helpers_test_support import FakeOpener, FakeResponse, load_install_helpers
+except ImportError:
+    from _install_helpers_test_support import FakeOpener, FakeResponse, load_install_helpers
 
 
 def _write_tar(path: Path, mode: str, entries: list[tuple[str, str, bytes | str]]) -> Path:
@@ -139,7 +86,7 @@ class VerifiedDownloadTests(unittest.TestCase):
         """Confirm valid HTTPS downloads succeed and use configurable asset size ceilings."""
         payload = b"managed-binary-payload-" * 8
         digest = hashlib.sha256(payload).hexdigest()
-        opener = _FakeOpener(_FakeResponse(payload, headers={"Content-Length": str(len(payload))}))
+        opener = FakeOpener(FakeResponse(payload, headers={"Content-Length": str(len(payload))}))
         with mock.patch.object(self.mod, "MAX_PACK_BYTES", 16):
             opts = self.mod.DownloadOptions(limit=len(payload) + 32, opener=opener, label="tool.tar.gz")
             result = self.mod.verified_download("https://example.com/tool.tar.gz", digest.upper(), opts)
@@ -151,7 +98,7 @@ class VerifiedDownloadTests(unittest.TestCase):
         """Confirm malformed digests, non-HTTPS URLs, invalid limits, and HTTP final URLs fail closed."""
         payload = b"hello"
         digest = hashlib.sha256(payload).hexdigest()
-        opener = _FakeOpener(_FakeResponse(payload))
+        opener = FakeOpener(FakeResponse(payload))
         with self.assertRaisesRegex(ValueError, "invalid SHA-256 digest"):
             self.mod.verified_download("https://example.com/x", "not-hex", self.mod.DownloadOptions(opener=opener))
         with self.assertRaisesRegex(ValueError, "refusing non-HTTPS download URL"):
@@ -165,7 +112,7 @@ class VerifiedDownloadTests(unittest.TestCase):
                 )
         self.assertEqual(opener.opened_urls, [])
 
-        bad_final = _FakeOpener(_FakeResponse(payload, url="http://downgrade.example/x"))
+        bad_final = FakeOpener(FakeResponse(payload, url="http://downgrade.example/x"))
         with self.assertRaisesRegex(ValueError, "refusing non-HTTPS final URL"):
             self.mod.verified_download("https://example.com/x", digest, self.mod.DownloadOptions(opener=bad_final))
 
@@ -174,27 +121,27 @@ class VerifiedDownloadTests(unittest.TestCase):
         payload = b"0123456789abcdef"
         digest = hashlib.sha256(payload).hexdigest()
         for bad_len in ("abc", "-1", ""):
-            opener = _FakeOpener(_FakeResponse(payload, headers={"Content-Length": bad_len}))
+            opener = FakeOpener(FakeResponse(payload, headers={"Content-Length": bad_len}))
             with self.assertRaisesRegex(ValueError, "invalid Content-Length"):
                 self.mod.verified_download("https://example.com/a", digest, self.mod.DownloadOptions(opener=opener))
 
         for resp in (
-            _FakeResponse(payload, headers={"Content-Length": "999"}),
-            _FakeResponse(b""),
-            _FakeResponse(b"x" * 17),
-            _FakeResponse(b"x" * 17, headers={"Content-Length": "17"}),
+            FakeResponse(payload, headers={"Content-Length": "999"}),
+            FakeResponse(b""),
+            FakeResponse(b"x" * 17),
+            FakeResponse(b"x" * 17, headers={"Content-Length": "17"}),
         ):
-            opener = _FakeOpener(resp)
+            opener = FakeOpener(resp)
             with self.assertRaisesRegex(ValueError, "invalid download size"):
                 self.mod.verified_download(
                     "https://example.com/a", digest, self.mod.DownloadOptions(limit=16, opener=opener)
                 )
 
-        inc_opener = _FakeOpener(_FakeResponse(raise_on_read=http.client.IncompleteRead(b"a", expected=10)))
+        inc_opener = FakeOpener(FakeResponse(raise_on_read=http.client.IncompleteRead(b"a", expected=10)))
         with self.assertRaisesRegex(ValueError, "incomplete download"):
             self.mod.verified_download("https://example.com/a", digest, self.mod.DownloadOptions(opener=inc_opener))
 
-        mismatch_opener = _FakeOpener(_FakeResponse(b"wrong-body"))
+        mismatch_opener = FakeOpener(FakeResponse(b"wrong-body"))
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             self.mod.verified_download("https://example.com/a", digest, self.mod.DownloadOptions(opener=mismatch_opener))
 
@@ -206,13 +153,13 @@ class VerifiedDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dest = root / "dl" / "tool.tar.gz"
-            opener = _FakeOpener(_FakeResponse(payload, headers={"Content-Length": str(len(payload))}))
+            opener = FakeOpener(FakeResponse(payload, headers={"Content-Length": str(len(payload))}))
             written = self.mod.verified_download_file(dest, asset, self.mod.DownloadOptions(opener=opener))
             self.assertEqual(written, dest)
             self.assertEqual(dest.read_bytes(), payload)
 
             bad_dest = root / "fail" / "tool.tar.gz"
-            bad_opener = _FakeOpener(_FakeResponse(b"corrupted"))
+            bad_opener = FakeOpener(FakeResponse(b"corrupted"))
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 self.mod.verified_download_file(bad_dest, asset, self.mod.DownloadOptions(opener=bad_opener))
             self.assertFalse(bad_dest.exists())
@@ -235,7 +182,7 @@ class VerifiedDownloadTests(unittest.TestCase):
         asset = self.mod.ReleaseAsset("custom-tool.tar.gz", "https://example.com/t.tar.gz", digest, 100)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            opener = _FakeOpener(_FakeResponse(payload))
+            opener = FakeOpener(FakeResponse(payload))
             existing_dir = root / "existing_dir"
             existing_dir.mkdir()
             with self.assertRaisesRegex(ValueError, "directory"):
@@ -266,7 +213,7 @@ class VerifiedDownloadTests(unittest.TestCase):
                 events.append("unlink")
                 return real_unlink(path_self, *args, **kwargs)
 
-            err_opener = _FakeOpener(_FakeResponse(raise_on_read=http.client.IncompleteRead(b"x", 10)))
+            err_opener = FakeOpener(FakeResponse(raise_on_read=http.client.IncompleteRead(b"x", 10)))
             out_dir = root / "stream_err"
             with (
                 mock.patch.object(self.mod.tempfile, "NamedTemporaryFile", side_effect=spy_ntf),
@@ -307,7 +254,7 @@ class GithubReleaseResolutionTests(unittest.TestCase):
             ],
         )
         url = f"{self.mod.GITHUB_API_BASE}/repos/org/tool/releases/latest"
-        opener = _FakeOpener({url: _FakeResponse(body, url=url, headers={"Content-Length": str(len(body))})})
+        opener = FakeOpener({url: FakeResponse(body, url=url, headers={"Content-Length": str(len(body))})})
         release = self.mod.resolve_release("org/tool", opener=opener)
         self.assertEqual(release.repo, "org/tool")
         self.assertEqual(release.tag, "v1.2.3")
@@ -320,7 +267,7 @@ class GithubReleaseResolutionTests(unittest.TestCase):
         """Confirm invalid repos, drafts, prereleases, bad digests, and bad asset metadata fail closed."""
         for bad_repo in ("noslash", "a/b/c", "../evil", "org/..", "org/repo?x=1", ""):
             with self.assertRaisesRegex(ValueError, "invalid GitHub repository"):
-                self.mod.resolve_release(bad_repo, opener=_FakeOpener(_FakeResponse(b"{}")))
+                self.mod.resolve_release(bad_repo, opener=FakeOpener(FakeResponse(b"{}")))
 
         bad_payloads = [
             b"not-json",
@@ -335,7 +282,7 @@ class GithubReleaseResolutionTests(unittest.TestCase):
         ]
         url = f"{self.mod.GITHUB_API_BASE}/repos/org/tool/releases/latest"
         for payload in bad_payloads:
-            opener = _FakeOpener({url: _FakeResponse(payload, url=url)})
+            opener = FakeOpener({url: FakeResponse(payload, url=url)})
             with self.subTest(payload=payload[:40]):
                 with self.assertRaises(ValueError):
                     self.mod.resolve_release("org/tool", opener=opener)
@@ -707,12 +654,12 @@ class ManagedLayoutStagingAndActivationTests(unittest.TestCase):
         v1_sha = hashlib.sha256(v1_bytes).hexdigest()
         api_url = f"{self.mod.GITHUB_API_BASE}/repos/org/demo/releases/latest"
         dl_url = "https://github.com/org/demo/releases/download/v1.0.0/demo-linux-x86_64.tar.gz"
-        opener = _FakeOpener({
-            api_url: _FakeResponse(
+        opener = FakeOpener({
+            api_url: FakeResponse(
                 _release_json("v1.0.0", [{"name": "demo-linux-x86_64.tar.gz", "browser_download_url": dl_url, "digest": f"sha256:{v1_sha}"}]),
                 url=api_url,
             ),
-            dl_url: _FakeResponse(v1_bytes, url=dl_url, headers={"Content-Length": str(len(v1_bytes))}),
+            dl_url: FakeResponse(v1_bytes, url=dl_url, headers={"Content-Length": str(len(v1_bytes))}),
         })
         spec = self.mod.GithubSpec("org/demo", {"linux_x86_64": "demo-linux-x86_64.tar.gz"}, ("demo",), "tar.gz")
         host = self.mod.Host("Linux", "x86_64", "debian", "apt-get", False)
@@ -749,7 +696,7 @@ class ManagedLayoutStagingAndActivationTests(unittest.TestCase):
                 )
 
             bad_asset = self.mod.ReleaseAsset("demo.tar.gz", "https://example.com/demo.tar.gz", "0" * 64)
-            bad_opener = _FakeOpener(_FakeResponse(b"tampered"))
+            bad_opener = FakeOpener(FakeResponse(b"tampered"))
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 self.mod.stage_and_promote(
                     self.mod.StageRequest(tools_dir, "demo", "v2.0.1"),
@@ -843,7 +790,7 @@ class _CliRunSpec:
     stub_detect_none: bool = False
 
 
-def _fake_release_routes(mod, spec: _FakeReleaseSpec) -> dict[str, _FakeResponse]:
+def _fake_release_routes(mod, spec: _FakeReleaseSpec) -> dict[str, FakeResponse]:
     """Build URL-to-response entries for one fake GitHub release and its asset download."""
     sha = spec.digest_override if spec.digest_override is not None else hashlib.sha256(spec.payload).hexdigest()
     api_url = f"{mod.GITHUB_API_BASE}/repos/{spec.repo}/releases/latest"
@@ -853,8 +800,8 @@ def _fake_release_routes(mod, spec: _FakeReleaseSpec) -> dict[str, _FakeResponse
         [{"name": spec.asset_name, "browser_download_url": dl_url, "digest": f"sha256:{sha}", "size": len(spec.payload)}],
     )
     return {
-        api_url: _FakeResponse(body, url=api_url, headers={"Content-Length": str(len(body))}),
-        dl_url: _FakeResponse(spec.payload, url=dl_url, headers={"Content-Length": str(len(spec.payload))}),
+        api_url: FakeResponse(body, url=api_url, headers={"Content-Length": str(len(body))}),
+        dl_url: FakeResponse(spec.payload, url=dl_url, headers={"Content-Length": str(len(spec.payload))}),
     }
 
 
@@ -974,7 +921,7 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
         routes = _fake_release_routes(
             self.mod, _FakeReleaseSpec("typst/typst", "v0.15.1", "typst-aarch64-apple-darwin.tar.xz", b"payload")
         )
-        opener = _FakeOpener(routes)
+        opener = FakeOpener(routes)
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.mod, "detect", return_value=None):
             tools = Path(tmp) / "tools"
             mac_gh = self.mod.plan_helper(
@@ -1017,7 +964,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tools, receipt = root / "tools", root / "helpers.json"
-            opener1 = _FakeOpener(_fake_release_routes(self.mod, rel_spec))
+            opener1 = FakeOpener(_fake_release_routes(self.mod, rel_spec))
             rc_preview, preview_out, _ = _run_cli(
                 self.mod,
                 ["yt-dlp", "--tools-dir", str(tools), "--receipt", str(receipt)],
@@ -1031,7 +978,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
             self.assertFalse(tools.exists())
             self.assertFalse(receipt.exists())
 
-            opener2 = _FakeOpener(_fake_release_routes(self.mod, rel_spec))
+            opener2 = FakeOpener(_fake_release_routes(self.mod, rel_spec))
             rc_apply, apply_out, _ = _run_cli(
                 self.mod,
                 ["yt-dlp", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
@@ -1078,7 +1025,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
             rc, _, _ = _run_cli(
                 self.mod,
                 ["duckdb", "typst", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
-                _CliRunSpec(debian, _FakeOpener(routes), apply_yes=True, stub_detect_none=True),
+                _CliRunSpec(debian, FakeOpener(routes), apply_yes=True, stub_detect_none=True),
             )
             self.assertEqual(rc, 0)
             saved = json.loads(receipt.read_text(encoding="utf-8"))
@@ -1097,7 +1044,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tools, receipt = root / "tools", root / "helpers.json"
-            no_tty_opener = _FakeOpener(_fake_release_routes(self.mod, yt_spec))
+            no_tty_opener = FakeOpener(_fake_release_routes(self.mod, yt_spec))
             with mock.patch.object(self.mod.sys.stdin, "isatty", return_value=False):
                 rc_cancel, _, _ = _run_cli(
                     self.mod,
@@ -1117,7 +1064,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
             rc, _, err = _run_cli(
                 self.mod,
                 ["yt-dlp", "duckdb", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
-                _CliRunSpec(debian, _FakeOpener(routes), apply_yes=True, stub_detect_none=True),
+                _CliRunSpec(debian, FakeOpener(routes), apply_yes=True, stub_detect_none=True),
             )
             self.assertEqual(rc, 1)
             self.assertIn("duckdb:", err)
@@ -1137,7 +1084,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
             rc_init, _, _ = _run_cli(
                 self.mod,
                 ["yt-dlp", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
-                _CliRunSpec(debian, _FakeOpener(_fake_release_routes(self.mod, rel_spec)), apply_yes=True, stub_detect_none=True),
+                _CliRunSpec(debian, FakeOpener(_fake_release_routes(self.mod, rel_spec)), apply_yes=True, stub_detect_none=True),
             )
             self.assertEqual(rc_init, 0)
             owned_bin = tools / "yt-dlp" / "2026.11.23" / "yt-dlp"
@@ -1181,7 +1128,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
                 rc, _, err = _run_cli(
                     self.mod,
                     ["yt-dlp", "--update", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
-                    _CliRunSpec(debian, _FakeOpener(_fake_release_routes(self.mod, v2_spec)), apply_yes=True),
+                    _CliRunSpec(debian, FakeOpener(_fake_release_routes(self.mod, v2_spec)), apply_yes=True),
                 )
             self.assertEqual(rc, 1)
             self.assertIn("yt-dlp: disk full", err)
@@ -1195,7 +1142,7 @@ class GithubEndToEndInstallTests(unittest.TestCase):
                     self.mod.CATALOG["yt-dlp"],
                     self.mod.PlanOptions(
                         tools_dir=bad_tools,
-                        opener=_FakeOpener(_fake_release_routes(self.mod, v2_spec)),
+                        opener=FakeOpener(_fake_release_routes(self.mod, v2_spec)),
                     ),
                 )
 
@@ -1225,14 +1172,14 @@ class GithubEndToEndInstallTests(unittest.TestCase):
                             self.mod.plan_helper(
                                 debian,
                                 self.mod.CATALOG["yt-dlp"],
-                                self.mod.PlanOptions(tools_dir=tools, opener=_FakeOpener(routes)),
+                                self.mod.PlanOptions(tools_dir=tools, opener=FakeOpener(routes)),
                             )
                     with self.assertRaises(ValueError):
                         self.mod.plan_helper(
                             debian,
                             self.mod.CATALOG["yt-dlp"],
                             self.mod.PlanOptions(
-                                update=True, tools_dir=tools, receipt=existing, opener=_FakeOpener(routes)
+                                update=True, tools_dir=tools, receipt=existing, opener=FakeOpener(routes)
                             ),
                         )
             self.assertFalse(tools.exists())
@@ -1339,7 +1286,7 @@ class OwnershipScopedUpdateTests(unittest.TestCase):
                 {"path": str(v1_bin), "source": "github", "version": "2026.10.01"},
             )
             v2_spec = _FakeReleaseSpec("yt-dlp/yt-dlp", "2026.11.23", "yt-dlp_musllinux", _executable_script_bytes("2026.11.23"))
-            make_opener = lambda: _FakeOpener(_fake_release_routes(self.mod, v2_spec))
+            make_opener = lambda: FakeOpener(_fake_release_routes(self.mod, v2_spec))
             rc_pre, pre_out, _ = _run_cli(
                 self.mod, ["--update", "--tools-dir", str(tools), "--receipt", str(receipt)], _CliRunSpec(debian, make_opener())
             )
@@ -1432,7 +1379,7 @@ class OwnershipScopedUpdateTests(unittest.TestCase):
             rc, _, err = _run_cli(
                 self.mod,
                 ["yt-dlp", "--update", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
-                _CliRunSpec(debian, _FakeOpener(bad_routes), apply_yes=True),
+                _CliRunSpec(debian, FakeOpener(bad_routes), apply_yes=True),
             )
             self.assertEqual(rc, 1)
             self.assertIn("yt-dlp:", err)
@@ -1463,12 +1410,12 @@ class OwnershipScopedUpdateTests(unittest.TestCase):
             routes = _fake_release_routes(self.mod, _FakeReleaseSpec("yt-dlp/yt-dlp", "2026.11.23", "yt-dlp_musllinux", b"bin"))
             llama_rel_url = f"{self.mod.GITHUB_API_BASE}/repos/ggml-org/llama.cpp/releases/latest"
             llama_sha_url = f"{self.mod.GITHUB_API_BASE}/repos/ggml-org/llama.cpp/commits/v1.2.0"
-            routes[llama_rel_url] = _FakeResponse(_release_json("v1.2.0", []), url=llama_rel_url)
-            routes[llama_sha_url] = _FakeResponse(json.dumps({"sha": "a" * 40}).encode("utf-8"), url=llama_sha_url)
+            routes[llama_rel_url] = FakeResponse(_release_json("v1.2.0", []), url=llama_rel_url)
+            routes[llama_sha_url] = FakeResponse(json.dumps({"sha": "a" * 40}).encode("utf-8"), url=llama_sha_url)
             cpu_probe = self.mod.LlamaProbe(compiler_path="/usr/bin/c++", cmake_path="/usr/bin/cmake", git_path="/usr/bin/git")
             with mock.patch.object(self.mod, "probe_llama_env", return_value=cpu_probe):
                 rc, text, _ = _run_cli(
-                    self.mod, ["--update", "--tools-dir", str(tools), "--receipt", str(receipt)], _CliRunSpec(debian, _FakeOpener(routes))
+                    self.mod, ["--update", "--tools-dir", str(tools), "--receipt", str(receipt)], _CliRunSpec(debian, FakeOpener(routes))
                 )
             self.assertEqual(rc, 0)
             self.assertIn("chromium — Externally managed — skipped", text)
@@ -1753,6 +1700,252 @@ class ExplicitPruneTests(unittest.TestCase):
             self.assertIn(f"Failed to prune {paths['llama_1']}: simulated remove failure", stderr.getvalue())
             self.assertTrue(paths["llama_1"].exists())
             self.assertFalse(paths["staging"].exists())
+
+
+class OwnedReceiptPathPrecedenceTests(unittest.TestCase):
+    """Verify owned receipt entries never fall through to PATH after override or tampering."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_install_helpers()
+
+    def _write_exec(self, path: Path, version_text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_executable_script_bytes(version_text))
+        os.chmod(path, 0o755)
+
+    def test_owned_typst_on_path_honors_source_native_override(self):
+        """Confirm ``--source native`` overrides an owned ``typst`` even when its dir is on ``PATH``."""
+        debian = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian")
+        arch = self.mod.Host("Linux", "x86_64", "arch", "pacman", True, "/usr/bin/pacman", "arch")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, receipt = root / "tools", root / "helpers.json"
+            typst_bin = tools / "typst" / "v0.15.1" / "typst"
+            self._write_exec(typst_bin, "typst 0.15.1")
+            self.mod.activate(
+                self.mod.ReceiptTarget(receipt, tools),
+                "typst",
+                {"path": str(typst_bin), "source": "github", "version": "v0.15.1"},
+            )
+            with mock.patch.dict(os.environ, {"PATH": str(typst_bin.parent)}):
+                rc, out, _ = _run_cli(
+                    self.mod,
+                    ["typst", "--source", "native", "--receipt", str(receipt), "--tools-dir", str(tools)],
+                    _CliRunSpec(debian),
+                )
+                arch_step = self.mod.plan_helper(
+                    arch,
+                    self.mod.CATALOG["typst"],
+                    self.mod.PlanOptions(source="native", tools_dir=tools, receipt=self.mod.read_v2(receipt)),
+                )
+                reused_step = self.mod.plan_helper(
+                    debian,
+                    self.mod.CATALOG["typst"],
+                    self.mod.PlanOptions(tools_dir=tools, receipt=self.mod.read_v2(receipt)),
+                )
+        self.assertEqual(rc, 0)
+        self.assertIn("Manual action required", out)
+        self.assertNotIn("Available at", out)
+        self.assertEqual(arch_step.source, "native")
+        self.assertEqual(arch_step.commands, (("/usr/bin/pacman", "-S", "--needed", "typst"),))
+        self.assertEqual(reused_step.source, "github")
+        self.assertEqual(reused_step.action, f"Available at {typst_bin}")
+
+    def test_symlinked_owned_typst_on_path_fails_closed(self):
+        """Confirm replacing an owned ``typst`` binary with a symlink raises ``ValueError`` despite ``PATH``."""
+        debian = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, receipt = root / "tools", root / "helpers.json"
+            outside = root / "outside-typst"
+            self._write_exec(outside, "typst 0.15.1")
+            typst_bin = tools / "typst" / "v0.15.1" / "typst"
+            self._write_exec(typst_bin, "typst 0.15.1")
+            self.mod.activate(
+                self.mod.ReceiptTarget(receipt, tools),
+                "typst",
+                {"path": str(typst_bin), "source": "github", "version": "v0.15.1"},
+            )
+            typst_bin.unlink()
+            typst_bin.symlink_to(outside)
+            saved = self.mod.read_v2(receipt)
+            with mock.patch.dict(os.environ, {"PATH": str(typst_bin.parent)}):
+                with self.assertRaisesRegex(ValueError, "symbolic-link"):
+                    self.mod.plan_helper(
+                        debian,
+                        self.mod.CATALOG["typst"],
+                        self.mod.PlanOptions(tools_dir=tools, receipt=saved),
+                    )
+                with self.assertRaisesRegex(ValueError, "symbolic-link"):
+                    self.mod.plan_helper(
+                        debian,
+                        self.mod.CATALOG["typst"],
+                        self.mod.PlanOptions(source="native", tools_dir=tools, receipt=saved),
+                    )
+
+    def test_owned_llamacpp_on_path_honors_backend_and_source_overrides(self):
+        """Confirm ``--llama-backend`` and ``--llama-source`` ignore an owned ``llamacpp`` on ``PATH``."""
+        ubuntu = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
+        helper = self.mod.CATALOG["llamacpp"]
+        probe = self.mod.LlamaProbe(
+            vulkan_loader=True,
+            vulkan_headers=True,
+            glslc_path="/usr/bin/glslc",
+            compiler_path="/usr/bin/c++",
+            cmake_path="/usr/bin/cmake",
+            git_path="/usr/bin/git",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, receipt = root / "tools", root / "helpers.json"
+            cli_bin = tools / "llamacpp" / "v1.1.0" / "bin" / "llama-cli"
+            self._write_exec(cli_bin, "version: 12774")
+            self._write_exec(cli_bin.parent / "llama-server", "version: 12774")
+            self.mod.activate(
+                self.mod.ReceiptTarget(receipt, tools),
+                "llamacpp",
+                {"path": str(cli_bin), "source": "build", "version": "v1.1.0", "backend": "cpu"},
+            )
+            saved = self.mod.read_v2(receipt)
+            with (
+                mock.patch.dict(os.environ, {"PATH": str(cli_bin.parent)}),
+                mock.patch.object(self.mod, "probe_llama_env", return_value=probe),
+            ):
+                vk_step = self.mod.plan_helper(
+                    ubuntu,
+                    helper,
+                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, llama_backend="vulkan", llama_backend_explicit=True),
+                )
+                pre_step = self.mod.plan_helper(
+                    ubuntu,
+                    helper,
+                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, llama_source="prebuilt"),
+                )
+                reused_step = self.mod.plan_helper(
+                    ubuntu,
+                    helper,
+                    self.mod.PlanOptions(tools_dir=tools, receipt=saved),
+                )
+        self.assertEqual(vk_step.source, "build")
+        self.assertNotIn("Available at", vk_step.action)
+        self.assertEqual(pre_step.source, "github")
+        self.assertNotIn("Available at", pre_step.action)
+        self.assertEqual(reused_step.source, "build")
+        self.assertEqual(reused_step.action, f"Available at {cli_bin}")
+
+
+class AuditPass2RegressionTests(unittest.TestCase):
+    """Verify R1–R3 audit remediation fixes: tar data_filter propagation, lock fd cleanup, and typed Step.status."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_install_helpers()
+
+    def test_tar_extraction_propagates_data_filter_sanitized_mode_and_linkname(self):
+        """Confirm ``tarfile.data_filter`` clears setuid ``0o4755`` to ``0o755`` and propagates sanitized fields."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "setuid.tar.gz"
+            with tarfile.open(archive, "w:gz") as tf:
+                payload = b"#!/bin/sh\necho ok\n"
+                info = tarfile.TarInfo("bin/tool")
+                info.size = len(payload)
+                info.mode = 0o4755
+                tf.addfile(info, io.BytesIO(payload))
+                link = tarfile.TarInfo("bin/alias")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "tool"
+                tf.addfile(link)
+            dest = root / "out"
+            self.mod.extract_archive(archive, dest, "tar.gz")
+            st = os.lstat(dest / "bin" / "tool")
+            if os.name != "nt":
+                self.assertEqual(st.st_mode & stat.S_ISUID, 0)
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o755)
+            self.assertEqual(os.readlink(dest / "bin" / "alias"), "tool")
+
+            real_filter = tarfile.data_filter
+
+            def _custom_filter(member, dest_path):
+                sanitized = real_filter(member, dest_path)
+                if sanitized.issym():
+                    return sanitized.replace(linkname="./tool")
+                return sanitized.replace(mode=0o700)
+
+            dest2 = root / "out2"
+            with mock.patch.object(self.mod.tarfile, "data_filter", side_effect=_custom_filter):
+                self.mod.extract_archive(archive, dest2, "tar.gz")
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(os.lstat(dest2 / "bin" / "tool").st_mode), 0o700)
+            self.assertEqual(os.readlink(dest2 / "bin" / "alias"), "./tool")
+
+    def test_promotion_lock_closes_fd_on_flock_oserror(self):
+        """Confirm ``_promotion_lock`` always closes its opened ``fd`` when ``fcntl.flock`` raises ``OSError``."""
+        if self.mod.fcntl is None or os.name == "nt":
+            self.skipTest("POSIX fcntl lock test")
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def _track_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def _track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            helper_dir = Path(tmp)
+            with (
+                mock.patch.object(self.mod.os, "open", side_effect=_track_open),
+                mock.patch.object(self.mod.os, "close", side_effect=_track_close),
+                mock.patch.object(self.mod.fcntl, "flock", side_effect=OSError("simulated flock error")),
+            ):
+                with self.assertRaisesRegex(OSError, "simulated flock error"):
+                    with self.mod._promotion_lock(helper_dir):
+                        self.fail("lock body must not run when flock fails")
+        self.assertEqual(len(opened_fds), 1)
+        self.assertEqual(closed_fds, opened_fds)
+
+    def test_apply_plan_respects_typed_step_status_without_prose_prefixes(self):
+        """Confirm ``_apply_plan`` honors typed ``Step.status`` independent of English ``action`` prose."""
+        host = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt, tessdata = root / "helpers.json", root / "tessdata"
+            manual_step = self.mod.Step("poppler", "Custom text", source="manual", status="manual")
+            manual_ctx = self.mod._ApplyContext(
+                host=host, helpers=("poppler",), steps=(manual_step,), commands=(),
+                receipt=receipt, tessdata=tessdata, languages=(), missing=(),
+                sha256_overrides={}, record=False, tools_dir=None, opener=None, update=False,
+            )
+            out_manual = io.StringIO()
+            with contextlib.redirect_stdout(out_manual):
+                self.assertEqual(self.mod._apply_plan(manual_ctx), 1)
+            self.assertIn("Manual setup still required for poppler.", out_manual.getvalue())
+
+            ok_steps = (
+                self.mod.Step("llamacpp", "Custom text", source="build", status="available"),
+                self.mod.Step("llamacpp", "Custom text", source="build", status="up_to_date"),
+            )
+            ok_ctx = self.mod._ApplyContext(
+                host=host, helpers=("llamacpp",), steps=ok_steps, commands=(),
+                receipt=receipt, tessdata=tessdata, languages=(), missing=(),
+                sha256_overrides={}, record=False, tools_dir=None, opener=None, update=False,
+            )
+            out_ok, err_ok = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_ok), contextlib.redirect_stderr(err_ok):
+                self.assertEqual(self.mod._apply_plan(ok_ctx), 0)
+            self.assertEqual(err_ok.getvalue(), "")
+
+        self.assertEqual(self.mod._step_status(self.mod.Step("x", "Available at /bin/x")), "available")
+        self.assertEqual(self.mod._step_status(self.mod.Step("x", "Up to date (1.0)")), "up_to_date")
+        self.assertEqual(self.mod._step_status(self.mod.Step("x", "Manual action required.")), "manual")
+        self.assertEqual(self.mod._step_status(self.mod.Step("x", "Externally managed — skipped")), "skipped")
 
 
 if __name__ == "__main__":

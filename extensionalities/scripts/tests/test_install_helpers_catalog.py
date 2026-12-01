@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -13,18 +12,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "install-helpers.py"
-
-
-def load_install_helpers():
-    """Load ``extensionalities/scripts/install-helpers.py`` as an isolated module."""
-    spec = importlib.util.spec_from_file_location("install_helpers_catalog_under_test", SCRIPT_PATH)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load module spec from {SCRIPT_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+try:
+    from ._install_helpers_test_support import load_install_helpers
+except ImportError:
+    from _install_helpers_test_support import load_install_helpers
 
 
 _EXPECTED_TIERS: dict[str, str] = {
@@ -715,19 +706,20 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             receipt = Path(tmp) / "helpers.json"
+            tools_dir = Path(tmp) / "tools"
             with mock.patch.object(self.mod, "run_with_helpers", return_value=0) as run_mock:
                 rc = self.mod.main([
                     "--receipt",
                     str(receipt),
                     "--tools-dir",
-                    str(Path(tmp) / "tools"),
+                    str(tools_dir),
                     "--run",
                     "--",
                     "echo",
                     "hi",
                 ])
             self.assertEqual(rc, 0)
-            run_mock.assert_called_once_with(receipt, ["echo", "hi"])
+            run_mock.assert_called_once_with(receipt, ["echo", "hi"], tools_dir=tools_dir)
 
     def test_run_rejects_install_flags_equals_form_and_abbreviations(self):
         """Confirm ``--run`` rejects install flags, ``--run=...`` combos, and abbreviations."""
@@ -1315,6 +1307,110 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
             ubu_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions())
         self.assertEqual(ubu_step.source, "detected")
         self.assertEqual(ubu_step.action, "Available at /usr/bin/google-chrome")
+
+
+class WindowsNoCwdResolutionTests(unittest.TestCase):
+    """Verify Windows ``_which_no_cwd`` blocks implicit CWD executable hijacking."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_install_helpers()
+
+    def test_windows_detect_and_build_host_skip_cwd_decoy_for_explicit_path(self):
+        """Confirm Windows ``detect`` and ``_build_host`` skip CWD decoys and use explicit ``PATH``."""
+        win_host = self.mod.Host("Windows", "AMD64", None, "winget", False, "winget")
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd_dir, path_dir = root / "cwd", root / "bin"
+            cwd_dir.mkdir()
+            path_dir.mkdir()
+            (cwd_dir / "ffmpeg.exe").write_bytes(b"DECOY")
+            (cwd_dir / "winget.exe").write_bytes(b"DECOY")
+            real_ffmpeg = path_dir / "ffmpeg.exe"
+            real_winget = path_dir / "winget.exe"
+            real_ffmpeg.write_bytes(b"REAL")
+            real_winget.write_bytes(b"REAL")
+            env = {"PATH": str(path_dir), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
+            cwd_first = lambda name: str(cwd_dir / f"{name}.exe") if (cwd_dir / f"{name}.exe").is_file() else None
+            os.chdir(cwd_dir)
+            try:
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(self.mod.shutil, "which", side_effect=cwd_first),
+                    mock.patch.object(
+                        self.mod.subprocess,
+                        "run",
+                        return_value=mock.Mock(returncode=0, stdout="ffmpeg version 7.0\n", stderr=""),
+                    ) as run_mock,
+                ):
+                    resolved_host = self.mod._build_host("Windows", "AMD64", Path("/nonexistent"))
+                    found = self.mod.detect(win_host, self.mod.CATALOG["ffmpeg"])
+                self.assertEqual(resolved_host.manager, "winget")
+                self.assertEqual(resolved_host.manager_path, os.path.abspath(str(real_winget)))
+                self.assertEqual(found, self.mod.Detected(path=os.path.abspath(str(real_ffmpeg)), version="ffmpeg version 7.0"))
+                self.assertEqual(run_mock.call_args.args[0][0], os.path.abspath(str(real_ffmpeg)))
+
+                real_ffmpeg.unlink()
+                real_winget.unlink()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(self.mod.shutil, "which", side_effect=cwd_first),
+                    mock.patch.object(self.mod.subprocess, "run") as absent_run,
+                ):
+                    no_mgr_host = self.mod._build_host("Windows", "AMD64", Path("/nonexistent"))
+                    missing = self.mod.detect(win_host, self.mod.CATALOG["ffmpeg"])
+                self.assertIsNone(no_mgr_host.manager)
+                self.assertIsNone(missing)
+                absent_run.assert_not_called()
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_windows_which_no_cwd_allows_explicit_dot_or_cwd_in_path(self):
+        """Confirm ``_which_no_cwd`` permits CWD hits only when ``.`` or CWD is explicitly in ``PATH``."""
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd_dir, other_dir = root / "cwd", root / "other"
+            cwd_dir.mkdir()
+            other_dir.mkdir()
+            (cwd_dir / "ffmpeg.exe").write_bytes(b"EXE")
+            os.chdir(cwd_dir)
+            try:
+                with mock.patch.object(self.mod.shutil, "which", return_value=r".\ffmpeg.exe"):
+                    for blocked_path in ("", f"{other_dir}{os.pathsep}", f'""{os.pathsep}{other_dir}'):
+                        with mock.patch.dict(os.environ, {"PATH": blocked_path}, clear=True):
+                            self.assertIsNone(self.mod._which_no_cwd("ffmpeg", "Windows"))
+                    for allowed_path in (".", f".{os.pathsep}{other_dir}", f'"{cwd_dir}"'):
+                        with mock.patch.dict(os.environ, {"PATH": allowed_path}, clear=True):
+                            self.assertEqual(self.mod._which_no_cwd("ffmpeg", "Windows"), r".\ffmpeg.exe")
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_windows_llama_probes_ignore_cwd_decoys(self):
+        """Confirm Windows CUDA/nvcc/compiler/glslc/cmake/git probes discard implicit CWD decoys."""
+        win_host = self.mod.Host("Windows", "AMD64", None, "winget", False, "winget")
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd_dir = Path(tmp) / "cwd"
+            cwd_dir.mkdir()
+            os.chdir(cwd_dir)
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"PATH": str(Path(tmp) / "empty")}, clear=True),
+                    mock.patch.object(self.mod.shutil, "which", side_effect=lambda name: rf".\{name}.exe"),
+                    mock.patch.object(self.mod.subprocess, "run") as run_mock,
+                ):
+                    probe = self.mod.probe_llama_env(win_host)
+                self.assertIsNone(probe.cuda_driver)
+                self.assertIsNone(probe.nvcc_path)
+                self.assertIsNone(probe.compiler_path)
+                self.assertIsNone(probe.glslc_path)
+                self.assertIsNone(probe.cmake_path)
+                self.assertIsNone(probe.git_path)
+                run_mock.assert_not_called()
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

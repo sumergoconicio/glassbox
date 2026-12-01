@@ -236,7 +236,6 @@ class Helper:
     default_source: dict[str, str]
     github: GithubSpec | None = None
     prerequisites: tuple[str, ...] = ()
-    notes: dict[str, str] | None = None
     windows_probes: tuple[str, ...] | None = None
 
 
@@ -357,6 +356,7 @@ class Step:
     build: object | None = None
     alternative: object | None = None
     notes: tuple[str, ...] = ()
+    status: str = ""
 
 
 PREREQUISITE_PACKAGES: dict[str, dict[str, NativePackage]] = {
@@ -747,18 +747,6 @@ def _parse_os_release_info(text: str) -> tuple[str | None, str | None]:
     return None, distro_id
 
 
-def _parse_os_release(text: str) -> str | None:
-    """Parse ``/etc/os-release`` text into a normalized Linux distro family.
-
-    Args:
-        text: Raw contents of ``/etc/os-release``.
-
-    Returns:
-        ``"debian"``, ``"fedora"``, ``"arch"``, or ``None`` if unrecognized.
-    """
-    return _parse_os_release_info(text)[0]
-
-
 def _is_ubuntu_apt_host(host: Host) -> bool:
     """Return whether ``host`` is an Ubuntu APT host where ``chromium-browser`` is a snap stub."""
     return host.manager == "apt-get" and host.distro_id == "ubuntu"
@@ -778,6 +766,68 @@ def _manager_candidates(system: str, distro_family: str | None) -> tuple[str, ..
     return ()
 
 
+def _windows_path_dirs() -> list[str]:
+    """Return non-empty unquoted directory entries from ``PATH``."""
+    raw = os.environ.get("PATH", "")
+    if not raw:
+        return []
+    return [cleaned for item in raw.split(os.pathsep) if (cleaned := item.strip().strip('"'))]
+
+
+def _is_in_cwd(found: str, cwd: str) -> bool:
+    """Return whether executable path ``found`` sits directly inside ``cwd``."""
+    if os.name != "nt" and not Path(found).is_absolute():
+        win_path = PureWindowsPath(found)
+        if win_path.is_absolute() or win_path.drive:
+            return False
+        if "\\" in found:
+            return str(win_path.parent) == "."
+    found_dir = os.path.normcase(os.path.abspath(str(Path(found).parent))).casefold()
+    cwd_norm = os.path.normcase(os.path.abspath(cwd)).casefold()
+    return found_dir == cwd_norm
+
+
+def _search_windows_explicit_path(name: str) -> str | None:
+    """Search explicit ``PATH`` directories for ``name`` using ``PATHEXT``, excluding implicit CWD."""
+    if not name or os.path.dirname(name) or "\\" in name:
+        return None
+    raw_pathext = os.environ.get("PATHEXT", "")
+    exts = [
+        ext if ext.startswith(".") else f".{ext}"
+        for part in (raw_pathext or ".COM;.EXE;.BAT;.CMD").split(";")
+        if (ext := part.strip())
+    ]
+    if not exts:
+        exts = [".COM", ".EXE", ".BAT", ".CMD"]
+    ext_variants = list(dict.fromkeys(v for ext in exts for v in (ext, ext.lower(), ext.upper())))
+    candidates = [name] if any(name.lower().endswith(ext.lower()) for ext in exts) else []
+    candidates.extend(f"{name}{ext}" for ext in ext_variants)
+    for directory in _windows_path_dirs():
+        for candidate_name in candidates:
+            candidate = os.path.join(directory, candidate_name)
+            if os.path.isfile(candidate) and (os.name != "nt" or os.access(candidate, os.X_OK)):
+                return os.path.abspath(candidate)
+    return None
+
+
+def _which_no_cwd(name: str, system: str) -> str | None:
+    """Locate ``name`` on ``PATH``, discarding Windows implicit current-directory hits."""
+    found = shutil.which(name)
+    if found is None or (system != "Windows" and sys.platform != "win32"):
+        return found
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return found
+    if not _is_in_cwd(found, cwd):
+        return found
+    cwd_norm = os.path.normcase(os.path.abspath(cwd)).casefold()
+    explicit_dirs = {os.path.normcase(os.path.abspath(d)).casefold() for d in _windows_path_dirs()}
+    if cwd_norm in explicit_dirs:
+        return found
+    return _search_windows_explicit_path(name)
+
+
 def _build_host(system: str, machine: str, os_release: Path) -> Host:
     """Assemble a ``Host`` record for the given OS, arch, and os-release file."""
     distro_family: str | None = None
@@ -791,7 +841,7 @@ def _build_host(system: str, machine: str, os_release: Path) -> Host:
     manager: str | None = None
     manager_path: str | None = None
     for candidate in _manager_candidates(system, distro_family):
-        if found := shutil.which(candidate):
+        if found := _which_no_cwd(candidate, system):
             manager = candidate
             manager_path = found
             break
@@ -962,7 +1012,7 @@ def detect(host: Host, helper: Helper) -> Detected | None:
         A ``Detected`` record with absolute path and first version line, or ``None``.
     """
     probe_names = _active_probes(host, helper)
-    candidates: list[str] = [found for name in probe_names if (found := shutil.which(name))]
+    candidates: list[str] = [found for name in probe_names if (found := _which_no_cwd(name, host.system))]
     candidates.extend(str(path) for path in _expand_os_paths(host, helper))
     win_chromium = host.system == "Windows" and helper.name == "chromium"
     for candidate in dict.fromkeys(candidates):
@@ -980,7 +1030,7 @@ def _linux_privilege_prefix(host: Host) -> tuple[str, ...] | None:
     """Return ``()`` for root, ``(sudo,)`` when available, or ``None`` if unusable."""
     if host.is_root:
         return ()
-    sudo = shutil.which("sudo")
+    sudo = _which_no_cwd("sudo", host.system)
     return (sudo,) if sudo else None
 
 
@@ -1211,6 +1261,13 @@ def _resolve_tools_dir(tools_dir: Path | None, system: str | None = None) -> Pat
     if tools_dir is not None:
         return reject_symlinks(tools_dir)
     return reject_symlinks(default_tools_dir() if system is None else default_tools_dir(system))
+
+
+def _require_tools_dir_no_pathsep(tools_dir: Path) -> Path:
+    """Reject managed tools directories containing ``os.pathsep``."""
+    if os.pathsep in str(tools_dir):
+        raise ValueError(f"tools directory must not contain {os.pathsep!r}: {tools_dir}")
+    return tools_dir
 
 
 def _normalize_for_containment(path: Path) -> Path:
@@ -2026,6 +2083,7 @@ class _FileWriteSpec:
     remaining: int
     is_exec: bool
     created: list[Path]
+    mode: int | None = None
 
 
 @dataclass
@@ -2125,7 +2183,8 @@ def _write_extracted_file(target: Path, src, spec: _FileWriteSpec) -> int:
             fd = -1
             written = _copy_bounded(src, dst, spec.remaining)
             if os.name != "nt":
-                os.fchmod(dst.fileno(), 0o755 if spec.is_exec else 0o644)
+                file_mode = stat.S_IMODE(spec.mode) if spec.mode is not None else (0o755 if spec.is_exec else 0o644)
+                os.fchmod(dst.fileno(), file_mode)
             return written
     finally:
         if fd >= 0:
@@ -2173,7 +2232,7 @@ def _verify_tar_symlink(
 def _validate_tar_member(
     member: tarfile.TarInfo,
     state: _TarExtractState,
-) -> tuple[tuple[str, ...], str] | None:
+) -> tuple[tuple[str, ...], str, tarfile.TarInfo] | None:
     """Validate one tar member against ADR-003 data filter and strict security rules."""
     if member.islnk():
         raise ValueError(f"refusing hardlink tar member: {member.name!r}")
@@ -2183,22 +2242,27 @@ def _validate_tar_member(
         raise ValueError(f"refusing special tar member: {member.name!r}")
     if member.size < 0:
         raise ValueError(f"invalid negative tar member size: {member.name!r}")
-    tarfile.data_filter(member, str(state.dest))
-    kind = "dir" if member.isdir() else ("symlink" if member.issym() else "file")
-    parts = _parse_archive_member_parts(member.name, "tar", allow_empty=(kind == "dir"))
+    raw_kind = "dir" if member.isdir() else ("symlink" if member.issym() else "file")
+    _parse_archive_member_parts(member.name, "tar", allow_empty=(raw_kind == "dir"))
+    filtered = tarfile.data_filter(member, str(state.dest))
+    if filtered is None:
+        return None
+    kind = "dir" if filtered.isdir() else ("symlink" if filtered.issym() else "file")
+    parts = _parse_archive_member_parts(filtered.name, "tar", allow_empty=(kind == "dir"))
     if not parts:
         return None
     target = state.dest.joinpath(*parts)
     if not _is_within_dir(target, state.dest) or target == state.dest:
-        raise ValueError(f"tar member escapes extraction destination: {member.name!r}")
+        raise ValueError(f"tar member escapes extraction destination: {filtered.name!r}")
     rel_cf = state.paths.register(parts, kind)
     if kind == "symlink":
         state.paths.symlink_targets[rel_cf] = (parts, member.linkname)
-        _verify_tar_symlink(parts, member.linkname, state.paths.symlink_targets)
-        resolved = Path(os.path.normpath(os.path.join(str(target.parent), member.linkname)))
-        if not _is_within_dir(resolved, state.dest):
-            raise ValueError(f"tar symlink escapes extraction destination: {member.name!r}")
-    return parts, kind
+        for linkname in dict.fromkeys((member.linkname, filtered.linkname)):
+            _verify_tar_symlink(parts, linkname, state.paths.symlink_targets)
+            resolved = Path(os.path.normpath(os.path.join(str(target.parent), linkname)))
+            if not _is_within_dir(resolved, state.dest):
+                raise ValueError(f"tar symlink escapes extraction destination: {filtered.name!r}")
+    return parts, kind, filtered
 
 
 def _extract_one_tar_member(
@@ -2210,7 +2274,7 @@ def _extract_one_tar_member(
     validated = _validate_tar_member(member, state)
     if validated is None:
         return
-    parts, kind = validated
+    parts, kind, filtered = validated
     target = state.dest.joinpath(*parts)
     if kind == "dir":
         _ensure_dir_tracked(state.dest, parts, state.created)
@@ -2219,17 +2283,22 @@ def _extract_one_tar_member(
     if kind == "symlink":
         if os.path.lexists(target):
             raise ValueError(f"refusing to overwrite existing extraction target: {target}")
-        os.symlink(member.linkname, target)
+        os.symlink(filtered.linkname, target)
         state.created.append(target)
         return
     remaining = state.max_bytes - state.extracted_total
-    if member.size > remaining:
+    if filtered.size > remaining:
         raise ValueError(f"tar archive exceeds maximum extracted size ({state.max_bytes} bytes)")
-    src = tf.extractfile(member)
+    src = tf.extractfile(filtered)
     if src is None:
-        raise ValueError(f"unable to read tar file member: {member.name!r}")
+        raise ValueError(f"unable to read tar file member: {filtered.name!r}")
     with src:
-        spec = _FileWriteSpec(remaining=remaining, is_exec=bool(member.mode & 0o111), created=state.created)
+        spec = _FileWriteSpec(
+            remaining=remaining,
+            is_exec=bool(filtered.mode & 0o111),
+            created=state.created,
+            mode=filtered.mode,
+        )
         state.extracted_total += _write_extracted_file(target, src, spec)
 
 
@@ -2437,32 +2506,41 @@ def _promotion_lock(helper_dir: Path):
         return
     lock_path = reject_symlinks(helper_dir / ".promote.lock")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = -1
-    for _ in range(16):
-        fd = os.open(lock_path, flags, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:
-                break
-        except FileNotFoundError:
-            pass
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-        fd = -1
-    if fd < 0:
-        raise OSError(f"unable to acquire promotion lock in {helper_dir}")
+    fd, locked, acquired = -1, False, False
     try:
+        for _ in range(16):
+            locked = False
+            fd = os.open(lock_path, flags, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+                if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:
+                    acquired = True
+                    break
+            except FileNotFoundError:
+                pass
+            try:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+                fd, locked = -1, False
+        if not acquired:
+            raise OSError(f"unable to acquire promotion lock in {helper_dir}")
         yield
     finally:
-        try:
-            if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:
-                os.unlink(lock_path)
-        except OSError:
-            pass
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        if fd >= 0:
+            if acquired:
+                try:
+                    if os.fstat(fd).st_ino == os.lstat(lock_path).st_ino:
+                        os.unlink(lock_path)
+                except OSError:
+                    pass
+            try:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def _promote_staging_dir(helper_dir: Path, staging_dir: Path, version_seg: str) -> Path:
@@ -2748,9 +2826,6 @@ def run_with_helpers(receipt: Path, command, tools_dir: Path | None = None):
     return subprocess.run(command, env=env).returncode
 
 
-_DEFAULT_RUN_WITH_HELPERS = run_with_helpers
-
-
 def find_imagemagick(system):
     """Return the absolute path to a verified ImageMagick binary, or ``None``."""
     detected = detect(_host_for_system(system), CATALOG["imagemagick"])
@@ -2768,7 +2843,7 @@ def _missing_prerequisite_packages(host: Host, helper: Helper) -> tuple[str, ...
         return ()
     extra: list[str] = []
     for prereq in helper.prerequisites:
-        if shutil.which(prereq) is not None:
+        if _which_no_cwd(prereq, host.system) is not None:
             continue
         pkg_spec = PREREQUISITE_PACKAGES.get(prereq, {}).get(host.manager)
         if pkg_spec:
@@ -2778,14 +2853,11 @@ def _missing_prerequisite_packages(host: Host, helper: Helper) -> tuple[str, ...
 
 def _helper_notes(host: Host, helper: Helper) -> tuple[str, ...]:
     """Collect preview-time caveat notes for ``helper`` on ``host``."""
-    notes: list[str] = []
     if host.manager is not None:
         pkg_spec = helper.native.get(host.manager)
         if pkg_spec and pkg_spec.note:
-            notes.append(pkg_spec.note)
-        if helper.notes and (manager_note := helper.notes.get(host.manager)):
-            notes.append(manager_note)
-    return tuple(dict.fromkeys(notes))
+            return (pkg_spec.note,)
+    return ()
 
 
 def _detect_with_compat(host: Host, helper: Helper) -> Detected | None:
@@ -2849,6 +2921,7 @@ def _plan_native_step(host: Host, helper: Helper) -> Step | None:
         commands=commands,
         source="native",
         notes=_helper_notes(host, helper),
+        status="install",
     )
 
 
@@ -2860,7 +2933,9 @@ def _is_owned_receipt_path(helper_name: str, detected_path: str, receipt: dict |
     recorded = entry.get("path")
     if not isinstance(recorded, str):
         return None
-    if _normalize_for_containment(Path(detected_path)) == _normalize_for_containment(Path(recorded)):
+    norm_det = _normalize_for_containment(Path(detected_path))
+    norm_rec = _normalize_for_containment(Path(recorded))
+    if norm_det == norm_rec or norm_det.parent == norm_rec.parent:
         return entry["source"]
     return None
 
@@ -2872,6 +2947,11 @@ def _detect_owned_entry(helper: Helper, opts: PlanOptions, host: Host) -> Step |
     entry = (opts.receipt or {}).get("helpers", {}).get(receipt_key(helper.name))
     if not isinstance(entry, dict) or entry.get("source") not in OWNED_RECEIPT_SOURCES:
         return None
+    tools_dir = _resolve_tools_dir(opts.tools_dir, host.system)
+    try:
+        recorded = validate_helper_entry(entry, tools_dir=tools_dir)
+    except FileNotFoundError:
+        return None
     if opts.source not in (None, entry["source"]):
         return None
     if helper.name == "llamacpp":
@@ -2881,20 +2961,15 @@ def _detect_owned_entry(helper: Helper, opts: PlanOptions, host: Host) -> Step |
                 return None
         if opts.llama_backend_explicit and opts.llama_backend not in ("auto", entry.get("backend")):
             return None
-    try:
-        tools_dir = _resolve_tools_dir(opts.tools_dir, host.system)
-        recorded = validate_helper_entry(entry, tools_dir=tools_dir)
-    except (ValueError, FileNotFoundError):
-        return None
     ok, _ = _probe_version((str(recorded), *helper.version_argv), marker=helper.marker)
     if not ok:
         return None
-    return Step(helper.name, f"Available at {recorded}", source=entry["source"])
+    return Step(helper.name, f"Available at {recorded}", source=entry["source"], status="available")
 
 
 def _probe_cuda_driver(host: Host) -> tuple[int, ...] | None:
     """Probe ``nvidia-smi`` without side effects and return ``(major, minor)`` CUDA version."""
-    smi = shutil.which("nvidia-smi")
+    smi = _which_no_cwd("nvidia-smi", host.system)
     if smi is None and host.system == "Windows":
         sysroot = _valid_abs_env_path("SystemRoot") or r"C:\Windows"
         candidate = Path(sysroot) / "System32" / "nvidia-smi.exe"
@@ -2918,7 +2993,7 @@ def _probe_cuda_driver(host: Host) -> tuple[int, ...] | None:
 def _probe_nvcc(host: Host) -> str | None:
     """Locate ``nvcc`` on PATH, standard CUDA toolkit directories, or ``CUDA_HOME``/``CUDA_PATH``."""
     pathsep = ";" if host.system == "Windows" else os.pathsep
-    if found := shutil.which("nvcc"):
+    if found := _which_no_cwd("nvcc", host.system):
         found_abs = os.path.abspath(found)
         if pathsep not in str(Path(found_abs).parent):
             return found_abs
@@ -2984,10 +3059,10 @@ def _probe_compiler(host: Host) -> str | None:
             return None
         if res.returncode != 0 or not (res.stdout or "").strip():
             return None
-        return shutil.which("clang++") or shutil.which("c++") or res.stdout.strip()
+        return _which_no_cwd("clang++", host.system) or _which_no_cwd("c++", host.system) or res.stdout.strip()
     compilers = ("cl", "c++", "g++", "clang++") if host.system == "Windows" else ("c++", "g++", "clang++")
     for name in compilers:
-        if found := shutil.which(name):
+        if found := _which_no_cwd(name, host.system):
             return found
     return None
 
@@ -3007,11 +3082,11 @@ def probe_llama_env(host: Host) -> LlamaProbe:
         cuda_driver=_probe_cuda_driver(host),
         nvcc_path=_probe_nvcc(host),
         vulkan_loader=_probe_vulkan_loader(host),
-        glslc_path=shutil.which("glslc"),
+        glslc_path=_which_no_cwd("glslc", host.system),
         vulkan_headers=vulkan_headers,
         compiler_path=_probe_compiler(host),
-        cmake_path=shutil.which("cmake"),
-        git_path=shutil.which("git"),
+        cmake_path=_which_no_cwd("cmake", host.system),
+        git_path=_which_no_cwd("git", host.system),
         vulkan_dev_lib=_probe_vulkan_dev_lib(host),
     )
 
@@ -3284,6 +3359,7 @@ def _format_llama_packages(
         f"Manual action required. Install missing build packages as root or with sudo: {pkg_list}",
         source="manual",
         alternative=alternative,
+        status="manual",
     )
     return (), manual
 
@@ -3293,7 +3369,9 @@ def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
     notes: list[str] = [_format_llama_probe_summary(spec.probe)]
     toolchain_pkgs, manual_reason = _llama_toolchain_packages(host, spec.probe)
     if manual_reason is not None:
-        return Step("llamacpp", f"Manual action required. {manual_reason}", source="manual", notes=tuple(notes))
+        return Step(
+            "llamacpp", f"Manual action required. {manual_reason}", source="manual", notes=tuple(notes), status="manual"
+        )
     extra_pkgs: list[str] = list(toolchain_pkgs)
     alternative: Step | None = None
     if spec.backend == "vulkan":
@@ -3302,7 +3380,9 @@ def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
         cuda_pkgs, alternative, cuda_notes, manual_cuda = _plan_llama_missing_nvcc(host, spec)
         notes.extend(cuda_notes)
         if manual_cuda is not None:
-            return Step("llamacpp", manual_cuda, source="manual", alternative=alternative, notes=tuple(notes))
+            return Step(
+                "llamacpp", manual_cuda, source="manual", alternative=alternative, notes=tuple(notes), status="manual"
+            )
         extra_pkgs.extend(cuda_pkgs)
     commands, manual_step = _format_llama_packages(host, tuple(dict.fromkeys(extra_pkgs)), alternative)
     if manual_step is not None:
@@ -3322,7 +3402,14 @@ def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
         else f"Build {spec.tag} from source ({spec.backend})"
     )
     return Step(
-        "llamacpp", action, commands=commands, source="build", build=build_plan, alternative=alternative, notes=tuple(notes)
+        "llamacpp",
+        action,
+        commands=commands,
+        source="build",
+        build=build_plan,
+        alternative=alternative,
+        notes=tuple(notes),
+        status="update" if spec.update else "install",
     )
 
 
@@ -3361,14 +3448,17 @@ def _plan_llama_prebuilt_step(host: Host, spec: _LlamaBuildSpec, release_opener:
         if spec.update and spec.installed_tag
         else f"Install {spec.tag} prebuilt ({build_tag}, {spec.backend})"
     )
-    return Step("llamacpp", action, source="github", build=prebuilt_plan)
+    return Step(
+        "llamacpp", action, source="github", build=prebuilt_plan, status="update" if spec.update else "install"
+    )
 
 
 def _offline_llama_step(mode: str, update: bool) -> Step:
     """Return a static offline ``llamacpp`` step when no HTTP opener is supplied."""
+    status = "update" if update else "install"
     if mode == "prebuilt":
-        return Step("llamacpp", f"{'Update' if update else 'Install'} from official GitHub release", source="github")
-    return Step("llamacpp", f"{'Update build' if update else 'Build'} from latest stable llama.cpp tag", source="build")
+        return Step("llamacpp", f"{'Update' if update else 'Install'} from official GitHub release", source="github", status=status)
+    return Step("llamacpp", f"{'Update build' if update else 'Build'} from latest stable llama.cpp tag", source="build", status=status)
 
 
 def llama_plan(host: Host, options: PlanOptions, opener=None) -> Step:
@@ -3395,11 +3485,9 @@ def llama_plan(host: Host, options: PlanOptions, opener=None) -> Step:
         and wanted_source == owned["source"]
         and (not options.llama_backend_explicit or backend == recorded_backend)
     ):
-        return Step("llamacpp", f"Up to date ({installed_tag})", source=owned["source"])
+        return Step("llamacpp", f"Up to date ({installed_tag})", source=owned["source"], status="up_to_date")
     commit = resolve_llama_commit(tag, opener=active_opener)
-    tools_dir = _resolve_tools_dir(options.tools_dir, host.system)
-    if os.pathsep in str(tools_dir):
-        raise ValueError(f"managed tools directory must not contain {os.pathsep!r}: {tools_dir}")
+    tools_dir = _require_tools_dir_no_pathsep(_resolve_tools_dir(options.tools_dir, host.system))
     spec = _LlamaBuildSpec(
         tag=tag,
         commit=commit,
@@ -3590,8 +3678,7 @@ def _apply_llama_source_build(plan: LlamaBuildPlan, target_obj: ReceiptTarget) -
     expected_commit = plan.commit.lower()
     if not _COMMIT_SHA_RE.fullmatch(expected_commit):
         raise ValueError(f"invalid expected llama.cpp commit SHA: {plan.commit!r}")
-    if os.pathsep in str(plan.tools_dir):
-        raise ValueError(f"managed tools directory must not contain {os.pathsep!r}: {plan.tools_dir}")
+    _require_tools_dir_no_pathsep(plan.tools_dir)
     staged_rel: list[Path] = []
 
     def _populate(staging: Path) -> None:
@@ -3635,8 +3722,7 @@ def _apply_llama_prebuilt(plan: LlamaPrebuiltPlan, target_obj: ReceiptTarget, op
     expected_commit = plan.commit.lower()
     if not _COMMIT_SHA_RE.fullmatch(expected_commit) or not plan.assets:
         raise ValueError("invalid llama.cpp prebuilt plan")
-    if os.pathsep in str(plan.tools_dir):
-        raise ValueError(f"managed tools directory must not contain {os.pathsep!r}: {plan.tools_dir}")
+    _require_tools_dir_no_pathsep(plan.tools_dir)
     staged_rel: list[Path] = []
 
     def _populate(staging: Path) -> None:
@@ -3692,21 +3778,20 @@ def _plan_github_step(host: Host, helper: Helper, opts: PlanOptions) -> Step:
     """Build a GitHub release install or update ``Step`` with validated tag and tools_dir."""
     spec = helper.github
     verb = "Update" if opts.update else "Install"
+    status = "update" if opts.update else "install"
     if spec is None:
-        return Step(helper.name, f"{verb} from official GitHub release", source="github")
+        return Step(helper.name, f"{verb} from official GitHub release", source="github", status=status)
     if opts.opener is None:
         noun = "GitHub release" if opts.update else "official GitHub release"
-        return Step(helper.name, f"{verb} from {noun} ({spec.repo})", source="github")
+        return Step(helper.name, f"{verb} from {noun} ({spec.repo})", source="github", status=status)
     release = resolve_release(spec.repo, opener=opts.opener)
     tag = _validate_layout_segment(release.tag, "version")
     entry = (opts.receipt or {}).get("helpers", {}).get(receipt_key(helper.name))
     installed = (entry.get("version") if isinstance(entry, dict) else None) or "unknown"
     if opts.update and installed == tag:
-        return Step(helper.name, f"Up to date ({installed})", source="github")
+        return Step(helper.name, f"Up to date ({installed})", source="github", status="up_to_date")
     asset = match_asset(release, spec, host)
-    tools_dir = _resolve_tools_dir(opts.tools_dir, host.system)
-    if os.pathsep in str(tools_dir):
-        raise ValueError(f"managed tools directory must not contain {os.pathsep!r}: {tools_dir}")
+    tools_dir = _require_tools_dir_no_pathsep(_resolve_tools_dir(opts.tools_dir, host.system))
     download = PlannedDownload(
         repo=spec.repo,
         tag=tag,
@@ -3715,7 +3800,7 @@ def _plan_github_step(host: Host, helper: Helper, opts: PlanOptions) -> Step:
         archive_type=spec.archive_type,
     )
     action = f"Update {installed} -> {tag}" if opts.update else f"Install {tag} from GitHub release ({spec.repo})"
-    return Step(helper.name, action, source="github", downloads=(download,))
+    return Step(helper.name, action, source="github", downloads=(download,), status=status)
 
 
 def _plan_update_step(host: Host, helper: Helper, opts: PlanOptions) -> Step | None:
@@ -3723,11 +3808,11 @@ def _plan_update_step(host: Host, helper: Helper, opts: PlanOptions) -> Step | N
     entry = (opts.receipt or {}).get("helpers", {}).get(receipt_key(helper.name))
     if entry is None:
         if _detect_with_compat(host, helper) is not None:
-            return Step(helper.name, "Externally managed — skipped", source="detected")
+            return Step(helper.name, "Externally managed — skipped", source="detected", status="skipped")
         return None
     source = entry.get("source")
     if source == "detected":
-        return Step(helper.name, "Externally managed — skipped", source="detected")
+        return Step(helper.name, "Externally managed — skipped", source="detected", status="skipped")
     if source == "native":
         cmds = native_upgrade_command(host, helper)
         if cmds:
@@ -3737,14 +3822,15 @@ def _plan_update_step(host: Host, helper: Helper, opts: PlanOptions) -> Step | N
                 commands=cmds,
                 source="native",
                 notes=_helper_notes(host, helper),
+                status="update",
             )
-        return Step(helper.name, _manual_action_message(host, helper, "native"), source="manual")
+        return Step(helper.name, _manual_action_message(host, helper, "native"), source="manual", status="manual")
     if helper.name == "llamacpp" and source in OWNED_RECEIPT_SOURCES:
         return llama_plan(host, opts, opts.opener)
     if source == "github":
         return _plan_github_step(host, helper, opts)
     if source == "build":
-        return Step(helper.name, "Update build from latest stable tag", source="build")
+        return Step(helper.name, "Update build from latest stable tag", source="build", status="update")
     return None
 
 
@@ -3772,7 +3858,8 @@ def plan_helper(host: Host, helper: Helper, options: PlanOptions | None = None) 
     detected = _detect_with_compat(host, helper)
     if detected is not None:
         owned_source = _is_owned_receipt_path(helper.name, detected.path, opts.receipt)
-        return Step(helper.name, f"Available at {detected.path}", source=owned_source or "detected")
+        if owned_source is None:
+            return Step(helper.name, f"Available at {detected.path}", source="detected", status="available")
 
     selected_source = _resolve_plan_source(host, helper, opts)
     if selected_source == "native":
@@ -3784,7 +3871,7 @@ def plan_helper(host: Host, helper: Helper, options: PlanOptions | None = None) 
         helper.github is not None or "github" in helper.default_source.values()
     ):
         return _plan_github_step(host, helper, opts)
-    return Step(helper.name, _manual_action_message(host, helper, selected_source), source="manual")
+    return Step(helper.name, _manual_action_message(host, helper, selected_source), source="manual", status="manual")
 
 
 def plan(helper, system):
@@ -4441,6 +4528,21 @@ def _apply_llama_steps(ctx: _ApplyContext) -> bool:
     return failed
 
 
+def _step_status(step: Step) -> str:
+    """Return the typed ``Step.status``, inferring a fallback from ``step.action`` if unset."""
+    if step.status:
+        return step.status
+    if step.action.startswith("Available at "):
+        return "available"
+    if step.action.startswith("Up to date "):
+        return "up_to_date"
+    if step.action.startswith("Manual action required"):
+        return "manual"
+    if step.action.startswith("Externally managed"):
+        return "skipped"
+    return "install"
+
+
 def _apply_plan(ctx: _ApplyContext) -> int:
     """Confirm and apply the previewed helper plan, updating the receipt."""
     selected = _confirm_apply_plan(ctx)
@@ -4458,8 +4560,7 @@ def _apply_plan(ctx: _ApplyContext) -> int:
     unimplemented = [
         step.helper
         for step in selected.steps
-        if not step.action.startswith("Available at ")
-        and not step.action.startswith("Up to date ")
+        if _step_status(step) not in ("available", "up_to_date", "skipped", "manual")
         and step.build is None
         and not step.downloads
         and (
@@ -4473,7 +4574,7 @@ def _apply_plan(ctx: _ApplyContext) -> int:
             file=sys.stderr,
         )
         failed = True
-    manual = [step.helper for step in selected.steps if step.action.startswith("Manual action required")]
+    manual = [step.helper for step in selected.steps if _step_status(step) == "manual"]
     if manual:
         print(f"Manual setup still required for {', '.join(manual)}.")
         failed = True
@@ -4538,7 +4639,7 @@ def main(argv=None):
         if _is_invalid_run_combo(args, run_command):
             parser.error("--run needs a command and cannot be combined with installation")
         receipt_path = reject_symlinks(args.receipt)
-        if args.tools_dir is not None and run_with_helpers is _DEFAULT_RUN_WITH_HELPERS:
+        if args.tools_dir is not None:
             return run_with_helpers(receipt_path, run_command, tools_dir=args.tools_dir)
         return run_with_helpers(receipt_path, run_command)
     receipt = reject_symlinks(args.receipt)
