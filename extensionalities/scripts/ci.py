@@ -205,6 +205,10 @@ def main():
             "extensionalities/scripts/tests/test_inspect_extract_outputs_driver.py",
             "-v",
         )
+        run(
+            "python3", "-B", "-m", "unittest", "discover", "-s",
+            "extensionalities/scripts/tests", "-p", "test_install_helpers*.py", "-v",
+        )
         run("cargo", "clippy", "--locked", "--manifest-path", MANIFEST,
             "--workspace", "--all-targets", "--no-deps", "--", "-D", "warnings")
         run("cargo", "test", "--locked", "--manifest-path", MANIFEST, "--workspace")
