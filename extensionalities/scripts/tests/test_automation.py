@@ -626,7 +626,7 @@ class ChangesTests(unittest.TestCase):
         self.assertNotIn("litx-inspect", arguments)
 
     def test_full_check_runs_automation_tests_rust_checks_and_smoke(self):
-        """Verify the check command runs scoped automation and driver tests, Cargo checks, and smoke.
+        """Verify the check command runs scoped automation, driver, and installer tests, Cargo checks, and smoke.
 
         Accepts only self (ChangesTests) and mocks ci.run and ci.smoke.
         Returns None after asserting exact command order and no harness references.
@@ -636,7 +636,7 @@ class ChangesTests(unittest.TestCase):
                 sys, "argv", ["ci.py", "check"]):
             ci.main()
         commands = [call.args for call in run.call_args_list]
-        self.assertEqual(len(commands), 4)
+        self.assertEqual(len(commands), 5)
         self.assertEqual(
             commands[0],
             (
@@ -646,9 +646,16 @@ class ChangesTests(unittest.TestCase):
                 "-v",
             ),
         )
-        self.assertEqual(commands[1][:2], ("cargo", "clippy"))
-        self.assertEqual(commands[2][:2], ("cargo", "test"))
-        self.assertEqual(commands[3][:4], ("cargo", "build", "--locked", "--release"))
+        self.assertEqual(
+            commands[1],
+            (
+                "python3", "-B", "-m", "unittest", "discover", "-s",
+                "extensionalities/scripts/tests", "-p", "test_install_helpers*.py", "-v",
+            ),
+        )
+        self.assertEqual(commands[2][:2], ("cargo", "clippy"))
+        self.assertEqual(commands[3][:2], ("cargo", "test"))
+        self.assertEqual(commands[4][:4], ("cargo", "build", "--locked", "--release"))
         for command in commands:
             self.assertFalse(
                 any("verify-settling-in.py" in arg for arg in command),
