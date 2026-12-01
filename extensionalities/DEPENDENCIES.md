@@ -38,6 +38,7 @@ Install these optional tools for document publishing, data queries, archives, me
 - **`exiftool`**: Metadata reader and writer for media and documents.
 - **`7zz`**: 7-Zip archive CLI.
 - **`yt-dlp`**: Media downloader CLI.
+- **`tree-sitter`**: Tree-sitter parser generator and syntax-tree CLI.
 - **`llamacpp`**: Local `llama.cpp` inference tools (`llama-cli`, `llama-server`, `llama-mtmd-cli`).
 
 ## OS and distro source matrix
@@ -58,6 +59,7 @@ Legend: **N** = native package, **G** = GitHub release asset, **B** = source bui
 | `exiftool` | **N** `libimage-exiftool-perl` | **N** `perl-Image-ExifTool` | **N** `perl-image-exiftool` | **N** `exiftool` | **N** `OliverBetz.ExifTool` |
 | `7zz` | **N** `7zip` | **N** `7zip` | **N** `7zip` | **N** `sevenzip` | **N** `7zip.7zip` |
 | `yt-dlp` | **G** `yt-dlp/yt-dlp` | **G** `yt-dlp/yt-dlp` | **N** `yt-dlp` | **N** `yt-dlp` | **G** `yt-dlp/yt-dlp` |
+| `tree-sitter` | **G** `tree-sitter/tree-sitter` (`tree-sitter-cli` with `--source native`) | **N** `tree-sitter-cli` | **N** `tree-sitter-cli` | **N** `tree-sitter-cli` | **N** `tree-sitter.tree-sitter-cli` |
 | `llamacpp` | **B** stable tag | **B** stable tag | **B** stable tag | **B** stable tag | **G** stable prebuilt |
 
 ### Platform caveats
@@ -68,6 +70,7 @@ Legend: **N** = native package, **G** = GitHub release asset, **B** = source bui
 - **Windows `poppler`**: The default plan prints manual guidance. Pass `--source native` to install the community WinGet package `oschwartz10612.Poppler`.
 - **`7zz` binaries**: Detection probes `7zz` first and then `7z`. Homebrew `sevenzip` installs `7zz`; APT, DNF, Pacman, and WinGet install `7z`.
 - **Linux `yt-dlp`, `duckdb`, and `typst`**: `yt-dlp` and `duckdb` select glibc assets on glibc Linux and musl assets on musl Linux. `typst` uses its statically linked musl build on Linux.
+- **Debian and Ubuntu `tree-sitter`**: APT ships older `tree-sitter-cli` releases (`0.20.8` on Ubuntu 24.04, `0.22.6` on Debian 13). APT hosts default to official GitHub releases and still accept `--source native`.
 - **Linux APT and `sudo`**: Plans that install APT packages run `apt-get update` once. Non-root Linux runs prefix package commands with `sudo`.
 
 ## CLI reference and examples
@@ -82,7 +85,7 @@ Any other input or non-interactive stdin cancels the run with exit code 1.
 
 | Flag | Choices / Argument | Default | Purpose |
 | --- | --- | --- | --- |
-| `helpers` | Any of the 13 catalog names | *(none)* | Helpers to detect, install, update, or prune. |
+| `helpers` | Any of the 14 catalog names | *(none)* | Helpers to detect, install, update, or prune. |
 | `--apply` | Boolean flag | Off | Prompt on a TTY and execute the displayed plan. |
 | `--receipt` | `PATH` | `~/.config/glassbox/helpers.json` | Receipt file for saved helper paths and metadata. |
 | `--tessdata-dir` | `PATH` | `<receipt-dir>/tessdata` | Destination directory for downloaded Tesseract language packs. |
@@ -96,7 +99,7 @@ Any other input or non-interactive stdin cancels the run with exit code 1.
 | `--llama-backend` | `auto`, `cpu`, `vulkan`, `cuda`, `metal` | `auto` | Compute backend for building or installing `llamacpp`. |
 | `--llama-source` | `build`, `prebuilt` | OS default | Override `llamacpp` source (`build` on Linux/macOS, `prebuilt` on Windows). |
 
-Catalog helper names: `libreoffice`, `ffmpeg`, `imagemagick`, `chromium`, `qpdf`, `poppler`, `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `llamacpp`.
+Catalog helper names: `libreoffice`, `ffmpeg`, `imagemagick`, `chromium`, `qpdf`, `poppler`, `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, `llamacpp`.
 
 ### Common examples
 
@@ -239,15 +242,15 @@ The installer checks this Python floor only for helpers that extract tar archive
 
 ## Verification status
 
-Read-only queries verified package IDs across APT, DNF, Pacman, Homebrew, and WinGet on `2026-11-30`.
+Read-only queries verified package IDs across APT, DNF, Pacman, Homebrew, and WinGet on `2026-11-30` and `2026-12-01`.
 Live installer checks ran on `2026-12-01` with isolated receipts and tool directories.
 
 | Platform / Scope | Status | Evidence summary |
 | --- | --- | --- |
-| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, NVIDIA CUDA 13.0) | **Verified live** (`2026-12-01`) | The 13-helper preview reused existing Chrome and host tools as `detected`. Live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, and `typst`. `--update` passed for `typst`, and `llamacpp` CUDA and Vulkan previews passed. |
-| macOS 26.7.2 Apple Silicon `arm64` host (`psychedervish`, Homebrew) | **Verified live** (`2026-12-01`) | The 13-helper preview detected Chrome, Homebrew tools, and existing `llama-cli`. Live `--source github --apply`, `--run`, `--update`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, and `typst`. The `llamacpp` Metal source-build preview passed. |
-| Debian 13 `trixie` (`debian:stable`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 13-helper preview selected glibc assets for `yt-dlp` and `duckdb` and static musl for `typst`. Live native `--apply` and schema v2 receipts passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
-| Fedora 45 (`fedora:latest`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 13-helper preview selected glibc assets for `yt-dlp` and `duckdb` and static musl for `typst`. It also added missing `which`, noted `ffmpeg-free`, and planned `pandoc-cli`. Live native `--apply` passed for `qpdf`, `poppler`, `pandoc-cli`, `exiftool`, and `7zz`. |
+| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, NVIDIA CUDA 13.0) | **Verified live** (`2026-12-01`) | Full catalog previews reused existing Chrome and host tools as `detected`. Live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, `typst`, and `tree-sitter`. `--update` passed for `typst` and `tree-sitter`, and `llamacpp` CUDA and Vulkan previews passed. |
+| macOS 26.7.2 Apple Silicon `arm64` host (`psychedervish`, Homebrew) | **Verified live** (`2026-12-01`) | Full catalog previews detected Chrome, Homebrew tools, and existing `llama-cli`. Live `--source github --apply`, `--run`, `--update`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, `typst`, and `tree-sitter`. The `llamacpp` Metal source-build preview passed. |
+| Debian 13 `trixie` (`debian:stable`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 14-helper preview selected GitHub `tree-sitter`, glibc `yt-dlp` and `duckdb`, and static musl `typst`. Live native `--apply` and schema v2 receipts passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
+| Fedora 45 (`fedora:latest`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 14-helper preview planned `tree-sitter-cli` and selected glibc `yt-dlp` and `duckdb` plus static musl `typst`. It also added missing `which`, noted `ffmpeg-free`, and planned `pandoc-cli`. Live native `--apply` passed for `qpdf`, `poppler`, `pandoc-cli`, `exiftool`, and `7zz`. |
 | Ubuntu 24.04 (`ubuntu:24.04`, `aarch64` container) | **Verified live** (`2026-12-01`) | The Ubuntu `chromium` manual snap gate passed preview and `--apply` exit checks. Native APT previews passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
 | Arch Linux (`archlinux:latest` container) | **Waived** (metadata verified) | `archlinux:latest` lacks an `arm64` manifest on the `aarch64` host. The operator waived the container run. The official Arch Linux Package JSON API verified all Arch package IDs. |
 | Windows (`winget`) | **UNTESTED** (live) | Offline unit tests cover Windows installs; live installs remain untested. Manifest checks in `winget-pkgs` verified all WinGet package IDs. |
@@ -260,7 +263,7 @@ Live installer checks ran on `2026-12-01` with isolated receipts and tool direct
 > Use the three tiers from `extensionalities/DEPENDENCIES.md`.
 > Tier 1 (Invoked by Glassbox): `libreoffice`, `ffmpeg`, `imagemagick`, and Tesseract language packs.
 > Tier 2 (Document & PDF companions): `chromium`, `qpdf`, and `poppler`.
-> Tier 3 (Companion & local-engine tools): `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, and `llamacpp`.
+> Tier 3 (Companion & local-engine tools): `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `llamacpp`.
 > Detect the OS, architecture, package manager, and any working requested helpers.
 > Reuse working host tools and keep them recorded as `detected`.
 >

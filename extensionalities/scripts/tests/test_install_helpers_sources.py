@@ -898,6 +898,21 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
         self.assertEqual(self.mod.match_asset(typst_rel, typst_spec, hosts["wx64"]).name, "typst-x86_64-pc-windows-msvc.zip")
         self.assertEqual(self.mod.match_asset(typst_rel, typst_spec, hosts["warm"]).name, "typst-aarch64-pc-windows-msvc.zip")
 
+        ts_rel = self._release_for(
+            "tree-sitter/tree-sitter",
+            ("tree-sitter-cli-linux-x64.zip", "tree-sitter-cli-linux-arm64.zip",
+             "tree-sitter-cli-macos-arm64.zip", "tree-sitter-cli-macos-x64.zip",
+             "tree-sitter-cli-windows-x64.zip", "tree-sitter-cli-windows-arm64.zip"),
+        )
+        ts_spec = self.mod.CATALOG["tree-sitter"].github
+        self.assertEqual(self.mod.match_asset(ts_rel, ts_spec, hosts["lx64"]).name, "tree-sitter-cli-linux-x64.zip")
+        self.assertEqual(self.mod.match_asset(ts_rel, ts_spec, hosts["larm"]).name, "tree-sitter-cli-linux-arm64.zip")
+        self.assertEqual(self.mod.match_asset(ts_rel, ts_spec, hosts["marm"]).name, "tree-sitter-cli-macos-arm64.zip")
+        self.assertEqual(self.mod.match_asset(ts_rel, ts_spec, hosts["mx64"]).name, "tree-sitter-cli-macos-x64.zip")
+        self.assertEqual(self.mod.match_asset(ts_rel, ts_spec, hosts["wx64"]).name, "tree-sitter-cli-windows-x64.zip")
+        self.assertEqual(self.mod.match_asset(ts_rel, ts_spec, hosts["warm"]).name, "tree-sitter-cli-windows-arm64.zip")
+        self.assertEqual(self.mod.receipt_key("tree-sitter"), "tree_sitter")
+
     def test_linux_libc_selects_glibc_vs_musl_for_yt_dlp_duckdb_and_static_typst(self):
         """Confirm glibc/default vs musl Linux selects matching yt-dlp/duckdb and static-musl typst."""
         yt_rel = self._release_for(
@@ -1108,6 +1123,89 @@ class GithubEndToEndInstallTests(unittest.TestCase):
             )
             self.assertFalse((tools / "duckdb" / "v2.0.1" / "duckdb-cli-linux-amd64-musl.tar.gz").exists())
             self.assertFalse((tools / "typst" / "v0.15.1" / "typst-x86_64-unknown-linux-musl.tar.xz").exists())
+
+    def test_apply_install_tree_sitter_zip_run_and_update(self):
+        """Confirm ``tree-sitter`` (.zip) unpacks with 0o755, activates ``tree_sitter``, runs, and updates."""
+        debian = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, receipt = root / "tools", root / "helpers.json"
+            zip_v1 = _write_zip(
+                root / "ts-v1.zip", [("tree-sitter", _executable_script_bytes("tree-sitter 0.27.1"), 0o100755)]
+            ).read_bytes()
+            zip_v2 = _write_zip(
+                root / "ts-v2.zip", [("tree-sitter", _executable_script_bytes("tree-sitter 0.27.2"), 0o100755)]
+            ).read_bytes()
+            sha_v1 = hashlib.sha256(zip_v1).hexdigest()
+            sha_v2 = hashlib.sha256(zip_v2).hexdigest()
+            routes_v1 = _fake_release_routes(
+                self.mod, _FakeReleaseSpec("tree-sitter/tree-sitter", "v0.27.1", "tree-sitter-cli-linux-x64.zip", zip_v1)
+            )
+            rc_apply, apply_out, _ = _run_cli(
+                self.mod,
+                ["tree-sitter", "--tools-dir", str(tools), "--receipt", str(receipt), "--apply"],
+                _CliRunSpec(debian, FakeOpener(routes_v1), apply_yes=True, stub_detect_none=True),
+            )
+            self.assertEqual(rc_apply, 0)
+            self.assertIn("PATH hint:", apply_out)
+            v1_bin = tools / "tree-sitter" / "v0.27.1" / "tree-sitter"
+            self.assertTrue(v1_bin.is_file())
+            self.assertFalse((tools / "tree-sitter" / "v0.27.1" / "tree-sitter-cli-linux-x64.zip").exists())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(v1_bin.stat().st_mode) & 0o755, 0o755)
+            saved_v1 = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertNotIn("tree-sitter", saved_v1["helpers"])
+            self.assertEqual(saved_v1["helpers"]["tree_sitter"]["path"], str(v1_bin))
+            self.assertEqual(saved_v1["helpers"]["tree_sitter"]["source"], "github")
+            self.assertEqual(saved_v1["helpers"]["tree_sitter"]["version"], "v0.27.1")
+            self.assertEqual(
+                saved_v1["helpers"]["tree_sitter"]["assets"],
+                [{"name": "tree-sitter-cli-linux-x64.zip", "sha256": sha_v1}],
+            )
+
+            captured_env: list[dict[str, str]] = []
+            with (
+                mock.patch.object(
+                    self.mod.subprocess,
+                    "run",
+                    side_effect=lambda _cmd, env: (captured_env.append(dict(env)) or mock.Mock(returncode=0)),
+                ),
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+            ):
+                self.assertEqual(self.mod.run_with_helpers(receipt, ["env"], tools_dir=tools), 0)
+            self.assertTrue(captured_env[0]["PATH"].startswith(str(v1_bin.parent) + os.pathsep))
+
+            routes_v2 = _fake_release_routes(
+                self.mod, _FakeReleaseSpec("tree-sitter/tree-sitter", "v0.27.2", "tree-sitter-cli-linux-x64.zip", zip_v2)
+            )
+            rc_upd, upd_out, _ = _run_cli(
+                self.mod,
+                ["tree-sitter", "--tools-dir", str(tools), "--receipt", str(receipt), "--update", "--apply"],
+                _CliRunSpec(debian, FakeOpener(routes_v2), apply_yes=True, stub_detect_none=True),
+            )
+            self.assertEqual(rc_upd, 0)
+            self.assertIn("Update v0.27.1 -> v0.27.2", upd_out)
+            v2_bin = tools / "tree-sitter" / "v0.27.2" / "tree-sitter"
+            self.assertTrue(v2_bin.is_file())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(v2_bin.stat().st_mode) & 0o755, 0o755)
+            saved_v2 = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(saved_v2["helpers"]["tree_sitter"]["version"], "v0.27.2")
+            self.assertEqual(
+                saved_v2["helpers"]["tree_sitter"]["assets"],
+                [{"name": "tree-sitter-cli-linux-x64.zip", "sha256": sha_v2}],
+            )
+
+            routes_v2_same = _fake_release_routes(
+                self.mod, _FakeReleaseSpec("tree-sitter/tree-sitter", "v0.27.2", "tree-sitter-cli-linux-x64.zip", zip_v2)
+            )
+            rc_same, same_out, _ = _run_cli(
+                self.mod,
+                ["tree-sitter", "--tools-dir", str(tools), "--receipt", str(receipt), "--update"],
+                _CliRunSpec(debian, FakeOpener(routes_v2_same), stub_detect_none=True),
+            )
+            self.assertEqual(rc_same, 0)
+            self.assertIn("Up to date (v0.27.2)", same_out)
 
     def test_apply_github_failure_isolates_sibling_and_no_tty_cancels(self):
         """Confirm per-helper GitHub failures preserve sibling success and no-TTY cancels without writes."""

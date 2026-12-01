@@ -31,6 +31,7 @@ _EXPECTED_TIERS: dict[str, str] = {
     "exiftool": "companion",
     "7zz": "companion",
     "yt-dlp": "companion",
+    "tree-sitter": "companion",
     "llamacpp": "companion",
 }
 
@@ -119,6 +120,13 @@ _EXPECTED_NATIVE_PACKAGES: dict[str, dict[str, tuple[tuple[str, ...], bool] | No
         "brew": (("yt-dlp",), False),
         "winget": None,
     },
+    "tree-sitter": {
+        "apt-get": (("tree-sitter-cli",), False),
+        "dnf": (("tree-sitter-cli",), False),
+        "pacman": (("tree-sitter-cli",), False),
+        "brew": (("tree-sitter-cli",), False),
+        "winget": (("tree-sitter.tree-sitter-cli",), False),
+    },
     "llamacpp": {
         "apt-get": None,
         "dnf": None,
@@ -141,23 +149,24 @@ _EXPECTED_DEFAULT_SOURCES: dict[str, dict[str, str]] = {
     "exiftool": {"apt-get": "native", "dnf": "native", "pacman": "native", "brew": "native", "winget": "native"},
     "7zz": {"apt-get": "native", "dnf": "native", "pacman": "native", "brew": "native", "winget": "native"},
     "yt-dlp": {"apt-get": "github", "dnf": "github", "pacman": "native", "brew": "native", "winget": "github"},
+    "tree-sitter": {"apt-get": "github", "dnf": "native", "pacman": "native", "brew": "native", "winget": "native"},
     "llamacpp": {"apt-get": "build", "dnf": "build", "pacman": "build", "brew": "build", "winget": "github"},
 }
 
 
 class CatalogCompletenessTests(unittest.TestCase):
-    """Verify V-HI-01 and V-HI-06 catalog invariants across all 13 helpers and 5 managers."""
+    """Verify V-HI-01 and V-HI-06 catalog invariants across all 14 helpers and 5 managers."""
 
     @classmethod
     def setUpClass(cls):
         cls.mod = load_install_helpers()
 
     def test_catalog_complete(self):
-        """Confirm all 13 helpers define tiers, verified package IDs, and sources for all 5 managers."""
+        """Confirm all 14 helpers define tiers, verified package IDs, and sources for all 5 managers."""
         expected_managers = ("apt-get", "dnf", "pacman", "brew", "winget")
         self.assertEqual(self.mod.SUPPORTED_MANAGERS, expected_managers)
         self.assertEqual(tuple(self.mod.CATALOG.keys()), tuple(_EXPECTED_TIERS.keys()))
-        self.assertEqual(len(self.mod.CATALOG), 13)
+        self.assertEqual(len(self.mod.CATALOG), 14)
         self.assertNotIn("which", self.mod.CATALOG)
         self.assertIn("which", self.mod.PREREQUISITE_PACKAGES)
 
@@ -832,14 +841,14 @@ class DarwinSymlinkAliasTests(unittest.TestCase):
 
 
 class FullCatalogEdgeCasesTests(unittest.TestCase):
-    """Verify V-HI-06 full 13-helper matrix, OS probes, caveats, and apply receipt recording."""
+    """Verify V-HI-06 full 14-helper matrix, OS probes, caveats, and apply receipt recording."""
 
     @classmethod
     def setUpClass(cls):
         cls.mod = load_install_helpers()
 
-    def test_plan_matrix_all_13_helpers_across_5_managers(self):
-        """Confirm all 65 helper × manager combinations resolve to expected source and packages."""
+    def test_plan_matrix_all_14_helpers_across_5_managers(self):
+        """Confirm all 70 helper × manager combinations resolve to expected source and packages."""
         hosts = {
             "apt-get": self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian"),
             "dnf": self.mod.Host("Linux", "x86_64", "fedora", "dnf", True, "/usr/bin/dnf", "fedora"),
@@ -1018,6 +1027,62 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
                 rc = self.mod.main(["poppler", "--source", "native", "--receipt", str(Path(tmp) / "h.json")])
         self.assertEqual(rc, 0)
         self.assertIn("Note: Community WinGet build (oschwartz10612.Poppler)", stdout.getvalue())
+
+    def test_tree_sitter_detection_and_apt_source_native_install_and_upgrade(self):
+        """Confirm ``tree-sitter`` probes ``--version`` and honors APT ``--source native`` install/upgrade."""
+        helper = self.mod.CATALOG["tree-sitter"]
+        apt_host = self.mod.Host("Linux", "x86_64", "debian", "apt-get", False, "/usr/bin/apt-get", "debian")
+        probed_argv: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            probed_argv.append(list(argv))
+            return mock.Mock(returncode=0, stdout="tree-sitter 0.27.2\n", stderr="")
+
+        with (
+            mock.patch.object(
+                self.mod.shutil,
+                "which",
+                side_effect=lambda name: "/usr/local/bin/tree-sitter" if name == "tree-sitter" else None,
+            ),
+            mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run),
+        ):
+            found = self.mod.detect(apt_host, helper)
+            detected_step = self.mod.plan_helper(apt_host, helper, self.mod.PlanOptions())
+        self.assertEqual(found, self.mod.Detected(path="/usr/local/bin/tree-sitter", version="tree-sitter 0.27.2"))
+        self.assertEqual(probed_argv[0], ["/usr/local/bin/tree-sitter", "--version"])
+        self.assertEqual(detected_step.source, "detected")
+        self.assertEqual(detected_step.action, "Available at /usr/local/bin/tree-sitter")
+
+        with (
+            mock.patch.object(self.mod, "detect", return_value=None),
+            mock.patch.object(
+                self.mod.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/sudo" if name == "sudo" else None,
+            ),
+        ):
+            native_install = self.mod.plan_helper(apt_host, helper, self.mod.PlanOptions(source="native"))
+            native_receipt = {
+                "schema": 2,
+                "helpers": {"tree_sitter": {"path": "/usr/bin/tree-sitter", "source": "native"}},
+            }
+            native_upgrade = self.mod.plan_helper(
+                apt_host, helper, self.mod.PlanOptions(update=True, receipt=native_receipt)
+            )
+        self.assertEqual(native_install.source, "native")
+        self.assertEqual(
+            native_install.commands,
+            (("/usr/bin/sudo", "/usr/bin/apt-get", "update"), ("/usr/bin/sudo", "/usr/bin/apt-get", "install", "tree-sitter-cli")),
+        )
+        self.assertEqual(native_upgrade.source, "native")
+        self.assertEqual(native_upgrade.status, "update")
+        self.assertEqual(
+            native_upgrade.commands,
+            (
+                ("/usr/bin/sudo", "/usr/bin/apt-get", "update"),
+                ("/usr/bin/sudo", "/usr/bin/apt-get", "install", "--only-upgrade", "tree-sitter-cli"),
+            ),
+        )
 
     def test_llamacpp_detection_and_platform_sources(self):
         """Confirm ``llamacpp`` reuses ``llama-cli`` and plans build (Linux/macOS) or github (Windows)."""
