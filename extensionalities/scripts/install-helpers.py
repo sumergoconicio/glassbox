@@ -44,6 +44,7 @@ _TAR_STREAM_SLACK_BYTES = 64 * 1024 * 1024
 GITHUB_API_MAX_BYTES = 8 * 1024 * 1024
 GITHUB_API_BASE = "https://api.github.com"
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
+PROBE_TIMEOUT_SECONDS = 30
 _WINDOWS_RESERVED_NAMES = frozenset({
     "CON",
     "PRN",
@@ -804,9 +805,8 @@ def _is_in_cwd(found: str, cwd: str) -> bool:
             return False
         if "\\" in found:
             return str(win_path.parent) == "."
-    found_dir = os.path.normcase(os.path.abspath(str(Path(found).parent))).casefold()
-    cwd_norm = os.path.normcase(os.path.abspath(cwd)).casefold()
-    return found_dir == cwd_norm
+    parent = Path(found).parent
+    return str(_normalize_for_containment(parent)) == str(_normalize_for_containment(Path(cwd)))
 
 
 def _search_windows_explicit_path(name: str) -> str | None:
@@ -821,7 +821,7 @@ def _search_windows_explicit_path(name: str) -> str | None:
     ]
     if not exts:
         exts = [".COM", ".EXE", ".BAT", ".CMD"]
-    ext_variants = list(dict.fromkeys(v for ext in exts for v in (ext, ext.lower(), ext.upper())))
+    ext_variants = list(dict.fromkeys(v for ext in exts for v in (ext.lower(), ext, ext.upper())))
     candidates = [name] if any(name.lower().endswith(ext.lower()) for ext in exts) else []
     candidates.extend(f"{name}{ext}" for ext in ext_variants)
     for directory in _windows_path_dirs():
@@ -843,8 +843,11 @@ def _which_no_cwd(name: str, system: str) -> str | None:
         return found
     if not _is_in_cwd(found, cwd):
         return found
-    cwd_norm = os.path.normcase(os.path.abspath(cwd)).casefold()
-    explicit_dirs = {os.path.normcase(os.path.abspath(d)).casefold() for d in _windows_path_dirs()}
+    path_dirs = _windows_path_dirs()
+    if "." in path_dirs:
+        return found
+    cwd_norm = str(_normalize_for_containment(Path(cwd)))
+    explicit_dirs = {str(_normalize_for_containment(Path(entry))) for entry in path_dirs if entry != "."}
     if cwd_norm in explicit_dirs:
         return found
     return _search_windows_explicit_path(name)
@@ -858,8 +861,8 @@ def _detect_linux_libc(system: str) -> str | None:
         lib = platform.libc_ver()[0].lower()
     except OSError:
         lib = ""
-    if lib == "glibc":
-        return "glibc"
+    if lib in ("glibc", "musl"):
+        return lib
     try:
         if any(Path("/lib").glob("ld-musl-*.so.1")):
             return "musl"
@@ -925,10 +928,10 @@ def _first_nonempty_line(stdout: str, stderr: str) -> str | None:
     return None
 
 
-def _probe_version(argv, marker=None) -> tuple[bool, str | None]:
+def _probe_version(argv, marker=None, timeout: int = PROBE_TIMEOUT_SECONDS) -> tuple[bool, str | None]:
     """Run a helper version command and return ``(ok, version_line)``."""
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=8)
+        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return False, None
     if result.returncode != 0:
@@ -1958,7 +1961,7 @@ def _spec_asset_patterns(spec: GithubSpec, host: Host) -> tuple[str, ...]:
     os_key, arch_key = _normalize_host_platform(host)
     platform_key = f"{os_key}_{arch_key}"
     keys: list[str] = []
-    if host.system == "Linux" and host.libc == "musl":
+    if os_key == "linux" and host.libc == "musl":
         keys.append(f"linux_musl_{arch_key}")
     keys.extend((platform_key, os_key))
     matched_key = next((key for key in keys if key in spec.asset_patterns), None)

@@ -240,18 +240,18 @@ The installer checks this Python floor only for helpers that extract tar archive
 ## Verification status
 
 Read-only queries verified package IDs across APT, DNF, Pacman, Homebrew, and WinGet on `2026-11-30`.
-Live installer checks ran on `2026-12-01` using isolated receipts and tool directories.
+Live installer checks ran on `2026-12-01` with isolated receipts and tool directories.
 
 | Platform / Scope | Status | Evidence summary |
 | --- | --- | --- |
-| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, CUDA 13.0) | **Verified live** (`2026-12-01`) | 13-helper preview reused existing tools as `detected`; live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, and `typst`; `llamacpp` CUDA and Vulkan previews passed. (`--update` passed for `typst`; a later check hit GitHub's 60 req/hr IP cap.) |
-| Debian 13 `trixie` (`debian:stable`, `aarch64` container) | **Verified live** (`2026-12-01`) | 13-helper preview passed; live `--apply` and schema v2 receipt passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
-| Fedora 45 (`fedora:latest`, `aarch64` container) | **Verified live** (`2026-12-01`) | 13-helper preview added missing `which` for `libreoffice`, noted `ffmpeg-free`, and planned `pandoc-cli`; live `--apply` passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
-| Ubuntu 24.04 (`ubuntu:24.04`, `aarch64` container) | **Verified live** (`2026-12-01`) | `chromium` manual-guidance preview and `--apply` exit behavior passed; native previews passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
-| macOS Apple Silicon (`psychedervish`) | **BLOCKED** (live) | Awaiting an interactive operator session on macOS. Homebrew formula and cask IDs passed API checks. |
-| Arch Linux (`archlinux:latest` container) | **BLOCKED** (live) | Official container lacks a `linux/arm64/v8` manifest for the `aarch64` test host. Pacman package IDs passed Arch JSON API checks. |
-| Windows (`winget`) | **UNTESTED** (live) | Covered by offline unit tests only. All WinGet IDs passed case-sensitive manifest checks in `microsoft/winget-pkgs`. |
-| End-to-end `llama.cpp` source build and Windows prebuilt apply | **UNTESTED** (live) | Covered by offline unit tests with mocked `git`, `cmake`, and release fixtures; live host previews passed on Ubuntu, Debian, and Fedora. |
+| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, NVIDIA CUDA 13.0) | **Verified live** (`2026-12-01`) | The 13-helper preview reused existing Chrome and host tools as `detected`. Live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, and `typst`. `--update` passed for `typst`, and `llamacpp` CUDA and Vulkan previews passed. |
+| macOS 26.7.2 Apple Silicon `arm64` host (`psychedervish`, Homebrew) | **Verified live** (`2026-12-01`) | The 13-helper preview detected Chrome, Homebrew tools, and existing `llama-cli`. Live `--source github --apply`, `--run`, `--update`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, and `typst`. The `llamacpp` Metal source-build preview passed. |
+| Debian 13 `trixie` (`debian:stable`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 13-helper preview selected glibc assets for `yt-dlp` and `duckdb` and static musl for `typst`. Live native `--apply` and schema v2 receipts passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
+| Fedora 45 (`fedora:latest`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 13-helper preview selected glibc assets for `yt-dlp` and `duckdb` and static musl for `typst`. It also added missing `which`, noted `ffmpeg-free`, and planned `pandoc-cli`. Live native `--apply` passed for `qpdf`, `poppler`, `pandoc-cli`, `exiftool`, and `7zz`. |
+| Ubuntu 24.04 (`ubuntu:24.04`, `aarch64` container) | **Verified live** (`2026-12-01`) | The Ubuntu `chromium` manual snap gate passed preview and `--apply` exit checks. Native APT previews passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
+| Arch Linux (`archlinux:latest` container) | **Waived** (metadata verified) | `archlinux:latest` lacks an `arm64` manifest on the `aarch64` host. The operator waived the container run. The official Arch Linux Package JSON API verified all Arch package IDs. |
+| Windows (`winget`) | **UNTESTED** (live) | Offline unit tests cover Windows installs; live installs remain untested. Manifest checks in `winget-pkgs` verified all WinGet package IDs. |
+| End-to-end `llama.cpp` source builds and Windows prebuilt downloads | **UNTESTED** (live) | Offline unit tests cover end-to-end source builds and Windows prebuilt downloads. Both `glytchbot-1` and `psychedervish` proved local buildability and passed live previews. |
 
 ## Copyable prompt for an installation agent
 

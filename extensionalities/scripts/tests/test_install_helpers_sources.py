@@ -943,10 +943,32 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
             host = self.mod._build_host("Linux", "aarch64", Path("/nonexistent-os-release"))
             self.assertEqual(host.libc, "musl")
         with (
+            mock.patch.object(self.mod.platform, "libc_ver", return_value=("musl", "1.2.5")),
+            mock.patch.object(Path, "glob", return_value=()),
+        ):
+            self.assertEqual(self.mod._detect_linux_libc("Linux"), "musl")
+        with (
             mock.patch.object(self.mod.platform, "libc_ver", return_value=("", "")),
             mock.patch.object(Path, "glob", return_value=()),
         ):
             self.assertIsNone(self.mod._detect_linux_libc("Linux"))
+        lower_musl = self.mod.Host("linux", "x86_64", None, None, False, libc="musl")
+        self.assertEqual(
+            self.mod._spec_asset_patterns(self.mod.CATALOG["yt-dlp"].github, lower_musl)[0],
+            "yt-dlp_musllinux",
+        )
+
+    def test_probe_version_uses_30s_default_timeout(self):
+        """Confirm ``_probe_version`` defaults to 30s so slow macOS PyInstaller binaries succeed."""
+        self.assertEqual(self.mod.PROBE_TIMEOUT_SECONDS, 30)
+        done = mock.Mock(returncode=0, stdout="2026.11.23\n", stderr="")
+        with mock.patch.object(self.mod.subprocess, "run", return_value=done) as run_mock:
+            ok, ver = self.mod._probe_version(("yt-dlp_macos", "--version"))
+            self.assertEqual((ok, ver), (True, "2026.11.23"))
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 30)
+            ok2, ver2 = self.mod._probe_version(("yt-dlp_macos", "--version"), timeout=12)
+            self.assertEqual((ok2, ver2), (True, "2026.11.23"))
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 12)
 
     def test_duckdb_darwin_arch_split_matches_without_ambiguous_wildcard(self):
         """Confirm DuckDB splits ``darwin_aarch64`` and ``darwin_x86_64`` with no wildcard pattern."""
@@ -1186,7 +1208,10 @@ class GithubEndToEndInstallTests(unittest.TestCase):
             self.assertEqual(receipt.read_bytes(), receipt_before)
 
             bad_tools = root / f"tools{os.pathsep}bad"
-            with self.assertRaisesRegex(ValueError, "must not contain"):
+            with (
+                mock.patch.object(self.mod, "detect", return_value=None),
+                self.assertRaisesRegex(ValueError, "must not contain"),
+            ):
                 self.mod.plan_helper(
                     debian,
                     self.mod.CATALOG["yt-dlp"],

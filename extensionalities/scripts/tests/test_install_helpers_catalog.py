@@ -1412,6 +1412,25 @@ class WindowsNoCwdResolutionTests(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_darwin_private_var_cwd_matches_var_path_in_which_no_cwd(self):
+        """Confirm macOS ``/private/var`` CWD matches ``/var`` paths in ``_is_in_cwd`` and ``_which_no_cwd``."""
+        cwd = "/private/var/folders/x/tmp1"
+        found = "/var/folders/x/tmp1/ffmpeg.exe"
+        with mock.patch.object(self.mod.sys, "platform", "darwin"):
+            self.assertTrue(self.mod._is_in_cwd(found, cwd))
+            with (
+                mock.patch.object(self.mod.os, "getcwd", return_value=cwd),
+                mock.patch.object(self.mod.shutil, "which", return_value=found),
+                mock.patch.dict(os.environ, {"PATH": "/var/folders/x/other"}, clear=True),
+            ):
+                self.assertIsNone(self.mod._which_no_cwd("ffmpeg", "Windows"))
+            with (
+                mock.patch.object(self.mod.os, "getcwd", return_value=cwd),
+                mock.patch.object(self.mod.shutil, "which", return_value=r".\ffmpeg.exe"),
+                mock.patch.dict(os.environ, {"PATH": "/var/folders/x/tmp1"}, clear=True),
+            ):
+                self.assertEqual(self.mod._which_no_cwd("ffmpeg", "Windows"), r".\ffmpeg.exe")
+
 
 if __name__ == "__main__":
     unittest.main()
