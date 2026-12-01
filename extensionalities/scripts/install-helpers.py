@@ -146,6 +146,7 @@ class Host:
     is_root: bool
     manager_path: str | None = None
     distro_id: str | None = None
+    libc: str | None = None
 
 
 @dataclass(frozen=True)
@@ -561,6 +562,15 @@ CATALOG: dict[str, Helper] = {
             repo="duckdb/duckdb",
             asset_patterns={
                 "linux_x86_64": (
+                    "duckdb-cli-linux-amd64.tar.gz",
+                    "duckdb_cli-linux-amd64.tar.gz",
+                    "duckdb-cli-linux-amd64.zip",
+                    "duckdb_cli-linux-amd64.zip",
+                    "duckdb-cli-linux-amd64-musl.tar.gz",
+                    "duckdb_cli-linux-amd64-musl.tar.gz",
+                    "duckdb-cli-linux-x86_64-musl.tar.gz",
+                ),
+                "linux_musl_x86_64": (
                     "duckdb-cli-linux-amd64-musl.tar.gz",
                     "duckdb_cli-linux-amd64-musl.tar.gz",
                     "duckdb-cli-linux-x86_64-musl.tar.gz",
@@ -570,6 +580,16 @@ CATALOG: dict[str, Helper] = {
                     "duckdb_cli-linux-amd64.zip",
                 ),
                 "linux_aarch64": (
+                    "duckdb-cli-linux-arm64.tar.gz",
+                    "duckdb_cli-linux-arm64.tar.gz",
+                    "duckdb-cli-linux-aarch64.tar.gz",
+                    "duckdb-cli-linux-arm64.zip",
+                    "duckdb_cli-linux-arm64.zip",
+                    "duckdb-cli-linux-arm64-musl.tar.gz",
+                    "duckdb_cli-linux-arm64-musl.tar.gz",
+                    "duckdb-cli-linux-aarch64-musl.tar.gz",
+                ),
+                "linux_musl_aarch64": (
                     "duckdb-cli-linux-arm64-musl.tar.gz",
                     "duckdb_cli-linux-arm64-musl.tar.gz",
                     "duckdb-cli-linux-aarch64-musl.tar.gz",
@@ -693,8 +713,10 @@ CATALOG: dict[str, Helper] = {
         github=GithubSpec(
             repo="yt-dlp/yt-dlp",
             asset_patterns={
-                "linux_x86_64": ("yt-dlp_musllinux", "yt-dlp_linux"),
-                "linux_aarch64": ("yt-dlp_musllinux_aarch64", "yt-dlp_linux_aarch64"),
+                "linux_x86_64": ("yt-dlp_linux", "yt-dlp_musllinux"),
+                "linux_musl_x86_64": ("yt-dlp_musllinux", "yt-dlp_linux"),
+                "linux_aarch64": ("yt-dlp_linux_aarch64", "yt-dlp_musllinux_aarch64"),
+                "linux_musl_aarch64": ("yt-dlp_musllinux_aarch64", "yt-dlp_linux_aarch64"),
                 "darwin": ("yt-dlp_macos",),
                 "windows_x86_64": ("yt-dlp_win.zip", "yt-dlp.exe"),
                 "windows_aarch64": (
@@ -828,6 +850,24 @@ def _which_no_cwd(name: str, system: str) -> str | None:
     return _search_windows_explicit_path(name)
 
 
+def _detect_linux_libc(system: str) -> str | None:
+    """Detect the active Linux C library (``'glibc'``, ``'musl'``, or ``None``)."""
+    if system != "Linux":
+        return None
+    try:
+        lib = platform.libc_ver()[0].lower()
+    except OSError:
+        lib = ""
+    if lib == "glibc":
+        return "glibc"
+    try:
+        if any(Path("/lib").glob("ld-musl-*.so.1")):
+            return "musl"
+    except OSError:
+        return None
+    return None
+
+
 def _build_host(system: str, machine: str, os_release: Path) -> Host:
     """Assemble a ``Host`` record for the given OS, arch, and os-release file."""
     distro_family: str | None = None
@@ -854,6 +894,7 @@ def _build_host(system: str, machine: str, os_release: Path) -> Host:
         is_root=is_root,
         manager_path=manager_path,
         distro_id=distro_id,
+        libc=_detect_linux_libc(system),
     )
 
 
@@ -1912,28 +1953,32 @@ def _normalize_host_platform(host: Host) -> tuple[str, str]:
     return os_key, arch_key
 
 
-def _spec_asset_patterns(spec: GithubSpec, os_key: str, arch_key: str) -> tuple[str, ...]:
-    """Resolve ordered asset glob patterns for ``(os_key, arch_key)`` from ``spec``."""
+def _spec_asset_patterns(spec: GithubSpec, host: Host) -> tuple[str, ...]:
+    """Resolve ordered asset glob patterns for ``host`` from ``spec``."""
+    os_key, arch_key = _normalize_host_platform(host)
     platform_key = f"{os_key}_{arch_key}"
-    if platform_key in spec.asset_patterns:
-        raw = spec.asset_patterns[platform_key]
-    elif os_key in spec.asset_patterns:
-        raw = spec.asset_patterns[os_key]
-    else:
+    keys: list[str] = []
+    if host.system == "Linux" and host.libc == "musl":
+        keys.append(f"linux_musl_{arch_key}")
+    keys.extend((platform_key, os_key))
+    matched_key = next((key for key in keys if key in spec.asset_patterns), None)
+    if matched_key is None:
         raise ValueError(f"no release asset pattern for {platform_key} in {spec.repo}")
+    raw = spec.asset_patterns[matched_key]
     if isinstance(raw, str) and raw:
         return (raw,)
     if isinstance(raw, tuple) and raw and all(isinstance(p, str) and p for p in raw):
         return raw
-    raise ValueError(f"invalid release asset pattern for {platform_key} in {spec.repo}")
+    raise ValueError(f"invalid release asset pattern for {matched_key} in {spec.repo}")
 
 
 def match_asset(release: Release, spec: GithubSpec, host: Host) -> ReleaseAsset:
     """Select the single matching ``ReleaseAsset`` for ``host`` and verify its digest.
 
-    Evaluates configured patterns for ``<os>_<arch>`` (falling back to ``<os>``) in
-    order so preferred builds (such as musl) win before fallbacks. Fails closed if
-    matching is ambiguous, absent, non-HTTPS, or missing a valid SHA-256 digest.
+    Evaluates configured patterns for ``linux_musl_<arch>`` (on musl Linux hosts),
+    ``<os>_<arch>``, and ``<os>`` in order so libc-appropriate builds win before
+    fallbacks. Fails closed if matching is ambiguous, absent, non-HTTPS, or
+    missing a valid SHA-256 digest.
 
     Args:
         release: Resolved ``Release`` containing candidate assets.
@@ -1948,8 +1993,7 @@ def match_asset(release: Release, spec: GithubSpec, host: Host) -> ReleaseAsset:
             pattern matches multiple assets, or the matched asset lacks a valid
             SHA-256 digest.
     """
-    os_key, arch_key = _normalize_host_platform(host)
-    patterns = _spec_asset_patterns(spec, os_key, arch_key)
+    patterns = _spec_asset_patterns(spec, host)
     matched: ReleaseAsset | None = None
     for pattern in patterns:
         hits = [asset for asset in release.assets if fnmatch.fnmatchcase(asset.name, pattern)]
@@ -2043,6 +2087,7 @@ class _ArchivePaths:
         self.dirs: set[str] = set()
         self.symlink_keys: set[str] = set()
         self.symlink_targets: dict[str, tuple[tuple[str, ...], str]] = {}
+        self.raw_symlink_checks: list[tuple[tuple[str, ...], str]] = []
         self.parent_dirs: set[str] = set()
         self.dir_exact: dict[str, str] = {}
 
@@ -2256,7 +2301,9 @@ def _validate_tar_member(
         raise ValueError(f"tar member escapes extraction destination: {filtered.name!r}")
     rel_cf = state.paths.register(parts, kind)
     if kind == "symlink":
-        state.paths.symlink_targets[rel_cf] = (parts, member.linkname)
+        state.paths.symlink_targets[rel_cf] = (parts, filtered.linkname)
+        if member.linkname != filtered.linkname:
+            state.paths.raw_symlink_checks.append((parts, member.linkname))
         for linkname in dict.fromkeys((member.linkname, filtered.linkname)):
             _verify_tar_symlink(parts, linkname, state.paths.symlink_targets)
             resolved = Path(os.path.normpath(os.path.join(str(target.parent), linkname)))
@@ -2323,7 +2370,7 @@ def _extract_tar_archive(archive: Path, dest: Path, opts: ExtractOptions) -> Non
                     if state.member_count > MAX_ARCHIVE_MEMBERS:
                         raise ValueError(f"tar archive exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})")
                     _extract_one_tar_member(tf, member, state)
-        for parts, linkname in state.paths.symlink_targets.values():
+        for parts, linkname in (*state.paths.symlink_targets.values(), *state.paths.raw_symlink_checks):
             _verify_tar_symlink(parts, linkname, state.paths.symlink_targets)
     except BaseException as error:
         _rollback_created(state.created)

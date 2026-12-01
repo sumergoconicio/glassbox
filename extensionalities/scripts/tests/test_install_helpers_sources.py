@@ -288,7 +288,7 @@ class GithubReleaseResolutionTests(unittest.TestCase):
                     self.mod.resolve_release("org/tool", opener=opener)
 
     def test_match_asset_prefers_ordered_patterns_and_normalizes_os_arch(self):
-        """Confirm ``match_asset`` prefers musl before glibc, normalizes arch aliases, and falls back to OS."""
+        """Confirm ``match_asset`` evaluates ordered patterns, normalizes arch aliases, and falls back to OS."""
         digest = "b" * 64
         release = self.mod.Release(
             repo="org/tool",
@@ -835,7 +835,7 @@ def _executable_script_bytes(version_text: str, exit_code: int = 0) -> bytes:
 
 
 class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
-    """Verify V-HI-07 catalog ``GithubSpec`` matching (musl preference) and ``--source`` overrides."""
+    """Verify V-HI-07 catalog ``GithubSpec`` matching (Linux libc selection) and ``--source`` overrides."""
 
     @classmethod
     def setUpClass(cls):
@@ -849,8 +849,8 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
         )
         return self.mod.Release(repo=repo, tag="v1", assets=assets)
 
-    def test_yt_dlp_duckdb_typst_github_specs_match_and_prefer_musl(self):
-        """Confirm ``yt-dlp``, ``duckdb``, and ``typst`` match every OS/arch and prefer musl on Linux."""
+    def test_yt_dlp_duckdb_typst_github_specs_match_all_platforms_and_glibc_default(self):
+        """Confirm ``yt-dlp``, ``duckdb``, and ``typst`` match every OS/arch with glibc-safe Linux defaults."""
         hosts = {
             "lx64": self.mod.Host("Linux", "x86_64", "debian", "apt-get", False),
             "larm": self.mod.Host("Linux", "aarch64", "debian", "apt-get", False),
@@ -865,8 +865,8 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
              "yt-dlp_macos", "yt-dlp_win.zip", "yt-dlp_win_arm64.zip"),
         )
         yt_spec = self.mod.CATALOG["yt-dlp"].github
-        self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["lx64"]).name, "yt-dlp_musllinux")
-        self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["larm"]).name, "yt-dlp_musllinux_aarch64")
+        self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["lx64"]).name, "yt-dlp_linux")
+        self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["larm"]).name, "yt-dlp_linux_aarch64")
         self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["marm"]).name, "yt-dlp_macos")
         self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["wx64"]).name, "yt-dlp_win.zip")
         self.assertEqual(self.mod.match_asset(yt_rel, yt_spec, hosts["warm"]).name, "yt-dlp_win_arm64.zip")
@@ -878,8 +878,8 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
              "duckdb-cli-osx-universal.tar.gz", "duckdb-cli-windows-amd64.zip", "duckdb-cli-windows-arm64.zip"),
         )
         duck_spec = self.mod.CATALOG["duckdb"].github
-        self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["lx64"]).name, "duckdb-cli-linux-amd64-musl.tar.gz")
-        self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["larm"]).name, "duckdb-cli-linux-arm64-musl.tar.gz")
+        self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["lx64"]).name, "duckdb-cli-linux-amd64.tar.gz")
+        self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["larm"]).name, "duckdb-cli-linux-arm64.tar.gz")
         self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["marm"]).name, "duckdb-cli-osx-universal.tar.gz")
         self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["wx64"]).name, "duckdb-cli-windows-amd64.zip")
         self.assertEqual(self.mod.match_asset(duck_rel, duck_spec, hosts["warm"]).name, "duckdb-cli-windows-arm64.zip")
@@ -897,6 +897,56 @@ class GithubCatalogMatchingAndSourceOverrideTests(unittest.TestCase):
         self.assertEqual(self.mod.match_asset(typst_rel, typst_spec, hosts["mx64"]).name, "typst-x86_64-apple-darwin.tar.xz")
         self.assertEqual(self.mod.match_asset(typst_rel, typst_spec, hosts["wx64"]).name, "typst-x86_64-pc-windows-msvc.zip")
         self.assertEqual(self.mod.match_asset(typst_rel, typst_spec, hosts["warm"]).name, "typst-aarch64-pc-windows-msvc.zip")
+
+    def test_linux_libc_selects_glibc_vs_musl_for_yt_dlp_duckdb_and_static_typst(self):
+        """Confirm glibc/default vs musl Linux selects matching yt-dlp/duckdb and static-musl typst."""
+        yt_rel = self._release_for(
+            "yt-dlp/yt-dlp",
+            ("yt-dlp_linux", "yt-dlp_musllinux", "yt-dlp_linux_aarch64", "yt-dlp_musllinux_aarch64"),
+        )
+        duck_rel = self._release_for(
+            "duckdb/duckdb",
+            ("duckdb-cli-linux-amd64.tar.gz", "duckdb-cli-linux-amd64-musl.tar.gz",
+             "duckdb-cli-linux-arm64.tar.gz", "duckdb-cli-linux-arm64-musl.tar.gz"),
+        )
+        typst_rel = self._release_for(
+            "typst/typst",
+            ("typst-x86_64-unknown-linux-musl.tar.xz", "typst-aarch64-unknown-linux-gnu.tar.xz",
+             "typst-aarch64-unknown-linux-musl.tar.xz"),
+        )
+        cases = (
+            ("x86_64", None, "yt-dlp_linux", "duckdb-cli-linux-amd64.tar.gz", "typst-x86_64-unknown-linux-musl.tar.xz"),
+            ("x86_64", "glibc", "yt-dlp_linux", "duckdb-cli-linux-amd64.tar.gz", "typst-x86_64-unknown-linux-musl.tar.xz"),
+            ("x86_64", "musl", "yt-dlp_musllinux", "duckdb-cli-linux-amd64-musl.tar.gz", "typst-x86_64-unknown-linux-musl.tar.xz"),
+            ("aarch64", None, "yt-dlp_linux_aarch64", "duckdb-cli-linux-arm64.tar.gz", "typst-aarch64-unknown-linux-musl.tar.xz"),
+            ("aarch64", "glibc", "yt-dlp_linux_aarch64", "duckdb-cli-linux-arm64.tar.gz", "typst-aarch64-unknown-linux-musl.tar.xz"),
+            ("aarch64", "musl", "yt-dlp_musllinux_aarch64", "duckdb-cli-linux-arm64-musl.tar.gz", "typst-aarch64-unknown-linux-musl.tar.xz"),
+        )
+        for arch, libc, want_yt, want_duck, want_typst in cases:
+            with self.subTest(arch=arch, libc=libc):
+                host = self.mod.Host("Linux", arch, "debian", "apt-get", False, libc=libc)
+                self.assertEqual(self.mod.match_asset(yt_rel, self.mod.CATALOG["yt-dlp"].github, host).name, want_yt)
+                self.assertEqual(self.mod.match_asset(duck_rel, self.mod.CATALOG["duckdb"].github, host).name, want_duck)
+                self.assertEqual(self.mod.match_asset(typst_rel, self.mod.CATALOG["typst"].github, host).name, want_typst)
+
+    def test_detect_linux_libc_and_build_host_libc(self):
+        """Confirm ``_detect_linux_libc`` detects glibc, musl, unknown, non-Linux, and populates ``Host.libc``."""
+        with mock.patch.object(self.mod.platform, "libc_ver", return_value=("glibc", "2.39")):
+            self.assertIsNone(self.mod._detect_linux_libc("Darwin"))
+            self.assertIsNone(self.mod._detect_linux_libc("Windows"))
+            self.assertEqual(self.mod._detect_linux_libc("Linux"), "glibc")
+        with (
+            mock.patch.object(self.mod.platform, "libc_ver", return_value=("", "")),
+            mock.patch.object(Path, "glob", return_value=(Path("/lib/ld-musl-aarch64.so.1"),)),
+        ):
+            self.assertEqual(self.mod._detect_linux_libc("Linux"), "musl")
+            host = self.mod._build_host("Linux", "aarch64", Path("/nonexistent-os-release"))
+            self.assertEqual(host.libc, "musl")
+        with (
+            mock.patch.object(self.mod.platform, "libc_ver", return_value=("", "")),
+            mock.patch.object(Path, "glob", return_value=()),
+        ):
+            self.assertIsNone(self.mod._detect_linux_libc("Linux"))
 
     def test_duckdb_darwin_arch_split_matches_without_ambiguous_wildcard(self):
         """Confirm DuckDB splits ``darwin_aarch64`` and ``darwin_x86_64`` with no wildcard pattern."""
@@ -1843,19 +1893,17 @@ class AuditPass2RegressionTests(unittest.TestCase):
         cls.mod = load_install_helpers()
 
     def test_tar_extraction_propagates_data_filter_sanitized_mode_and_linkname(self):
-        """Confirm ``tarfile.data_filter`` clears setuid ``0o4755`` to ``0o755`` and propagates sanitized fields."""
+        """Confirm ``data_filter`` clears setuid and propagates sanitized mode/linkname into symlink checks."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             archive = root / "setuid.tar.gz"
             with tarfile.open(archive, "w:gz") as tf:
                 payload = b"#!/bin/sh\necho ok\n"
                 info = tarfile.TarInfo("bin/tool")
-                info.size = len(payload)
-                info.mode = 0o4755
+                info.size, info.mode = len(payload), 0o4755
                 tf.addfile(info, io.BytesIO(payload))
                 link = tarfile.TarInfo("bin/alias")
-                link.type = tarfile.SYMTYPE
-                link.linkname = "tool"
+                link.type, link.linkname = tarfile.SYMTYPE, "tool"
                 tf.addfile(link)
             dest = root / "out"
             self.mod.extract_archive(archive, dest, "tar.gz")
@@ -1867,18 +1915,32 @@ class AuditPass2RegressionTests(unittest.TestCase):
 
             real_filter = tarfile.data_filter
 
-            def _custom_filter(member, dest_path):
-                sanitized = real_filter(member, dest_path)
-                if sanitized.issym():
-                    return sanitized.replace(linkname="./tool")
-                return sanitized.replace(mode=0o700)
+            def _make_filter(link_map, mode=None):
+                def _filt(member, dest_path):
+                    s = real_filter(member, dest_path)
+                    if s.issym() and s.name in link_map:
+                        return s.replace(linkname=link_map[s.name])
+                    return s.replace(mode=mode) if mode is not None and not s.issym() else s
+
+                return _filt
 
             dest2 = root / "out2"
-            with mock.patch.object(self.mod.tarfile, "data_filter", side_effect=_custom_filter):
+            with mock.patch.object(self.mod.tarfile, "data_filter", side_effect=_make_filter({"bin/alias": "./tool"}, 0o700)):
                 self.mod.extract_archive(archive, dest2, "tar.gz")
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(os.lstat(dest2 / "bin" / "tool").st_mode), 0o700)
             self.assertEqual(os.readlink(dest2 / "bin" / "alias"), "./tool")
+
+            chain = _write_tar(root / "chain.tar.gz", "w:gz", [("symlink", "a/b/out", "up/../.."), ("symlink", "a/b/up", ".")])
+            for label, tar_path, link_map in (
+                ("direct", archive, {"bin/alias": "../../etc/passwd"}),
+                ("chained", chain, {"a/b/up": "../.."}),
+            ):
+                out_bad = root / f"out_{label}"
+                with mock.patch.object(self.mod.tarfile, "data_filter", side_effect=_make_filter(link_map)):
+                    with self.assertRaisesRegex(ValueError, "escapes"):
+                        self.mod.extract_archive(tar_path, out_bad, "tar.gz")
+                self.assertEqual(list(out_bad.iterdir()), [])
 
     def test_promotion_lock_closes_fd_on_flock_oserror(self):
         """Confirm ``_promotion_lock`` always closes its opened ``fd`` when ``fcntl.flock`` raises ``OSError``."""

@@ -1,22 +1,131 @@
 # Optional dependencies
 
-Install only the helpers needed for your documents. Glassbox and LiteParse use LibreOffice in headless mode for Office conversion. FFmpeg and `ffprobe` cover audio and video. ImageMagick handles still-image conversion and editing through a command-line executable. Tesseract language packs supply OCR data for the scripts you choose.
+Install only the helpers that your workflows require.
+Use [the helper installer](scripts/install-helpers.py) with Python 3 from the repository root.
+On Windows, use your available Python command, such as `py -3`.
+Glassbox bundles Tesseract OCR in the binary, so built-in OCR only needs language data packs.
+Docker and Gotenberg deployments stay outside this installer.
 
-## Preview and install
+## Dependency tiers
 
-Use Python 3 to run [the helper installer](scripts/install-helpers.py) from the repository root. On Windows, use your available Python command, such as `py -3`.
+Glassbox organizes optional helpers into three tiers by actual usage.
+
+### Invoked by Glassbox
+
+Glassbox or LiteParse invokes these tools directly during document conversion, media handling, or OCR.
+
+- **`libreoffice`**: Converts Office documents in headless mode. On Linux, the installer adds `which` when absent (`debianutils` on APT, `which` on DNF and Pacman).
+- **`ffmpeg`**: Processes audio and video files and supplies `ffprobe` for media metadata.
+- **`imagemagick`**: Converts and edits still images. Detection probes `magick` first on Unix and Windows, then `convert` on Unix for ImageMagick 6.
+- **Tesseract language packs**: Supply `tessdata_fast` OCR data from pinned revision [87416418](https://github.com/tesseract-ocr/tessdata_fast/tree/87416418657359cb625c412a48b6e1d6d41c29bd). Selecting any language also includes English (`eng`) as the baseline.
+
+### Document & PDF companions
+
+Glassbox Rust code does not invoke these tools today.
+Install them only for external inspection, rendering, or PDF workflows.
+
+- **`chromium`**: Headless browser and web-to-PDF rendering.
+- **`qpdf`**: Structural PDF inspection and transformation.
+- **`poppler`**: PDF utilities such as `pdftoppm` and `pdfinfo`.
+
+### Companion & local-engine tools
+
+Install these optional tools for document publishing, data queries, archives, media capture, or local LLM inference.
+
+- **`typst`**: Fast markup-based typesetting compiler.
+- **`duckdb`**: Embedded analytical SQL engine.
+- **`pandoc`**: Universal document format converter.
+- **`exiftool`**: Metadata reader and writer for media and documents.
+- **`7zz`**: 7-Zip archive CLI.
+- **`yt-dlp`**: Media downloader CLI.
+- **`llamacpp`**: Local `llama.cpp` inference tools (`llama-cli`, `llama-server`, `llama-mtmd-cli`).
+
+## OS and distro source matrix
+
+Legend: **N** = native package, **G** = GitHub release asset, **B** = source build, **M** = manual guidance.
+
+| Helper | `apt-get` (Debian / Ubuntu) | `dnf` (Fedora) | `pacman` (Arch) | `brew` (macOS) | `winget` (Windows) |
+| --- | --- | --- | --- | --- | --- |
+| `libreoffice` | **N** `libreoffice` (+ `debianutils` if `which` missing) | **N** `libreoffice` (+ `which` if missing) | **N** `libreoffice-still` (+ `which` if missing) | **N** cask `libreoffice` | **N** `TheDocumentFoundation.LibreOffice` |
+| `ffmpeg` | **N** `ffmpeg` | **N** `ffmpeg-free` | **N** `ffmpeg` | **N** `ffmpeg` | **N** `Gyan.FFmpeg` |
+| `imagemagick` | **N** `imagemagick` | **N** `ImageMagick` | **N** `imagemagick` | **N** `imagemagick` | **N** `ImageMagick.ImageMagick` |
+| `chromium` | Debian: **N** `chromium`; Ubuntu: **M** | **N** `chromium` | **N** `chromium` | **N** cask `google-chrome` | **N** `Google.Chrome` |
+| `qpdf` | **N** `qpdf` | **N** `qpdf` | **N** `qpdf` | **N** `qpdf` | **N** `QPDF.QPDF` |
+| `poppler` | **N** `poppler-utils` | **N** `poppler-utils` | **N** `poppler` | **N** `poppler` | **M** (`oschwartz10612.Poppler` with `--source native`) |
+| `typst` | **G** `typst/typst` | **G** `typst/typst` | **N** `typst` | **N** `typst` | **N** `Typst.Typst` |
+| `duckdb` | **G** `duckdb/duckdb` | **G** `duckdb/duckdb` | **N** `duckdb` | **N** `duckdb` | **N** `DuckDB.cli` |
+| `pandoc` | **N** `pandoc` | **N** `pandoc-cli` | **N** `pandoc-cli` | **N** `pandoc` | **N** `JohnMacFarlane.Pandoc` |
+| `exiftool` | **N** `libimage-exiftool-perl` | **N** `perl-Image-ExifTool` | **N** `perl-image-exiftool` | **N** `exiftool` | **N** `OliverBetz.ExifTool` |
+| `7zz` | **N** `7zip` | **N** `7zip` | **N** `7zip` | **N** `sevenzip` | **N** `7zip.7zip` |
+| `yt-dlp` | **G** `yt-dlp/yt-dlp` | **G** `yt-dlp/yt-dlp` | **N** `yt-dlp` | **N** `yt-dlp` | **G** `yt-dlp/yt-dlp` |
+| `llamacpp` | **B** stable tag | **B** stable tag | **B** stable tag | **B** stable tag | **G** stable prebuilt |
+
+### Platform caveats
+
+- **Ubuntu `chromium`**: Ubuntu ships `chromium-browser` as a snap transitional package. The installer prints manual guidance when absent and reuses existing Chrome or Chromium as `detected`.
+- **Fedora `ffmpeg`**: Fedora provides `ffmpeg-free`, which omits some patented codecs.
+- **Fedora `pandoc`**: Fedora provides the CLI in package `pandoc-cli` (verified correction from `pandoc`).
+- **Windows `poppler`**: The default plan prints manual guidance. Pass `--source native` to install the community WinGet package `oschwartz10612.Poppler`.
+- **`7zz` binaries**: Detection probes `7zz` first and then `7z`. Homebrew `sevenzip` installs `7zz`; APT, DNF, Pacman, and WinGet install `7z`.
+- **Linux `yt-dlp`, `duckdb`, and `typst`**: `yt-dlp` and `duckdb` select glibc assets on glibc Linux and musl assets on musl Linux. `typst` uses its statically linked musl build on Linux.
+- **Linux APT and `sudo`**: Plans that install APT packages run `apt-get update` once. Non-root Linux runs prefix package commands with `sudo`.
+
+## CLI reference and examples
+
+Running the installer without `--apply` stays read-only.
+Preview mode probes local binaries, reads the receipt, and queries GitHub release metadata.
+Adding `--apply` prints the plan and prompts on an interactive TTY for exact `yes` input.
+When a Vulkan alternative appears, the prompt also accepts `vulkan`.
+Any other input or non-interactive stdin cancels the run with exit code 1.
+
+### CLI flags
+
+| Flag | Choices / Argument | Default | Purpose |
+| --- | --- | --- | --- |
+| `helpers` | Any of the 13 catalog names | *(none)* | Helpers to detect, install, update, or prune. |
+| `--apply` | Boolean flag | Off | Prompt on a TTY and execute the displayed plan. |
+| `--receipt` | `PATH` | `~/.config/glassbox/helpers.json` | Receipt file for saved helper paths and metadata. |
+| `--tessdata-dir` | `PATH` | `<receipt-dir>/tessdata` | Destination directory for downloaded Tesseract language packs. |
+| `--tess-lang` | `CODE` (repeatable) | *(none)* | Download a `tessdata_fast` pack; automatically adds `eng`. |
+| `--tess-sha256` | `CODE=HEX` (repeatable) | *(none)* | Expected SHA-256 hex digest for each downloaded language pack. |
+| `--run` | `COMMAND [ARGS...]` | *(none)* | Launch a command with owned helper paths and `TESSDATA_PREFIX`. |
+| `--update` | Boolean flag | Off | Preview or apply updates for requested or recorded helpers. |
+| `--prune` | Boolean flag | Off | Preview or remove older owned versions and leftover staging directories. |
+| `--source` | `native`, `github` | Catalog matrix | Override the default install source for requested helpers. |
+| `--tools-dir` | `PATH` | OS default | Root directory for managed `github` and `build` tools. |
+| `--llama-backend` | `auto`, `cpu`, `vulkan`, `cuda`, `metal` | `auto` | Compute backend for building or installing `llamacpp`. |
+| `--llama-source` | `build`, `prebuilt` | OS default | Override `llamacpp` source (`build` on Linux/macOS, `prebuilt` on Windows). |
+
+Catalog helper names: `libreoffice`, `ffmpeg`, `imagemagick`, `chromium`, `qpdf`, `poppler`, `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `llamacpp`.
+
+### Common examples
+
+Preview core Glassbox helpers and OCR language packs:
 
 ```sh
 python3 extensionalities/scripts/install-helpers.py libreoffice imagemagick ffmpeg --tess-lang ara --tess-lang chi_sim
 ```
 
-This prints the exact plan. Add `--apply` to review it and type `yes` in an interactive terminal. The plan skips working installations and nonempty packs already present in the selected directory. Linux package installation uses APT on Debian or Ubuntu. macOS uses Homebrew. Windows uses WinGet. ImageMagick 6 is detected through its `convert` command on Unix. ImageMagick 7 uses `magick`. Other Linux package managers need a manual plan. Container deployment is outside this installer.
+Apply an install with verified language digests:
 
-Selecting language packs also includes English as the baseline. The installer downloads missing traineddata files from a pinned [Tesseract tessdata_fast revision](https://github.com/tesseract-ocr/tessdata_fast/tree/87416418657359cb625c412a48b6e1d6d41c29bd). Pass `--tess-sha256 CODE=<sha256>` for each downloaded language pack. The installer checks the SHA-256 digest over HTTPS before writing any pack. Use `--tessdata-dir` to choose the destination. By default, the data lives alongside the helper receipt at `~/.config/glassbox/tessdata`.
+```sh
+python3 extensionalities/scripts/install-helpers.py libreoffice --tess-lang ara --tess-sha256 eng=<sha256> --tess-sha256 ara=<sha256> --apply
+```
 
-### Use the saved paths
+Install managed companion tools:
 
-After approval, the installer verifies LibreOffice in headless mode and records the executable path in `~/.config/glassbox/helpers.json`. Use `--receipt` before the helper arguments to select a different location. The launcher prepends the LibreOffice directory to the child process's `PATH` and sets `TESSDATA_PREFIX` to the saved language directory. This environment works for both parse commands without editing shell startup files.
+```sh
+python3 extensionalities/scripts/install-helpers.py typst duckdb yt-dlp --apply
+```
+
+Preview `llamacpp` with explicit backend or source overrides:
+
+```sh
+python3 extensionalities/scripts/install-helpers.py llamacpp --llama-backend vulkan
+python3 extensionalities/scripts/install-helpers.py llamacpp --llama-source prebuilt
+```
+
+Launch Glassbox or LiteParse using the saved environment:
 
 ```sh
 python3 extensionalities/scripts/install-helpers.py --run glassbox parse document.docx --no-ocr
@@ -24,14 +133,151 @@ python3 extensionalities/scripts/install-helpers.py --run lit parse document.doc
 python3 extensionalities/scripts/install-helpers.py --run glassbox parse scan.pdf --ocr-language ara
 ```
 
-Use an absolute path in place of `glassbox` or `lit` if the CLI is outside your normal `PATH`. Pass the same `--receipt` option before `--run` if you saved it elsewhere.
+Place `--receipt` or `--tools-dir` before `--run` when using custom locations.
+Use an absolute path for `glassbox` or `lit` if the binary sits outside your `PATH`.
+
+### Update rules (`--update`)
+
+Pass `--update` with helper names to update specific tools, or pass bare `--update` to check all recorded helpers.
+Update behavior depends on the ownership recorded in the receipt:
+
+| Receipt `source` | `--update` behavior |
+| --- | --- |
+| `github` | Previews `installed -> latest` and performs a verified staged swap. |
+| `build` | Previews `installed tag -> latest stable tag` and rebuilds with the recorded backend unless `--llama-backend` overrides it. |
+| `native` | Previews the package manager upgrade command with no version claim. |
+| `detected` | Prints `Externally managed — skipped` and leaves reused host tools untouched. |
+
+### Prune rules (`--prune`)
+
+Run `--prune` to list removable managed directories under `--tools-dir`.
+The installer retains the active version plus one previous version for each owned helper.
+It lists older owned version directories and leftover `.staging-*` directories.
+Add `--apply` and type `yes` on a TTY to delete listed directories.
+Pruning never touches `detected` or `native` tools.
+You cannot combine `--prune` with install, update, or tessdata flags.
+
+```sh
+python3 extensionalities/scripts/install-helpers.py --prune
+python3 extensionalities/scripts/install-helpers.py --prune --apply
+```
+
+## `llama.cpp` builds, prebuilts, and GPU backends
+
+On Linux and macOS, `llamacpp` builds from the latest stable tag on GitHub (`releases/latest`).
+The installer verifies the commit SHA of the tag before checkout and never builds from `main`.
+Builds configure relocatable RPATH (`$ORIGIN` on Linux, `@loader_path` on macOS).
+Each build compiles three targets in parallel (`-j` set to CPU count): `llama-cli`, `llama-server`, and `llama-mtmd-cli`.
+On Windows, `llamacpp` downloads the pinned prebuilt named in `nightly-tag.txt` and adds `cudart` for CUDA.
+Pass `--llama-source build` or `--llama-source prebuilt` to override the OS default.
+
+### Backend auto-detection
+
+When `--llama-backend` is `auto`, the installer selects the first matching backend:
+
+- **macOS `arm64`**: `metal`.
+- **macOS `x64`**: `cpu`.
+- **Linux and Windows**: `cuda` when `nvidia-smi` reports a driver, then `vulkan` when the Vulkan loader exists, then `cpu`.
+
+### Missing CUDA toolkit and Vulkan alternative
+
+When the plan selects CUDA, the installer probes `nvcc` on `PATH`, `/usr/local/cuda/bin/nvcc`, `/opt/cuda/bin/nvcc`, `CUDA_HOME`, and `CUDA_PATH`.
+If `nvcc` is missing on Linux, behavior depends on the package manager:
+
+- **APT (Debian / Ubuntu)**: Adds `nvidia-cuda-toolkit` (multi-GB download). Debian requires the `non-free` APT component.
+- **Pacman (Arch)**: Adds `cuda` (multi-GB download, installs `/opt/cuda/bin/nvcc`).
+- **DNF (Fedora)**: Prints manual guidance. The installer never adds NVIDIA's external DNF repository.
+
+Whenever a CUDA build needs a missing toolkit, the preview also displays a complete Vulkan alternative.
+During `--apply`, type `yes` for the CUDA plan or `vulkan` for the Vulkan alternative.
+Scripted runs can select Vulkan directly with `--llama-backend vulkan`.
+
+### Smoke test
+
+After building or unpacking `llamacpp`, the installer runs `llama-cli --version`.
+For GPU backends (`cuda`, `vulkan`, `metal`), it also runs `llama-cli --list-devices`.
+At least one matching GPU device must appear.
+Zero matching devices aborts activation with a diagnostic message and no unpreviewed fallback.
+
+## Managed layout, receipts, and trust boundary
+
+### Managed tool layout
+
+Managed `github` and `build` tools live in versioned directories:
+
+- **Linux and macOS**: `~/.local/share/glassbox/tools/<helper>/<version>/`
+- **Windows**: `%LOCALAPPDATA%\glassbox\tools\<helper>\<version>\`
+
+New installs stage inside `<helper>/.staging-<random>/`, verify binaries, and rename into `<version>/`.
+Activation occurs only when the receipt updates atomically.
+Any failure leaves the active version and receipt unchanged.
+
+### Receipt v2 and `--run` `PATH` rules
+
+The receipt lives at `~/.config/glassbox/helpers.json` on all operating systems.
+Schema v2 adds `schema: 2` and a `helpers` map while keeping v1 keys (`libreoffice`, `tessdata`, `tessdata_revision`).
+Existing v1 receipts remain valid.
+
+When you run `--run`, the launcher prepends only owned `github` and `build` directories plus LibreOffice.
+It preserves catalog order, removes duplicates, and skips directories already on `PATH`.
+It never prepends `detected` or `native` directories, so system paths never shadow active virtualenvs.
+It also sets `TESSDATA_PREFIX` when the receipt records a `tessdata` directory.
+Outside `--run`, the installer prints a `PATH` hint after managed installs and never edits shell startup files.
+
+### Trust boundary and archive safety
+
+Downloads from GitHub releases use HTTPS transport only and require the `sha256` `digest` field from the GitHub API.
+Missing or malformed digests fail closed before download.
+This check verifies integrity served by GitHub, not cryptographic signatures from the publisher.
+Unauthenticated calls to the GitHub API share a limit of 60 requests per hour per IP address.
+
+The installer extracts tar archives with Python's `tarfile` `filter="data"`.
+This filter keeps relative in-bundle symlinks for shared libraries and rejects escaping links.
+ZIP extraction rejects symlink entries, absolute paths, and `..` path traversal.
+Tar extraction requires Python `3.10.12+`, `3.11.4+`, or `3.12+`.
+The installer checks this Python floor only for helpers that extract tar archives.
+
+## Verification status
+
+Read-only queries verified package IDs across APT, DNF, Pacman, Homebrew, and WinGet on `2026-11-30`.
+Live installer checks ran on `2026-12-01` using isolated receipts and tool directories.
+
+| Platform / Scope | Status | Evidence summary |
+| --- | --- | --- |
+| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, CUDA 13.0) | **Verified live** (`2026-12-01`) | 13-helper preview reused existing tools as `detected`; live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, and `typst`; `llamacpp` CUDA and Vulkan previews passed. (`--update` passed for `typst`; a later check hit GitHub's 60 req/hr IP cap.) |
+| Debian 13 `trixie` (`debian:stable`, `aarch64` container) | **Verified live** (`2026-12-01`) | 13-helper preview passed; live `--apply` and schema v2 receipt passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
+| Fedora 45 (`fedora:latest`, `aarch64` container) | **Verified live** (`2026-12-01`) | 13-helper preview added missing `which` for `libreoffice`, noted `ffmpeg-free`, and planned `pandoc-cli`; live `--apply` passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
+| Ubuntu 24.04 (`ubuntu:24.04`, `aarch64` container) | **Verified live** (`2026-12-01`) | `chromium` manual-guidance preview and `--apply` exit behavior passed; native previews passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
+| macOS Apple Silicon (`psychedervish`) | **BLOCKED** (live) | Awaiting an interactive operator session on macOS. Homebrew formula and cask IDs passed API checks. |
+| Arch Linux (`archlinux:latest` container) | **BLOCKED** (live) | Official container lacks a `linux/arm64/v8` manifest for the `aarch64` test host. Pacman package IDs passed Arch JSON API checks. |
+| Windows (`winget`) | **UNTESTED** (live) | Covered by offline unit tests only. All WinGet IDs passed case-sensitive manifest checks in `microsoft/winget-pkgs`. |
+| End-to-end `llama.cpp` source build and Windows prebuilt apply | **UNTESTED** (live) | Covered by offline unit tests with mocked `git`, `cmake`, and release fixtures; live host previews passed on Ubuntu, Debian, and Fedora. |
 
 ## Copyable prompt for an installation agent
 
-> Set up optional Glassbox dependencies on this computer. Start by asking which workflows and OCR languages I need. Detect the OS, architecture, available package managers, LibreOffice executable, Tesseract data, and any requested FFmpeg or ImageMagick installation. Reuse working helpers. Use the installer linked in this document to preview the exact commands, pack URLs, receipt path, and destination directory. Show me that plan and wait for my explicit approval before installing packages, downloading data, or changing any environment settings.
+> Set up optional Glassbox dependencies on this computer.
+> First ask which workflows, helper tiers, and OCR languages I need.
+> Use the three tiers from `extensionalities/DEPENDENCIES.md`.
+> Tier 1 (Invoked by Glassbox): `libreoffice`, `ffmpeg`, `imagemagick`, and Tesseract language packs.
+> Tier 2 (Document & PDF companions): `chromium`, `qpdf`, and `poppler`.
+> Tier 3 (Companion & local-engine tools): `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, and `llamacpp`.
+> Detect the OS, architecture, package manager, and any working requested helpers.
+> Reuse working host tools and keep them recorded as `detected`.
 >
-> Use native packages for LibreOffice, ImageMagick, and FFmpeg. Use the FFmpeg package for audio and video and its `ffprobe` tool for metadata. Skip Gotenberg and Docker. For Tesseract, download only the approved language packs and the documented English baseline from the pinned source.
+> Run `python3 extensionalities/scripts/install-helpers.py` without `--apply` first to preview the exact plan.
+> Pass setup flags only as needed: `--receipt`, `--tessdata-dir`, `--tess-lang`, `--tess-sha256`, `--source {native,github}`, and `--tools-dir`.
+> Use `--llama-backend {auto,cpu,vulkan,cuda,metal}`, `--llama-source {build,prebuilt}`, `--update`, `--prune`, and `--run` as needed.
+> Show me all previewed commands, release URLs, SHA-256 digests, build flags, any Vulkan alternative, target directories, and the receipt path.
+> Wait for my explicit approval before installing packages, downloading data, building `llama.cpp`, or pruning directories.
 >
-> After approval, apply the displayed plan. Verify LibreOffice with `--headless --version` and capture its absolute executable path. Save it and the tessdata directory to the helper receipt. Apply the LibreOffice directory to the parse environment through the installer launcher. Ask separately before changing my persistent shell or system PATH.
+> Skip Docker, Gotenberg, external package repositories, and persistent shell startup edits.
+> For Tesseract, download only approved language packs plus the English baseline from the pinned `tessdata_fast` revision.
+> Verify each downloaded language pack with `--tess-sha256`.
+> When a CUDA toolkit is missing for `llamacpp`, show both the CUDA plan and the Vulkan alternative.
+> Ask whether I want to answer `yes` or `vulkan`.
 >
-> Verify the selected packs with Tesseract's language listing or a local OCR check. Smoke-test both `glassbox parse` and `lit parse` with a known local Office fixture if the CLIs are present. Use a scanned fixture for the requested OCR language when available. Report installed and reused helpers, versions, saved paths, the exact launch syntax, and any checks that could not run.
+> After approval, run `--apply` and verify each installed helper.
+> Confirm LibreOffice with `--headless --version`, managed tools via `--run`, and `llamacpp` via `--version` and `--list-devices` for GPU backends.
+> Smoke-test `glassbox parse` and `lit parse` through `--run` when local CLIs and fixtures exist.
+> Run read-only `--update` or `--prune` previews only if I ask for maintenance.
+> Report installed and reused helpers, versions, saved paths, exact `--run` syntax, and any checks that could not run.
