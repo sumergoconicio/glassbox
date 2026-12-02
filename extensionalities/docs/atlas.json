@@ -16,11 +16,12 @@
       "version": "doc/2026-11-20.1|chai.discovery-taxonomy/2026-11-20.1",
       "domains": {},
       "systems": {},
-      "content-types": [
+      "content_types": [
         "API Reference",
         "Guide",
         "Other",
-        "Runbook"
+        "Runbook",
+        "documentation"
       ]
     }
   },
@@ -30,7 +31,7 @@
       "id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "title": "Glassbox user documentation",
       "type": "documentation",
-      "content_type": "Other",
+      "content_type": "documentation",
       "tags": [
         "glassbox",
         "documentation",
@@ -40,15 +41,14 @@
         "authoritative",
         "prerequisites",
         "platforms",
-        "parse",
-        "commands"
+        "llamacpp",
+        "cross"
       ],
       "domains": [],
       "systems": [],
       "classification": {
         "status": "not_run",
-        "tags_source": "atlas",
-        "generated_tags": [
+        "authored_tags": [
           "glassbox",
           "documentation",
           "guides",
@@ -59,21 +59,45 @@
           "platforms",
           "parse",
           "commands"
+        ],
+        "tags_source": "atlas",
+        "generated_tags": [
+          "glassbox",
+          "documentation",
+          "guides",
+          "unified",
+          "output",
+          "authoritative",
+          "prerequisites",
+          "platforms",
+          "llamacpp",
+          "cross"
         ]
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "878ba1b1e1d263bb5664c3df4ed2c51a1ed7dd30ca1f9f2edb64f6c7d017834b",
-      "size": 1550,
-      "body_sha256": "173cce83ccbf84135f68a613572dbce6c01521b576453653813f5a470be4a0ca",
+      "sha256": "890b8af54cdf8a5f0c722805abe1bd76c1d21d0f721c4adbea829a14a0e908c0",
+      "size": 1721,
+      "body_sha256": "d8c5c6091db53c651e9e7934a527c3a1961b0b3e743bcc94901790a32b861b8f",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": null,
+          "source_type": "documentation",
           "source_content_type": null,
-          "curated_tags": [],
+          "curated_tags": [
+            "glassbox",
+            "documentation",
+            "guides",
+            "unified",
+            "output",
+            "authoritative",
+            "prerequisites",
+            "platforms",
+            "parse",
+            "commands"
+          ],
           "canonical_tags": [],
           "primary_feature": null,
           "parent_doc": null,
@@ -82,13 +106,12 @@
             {
               "anchor": "glassbox-user-documentation",
               "title": "Glassbox user documentation",
-              "start_line": 1,
-              "end_line": 18,
+              "start_line": 8,
+              "end_line": 26,
               "parent": null
             }
           ],
           "path_base": "collection-root",
-          "collection_root": "..",
           "bodymatter": [],
           "keyword_policy": "document-only/v1",
           "keywords": [
@@ -100,9 +123,10 @@
             "authoritative",
             "prerequisites",
             "platforms",
-            "parse",
-            "commands"
-          ]
+            "llamacpp",
+            "cross"
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -127,6 +151,18 @@
       "systems": [],
       "classification": {
         "status": "not_run",
+        "authored_tags": [
+          "automation",
+          "directory",
+          "inventories",
+          "scripted",
+          "flows",
+          "optional",
+          "duplicated",
+          "error",
+          "carrying",
+          "carries"
+        ],
         "tags_source": "atlas",
         "generated_tags": [
           "automation",
@@ -143,18 +179,28 @@
       },
       "filename": "automation.md",
       "url": "./automation.md",
-      "sha256": "391169aecee7db8ac5db323d0c55f165cfcf7268932f048a909c38038db1ac08",
-      "size": 12980,
-      "body_sha256": "147acf0130c6d92f9b59906d83738510c10d323fd8e7d864bca848f5aa5cf080",
+      "sha256": "a10854f5fc4eac6760504c357c96bd2b6b13371f7ed9dc94c3792b96919dfa81",
+      "size": 13001,
+      "body_sha256": "4deadc02c4a0629ec2b988de3171e6b307579891d732f791249a9e1066ee8f82",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
-      "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": "doc",
+          "source_type": "documentation",
           "source_content_type": "Runbook",
-          "curated_tags": [],
+          "curated_tags": [
+            "automation",
+            "directory",
+            "inventories",
+            "scripted",
+            "flows",
+            "optional",
+            "duplicated",
+            "error",
+            "carrying",
+            "carries"
+          ],
           "canonical_tags": [],
           "primary_feature": null,
           "parent_doc": "docs/README.md",
@@ -163,97 +209,96 @@
             {
               "anchor": "automation-and-directory-inventories",
               "title": "Automation and directory inventories",
-              "start_line": 8,
-              "end_line": 283,
+              "start_line": 11,
+              "end_line": 274,
               "parent": null
             },
             {
               "anchor": "jsonl-batch-mode",
               "title": "JSONL batch mode",
-              "start_line": 14,
-              "end_line": 48,
+              "start_line": 17,
+              "end_line": 52,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "directory-inventory",
               "title": "Directory inventory",
-              "start_line": 49,
-              "end_line": 82,
+              "start_line": 53,
+              "end_line": 87,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "save-artifacts",
               "title": "Save artifacts",
-              "start_line": 83,
-              "end_line": 91,
+              "start_line": 88,
+              "end_line": 102,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "concurrency-and-backpressure",
               "title": "Concurrency and backpressure",
-              "start_line": 92,
-              "end_line": 104,
+              "start_line": 103,
+              "end_line": 114,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "exit-codes",
               "title": "Exit codes",
-              "start_line": 105,
-              "end_line": 116,
+              "start_line": 115,
+              "end_line": 126,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "continuous-integration",
               "title": "Continuous integration",
-              "start_line": 117,
-              "end_line": 145,
+              "start_line": 127,
+              "end_line": 153,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "local-build-cleanup",
               "title": "Local build cleanup",
-              "start_line": 146,
-              "end_line": 158,
+              "start_line": 154,
+              "end_line": 168,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "branch-and-merge-policy",
               "title": "Branch and merge policy",
-              "start_line": 159,
-              "end_line": 174,
+              "start_line": 169,
+              "end_line": 182,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "weekly-upstream-synchronization",
               "title": "Weekly upstream synchronization",
-              "start_line": 175,
-              "end_line": 198,
+              "start_line": 183,
+              "end_line": 201,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "one-time-activation-checklist",
               "title": "One-time activation checklist",
-              "start_line": 199,
-              "end_line": 231,
+              "start_line": 202,
+              "end_line": 224,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "drive-glassbox-from-python",
               "title": "Drive Glassbox from Python",
-              "start_line": 232,
-              "end_line": 277,
+              "start_line": 225,
+              "end_line": 268,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 278,
-              "end_line": 283,
+              "start_line": 269,
+              "end_line": 274,
               "parent": "automation-and-directory-inventories"
             }
           ],
           "path_base": "collection-root",
-          "collection_root": "..",
           "bodymatter": [],
           "keyword_policy": "document-only/v1",
           "keywords": [
@@ -267,7 +312,8 @@
             "error",
             "carrying",
             "carries"
-          ]
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -275,25 +321,24 @@
       "id": "01M8A8KCH8J8GPJAW1JN0BTZ9S",
       "title": "CLI reference and parsing",
       "type": "documentation",
-      "content_type": "Other",
+      "content_type": "documentation",
       "tags": [
         "cli",
         "reference",
         "parsing",
         "args",
         "liteparse",
-        "runtime",
         "authoritative",
-        "library",
-        "configuration",
-        "complex"
+        "manage",
+        "persistent",
+        "complex",
+        "routes"
       ],
       "domains": [],
       "systems": [],
       "classification": {
         "status": "not_run",
-        "tags_source": "atlas",
-        "generated_tags": [
+        "authored_tags": [
           "cli",
           "reference",
           "parsing",
@@ -304,88 +349,34 @@
           "library",
           "configuration",
           "complex"
+        ],
+        "tags_source": "atlas",
+        "generated_tags": [
+          "cli",
+          "reference",
+          "parsing",
+          "args",
+          "liteparse",
+          "authoritative",
+          "manage",
+          "persistent",
+          "complex",
+          "routes"
         ]
       },
       "filename": "cli.md",
       "url": "./cli.md",
-      "sha256": "cbe73291cb3e8ae0df54b6c9ffe6cf9e6052f6be82640066d5775a525f10ac42",
-      "size": 7126,
-      "body_sha256": "896c7897ed972d3fec1b6ea17f4d562d0c992fffaa2809cde2313f43b4654630",
+      "sha256": "748b92f5896a5bc9cee704dec41a0eb39aab1933bf7e403f2e92c4fe066e8641",
+      "size": 12382,
+      "body_sha256": "b0da3d206fcdcb4dbd94fe0f276f41ff643feede08e91ac568a82917303d327a",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": null,
+          "source_type": "documentation",
           "source_content_type": null,
-          "curated_tags": [],
-          "canonical_tags": [],
-          "primary_feature": null,
-          "parent_doc": null,
-          "section_tags": {},
-          "anchors": [
-            {
-              "anchor": "cli-reference-and-parsing",
-              "title": "CLI reference and parsing",
-              "start_line": 1,
-              "end_line": 116,
-              "parent": null
-            },
-            {
-              "anchor": "command-surface",
-              "title": "Command surface",
-              "start_line": 6,
-              "end_line": 14,
-              "parent": "cli-reference-and-parsing"
-            },
-            {
-              "anchor": "upstream-parsing-parse",
-              "title": "Upstream parsing: parse",
-              "start_line": 15,
-              "end_line": 32,
-              "parent": "cli-reference-and-parsing"
-            },
-            {
-              "anchor": "inspection-inspect",
-              "title": "Inspection: inspect",
-              "start_line": 33,
-              "end_line": 55,
-              "parent": "cli-reference-and-parsing"
-            },
-            {
-              "anchor": "extraction-extract",
-              "title": "Extraction: extract",
-              "start_line": 56,
-              "end_line": 84,
-              "parent": "cli-reference-and-parsing"
-            },
-            {
-              "anchor": "exit-statuses",
-              "title": "Exit statuses",
-              "start_line": 85,
-              "end_line": 98,
-              "parent": "cli-reference-and-parsing"
-            },
-            {
-              "anchor": "command-and-file-collisions",
-              "title": "Command and file collisions",
-              "start_line": 99,
-              "end_line": 103,
-              "parent": "cli-reference-and-parsing"
-            },
-            {
-              "anchor": "migrations",
-              "title": "Migrations",
-              "start_line": 104,
-              "end_line": 116,
-              "parent": "cli-reference-and-parsing"
-            }
-          ],
-          "path_base": "collection-root",
-          "collection_root": "..",
-          "bodymatter": [],
-          "keyword_policy": "document-only/v1",
-          "keywords": [
+          "curated_tags": [
             "cli",
             "reference",
             "parsing",
@@ -396,7 +387,99 @@
             "library",
             "configuration",
             "complex"
-          ]
+          ],
+          "canonical_tags": [],
+          "primary_feature": null,
+          "parent_doc": null,
+          "section_tags": {},
+          "anchors": [
+            {
+              "anchor": "cli-reference-and-parsing",
+              "title": "CLI reference and parsing",
+              "start_line": 8,
+              "end_line": 185,
+              "parent": null
+            },
+            {
+              "anchor": "command-surface",
+              "title": "Command surface",
+              "start_line": 13,
+              "end_line": 22,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "upstream-parsing-parse",
+              "title": "Upstream parsing: parse",
+              "start_line": 23,
+              "end_line": 37,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "inspection-inspect",
+              "title": "Inspection: inspect",
+              "start_line": 38,
+              "end_line": 62,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "extraction-extract",
+              "title": "Extraction: extract",
+              "start_line": 63,
+              "end_line": 112,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "model-configuration-models",
+              "title": "Model configuration: models",
+              "start_line": 113,
+              "end_line": 152,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "media-and-asr-environment-variables",
+              "title": "Media and ASR environment variables",
+              "start_line": 133,
+              "end_line": 152,
+              "parent": "model-configuration-models"
+            },
+            {
+              "anchor": "exit-statuses",
+              "title": "Exit statuses",
+              "start_line": 153,
+              "end_line": 166,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "command-and-file-collisions",
+              "title": "Command and file collisions",
+              "start_line": 167,
+              "end_line": 171,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "migrations",
+              "title": "Migrations",
+              "start_line": 172,
+              "end_line": 185,
+              "parent": "cli-reference-and-parsing"
+            }
+          ],
+          "path_base": "collection-root",
+          "bodymatter": [],
+          "keyword_policy": "document-only/v1",
+          "keywords": [
+            "cli",
+            "reference",
+            "parsing",
+            "args",
+            "liteparse",
+            "authoritative",
+            "manage",
+            "persistent",
+            "complex",
+            "routes"
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -421,6 +504,18 @@
       "systems": [],
       "classification": {
         "status": "not_run",
+        "authored_tags": [
+          "content",
+          "extraction",
+          "requests",
+          "ascend",
+          "overlapping",
+          "ranges",
+          "merge",
+          "sorted",
+          "count",
+          "wholly"
+        ],
         "tags_source": "atlas",
         "generated_tags": [
           "content",
@@ -437,18 +532,28 @@
       },
       "filename": "extract.md",
       "url": "./extract.md",
-      "sha256": "825fec86b5ff82c2c74a4acb703c4fc573e8a413d121fad49a307a4099136a27",
-      "size": 12344,
-      "body_sha256": "a07060a101f93da785a74c97bbb5999a87a8a01027d3dd04a784ca9589a91fbe",
+      "sha256": "e52b107bf602374b1fe78a6b63b74b1ecd0759625a7c5cf6f5c31cf299164b73",
+      "size": 15152,
+      "body_sha256": "45d9dbf1787a0021c6accd0f67beb8dd599adb3fec24adab8cfce3ee29c86e78",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
-      "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": "doc",
+          "source_type": "documentation",
           "source_content_type": "Runbook",
-          "curated_tags": [],
+          "curated_tags": [
+            "content",
+            "extraction",
+            "requests",
+            "ascend",
+            "overlapping",
+            "ranges",
+            "merge",
+            "sorted",
+            "count",
+            "wholly"
+          ],
           "canonical_tags": [],
           "primary_feature": null,
           "parent_doc": "docs/README.md",
@@ -457,69 +562,159 @@
             {
               "anchor": "content-extraction",
               "title": "Content extraction",
-              "start_line": 8,
-              "end_line": 100,
+              "start_line": 11,
+              "end_line": 251,
               "parent": null
             },
             {
               "anchor": "select-units-with---pages",
               "title": "Select units with --pages",
-              "start_line": 12,
-              "end_line": 32,
+              "start_line": 18,
+              "end_line": 41,
               "parent": "content-extraction"
             },
             {
               "anchor": "coverage-is-disclosed-never-guessed",
               "title": "Coverage is disclosed, never guessed",
-              "start_line": 33,
-              "end_line": 42,
+              "start_line": 42,
+              "end_line": 52,
               "parent": "content-extraction"
+            },
+            {
+              "anchor": "bodymatterv1-markdown-structure-markers",
+              "title": "bodymatter:v1 Markdown structure markers",
+              "start_line": 53,
+              "end_line": 113,
+              "parent": "content-extraction"
+            },
+            {
+              "anchor": "marker-syntax",
+              "title": "Marker syntax",
+              "start_line": 58,
+              "end_line": 65,
+              "parent": "bodymatterv1-markdown-structure-markers"
+            },
+            {
+              "anchor": "elements",
+              "title": "Elements",
+              "start_line": 66,
+              "end_line": 78,
+              "parent": "bodymatterv1-markdown-structure-markers"
+            },
+            {
+              "anchor": "placement-escaping-and-anti-forgery-rules",
+              "title": "Placement, escaping, and anti-forgery rules",
+              "start_line": 79,
+              "end_line": 88,
+              "parent": "bodymatterv1-markdown-structure-markers"
+            },
+            {
+              "anchor": "example-markdown-output",
+              "title": "Example Markdown output",
+              "start_line": 89,
+              "end_line": 100,
+              "parent": "bodymatterv1-markdown-structure-markers"
+            },
+            {
+              "anchor": "consumer-recipe",
+              "title": "Consumer recipe",
+              "start_line": 101,
+              "end_line": 108,
+              "parent": "bodymatterv1-markdown-structure-markers"
+            },
+            {
+              "anchor": "suppressing-markers-with---no-markers",
+              "title": "Suppressing markers with --no-markers",
+              "start_line": 109,
+              "end_line": 113,
+              "parent": "bodymatterv1-markdown-structure-markers"
+            },
+            {
+              "anchor": "shared-metadata-consumers",
+              "title": "Shared metadata consumers",
+              "start_line": 114,
+              "end_line": 148,
+              "parent": "content-extraction"
+            },
+            {
+              "anchor": "registered-chai-bodymatter-extensions",
+              "title": "Registered ChAI bodymatter extensions",
+              "start_line": 130,
+              "end_line": 148,
+              "parent": "shared-metadata-consumers"
             },
             {
               "anchor": "safety-caps",
               "title": "Safety caps",
-              "start_line": 43,
-              "end_line": 56,
+              "start_line": 149,
+              "end_line": 164,
               "parent": "content-extraction"
             },
             {
               "anchor": "ocr",
               "title": "OCR",
-              "start_line": 57,
-              "end_line": 63,
+              "start_line": 165,
+              "end_line": 173,
               "parent": "content-extraction"
             },
             {
-              "anchor": "output-forms",
-              "title": "Output forms",
-              "start_line": 64,
-              "end_line": 67,
+              "anchor": "media-extraction",
+              "title": "Media extraction",
+              "start_line": 174,
+              "end_line": 204,
+              "parent": "content-extraction"
+            },
+            {
+              "anchor": "video-contact-sheets---imagegrid",
+              "title": "Video contact sheets (--imagegrid)",
+              "start_line": 179,
+              "end_line": 187,
+              "parent": "media-extraction"
+            },
+            {
+              "anchor": "piped-asr---asr-and-audio-export---extract-audio",
+              "title": "Piped ASR (--asr) and audio export (--extract-audio)",
+              "start_line": 188,
+              "end_line": 199,
+              "parent": "media-extraction"
+            },
+            {
+              "anchor": "combined-triage",
+              "title": "Combined triage",
+              "start_line": 200,
+              "end_line": 204,
+              "parent": "media-extraction"
+            },
+            {
+              "anchor": "output-forms-and-hashing",
+              "title": "Output forms and hashing",
+              "start_line": 205,
+              "end_line": 214,
               "parent": "content-extraction"
             },
             {
               "anchor": "provenance-per-unit",
               "title": "Provenance per unit",
-              "start_line": 68,
-              "end_line": 80,
+              "start_line": 215,
+              "end_line": 231,
               "parent": "content-extraction"
             },
             {
               "anchor": "example",
               "title": "Example",
-              "start_line": 81,
-              "end_line": 94,
+              "start_line": 232,
+              "end_line": 245,
               "parent": "content-extraction"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 95,
-              "end_line": 100,
+              "start_line": 246,
+              "end_line": 251,
               "parent": "content-extraction"
             }
           ],
           "path_base": "collection-root",
-          "collection_root": "..",
           "bodymatter": [
             {
               "element": "page",
@@ -531,7 +726,7 @@
               },
               "start": 5356,
               "content_start": 5444,
-              "end": 12038
+              "end": 14846
             }
           ],
           "keyword_policy": "document-only/v1",
@@ -546,7 +741,8 @@
             "sorted",
             "count",
             "wholly"
-          ]
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -563,16 +759,15 @@
         "lists",
         "classifies",
         "overrides",
-        "doc",
         "inconclusive",
-        "longest"
+        "longest",
+        "decides"
       ],
       "domains": [],
       "systems": [],
       "classification": {
         "status": "not_run",
-        "tags_source": "atlas",
-        "generated_tags": [
+        "authored_tags": [
           "formats",
           "limits",
           "identifies",
@@ -583,96 +778,34 @@
           "doc",
           "inconclusive",
           "longest"
+        ],
+        "tags_source": "atlas",
+        "generated_tags": [
+          "formats",
+          "limits",
+          "identifies",
+          "implies",
+          "lists",
+          "classifies",
+          "overrides",
+          "inconclusive",
+          "longest",
+          "decides"
         ]
       },
       "filename": "formats.md",
       "url": "./formats.md",
-      "sha256": "5dc6775593acc19accb4be62dcd3c27182053c47ca63a8fd63456e22b79fa2bb",
-      "size": 8262,
-      "body_sha256": "b67de5e0eb85410d1de475656a278b3a34b550291b09ea3edfcfe13b77dffcc2",
+      "sha256": "6f1913d73bf32f2402892bd151d89bd83d346896d2a276a8b0f7734c47a37361",
+      "size": 12213,
+      "body_sha256": "f4081a1271982f9f93428b72a548953e6724eb2bce52c906c7eaecd6b3530d21",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
-      "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": "doc",
+          "source_type": "documentation",
           "source_content_type": "Guide",
-          "curated_tags": [],
-          "canonical_tags": [],
-          "primary_feature": null,
-          "parent_doc": "docs/README.md",
-          "section_tags": {},
-          "anchors": [
-            {
-              "anchor": "formats-and-limits",
-              "title": "Formats and limits",
-              "start_line": 8,
-              "end_line": 80,
-              "parent": null
-            },
-            {
-              "anchor": "support-matrix",
-              "title": "Support matrix",
-              "start_line": 12,
-              "end_line": 40,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "dataset-outputs-stay-previews",
-              "title": "Dataset outputs stay previews",
-              "start_line": 41,
-              "end_line": 44,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "schema-path-budgets",
-              "title": "Schema-path budgets",
-              "start_line": 45,
-              "end_line": 48,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "identification-evidence",
-              "title": "Identification evidence",
-              "start_line": 49,
-              "end_line": 52,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "encryption",
-              "title": "Encryption",
-              "start_line": 53,
-              "end_line": 56,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "unsupported-and-unknown-inputs",
-              "title": "Unsupported and unknown inputs",
-              "start_line": 57,
-              "end_line": 60,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "safety-cap-inventory",
-              "title": "Safety cap inventory",
-              "start_line": 61,
-              "end_line": 75,
-              "parent": "formats-and-limits"
-            },
-            {
-              "anchor": "where-to-go-next",
-              "title": "Where to go next",
-              "start_line": 76,
-              "end_line": 80,
-              "parent": "formats-and-limits"
-            }
-          ],
-          "path_base": "collection-root",
-          "collection_root": "..",
-          "bodymatter": [],
-          "keyword_policy": "document-only/v1",
-          "keywords": [
+          "curated_tags": [
             "formats",
             "limits",
             "identifies",
@@ -683,7 +816,92 @@
             "doc",
             "inconclusive",
             "longest"
-          ]
+          ],
+          "canonical_tags": [],
+          "primary_feature": null,
+          "parent_doc": "docs/README.md",
+          "section_tags": {},
+          "anchors": [
+            {
+              "anchor": "formats-and-limits",
+              "title": "Formats and limits",
+              "start_line": 11,
+              "end_line": 155,
+              "parent": null
+            },
+            {
+              "anchor": "canonical-formattype-families",
+              "title": "Canonical format.type families",
+              "start_line": 17,
+              "end_line": 51,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "support-matrix",
+              "title": "Support matrix",
+              "start_line": 52,
+              "end_line": 93,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "dataset-outputs-stay-previews",
+              "title": "Dataset outputs stay previews",
+              "start_line": 94,
+              "end_line": 100,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "schema-path-budgets",
+              "title": "Schema-path budgets",
+              "start_line": 101,
+              "end_line": 109,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "encryption",
+              "title": "Encryption",
+              "start_line": 110,
+              "end_line": 118,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "unsupported-and-identification-only-inputs",
+              "title": "Unsupported and identification-only inputs",
+              "start_line": 119,
+              "end_line": 126,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "safety-cap-inventory",
+              "title": "Safety cap inventory",
+              "start_line": 127,
+              "end_line": 149,
+              "parent": "formats-and-limits"
+            },
+            {
+              "anchor": "where-to-go-next",
+              "title": "Where to go next",
+              "start_line": 150,
+              "end_line": 155,
+              "parent": "formats-and-limits"
+            }
+          ],
+          "path_base": "collection-root",
+          "bodymatter": [],
+          "keyword_policy": "document-only/v1",
+          "keywords": [
+            "formats",
+            "limits",
+            "identifies",
+            "implies",
+            "lists",
+            "classifies",
+            "overrides",
+            "inconclusive",
+            "longest",
+            "decides"
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -695,21 +913,20 @@
       "tags": [
         "metadata",
         "inspection",
-        "exposing",
         "subject",
         "keywords",
         "serializes",
         "properties",
         "advice",
         "hop",
-        "routing"
+        "routing",
+        "block"
       ],
       "domains": [],
       "systems": [],
       "classification": {
         "status": "not_run",
-        "tags_source": "atlas",
-        "generated_tags": [
+        "authored_tags": [
           "metadata",
           "inspection",
           "exposing",
@@ -720,96 +937,34 @@
           "advice",
           "hop",
           "routing"
+        ],
+        "tags_source": "atlas",
+        "generated_tags": [
+          "metadata",
+          "inspection",
+          "subject",
+          "keywords",
+          "serializes",
+          "properties",
+          "advice",
+          "hop",
+          "routing",
+          "block"
         ]
       },
       "filename": "inspect.md",
       "url": "./inspect.md",
-      "sha256": "1f7c59a67044c1581333205a4fa7e566f579c5d6b359222944c68fdca1276c68",
-      "size": 10112,
-      "body_sha256": "2c802f7dafcf83e8d8ef8903d642eb6bb5b1f99e5f43ce4c3b4afb330ae5eb35",
+      "sha256": "1d5ed6e32a35e064a07c6a9a59e88d03fa01cf350a8e824cbf91f39c692d0a99",
+      "size": 12414,
+      "body_sha256": "e089c6d5e4f39f91a60bf62acfc32894af03ac05244db41f4390c594609af95b",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
-      "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": "doc",
+          "source_type": "documentation",
           "source_content_type": "Runbook",
-          "curated_tags": [],
-          "canonical_tags": [],
-          "primary_feature": null,
-          "parent_doc": "docs/README.md",
-          "section_tags": {},
-          "anchors": [
-            {
-              "anchor": "metadata-inspection",
-              "title": "Metadata inspection",
-              "start_line": 8,
-              "end_line": 70,
-              "parent": null
-            },
-            {
-              "anchor": "what-a-report-contains",
-              "title": "What a report contains",
-              "start_line": 12,
-              "end_line": 25,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "digest-behavior",
-              "title": "Digest behavior",
-              "start_line": 26,
-              "end_line": 31,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "status-and-exit-codes",
-              "title": "Status and exit codes",
-              "start_line": 32,
-              "end_line": 43,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "read-a-report",
-              "title": "Read a report",
-              "start_line": 44,
-              "end_line": 51,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "thumbnails-are-opt-in",
-              "title": "Thumbnails are opt-in",
-              "start_line": 52,
-              "end_line": 55,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "privacy",
-              "title": "Privacy",
-              "start_line": 56,
-              "end_line": 59,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "content-flags-are-rejected",
-              "title": "Content flags are rejected",
-              "start_line": 60,
-              "end_line": 63,
-              "parent": "metadata-inspection"
-            },
-            {
-              "anchor": "where-to-go-next",
-              "title": "Where to go next",
-              "start_line": 64,
-              "end_line": 70,
-              "parent": "metadata-inspection"
-            }
-          ],
-          "path_base": "collection-root",
-          "collection_root": "..",
-          "bodymatter": [],
-          "keyword_policy": "document-only/v1",
-          "keywords": [
+          "curated_tags": [
             "metadata",
             "inspection",
             "exposing",
@@ -820,7 +975,120 @@
             "advice",
             "hop",
             "routing"
-          ]
+          ],
+          "canonical_tags": [],
+          "primary_feature": null,
+          "parent_doc": "docs/README.md",
+          "section_tags": {},
+          "anchors": [
+            {
+              "anchor": "metadata-inspection",
+              "title": "Metadata inspection",
+              "start_line": 11,
+              "end_line": 211,
+              "parent": null
+            },
+            {
+              "anchor": "report-structure-schema-v3",
+              "title": "Report structure (schema v3)",
+              "start_line": 18,
+              "end_line": 32,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "format-classification",
+              "title": "Format classification",
+              "start_line": 33,
+              "end_line": 72,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "description-and-date-normalization",
+              "title": "Description and date normalization",
+              "start_line": 73,
+              "end_line": 84,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "structure-and-readiness",
+              "title": "Structure and readiness",
+              "start_line": 85,
+              "end_line": 136,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "structural-shape-structureshape",
+              "title": "Structural shape (structure.shape)",
+              "start_line": 101,
+              "end_line": 136,
+              "parent": "structure-and-readiness"
+            },
+            {
+              "anchor": "digest-and-sampled-fingerprint",
+              "title": "Digest and sampled fingerprint",
+              "start_line": 137,
+              "end_line": 154,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "status-and-exit-codes",
+              "title": "Status and exit codes",
+              "start_line": 155,
+              "end_line": 169,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "read-a-report",
+              "title": "Read a report",
+              "start_line": 170,
+              "end_line": 183,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "thumbnails-are-opt-in",
+              "title": "Thumbnails are opt-in",
+              "start_line": 184,
+              "end_line": 190,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "privacy",
+              "title": "Privacy",
+              "start_line": 191,
+              "end_line": 196,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "content-flags-are-rejected",
+              "title": "Content flags are rejected",
+              "start_line": 197,
+              "end_line": 204,
+              "parent": "metadata-inspection"
+            },
+            {
+              "anchor": "where-to-go-next",
+              "title": "Where to go next",
+              "start_line": 205,
+              "end_line": 211,
+              "parent": "metadata-inspection"
+            }
+          ],
+          "path_base": "collection-root",
+          "bodymatter": [],
+          "keyword_policy": "document-only/v1",
+          "keywords": [
+            "metadata",
+            "inspection",
+            "subject",
+            "keywords",
+            "serializes",
+            "properties",
+            "advice",
+            "hop",
+            "routing",
+            "block"
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -828,7 +1096,7 @@
       "id": "01M8A8KCH8ZRM84SE24T1C5X0E",
       "title": "Installation",
       "type": "documentation",
-      "content_type": "Other",
+      "content_type": "documentation",
       "tags": [
         "installation",
         "ships",
@@ -845,6 +1113,18 @@
       "systems": [],
       "classification": {
         "status": "not_run",
+        "authored_tags": [
+          "installation",
+          "ships",
+          "rust",
+          "stable",
+          "toolchain",
+          "linker",
+          "leptonica",
+          "languages",
+          "inherited",
+          "contributing"
+        ],
         "tags_source": "atlas",
         "generated_tags": [
           "installation",
@@ -861,17 +1141,28 @@
       },
       "filename": "installation.md",
       "url": "./installation.md",
-      "sha256": "200a128c2f001ec31d1e441cc0e5eda49a3ce9f44b5b288f3575d9377071d279",
-      "size": 5022,
-      "body_sha256": "aab7b6e340aef22fb7459cd0080262671dbd325888c8693118c4952d71b5f04c",
+      "sha256": "83f8eebbf98560d8bc793b264ce2831e8584584ba8e127c8c44675a5e0b653bc",
+      "size": 6288,
+      "body_sha256": "2797fc3354a1f14a8b2a41b720c1185c6f46758c3ba809b1713e775a99f117ea",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": null,
+          "source_type": "documentation",
           "source_content_type": null,
-          "curated_tags": [],
+          "curated_tags": [
+            "installation",
+            "ships",
+            "rust",
+            "stable",
+            "toolchain",
+            "linker",
+            "leptonica",
+            "languages",
+            "inherited",
+            "contributing"
+          ],
           "canonical_tags": [],
           "primary_feature": null,
           "parent_doc": null,
@@ -880,62 +1171,75 @@
             {
               "anchor": "installation",
               "title": "Installation",
-              "start_line": 1,
-              "end_line": 87,
+              "start_line": 8,
+              "end_line": 130,
               "parent": null
             },
             {
               "anchor": "prerequisites",
               "title": "Prerequisites",
-              "start_line": 6,
-              "end_line": 15,
+              "start_line": 13,
+              "end_line": 23,
               "parent": "installation"
             },
             {
               "anchor": "build",
               "title": "Build",
-              "start_line": 16,
-              "end_line": 47,
+              "start_line": 24,
+              "end_line": 55,
               "parent": "installation"
             },
             {
               "anchor": "offline-builds",
               "title": "Offline builds",
-              "start_line": 48,
-              "end_line": 55,
+              "start_line": 56,
+              "end_line": 63,
               "parent": "installation"
             },
             {
               "anchor": "optional-ffmpeg-linking",
               "title": "Optional FFmpeg linking",
-              "start_line": 56,
-              "end_line": 62,
+              "start_line": 64,
+              "end_line": 70,
               "parent": "installation"
             },
             {
               "anchor": "platform-coverage",
               "title": "Platform coverage",
-              "start_line": 63,
-              "end_line": 70,
+              "start_line": 71,
+              "end_line": 85,
               "parent": "installation"
             },
             {
               "anchor": "verify-the-build",
               "title": "Verify the build",
-              "start_line": 71,
-              "end_line": 82,
+              "start_line": 86,
+              "end_line": 97,
+              "parent": "installation"
+            },
+            {
+              "anchor": "optional-helper-dependencies",
+              "title": "Optional helper dependencies",
+              "start_line": 98,
+              "end_line": 114,
               "parent": "installation"
             },
             {
               "anchor": "distribution",
               "title": "Distribution",
-              "start_line": 83,
-              "end_line": 87,
+              "start_line": 115,
+              "end_line": 120,
+              "parent": "installation"
+            },
+            {
+              "anchor": "optional-magika-2-detector",
+              "title": "Optional Magika 2 detector",
+              "start_line": 121,
+              "end_line": 130,
               "parent": "installation"
             }
           ],
           "path_base": "collection-root",
-          "collection_root": "..",
           "bodymatter": [],
           "keyword_policy": "document-only/v1",
           "keywords": [
@@ -949,7 +1253,8 @@
             "languages",
             "inherited",
             "contributing"
-          ]
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -974,6 +1279,18 @@
       "systems": [],
       "classification": {
         "status": "not_run",
+        "authored_tags": [
+          "ocr",
+          "troubleshooting",
+          "configuration",
+          "downstream",
+          "http",
+          "servers",
+          "retains",
+          "readable",
+          "rendered",
+          "pixel"
+        ],
         "tags_source": "atlas",
         "generated_tags": [
           "ocr",
@@ -990,18 +1307,28 @@
       },
       "filename": "ocr-and-troubleshooting.md",
       "url": "./ocr-and-troubleshooting.md",
-      "sha256": "4aaa7bde9c1f47885081b8c5f98f2bf1e5107f64814fd6ebdc68319e949eeb30",
-      "size": 7132,
-      "body_sha256": "05472ef33707f2148c42bc0b49654c383b7d1916c8751502081b8c01baca63f4",
+      "sha256": "b83de02dc43ea23a58aed47652c0f0d8193549ad630674c1e904a0576a2763a7",
+      "size": 8713,
+      "body_sha256": "b29cb34d6e33c21c992a7df9bea3d54299ae7c55f8b3ebb19019dfbe6fa31215",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
-      "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": "doc",
+          "source_type": "documentation",
           "source_content_type": "Runbook",
-          "curated_tags": [],
+          "curated_tags": [
+            "ocr",
+            "troubleshooting",
+            "configuration",
+            "downstream",
+            "http",
+            "servers",
+            "retains",
+            "readable",
+            "rendered",
+            "pixel"
+          ],
           "canonical_tags": [],
           "primary_feature": null,
           "parent_doc": "docs/README.md",
@@ -1010,62 +1337,61 @@
             {
               "anchor": "ocr-and-troubleshooting",
               "title": "OCR and troubleshooting",
-              "start_line": 8,
-              "end_line": 86,
+              "start_line": 11,
+              "end_line": 98,
               "parent": null
             },
             {
               "anchor": "how-ocr-runs",
               "title": "How OCR runs",
-              "start_line": 13,
-              "end_line": 21,
+              "start_line": 16,
+              "end_line": 24,
               "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "models-and-languages",
               "title": "Models and languages",
-              "start_line": 22,
-              "end_line": 40,
+              "start_line": 25,
+              "end_line": 44,
               "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "resource-limits",
               "title": "Resource limits",
-              "start_line": 41,
-              "end_line": 44,
+              "start_line": 45,
+              "end_line": 48,
               "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "choosing-parse-or-extract",
               "title": "Choosing parse or extract",
-              "start_line": 45,
-              "end_line": 51,
+              "start_line": 49,
+              "end_line": 55,
               "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "troubleshooting",
               "title": "Troubleshooting",
-              "start_line": 52,
-              "end_line": 76,
+              "start_line": 56,
+              "end_line": 88,
               "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "diagnostics-first",
               "title": "Diagnostics first",
-              "start_line": 77,
-              "end_line": 80,
+              "start_line": 89,
+              "end_line": 92,
               "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 81,
-              "end_line": 86,
+              "start_line": 93,
+              "end_line": 98,
               "parent": "ocr-and-troubleshooting"
             }
           ],
           "path_base": "collection-root",
-          "collection_root": "..",
           "bodymatter": [],
           "keyword_policy": "document-only/v1",
           "keywords": [
@@ -1079,7 +1405,8 @@
             "readable",
             "rendered",
             "pixel"
-          ]
+          ],
+          "collection_root": ".."
         }
       }
     },
@@ -1098,12 +1425,24 @@
         "examples",
         "placeholders",
         "row",
-        "values"
+        "larger"
       ],
       "domains": [],
       "systems": [],
       "classification": {
         "status": "not_run",
+        "authored_tags": [
+          "reports",
+          "programmatic",
+          "separates",
+          "downstream",
+          "liteparse",
+          "upstream",
+          "examples",
+          "placeholders",
+          "row",
+          "values"
+        ],
         "tags_source": "atlas",
         "generated_tags": [
           "reports",
@@ -1115,23 +1454,33 @@
           "examples",
           "placeholders",
           "row",
-          "values"
+          "larger"
         ]
       },
       "filename": "reports.md",
       "url": "./reports.md",
-      "sha256": "bfd5a99c71194a78fa3a579f25cbef8de88754bebd3d45fd49681981f2c21c3d",
-      "size": 9165,
-      "body_sha256": "b8af8d85261fa2fb2a1cd01d670af4ae069dc034778171c8a295dec59c3fb147",
+      "sha256": "b42d226618ea73ad9eef928c70793ebc28cf2d41eff663d6c3607d4e5d144ad5",
+      "size": 13253,
+      "body_sha256": "c0b4100e989ef8e9133fa74db77cbb738665d4ff417fd923edab75931b8fa192",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
-      "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
-          "source_type": "doc",
+          "source_type": "documentation",
           "source_content_type": "API Reference",
-          "curated_tags": [],
+          "curated_tags": [
+            "reports",
+            "programmatic",
+            "separates",
+            "downstream",
+            "liteparse",
+            "upstream",
+            "examples",
+            "placeholders",
+            "row",
+            "values"
+          ],
           "canonical_tags": [],
           "primary_feature": null,
           "parent_doc": "docs/README.md",
@@ -1140,55 +1489,68 @@
             {
               "anchor": "reports-and-programmatic-use",
               "title": "Reports and programmatic use",
-              "start_line": 8,
-              "end_line": 127,
+              "start_line": 11,
+              "end_line": 303,
               "parent": null
             },
             {
-              "anchor": "inspect-report",
-              "title": "Inspect report",
-              "start_line": 14,
-              "end_line": 44,
+              "anchor": "inspect-report-schema-v3",
+              "title": "Inspect report (schema v3)",
+              "start_line": 21,
+              "end_line": 162,
               "parent": "reports-and-programmatic-use"
             },
             {
-              "anchor": "extract-report",
-              "title": "Extract report",
-              "start_line": 45,
-              "end_line": 68,
+              "anchor": "structured-shape-example-structureshape",
+              "title": "Structured shape example (structure.shape)",
+              "start_line": 79,
+              "end_line": 162,
+              "parent": "inspect-report-schema-v3"
+            },
+            {
+              "anchor": "extract-report-schema-v3",
+              "title": "Extract report (schema v3)",
+              "start_line": 163,
+              "end_line": 229,
               "parent": "reports-and-programmatic-use"
             },
             {
-              "anchor": "migration-from-the-legacy-shape",
-              "title": "Migration from the legacy shape",
-              "start_line": 69,
-              "end_line": 78,
+              "anchor": "media-extraction-receipts-media",
+              "title": "Media extraction receipts (media)",
+              "start_line": 221,
+              "end_line": 229,
+              "parent": "extract-report-schema-v3"
+            },
+            {
+              "anchor": "migration-from-v2-and-legacy-shapes",
+              "title": "Migration from v2 and legacy shapes",
+              "start_line": 230,
+              "end_line": 240,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "rust-api",
               "title": "Rust API",
-              "start_line": 79,
-              "end_line": 110,
+              "start_line": 241,
+              "end_line": 285,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "build-from-source",
               "title": "Build from source",
-              "start_line": 111,
-              "end_line": 122,
+              "start_line": 286,
+              "end_line": 298,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 123,
-              "end_line": 127,
+              "start_line": 299,
+              "end_line": 303,
               "parent": "reports-and-programmatic-use"
             }
           ],
           "path_base": "collection-root",
-          "collection_root": "..",
           "bodymatter": [],
           "keyword_policy": "document-only/v1",
           "keywords": [
@@ -1201,8 +1563,9 @@
             "examples",
             "placeholders",
             "row",
-            "values"
-          ]
+            "larger"
+          ],
+          "collection_root": ".."
         }
       }
     }

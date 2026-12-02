@@ -19,6 +19,7 @@ Build it with Cargo inside a checkout of the Glassbox repository.
 
 See the inherited [native build prerequisites](../../CONTRIBUTING.md#development-prerequisites) for platform details.
 Do not disable Tesseract to make a build pass.
+For runtime helpers and OCR language packs, see [Optional helper dependencies](#optional-helper-dependencies).
 
 ## Build
 
@@ -93,6 +94,23 @@ export TESSDATA_PREFIX="$(brew --prefix)/share/tessdata"
 `--help` lists `parse`, `inspect`, `extract`, and `defaults`.
 `defaults` prints the upstream library default configuration as JSON.
 The fixture inspection exits 0 and prints a plain-text summary starting with `Schema: 3`.
+
+## Optional helper dependencies
+
+Use [the helper installer](../scripts/install-helpers.py) with Python 3 from the repository root to manage optional runtime tools.
+It handles 14 opt-in helpers in three tiers plus pinned `tessdata_fast` packs for OCR.
+
+- **Invoked by Glassbox:** `libreoffice`, `ffmpeg`, `imagemagick`, and Tesseract language packs.
+- **Document and PDF companions:** `chromium`, `qpdf`, and `poppler`.
+- **Companion and local-engine tools:** `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `llamacpp`.
+
+Run the script without `--apply` to preview actions, release digests, and build flags in read-only mode.
+Add `--apply` on an interactive terminal to confirm and execute the displayed plan.
+The installer writes a schema v2 receipt at `~/.config/glassbox/helpers.json` and never edits shell startup files.
+Use `--run` to launch commands with owned tool paths and `TESSDATA_PREFIX`.
+Use `--update` and `--prune` to upgrade or clean up managed tool versions.
+
+Read [Optional dependencies](../DEPENDENCIES.md) for the OS source matrix, CLI flags, `llamacpp` GPU backends, trust rules, and verification status.
 
 ## Distribution
 

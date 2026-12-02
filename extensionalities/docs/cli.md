@@ -3,7 +3,7 @@ schema: "chai.metadata/v2"
 id: "01M8A8KCH8J8GPJAW1JN0BTZ9S"
 type: "documentation"
 title: "CLI reference and parsing"
-tags: ["cli", "reference", "parsing", "args", "liteparse", "runtime", "authoritative", "library", "configuration", "complex"]
+tags: ["cli", "reference", "parsing", "args", "liteparse", "authoritative", "manage", "persistent", "complex", "routes"]
 ---
 # CLI reference and parsing
 

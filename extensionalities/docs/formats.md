@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Guide"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH859QZ4H83EXA9HRA7"
-tags: ["formats", "limits", "identifies", "implies", "lists", "classifies", "overrides", "doc", "inconclusive", "longest"]
+tags: ["formats", "limits", "identifies", "implies", "lists", "classifies", "overrides", "inconclusive", "longest", "decides"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 

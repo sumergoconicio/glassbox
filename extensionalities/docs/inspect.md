@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH87VDMX2AY8PF3JAYG"
-tags: ["metadata", "inspection", "exposing", "subject", "keywords", "serializes", "properties", "advice", "hop", "routing"]
+tags: ["metadata", "inspection", "subject", "keywords", "serializes", "properties", "advice", "hop", "routing", "block"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
