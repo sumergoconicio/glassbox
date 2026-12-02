@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.parse
 from urllib.parse import urlparse
 import urllib.request
@@ -38,7 +39,8 @@ TESSDATA_REVISION = "87416418657359cb625c412a48b6e1d6d41c29bd"
 TESSDATA_BASE = f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{TESSDATA_REVISION}"
 MAX_PACK_BYTES = 64 * 1024 * 1024
 DEFAULT_ASSET_MAX_BYTES = 512 * 1024 * 1024
-LLAMACPP_ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
+ALPACACPP_ASSET_MAX_BYTES = 2 * 1024 * 1024 * 1024
+LLAMACPP_ASSET_MAX_BYTES = ALPACACPP_ASSET_MAX_BYTES
 MAX_ARCHIVE_MEMBERS = 10_000
 _TAR_STREAM_SLACK_BYTES = 64 * 1024 * 1024
 GITHUB_API_MAX_BYTES = 8 * 1024 * 1024
@@ -100,6 +102,9 @@ _VALUE_FLAGS = frozenset({
     "--tess-lang",
     "--tess-sha256",
     "--tools-dir",
+    "--alpaca-backend",
+    "--alpaca-source",
+    "--alpaca-flavor",
     "--llama-backend",
     "--source",
     "--llama-source",
@@ -107,9 +112,21 @@ _VALUE_FLAGS = frozenset({
 RECEIPT_SCHEMA_VERSION = 2
 VALID_RECEIPT_SOURCES = frozenset({"detected", "native", "github", "build"})
 OWNED_RECEIPT_SOURCES = frozenset({"github", "build"})
-LLAMACPP_REPO = "ggml-org/llama.cpp"
-LLAMACPP_GIT_URL = "https://github.com/ggml-org/llama.cpp.git"
-LLAMACPP_TARGETS: tuple[str, ...] = ("llama-cli", "llama-server", "llama-mtmd-cli")
+ALPACACPP_REPO = "sumergoconicio/alpacacpp"
+ALPACACPP_GIT_URL = "https://github.com/sumergoconicio/alpacacpp.git"
+ALPACACPP_DEFAULT_BRANCH = "main"
+ALPACACPP_TARGETS: tuple[str, ...] = (
+    "llama-cli",
+    "llama-server",
+    "llama-mtmd-cli",
+    "alpaca-clairic-head",
+    "alpaca-clairic-live",
+)
+HELPER_ALIASES: dict[str, str] = {"llamacpp": "alpacacpp"}
+LLAMACPP_REPO = ALPACACPP_REPO
+LLAMACPP_GIT_URL = ALPACACPP_GIT_URL
+LLAMACPP_TARGETS = ALPACACPP_TARGETS
+_VALID_ALPACA_FLAVORS = frozenset({"upstream", "bonsai"})
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _LLAMA_BUILD_TAG_RE = re.compile(r"^b[0-9]+$")
 _LLAMA_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
@@ -286,7 +303,7 @@ class LlamaProbe:
 
 @dataclass(frozen=True)
 class LlamaBuildPlan:
-    """Planned local CMake source build of a verified stable llama.cpp tag."""
+    """Planned local CMake source build of a verified Alpaca.cpp release tag or branch commit."""
 
     tag: str
     commit: str
@@ -295,11 +312,13 @@ class LlamaBuildPlan:
     targets: tuple[str, ...]
     tools_dir: Path
     nvcc_dir: str | None = None
+    ref: str | None = None
+    flavor: str = "upstream"
 
 
 @dataclass(frozen=True)
 class LlamaPrebuiltPlan:
-    """Planned prebuilt llama.cpp release download resolved from stable nightly-tag.txt."""
+    """Planned prebuilt Alpaca.cpp release download resolved from stable nightly-tag.txt."""
 
     tag: str
     commit: str
@@ -309,9 +328,14 @@ class LlamaPrebuiltPlan:
     tools_dir: Path
 
 
+AlpacaProbe = LlamaProbe
+AlpacaBuildPlan = LlamaBuildPlan
+AlpacaPrebuiltPlan = LlamaPrebuiltPlan
+
+
 @dataclass(frozen=True)
 class _LlamaAssetQuery:
-    """Normalized query inputs for matching prebuilt llama.cpp release assets."""
+    """Normalized query inputs for matching prebuilt Alpaca.cpp release assets."""
 
     host: Host
     build_tag: str
@@ -321,7 +345,7 @@ class _LlamaAssetQuery:
 
 @dataclass(frozen=True)
 class _LlamaBuildSpec:
-    """Bundled parameters for constructing a llama.cpp source-build ``Step``."""
+    """Bundled parameters for constructing an Alpaca.cpp source-build ``Step``."""
 
     tag: str
     commit: str
@@ -330,6 +354,8 @@ class _LlamaBuildSpec:
     tools_dir: Path
     update: bool = False
     installed_tag: str | None = None
+    ref: str | None = None
+    flavor: str = "upstream"
 
 
 @dataclass(frozen=True)
@@ -339,10 +365,15 @@ class PlanOptions:
     update: bool = False
     source: str | None = None
     tools_dir: Path | None = None
-    llama_backend: str = "auto"
-    llama_source: str | None = None
+    alpaca_backend: str = "auto"
+    alpaca_source: str | None = None
+    alpaca_flavor: str = "upstream"
     receipt: dict | None = None
     opener: object | None = None
+    alpaca_backend_explicit: bool = False
+    alpaca_flavor_explicit: bool = False
+    llama_backend: str | None = None
+    llama_source: str | None = None
     llama_backend_explicit: bool = False
 
 
@@ -768,8 +799,8 @@ CATALOG: dict[str, Helper] = {
             archive_type="auto",
         ),
     ),
-    "llamacpp": Helper(
-        name="llamacpp",
+    "alpacacpp": Helper(
+        name="alpacacpp",
         tier="companion",
         probes=("llama-cli", "llama-server"),
         os_paths={},
@@ -781,10 +812,40 @@ CATALOG: dict[str, Helper] = {
             "dnf": "build",
             "pacman": "build",
             "brew": "build",
-            "winget": "github",
+            "winget": "build",
         },
     ),
 }
+
+
+def canonical_helper_name(helper_name: str) -> str:
+    """Resolve compatibility helper aliases (such as ``llamacpp``) to their catalog name."""
+    return HELPER_ALIASES.get(helper_name, helper_name)
+
+
+def _effective_alpaca_backend(opts: PlanOptions) -> tuple[str, bool]:
+    """Return ``(backend, is_explicit)`` honoring both ``alpaca_*`` and legacy ``llama_*`` fields."""
+    explicit = opts.alpaca_backend_explicit or opts.llama_backend_explicit
+    if opts.llama_backend is not None and not opts.alpaca_backend_explicit and opts.alpaca_backend == "auto":
+        return opts.llama_backend, explicit
+    return opts.alpaca_backend, explicit
+
+
+def _effective_alpaca_source(opts: PlanOptions) -> str | None:
+    """Return the effective Alpaca.cpp source override from ``alpaca_source`` or ``llama_source``."""
+    return opts.alpaca_source if opts.alpaca_source is not None else opts.llama_source
+
+
+def _validate_alpaca_flavor(flavor: str) -> str:
+    """Validate an Alpaca.cpp engine flavor (``upstream`` or ``bonsai``)."""
+    if flavor not in _VALID_ALPACA_FLAVORS:
+        raise ValueError(f"unsupported Alpaca.cpp flavor: {flavor!r}")
+    return flavor
+
+
+def _alpaca_stage_version(tag: str, flavor: str) -> str:
+    """Return the managed version directory name for ``tag`` and ``flavor``."""
+    return f"{tag}-{flavor}" if flavor != "upstream" else tag
 
 
 def _parse_os_release_info(text: str) -> tuple[str | None, str | None]:
@@ -1492,12 +1553,32 @@ def read_v2(receipt: Path) -> dict:
     return _validate_v2_settings(read_receipt(receipt))
 
 
+def _receipt_helper_entry(receipt: dict | None, helper_name: str) -> dict | None:
+    """Return the receipt entry for ``helper_name``, checking legacy aliases when absent."""
+    helpers = (receipt or {}).get("helpers")
+    if not isinstance(helpers, dict):
+        return None
+    canonical = canonical_helper_name(helper_name)
+    entry = helpers.get(receipt_key(canonical))
+    if isinstance(entry, dict):
+        return entry
+    for alias, target in HELPER_ALIASES.items():
+        if target == canonical:
+            legacy = helpers.get(receipt_key(alias))
+            if isinstance(legacy, dict):
+                return legacy
+    return None
+
+
 def _merge_v2_entry(settings: dict, helper_name: str, entry: dict) -> dict:
     """Merge one validated helper entry into a v2 receipt mapping and sync ``libreoffice``."""
     key = receipt_key(helper_name)
     helpers = dict(settings.get("helpers", {}))
     stored_entry = dict(entry)
     helpers[key] = stored_entry
+    for alias, target in HELPER_ALIASES.items():
+        if key == receipt_key(target):
+            helpers.pop(receipt_key(alias), None)
     updated = dict(settings)
     updated["schema"] = RECEIPT_SCHEMA_VERSION
     updated["helpers"] = helpers
@@ -1972,15 +2053,33 @@ def resolve_release_by_tag(repo: str, tag: str, opener=None) -> Release:
 
 
 def resolve_llama_commit(tag: str, opener=None) -> str:
-    """Resolve a stable llama.cpp tag to its 40-character lowercase commit SHA via GitHub API."""
-    safe_tag = _validate_llama_tag(tag)
-    quoted_tag = urllib.parse.quote(safe_tag, safe="")
-    url = f"{GITHUB_API_BASE}/repos/{LLAMACPP_REPO}/commits/{quoted_tag}"
-    payload = _fetch_github_json(url, opener, f"llama.cpp commit {safe_tag}")
+    """Resolve an Alpaca.cpp release tag or branch ref to its 40-char lowercase commit SHA."""
+    safe_ref = _validate_llama_tag(tag)
+    quoted_ref = urllib.parse.quote(safe_ref, safe="")
+    url = f"{GITHUB_API_BASE}/repos/{ALPACACPP_REPO}/commits/{quoted_ref}"
+    payload = _fetch_github_json(url, opener, f"Alpaca.cpp commit {safe_ref}")
     sha = payload.get("sha")
     if not isinstance(sha, str) or not _COMMIT_SHA_RE.fullmatch(sha.lower()):
-        raise ValueError(f"invalid commit SHA returned for {LLAMACPP_REPO}@{safe_tag}: {sha!r}")
+        raise ValueError(f"invalid commit SHA returned for {ALPACACPP_REPO}@{safe_ref}: {sha!r}")
     return sha.lower()
+
+
+resolve_alpaca_commit = resolve_llama_commit
+
+
+def resolve_alpaca_revision(opener=None) -> tuple[str, str, str, Release | None]:
+    """Resolve latest stable Alpaca.cpp release tag, or fall back to verified ``main`` commit."""
+    try:
+        release = resolve_release(ALPACACPP_REPO, opener=opener)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        commit = resolve_llama_commit(ALPACACPP_DEFAULT_BRANCH, opener=opener)
+        version = f"{ALPACACPP_DEFAULT_BRANCH}-{commit[:12]}"
+        return version, ALPACACPP_DEFAULT_BRANCH, commit, None
+    tag = _validate_llama_tag(release.tag)
+    commit = resolve_llama_commit(tag, opener=opener)
+    return tag, tag, commit, release
 
 
 def _normalize_host_platform(host: Host) -> tuple[str, str]:
@@ -2963,8 +3062,9 @@ def _resolve_plan_source(host: Host, helper: Helper, opts: PlanOptions) -> str:
     """Choose the install source for a missing ``helper`` on ``host``."""
     if opts.source is None and package_command is not _DEFAULT_PACKAGE_COMMAND:
         return "native"
-    if helper.name == "llamacpp" and opts.llama_source is not None:
-        return "github" if opts.llama_source == "prebuilt" else "build"
+    alpaca_source = _effective_alpaca_source(opts)
+    if helper.name == "alpacacpp" and alpaca_source is not None:
+        return "github" if alpaca_source == "prebuilt" else "build"
     if opts.source is not None:
         return opts.source
     if host.manager is not None:
@@ -3015,7 +3115,7 @@ def _plan_native_step(host: Host, helper: Helper) -> Step | None:
 
 def _is_owned_receipt_path(helper_name: str, detected_path: str, receipt: dict | None) -> str | None:
     """Return the owned receipt source if ``detected_path`` matches an owned entry, else ``None``."""
-    entry = (receipt or {}).get("helpers", {}).get(receipt_key(helper_name))
+    entry = _receipt_helper_entry(receipt, helper_name)
     if not isinstance(entry, dict) or entry.get("source") not in OWNED_RECEIPT_SOURCES:
         return None
     recorded = entry.get("path")
@@ -3032,7 +3132,7 @@ def _detect_owned_entry(helper: Helper, opts: PlanOptions, host: Host) -> Step |
     """Return an ``Available at`` step if an owned receipt binary is healthy and matches ``opts.source``."""
     if opts.update:
         return None
-    entry = (opts.receipt or {}).get("helpers", {}).get(receipt_key(helper.name))
+    entry = _receipt_helper_entry(opts.receipt, helper.name)
     if not isinstance(entry, dict) or entry.get("source") not in OWNED_RECEIPT_SOURCES:
         return None
     tools_dir = _resolve_tools_dir(opts.tools_dir, host.system)
@@ -3042,12 +3142,16 @@ def _detect_owned_entry(helper: Helper, opts: PlanOptions, host: Host) -> Step |
         return None
     if opts.source not in (None, entry["source"]):
         return None
-    if helper.name == "llamacpp":
-        if opts.llama_source is not None:
-            wanted_source = "github" if opts.llama_source == "prebuilt" else "build"
+    if helper.name == "alpacacpp":
+        alpaca_source = _effective_alpaca_source(opts)
+        if alpaca_source is not None:
+            wanted_source = "github" if alpaca_source == "prebuilt" else "build"
             if entry["source"] != wanted_source:
                 return None
-        if opts.llama_backend_explicit and opts.llama_backend not in ("auto", entry.get("backend")):
+        backend, backend_explicit = _effective_alpaca_backend(opts)
+        if backend_explicit and backend not in ("auto", entry.get("backend")):
+            return None
+        if opts.alpaca_flavor_explicit and opts.alpaca_flavor != entry.get("flavor", "upstream"):
             return None
     ok, _ = _probe_version((str(recorded), *helper.version_argv), marker=helper.marker)
     if not ok:
@@ -3296,27 +3400,35 @@ def _resolve_llama_prebuilt(
     build_tag = raw.decode("utf-8", errors="strict").strip()
     if not _LLAMA_BUILD_TAG_RE.fullmatch(build_tag):
         raise ValueError(f"malformed llama.cpp nightly-tag.txt build tag: {build_tag!r}")
-    build_release = resolve_release_by_tag(LLAMACPP_REPO, build_tag, opener=opener)
+    build_release = resolve_release_by_tag(ALPACACPP_REPO, build_tag, opener=opener)
     assets = _match_llama_prebuilt_assets(build_release, replace(query, build_tag=build_tag))
     return build_tag, assets
 
 
-def _llama_cmake_flags(host: Host, backend: str) -> tuple[str, ...]:
-    """Return verified CMake configure flags for ``backend`` on ``host``."""
+def _llama_cmake_flags(host: Host, backend: str, flavor: str = "upstream") -> tuple[str, ...]:
+    """Return verified CMake configure flags for ``backend`` and ``flavor`` on ``host``."""
+    safe_flavor = _validate_alpaca_flavor(flavor)
+    flags = [
+        f"-DALPACA_FLAVOR={safe_flavor}",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DLLAMA_BUILD_COMMON=ON",
+        "-DLLAMA_BUILD_TOOLS=ON",
+        "-DLLAMA_BUILD_SERVER=ON",
+    ]
     if backend == "cpu":
-        flags = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON"]
+        flags.append("-DGGML_NATIVE=ON")
         if host.system == "Darwin":
             flags.append("-DGGML_METAL=OFF")
     elif backend == "vulkan":
-        flags = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_VULKAN=ON"]
+        flags.append("-DGGML_VULKAN=ON")
         if host.system == "Darwin":
             flags.append("-DGGML_METAL=OFF")
     elif backend == "cuda":
-        flags = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON"]
+        flags.append("-DGGML_CUDA=ON")
     elif backend == "metal":
-        flags = ["-DCMAKE_BUILD_TYPE=Release"]
+        pass
     else:
-        raise ValueError(f"unsupported llama.cpp backend: {backend!r}")
+        raise ValueError(f"unsupported Alpaca.cpp backend: {backend!r}")
     if host.system == "Linux":
         flags.extend((
             "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
@@ -3341,7 +3453,7 @@ def _llama_toolchain_packages(host: Host, probe: LlamaProbe) -> tuple[tuple[str,
     }
     if host.system == "Darwin":
         if missing["compiler"]:
-            return (), "Install the Xcode Command Line Tools (xcode-select --install) before building llama.cpp"
+            return (), "Install the Xcode Command Line Tools (xcode-select --install) before building alpacacpp"
         pkgs = tuple(name for name in ("cmake", "git") if missing[name])
         if pkgs and host.manager != "brew":
             return (), f"Install missing build tools manually ({', '.join(pkgs)})"
@@ -3357,7 +3469,7 @@ def _llama_toolchain_packages(host: Host, probe: LlamaProbe) -> tuple[tuple[str,
             pkgs_list.append("git")
         return tuple(pkgs_list), None
     if any(missing.values()):
-        return (), "Install a C++ compiler, CMake, and git manually before building llama.cpp"
+        return (), "Install a C++ compiler, CMake, and git manually before building alpacacpp"
     return (), None
 
 
@@ -3435,7 +3547,7 @@ def _format_llama_packages(
     packages: tuple[str, ...],
     alternative: Step | None,
 ) -> tuple[tuple[tuple[str, ...], ...], Step | None]:
-    """Format native package commands for llama.cpp deps, or return a manual fallback ``Step``."""
+    """Format native package commands for Alpaca.cpp deps, or return a manual fallback ``Step``."""
     if not packages:
         return (), None
     formatted = _format_native_commands(host, _NativeCommandSpec(packages=packages))
@@ -3443,7 +3555,7 @@ def _format_llama_packages(
         return formatted, None
     pkg_list = ", ".join(packages)
     manual = Step(
-        "llamacpp",
+        "alpacacpp",
         f"Manual action required. Install missing build packages as root or with sudo: {pkg_list}",
         source="manual",
         alternative=alternative,
@@ -3453,12 +3565,18 @@ def _format_llama_packages(
 
 
 def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
-    """Assemble a complete ``llama.cpp`` source-build ``Step`` (with optional Vulkan alternative)."""
+    """Assemble a complete Alpaca.cpp source-build ``Step`` (with optional Vulkan alternative)."""
+    safe_flavor = _validate_alpaca_flavor(spec.flavor)
     notes: list[str] = [_format_llama_probe_summary(spec.probe)]
+    if safe_flavor == "bonsai":
+        notes.append(
+            "Bonsai flavor builds PrismML PQ2_0/PTQ1_0 kernels and requires a full Git clone "
+            "and Python 3 during CMake configure."
+        )
     toolchain_pkgs, manual_reason = _llama_toolchain_packages(host, spec.probe)
     if manual_reason is not None:
         return Step(
-            "llamacpp", f"Manual action required. {manual_reason}", source="manual", notes=tuple(notes), status="manual"
+            "alpacacpp", f"Manual action required. {manual_reason}", source="manual", notes=tuple(notes), status="manual"
         )
     extra_pkgs: list[str] = list(toolchain_pkgs)
     alternative: Step | None = None
@@ -3469,7 +3587,7 @@ def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
         notes.extend(cuda_notes)
         if manual_cuda is not None:
             return Step(
-                "llamacpp", manual_cuda, source="manual", alternative=alternative, notes=tuple(notes), status="manual"
+                "alpacacpp", manual_cuda, source="manual", alternative=alternative, notes=tuple(notes), status="manual"
             )
         extra_pkgs.extend(cuda_pkgs)
     commands, manual_step = _format_llama_packages(host, tuple(dict.fromkeys(extra_pkgs)), alternative)
@@ -3479,18 +3597,21 @@ def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
         tag=spec.tag,
         commit=spec.commit,
         backend=spec.backend,
-        cmake_flags=_llama_cmake_flags(host, spec.backend),
-        targets=LLAMACPP_TARGETS,
+        cmake_flags=_llama_cmake_flags(host, spec.backend, safe_flavor),
+        targets=ALPACACPP_TARGETS,
         tools_dir=spec.tools_dir,
         nvcc_dir=str(Path(spec.probe.nvcc_path).parent) if spec.probe.nvcc_path else None,
+        ref=spec.ref or spec.tag,
+        flavor=safe_flavor,
     )
+    flavor_suffix = f", {safe_flavor}" if safe_flavor != "upstream" else ""
     action = (
-        f"Update {spec.installed_tag} -> {spec.tag} (build {spec.backend})"
+        f"Update {spec.installed_tag} -> {spec.tag} (build {spec.backend}{flavor_suffix})"
         if spec.update and spec.installed_tag
-        else f"Build {spec.tag} from source ({spec.backend})"
+        else f"Build {spec.tag} from source ({spec.backend}{flavor_suffix})"
     )
     return Step(
-        "llamacpp",
+        "alpacacpp",
         action,
         commands=commands,
         source="build",
@@ -3502,25 +3623,38 @@ def _build_llama_source_step(host: Host, spec: _LlamaBuildSpec) -> Step:
 
 
 def _resolve_llama_mode(host: Host, options: PlanOptions) -> str:
-    """Choose ``'prebuilt'`` or ``'build'`` for ``llamacpp`` from flags, receipt, and host OS."""
-    if options.llama_source == "prebuilt":
+    """Choose ``'build'`` or ``'prebuilt'`` for ``alpacacpp`` (defaults to ``'build'`` on all OSes)."""
+    alpaca_source = _effective_alpaca_source(options)
+    if alpaca_source == "prebuilt":
         return "prebuilt"
-    if options.llama_source == "build":
+    if alpaca_source == "build":
         return "build"
     if options.source == "github":
         return "prebuilt"
     if options.update:
-        entry = (options.receipt or {}).get("helpers", {}).get("llamacpp")
+        entry = _receipt_helper_entry(options.receipt, "alpacacpp")
         if isinstance(entry, dict) and entry.get("source") == "github":
             return "prebuilt"
         if isinstance(entry, dict) and entry.get("source") == "build":
             return "build"
-    return "prebuilt" if host.system == "Windows" else "build"
+    return "build"
 
 
-def _plan_llama_prebuilt_step(host: Host, spec: _LlamaBuildSpec, release_opener: tuple[Release, object]) -> Step:
-    """Resolve ``nightly-tag.txt`` and build a prebuilt ``Step`` for ``llamacpp``."""
+def _plan_llama_prebuilt_step(
+    host: Host,
+    spec: _LlamaBuildSpec,
+    release_opener: tuple[Release | None, object],
+) -> Step:
+    """Resolve ``nightly-tag.txt`` and build a prebuilt ``Step``, or gate with manual guidance when absent."""
     release, active_opener = release_opener
+    if release is None or not release.assets:
+        return Step(
+            "alpacacpp",
+            f"Manual action required. No prebuilt GitHub release assets are published yet for "
+            f"{ALPACACPP_REPO}; rerun with --alpaca-source build (the default) to build from source",
+            source="manual",
+            status="manual",
+        )
     query = _LlamaAssetQuery(host=host, build_tag="", backend=spec.backend, cuda_driver=spec.probe.cuda_driver)
     build_tag, assets = _resolve_llama_prebuilt(release, query, active_opener)
     prebuilt_plan = LlamaPrebuiltPlan(
@@ -3537,32 +3671,48 @@ def _plan_llama_prebuilt_step(host: Host, spec: _LlamaBuildSpec, release_opener:
         else f"Install {spec.tag} prebuilt ({build_tag}, {spec.backend})"
     )
     return Step(
-        "llamacpp", action, source="github", build=prebuilt_plan, status="update" if spec.update else "install"
+        "alpacacpp", action, source="github", build=prebuilt_plan, status="update" if spec.update else "install"
     )
 
 
 def _offline_llama_step(mode: str, update: bool) -> Step:
-    """Return a static offline ``llamacpp`` step when no HTTP opener is supplied."""
+    """Return a static offline ``alpacacpp`` step when no HTTP opener is supplied."""
     status = "update" if update else "install"
     if mode == "prebuilt":
-        return Step("llamacpp", f"{'Update' if update else 'Install'} from official GitHub release", source="github", status=status)
-    return Step("llamacpp", f"{'Update build' if update else 'Build'} from latest stable llama.cpp tag", source="build", status=status)
+        return Step(
+            "alpacacpp",
+            f"{'Update' if update else 'Install'} from official GitHub release ({ALPACACPP_REPO})",
+            source="github",
+            status=status,
+        )
+    return Step(
+        "alpacacpp",
+        f"{'Update build' if update else 'Build'} from latest Alpaca.cpp release or main commit",
+        source="build",
+        status=status,
+    )
 
 
 def llama_plan(host: Host, options: PlanOptions, opener=None) -> Step:
-    """Plan a ``llama.cpp`` source build or verified prebuilt installation/update."""
+    """Plan an Alpaca.cpp source build or gated prebuilt installation/update."""
     active_opener = opener if opener is not None else options.opener
     mode = _resolve_llama_mode(host, options)
     if active_opener is None:
         return _offline_llama_step(mode, options.update)
-    entry = (options.receipt or {}).get("helpers", {}).get("llamacpp")
+    entry = _receipt_helper_entry(options.receipt, "alpacacpp")
     owned = entry if isinstance(entry, dict) and entry.get("source") in OWNED_RECEIPT_SOURCES else None
     installed_tag = owned.get("version") if (options.update and owned) else None
     recorded_backend = owned.get("backend") if (options.update and owned) else None
-    use_recorded = not options.llama_backend_explicit and isinstance(recorded_backend, str) and bool(recorded_backend)
-    requested_backend = recorded_backend if use_recorded else options.llama_backend
-    release = resolve_release(LLAMACPP_REPO, opener=active_opener)
-    tag = _validate_llama_tag(release.tag)
+    recorded_flavor = owned.get("flavor", "upstream") if (options.update and owned) else "upstream"
+    requested_backend_opt, backend_explicit = _effective_alpaca_backend(options)
+    use_recorded = not backend_explicit and isinstance(recorded_backend, str) and bool(recorded_backend)
+    requested_backend = recorded_backend if use_recorded else requested_backend_opt
+    flavor = _validate_alpaca_flavor(
+        options.alpaca_flavor
+        if options.alpaca_flavor_explicit or not (options.update and owned)
+        else (recorded_flavor if isinstance(recorded_flavor, str) and recorded_flavor else "upstream")
+    )
+    tag, ref, commit, release = resolve_alpaca_revision(opener=active_opener)
     probe = probe_llama_env(host)
     backend = select_llama_backend(host, requested_backend, probe)
     wanted_source = "github" if mode == "prebuilt" else "build"
@@ -3571,10 +3721,10 @@ def llama_plan(host: Host, options: PlanOptions, opener=None) -> Step:
         and owned is not None
         and installed_tag == tag
         and wanted_source == owned["source"]
-        and (not options.llama_backend_explicit or backend == recorded_backend)
+        and (not backend_explicit or backend == recorded_backend)
+        and (wanted_source != "build" or flavor == recorded_flavor)
     ):
-        return Step("llamacpp", f"Up to date ({installed_tag})", source=owned["source"], status="up_to_date")
-    commit = resolve_llama_commit(tag, opener=active_opener)
+        return Step("alpacacpp", f"Up to date ({installed_tag})", source=owned["source"], status="up_to_date")
     tools_dir = _require_tools_dir_no_pathsep(_resolve_tools_dir(options.tools_dir, host.system))
     spec = _LlamaBuildSpec(
         tag=tag,
@@ -3584,10 +3734,17 @@ def llama_plan(host: Host, options: PlanOptions, opener=None) -> Step:
         tools_dir=tools_dir,
         update=options.update,
         installed_tag=installed_tag,
+        ref=ref,
+        flavor=flavor,
     )
     if mode == "prebuilt":
         return _plan_llama_prebuilt_step(host, spec, (release, active_opener))
     return _build_llama_source_step(host, spec)
+
+
+alpaca_plan = llama_plan
+probe_alpaca_env = probe_llama_env
+select_alpaca_backend = select_llama_backend
 
 
 def _llama_build_env(plan: LlamaBuildPlan) -> dict[str, str]:
@@ -3673,13 +3830,13 @@ def _parse_available_device_lines(text: str) -> list[str] | None:
 
 def _smoke_test_llama(cli_path: Path, backend: str) -> None:
     """Run ``llama-cli --version`` and (for GPU backends) ``--list-devices`` inside staging."""
-    hint = "Try --llama-backend vulkan, --llama-backend cpu, or --llama-source prebuilt."
+    hint = "Try --alpaca-backend vulkan or --alpaca-backend cpu."
     try:
         ver = subprocess.run((str(cli_path), "--version"), capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"llama.cpp smoke test (--version) failed: {error}. {hint}") from error
+        raise ValueError(f"Alpaca.cpp smoke test (--version) failed: {error}. {hint}") from error
     if ver.returncode != 0:
-        raise ValueError(f"llama.cpp smoke test (--version) exited {ver.returncode}. {hint}")
+        raise ValueError(f"Alpaca.cpp smoke test (--version) exited {ver.returncode}. {hint}")
     device_re = _LLAMA_BACKEND_DEVICE_RES.get(backend)
     if device_re is None:
         return
@@ -3688,14 +3845,14 @@ def _smoke_test_llama(cli_path: Path, backend: str) -> None:
             (str(cli_path), "--list-devices"), capture_output=True, text=True, errors="replace", timeout=15
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"llama.cpp smoke test (--list-devices) failed: {error}. {hint}") from error
+        raise ValueError(f"Alpaca.cpp smoke test (--list-devices) failed: {error}. {hint}") from error
     if devs.returncode != 0:
-        raise ValueError(f"llama.cpp smoke test (--list-devices) exited {devs.returncode}. {hint}")
+        raise ValueError(f"Alpaca.cpp smoke test (--list-devices) exited {devs.returncode}. {hint}")
     device_lines = _parse_available_device_lines(devs.stdout or "")
     if device_lines is None:
         device_lines = _parse_available_device_lines(devs.stderr or "") or []
     if not any(device_re.match(line) for line in device_lines):
-        raise ValueError(f"llama.cpp smoke test found zero {backend} devices. {hint}")
+        raise ValueError(f"Alpaca.cpp smoke test found zero {backend} devices. {hint}")
 
 
 def _merge_extra_staging_tree(src_root: Path, dst_dir: Path) -> None:
@@ -3736,14 +3893,20 @@ def _stage_prebuilt_extras(staging: Path, cli_dir: Path, extras_opener: tuple[tu
             _rmtree_staging(extra_dir)
 
 
-def _clone_and_verify_llama_source(src_dir: Path, tag: str, expected_commit: str) -> None:
-    """Clone ``tag`` with ``--no-checkout``, verify ``HEAD`` commit, then checkout safely."""
+def _clone_and_verify_llama_source(
+    src_dir: Path,
+    ref: str,
+    expected_commit: str,
+    shallow: bool = True,
+) -> None:
+    """Clone ``ref`` with ``--no-checkout``, verify ``HEAD`` commit, then checkout safely."""
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     git_guard = ("-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false")
+    depth_args = ("--depth", "1") if shallow else ()
     subprocess.run(
         (
             "git", *git_guard, "-c", "protocol.file.allow=never",
-            "clone", "--no-checkout", "--depth", "1", "--branch", tag, "--", LLAMACPP_GIT_URL, str(src_dir),
+            "clone", "--no-checkout", *depth_args, "--branch", ref, "--", ALPACACPP_GIT_URL, str(src_dir),
         ),
         check=True, env=git_env,
     )
@@ -3753,7 +3916,7 @@ def _clone_and_verify_llama_source(src_dir: Path, tag: str, expected_commit: str
     )
     actual_commit = (rev.stdout or "").strip().lower()
     if not _COMMIT_SHA_RE.fullmatch(actual_commit) or not hmac.compare_digest(actual_commit, expected_commit):
-        raise ValueError(f"llama.cpp tag commit mismatch for {tag}: expected {expected_commit}, got {actual_commit}")
+        raise ValueError(f"Alpaca.cpp commit mismatch for {ref}: expected {expected_commit}, got {actual_commit}")
     subprocess.run(
         ("git", *git_guard, "-C", str(src_dir), "checkout", "--force", "HEAD"),
         check=True, env=git_env,
@@ -3761,19 +3924,33 @@ def _clone_and_verify_llama_source(src_dir: Path, tag: str, expected_commit: str
 
 
 def _apply_llama_source_build(plan: LlamaBuildPlan, target_obj: ReceiptTarget) -> Path:
-    """Clone, verify tag commit, build, smoke test, promote, and activate a source build."""
+    """Clone, verify commit, build ``extensionalities/``, smoke test, promote, and activate."""
     tag = _validate_llama_tag(plan.tag)
+    ref = _validate_llama_tag(plan.ref or plan.tag)
+    flavor = _validate_alpaca_flavor(plan.flavor)
     expected_commit = plan.commit.lower()
     if not _COMMIT_SHA_RE.fullmatch(expected_commit):
-        raise ValueError(f"invalid expected llama.cpp commit SHA: {plan.commit!r}")
+        raise ValueError(f"invalid expected Alpaca.cpp commit SHA: {plan.commit!r}")
     _require_tools_dir_no_pathsep(plan.tools_dir)
     staged_rel: list[Path] = []
 
     def _populate(staging: Path) -> None:
         src_dir, build_dir, bin_dir = staging / "src", staging / "build", staging / "bin"
-        _clone_and_verify_llama_source(src_dir, tag, expected_commit)
+        _clone_and_verify_llama_source(src_dir, ref, expected_commit, shallow=(flavor != "bonsai"))
+        cmake_src = src_dir / "extensionalities"
+        if not (cmake_src / "CMakeLists.txt").is_file():
+            raise ValueError(f"Alpaca.cpp checkout missing extensionalities/CMakeLists.txt for {ref}")
+        if flavor == "bonsai" and not (cmake_src / "bonsai" / "manifest.json").is_file():
+            raise ValueError(
+                f"Alpaca.cpp revision {tag} does not include extensionalities/bonsai/manifest.json "
+                "required for --alpaca-flavor bonsai"
+            )
         build_env = _llama_build_env(plan)
-        subprocess.run(("cmake", "-S", str(src_dir), "-B", str(build_dir), *plan.cmake_flags), check=True, env=build_env)
+        subprocess.run(
+            ("cmake", "-S", str(cmake_src), "-B", str(build_dir), *plan.cmake_flags),
+            check=True,
+            env=build_env,
+        )
         jobs = str(os.cpu_count() or 1)
         subprocess.run(
             ("cmake", "--build", str(build_dir), "--config", "Release", "--target", *plan.targets, "-j", jobs),
@@ -3785,18 +3962,21 @@ def _apply_llama_source_build(plan: LlamaBuildPlan, target_obj: ReceiptTarget) -
         _smoke_test_llama(cli_path, plan.backend)
         staged_rel.append(cli_path.relative_to(staging))
 
-    final_dir = stage_and_promote(StageRequest(plan.tools_dir, "llamacpp", tag), _populate)
+    stage_ver = _alpaca_stage_version(tag, flavor)
+    final_dir = stage_and_promote(StageRequest(plan.tools_dir, "alpacacpp", stage_ver), _populate)
     try:
-        final_cli = _stat_regular_file(reject_symlinks(final_dir / staged_rel[0]), "llamacpp", nofollow=True)
+        final_cli = _stat_regular_file(reject_symlinks(final_dir / staged_rel[0]), "alpacacpp", nofollow=True)
         entry = {
             "path": str(final_cli),
             "source": "build",
             "version": tag,
+            "ref": ref,
             "commit": expected_commit,
             "backend": plan.backend,
+            "flavor": flavor,
             "build_flags": list(plan.cmake_flags),
         }
-        activate(target_obj, "llamacpp", entry)
+        activate(target_obj, "alpacacpp", entry)
     except BaseException:
         _rmtree_staging(final_dir)
         raise
@@ -3804,20 +3984,20 @@ def _apply_llama_source_build(plan: LlamaBuildPlan, target_obj: ReceiptTarget) -
 
 
 def _apply_llama_prebuilt(plan: LlamaPrebuiltPlan, target_obj: ReceiptTarget, opener=None) -> Path:
-    """Download, verify, extract, smoke test, promote, and activate a prebuilt llama.cpp release."""
+    """Download, verify, extract, smoke test, promote, and activate a prebuilt Alpaca.cpp release."""
     tag = _validate_llama_tag(plan.tag)
     build_tag = _validate_llama_tag(plan.build_tag)
     expected_commit = plan.commit.lower()
     if not _COMMIT_SHA_RE.fullmatch(expected_commit) or not plan.assets:
-        raise ValueError("invalid llama.cpp prebuilt plan")
+        raise ValueError("invalid Alpaca.cpp prebuilt plan")
     _require_tools_dir_no_pathsep(plan.tools_dir)
     staged_rel: list[Path] = []
 
     def _populate(staging: Path) -> None:
         main_asset = plan.assets[0]
-        dl_opts = DownloadOptions(limit=LLAMACPP_ASSET_MAX_BYTES, opener=opener, label=main_asset.name)
+        dl_opts = DownloadOptions(limit=ALPACACPP_ASSET_MAX_BYTES, opener=opener, label=main_asset.name)
         main_dl = verified_download_file(staging / main_asset.name, main_asset, dl_opts)
-        extract_archive(main_dl, staging, ExtractOptions(max_bytes=LLAMACPP_ASSET_MAX_BYTES))
+        extract_archive(main_dl, staging, ExtractOptions(max_bytes=ALPACACPP_ASSET_MAX_BYTES))
         main_dl.unlink()
         cli_names = ("llama-cli.exe", "llama-cli") if os.name == "nt" else ("llama-cli", "llama-cli.exe")
         rel_cli = _find_staged_binary(staging, cli_names, "Linux")
@@ -3828,9 +4008,9 @@ def _apply_llama_prebuilt(plan: LlamaPrebuiltPlan, target_obj: ReceiptTarget, op
         _smoke_test_llama(cli_path, plan.backend)
         staged_rel.append(rel_cli)
 
-    final_dir = stage_and_promote(StageRequest(plan.tools_dir, "llamacpp", build_tag), _populate)
+    final_dir = stage_and_promote(StageRequest(plan.tools_dir, "alpacacpp", build_tag), _populate)
     try:
-        final_cli = _stat_regular_file(reject_symlinks(final_dir / staged_rel[0]), "llamacpp", nofollow=True)
+        final_cli = _stat_regular_file(reject_symlinks(final_dir / staged_rel[0]), "alpacacpp", nofollow=True)
         entry = {
             "path": str(final_cli),
             "source": "github",
@@ -3840,7 +4020,7 @@ def _apply_llama_prebuilt(plan: LlamaPrebuiltPlan, target_obj: ReceiptTarget, op
             "backend": plan.backend,
             "assets": [{"name": asset.name, "sha256": asset.sha256} for asset in plan.assets],
         }
-        activate(target_obj, "llamacpp", entry)
+        activate(target_obj, "alpacacpp", entry)
     except BaseException:
         _rmtree_staging(final_dir)
         raise
@@ -3848,7 +4028,7 @@ def _apply_llama_prebuilt(plan: LlamaPrebuiltPlan, target_obj: ReceiptTarget, op
 
 
 def llama_build(step: Step, receipt_target: Path | ReceiptTarget, opener=None) -> Path:
-    """Execute a planned ``llama.cpp`` source build or prebuilt install and activate the receipt."""
+    """Execute a planned Alpaca.cpp source build or prebuilt install and activate the receipt."""
     plan = step.build
     if not isinstance(plan, (LlamaBuildPlan, LlamaPrebuiltPlan)):
         raise ValueError("llama_build requires a Step with LlamaBuildPlan or LlamaPrebuiltPlan")
@@ -3860,6 +4040,9 @@ def llama_build(step: Step, receipt_target: Path | ReceiptTarget, opener=None) -
     if isinstance(plan, LlamaBuildPlan):
         return _apply_llama_source_build(plan, target_obj)
     return _apply_llama_prebuilt(plan, target_obj, opener=opener)
+
+
+alpaca_build = llama_build
 
 
 def _plan_github_step(host: Host, helper: Helper, opts: PlanOptions) -> Step:
@@ -3893,7 +4076,7 @@ def _plan_github_step(host: Host, helper: Helper, opts: PlanOptions) -> Step:
 
 def _plan_update_step(host: Host, helper: Helper, opts: PlanOptions) -> Step | None:
     """Plan an ownership-scoped update for ``helper``, or return ``None`` for normal install."""
-    entry = (opts.receipt or {}).get("helpers", {}).get(receipt_key(helper.name))
+    entry = _receipt_helper_entry(opts.receipt, helper.name)
     if entry is None:
         if _detect_with_compat(host, helper) is not None:
             return Step(helper.name, "Externally managed — skipped", source="detected", status="skipped")
@@ -3913,12 +4096,12 @@ def _plan_update_step(host: Host, helper: Helper, opts: PlanOptions) -> Step | N
                 status="update",
             )
         return Step(helper.name, _manual_action_message(host, helper, "native"), source="manual", status="manual")
-    if helper.name == "llamacpp" and source in OWNED_RECEIPT_SOURCES:
+    if helper.name == "alpacacpp" and source in OWNED_RECEIPT_SOURCES:
         return llama_plan(host, opts, opts.opener)
     if source == "github":
         return _plan_github_step(host, helper, opts)
     if source == "build":
-        return Step(helper.name, "Update build from latest stable tag", source="build", status="update")
+        return Step(helper.name, "Update build from latest release or main commit", source="build", status="update")
     return None
 
 
@@ -3953,7 +4136,7 @@ def plan_helper(host: Host, helper: Helper, options: PlanOptions | None = None) 
     if selected_source == "native":
         if step := _plan_native_step(host, helper):
             return step
-    elif helper.name == "llamacpp" and selected_source in ("build", "github"):
+    elif helper.name == "alpacacpp" and selected_source in ("build", "github"):
         return llama_plan(host, opts, opts.opener)
     elif selected_source == "github" and (
         helper.github is not None or "github" in helper.default_source.values()
@@ -3964,7 +4147,7 @@ def plan_helper(host: Host, helper: Helper, options: PlanOptions | None = None) 
 
 def plan(helper, system):
     """Plan setup for a named ``helper`` on ``system`` (compatibility wrapper)."""
-    return plan_helper(_host_for_system(system), CATALOG[helper], PlanOptions())
+    return plan_helper(_host_for_system(system), CATALOG[canonical_helper_name(helper)], PlanOptions())
 
 
 def _is_apt_update_command(command: tuple[str, ...]) -> bool:
@@ -4066,7 +4249,7 @@ class _GithubStageSpec:
 def _build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for ``install-helpers.py``."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("helpers", nargs="*", choices=tuple(CATALOG.keys()))
+    parser.add_argument("helpers", nargs="*", choices=(*CATALOG.keys(), *HELPER_ALIASES.keys()))
     parser.add_argument("--apply", action="store_true", help="Ask for approval before applying the displayed plan")
     parser.add_argument("--receipt", type=Path, default=Path.home() / ".config/glassbox/helpers.json")
     parser.add_argument("--tessdata-dir", type=Path, help="Destination for selected Tesseract language packs")
@@ -4093,15 +4276,36 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--tools-dir", type=Path, help="Directory for managed tool installs")
     parser.add_argument(
-        "--llama-backend",
+        "--alpaca-backend",
+        dest="alpaca_backend",
         choices=("auto", "cpu", "vulkan", "cuda", "metal"),
         default=None,
-        help="Backend to select when building or installing llama.cpp",
+        help="Backend to select when building or installing Alpaca.cpp",
+    )
+    parser.add_argument(
+        "--llama-backend",
+        dest="alpaca_backend",
+        choices=("auto", "cpu", "vulkan", "cuda", "metal"),
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--alpaca-source",
+        dest="alpaca_source",
+        choices=("build", "prebuilt"),
+        help="Override the default install source for Alpaca.cpp",
     )
     parser.add_argument(
         "--llama-source",
+        dest="alpaca_source",
         choices=("build", "prebuilt"),
-        help="Override the default install source for llama.cpp",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--alpaca-flavor",
+        choices=("upstream", "bonsai"),
+        default=None,
+        help="Alpaca.cpp engine flavor to build (upstream or bonsai; defaults to upstream)",
     )
     parser.add_argument("--run", nargs=argparse.REMAINDER, help="Launch a command with the saved helper environment")
     return parser
@@ -4119,8 +4323,9 @@ def _is_invalid_run_combo(args: argparse.Namespace, run_command: list[str]) -> b
         or args.update
         or args.prune
         or args.source is not None
-        or args.llama_source is not None
-        or args.llama_backend is not None
+        or args.alpaca_source is not None
+        or args.alpaca_backend is not None
+        or args.alpaca_flavor is not None
     )
 
 
@@ -4132,13 +4337,14 @@ def _is_invalid_prune_combo(args: argparse.Namespace) -> bool:
         or bool(args.tess_sha256)
         or args.tessdata_dir is not None
         or args.source is not None
-        or args.llama_source is not None
-        or args.llama_backend is not None
+        or args.alpaca_source is not None
+        or args.alpaca_backend is not None
+        or args.alpaca_flavor is not None
     )
 
 
 def _print_step_details(step: Step, indent: str = "  ") -> None:
-    """Print commands, downloads, llama.cpp build/prebuilt metadata, notes, and alternatives."""
+    """Print commands, downloads, Alpaca.cpp build/prebuilt metadata, notes, and alternatives."""
     for command in step.commands:
         print(f"{indent}{list(command)!r}")
     for download in step.downloads:
@@ -4148,11 +4354,16 @@ def _print_step_details(step: Step, indent: str = "  ") -> None:
         print(f"{indent}sha256: {download.asset.sha256}")
         print(f"{indent}dest: {dest}")
     if isinstance(step.build, LlamaBuildPlan):
-        print(f"{indent}source: {LLAMACPP_GIT_URL} tag {step.build.tag} (commit {step.build.commit[:12]})")
+        ref = step.build.ref or step.build.tag
+        ref_kind = "tag" if ref == step.build.tag else "branch"
+        stage_ver = _alpaca_stage_version(step.build.tag, step.build.flavor)
+        print(f"{indent}source: {ALPACACPP_GIT_URL} {ref_kind} {ref} (commit {step.build.commit[:12]})")
+        print(f"{indent}flavor: {step.build.flavor}")
         print(f"{indent}backend: {step.build.backend}")
+        print(f"{indent}cmake source: extensionalities")
         print(f"{indent}cmake flags: {' '.join(step.build.cmake_flags)}")
         print(f"{indent}targets: {', '.join(step.build.targets)}")
-        print(f"{indent}dest: {step.build.tools_dir / step.helper / step.build.tag}")
+        print(f"{indent}dest: {step.build.tools_dir / step.helper / stage_ver}")
     elif isinstance(step.build, LlamaPrebuiltPlan):
         print(
             f"{indent}release: {step.build.tag} (commit {step.build.commit[:12]}, "
@@ -4450,12 +4661,13 @@ def plan_prune(
     raw_helpers = receipt.get("helpers", {})
     if not isinstance(raw_helpers, dict):
         raise ValueError("receipt 'helpers' must be a JSON object")
-    wanted = {receipt_key(name) for name in helpers}
+    wanted = {receipt_key(canonical_helper_name(name)) for name in helpers}
     key_to_name = {receipt_key(name): name for name in CATALOG}
     grouped: dict[str, list[dict]] = {}
     for key, entry in raw_helpers.items():
         norm_key = receipt_key(_validate_helper_key(key, "receipt helper key"))
-        if wanted and norm_key not in wanted:
+        canon_key = receipt_key(canonical_helper_name(norm_key))
+        if wanted and canon_key not in wanted and norm_key not in wanted:
             continue
         if isinstance(entry, dict) and entry.get("source") in OWNED_RECEIPT_SOURCES:
             grouped.setdefault(norm_key, []).append(entry)
@@ -4542,9 +4754,12 @@ def _run_prune(args: argparse.Namespace, receipt: Path) -> int:
 def _resolve_update_helpers(args: argparse.Namespace, receipt: Path) -> tuple[list[str], bool]:
     """Select recorded catalog helpers for bare ``--update``; return ``(helpers, empty_update)``."""
     if not (args.update and not args.helpers and not args.tess_lang):
-        return list(args.helpers), False
+        return [canonical_helper_name(name) for name in args.helpers], False
     existing = _read_existing_receipt(receipt)
-    recorded = set((existing or {}).get("helpers", {}).keys())
+    recorded = {
+        receipt_key(canonical_helper_name(key))
+        for key in (existing or {}).get("helpers", {}).keys()
+    }
     selected = [name for name in CATALOG if receipt_key(name) in recorded]
     if not selected:
         print("No recorded helpers to update.")
@@ -4608,7 +4823,12 @@ def _apply_llama_steps(ctx: _ApplyContext) -> bool:
         try:
             target = ReceiptTarget(ctx.receipt, step.build.tools_dir)
             final_cli = llama_build(step, target, opener=ctx.opener)
-            print(f"Installed {step.helper} {step.build.tag} ({step.build.backend}) at {final_cli}")
+            flavor_note = (
+                f", {step.build.flavor}"
+                if isinstance(step.build, LlamaBuildPlan) and step.build.flavor != "upstream"
+                else ""
+            )
+            print(f"Installed {step.helper} {step.build.tag} ({step.build.backend}{flavor_note}) at {final_cli}")
             print(f"PATH hint: add {final_cli.parent} to PATH or run with --run")
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             print(f"{step.helper}: {error}", file=sys.stderr)
@@ -4685,13 +4905,15 @@ def _prepare_plan_context(
         update=args.update,
         source=args.source,
         tools_dir=args.tools_dir,
-        llama_backend=args.llama_backend or "auto",
-        llama_backend_explicit=args.llama_backend is not None,
-        llama_source=args.llama_source,
+        alpaca_backend=args.alpaca_backend or "auto",
+        alpaca_backend_explicit=args.alpaca_backend is not None,
+        alpaca_source=args.alpaca_source,
+        alpaca_flavor=args.alpaca_flavor or "upstream",
+        alpaca_flavor_explicit=args.alpaca_flavor is not None,
         receipt=existing_receipt,
         opener=opener,
     )
-    selected_helpers = tuple(dict.fromkeys(args.helpers))
+    selected_helpers = tuple(dict.fromkeys(canonical_helper_name(name) for name in args.helpers))
     raw_steps = tuple(plan_helper(host, CATALOG[name], options) for name in selected_helpers)
     steps = _dedupe_apt_update(list(raw_steps))
     commands = tuple(command for step in steps for command in step.commands)

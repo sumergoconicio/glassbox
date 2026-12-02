@@ -1576,13 +1576,13 @@ class OwnershipScopedUpdateTests(unittest.TestCase):
                     "chromium": {"path": "/usr/bin/google-chrome", "source": "detected", "version": "131.0"},
                     "ffmpeg": {"path": "/usr/bin/ffmpeg", "source": "native", "version": "7.0"},
                     "yt_dlp": {"path": str(tools / "yt-dlp" / "2026.10.01" / "yt-dlp"), "source": "github", "version": "2026.10.01"},
-                    "llamacpp": {"path": str(tools / "llamacpp" / "v1.1.0" / "llama-cli"), "source": "build", "version": "v1.1.0", "backend": "cpu"},
+                    "alpacacpp": {"path": str(tools / "alpacacpp" / "v1.1.0" / "llama-cli"), "source": "build", "version": "v1.1.0", "backend": "cpu"},
                 },
             }
             receipt.write_text(json.dumps(receipt_data), encoding="utf-8")
             routes = _fake_release_routes(self.mod, _FakeReleaseSpec("yt-dlp/yt-dlp", "2026.11.23", "yt-dlp_musllinux", b"bin"))
-            llama_rel_url = f"{self.mod.GITHUB_API_BASE}/repos/ggml-org/llama.cpp/releases/latest"
-            llama_sha_url = f"{self.mod.GITHUB_API_BASE}/repos/ggml-org/llama.cpp/commits/v1.2.0"
+            llama_rel_url = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.ALPACACPP_REPO}/releases/latest"
+            llama_sha_url = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.ALPACACPP_REPO}/commits/v1.2.0"
             routes[llama_rel_url] = FakeResponse(_release_json("v1.2.0", []), url=llama_rel_url)
             routes[llama_sha_url] = FakeResponse(json.dumps({"sha": "a" * 40}).encode("utf-8"), url=llama_sha_url)
             cpu_probe = self.mod.LlamaProbe(compiler_path="/usr/bin/c++", cmake_path="/usr/bin/cmake", git_path="/usr/bin/git")
@@ -1596,7 +1596,7 @@ class OwnershipScopedUpdateTests(unittest.TestCase):
             self.assertIn("['/usr/bin/apt-get', 'install', '--only-upgrade', 'ffmpeg']", text)
             self.assertNotIn("7.0 ->", text)
             self.assertIn("yt-dlp — Update 2026.10.01 -> 2026.11.23", text)
-            self.assertIn("llamacpp — Update v1.1.0 -> v1.2.0 (build cpu)", text)
+            self.assertIn("alpacacpp — Update v1.1.0 -> v1.2.0 (build cpu)", text)
 
             with mock.patch.object(
                 self.mod, "detect", return_value=self.mod.Detected(path="/usr/bin/qpdf", version="12.0")
@@ -1958,9 +1958,9 @@ class OwnedReceiptPathPrecedenceTests(unittest.TestCase):
                     )
 
     def test_owned_llamacpp_on_path_honors_backend_and_source_overrides(self):
-        """Confirm ``--llama-backend`` and ``--llama-source`` ignore an owned ``llamacpp`` on ``PATH``."""
+        """Confirm ``--alpaca-backend``, ``--alpaca-flavor``, and ``--alpaca-source`` ignore owned ``alpacacpp`` on ``PATH``."""
         ubuntu = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
-        helper = self.mod.CATALOG["llamacpp"]
+        helper = self.mod.CATALOG["alpacacpp"]
         probe = self.mod.LlamaProbe(
             vulkan_loader=True,
             vulkan_headers=True,
@@ -1972,13 +1972,13 @@ class OwnedReceiptPathPrecedenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tools, receipt = root / "tools", root / "helpers.json"
-            cli_bin = tools / "llamacpp" / "v1.1.0" / "bin" / "llama-cli"
+            cli_bin = tools / "alpacacpp" / "v1.1.0" / "bin" / "llama-cli"
             self._write_exec(cli_bin, "version: 12774")
             self._write_exec(cli_bin.parent / "llama-server", "version: 12774")
             self.mod.activate(
                 self.mod.ReceiptTarget(receipt, tools),
-                "llamacpp",
-                {"path": str(cli_bin), "source": "build", "version": "v1.1.0", "backend": "cpu"},
+                "alpacacpp",
+                {"path": str(cli_bin), "source": "build", "version": "v1.1.0", "backend": "cpu", "flavor": "upstream"},
             )
             saved = self.mod.read_v2(receipt)
             with (
@@ -1988,12 +1988,17 @@ class OwnedReceiptPathPrecedenceTests(unittest.TestCase):
                 vk_step = self.mod.plan_helper(
                     ubuntu,
                     helper,
-                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, llama_backend="vulkan", llama_backend_explicit=True),
+                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, alpaca_backend="vulkan", alpaca_backend_explicit=True),
+                )
+                bonsai_step = self.mod.plan_helper(
+                    ubuntu,
+                    helper,
+                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, alpaca_flavor="bonsai", alpaca_flavor_explicit=True),
                 )
                 pre_step = self.mod.plan_helper(
                     ubuntu,
                     helper,
-                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, llama_source="prebuilt"),
+                    self.mod.PlanOptions(tools_dir=tools, receipt=saved, alpaca_source="prebuilt"),
                 )
                 reused_step = self.mod.plan_helper(
                     ubuntu,
@@ -2002,6 +2007,8 @@ class OwnedReceiptPathPrecedenceTests(unittest.TestCase):
                 )
         self.assertEqual(vk_step.source, "build")
         self.assertNotIn("Available at", vk_step.action)
+        self.assertEqual(bonsai_step.source, "build")
+        self.assertNotIn("Available at", bonsai_step.action)
         self.assertEqual(pre_step.source, "github")
         self.assertNotIn("Available at", pre_step.action)
         self.assertEqual(reused_step.source, "build")
@@ -2114,11 +2121,11 @@ class AuditPass2RegressionTests(unittest.TestCase):
             self.assertIn("Manual setup still required for poppler.", out_manual.getvalue())
 
             ok_steps = (
-                self.mod.Step("llamacpp", "Custom text", source="build", status="available"),
-                self.mod.Step("llamacpp", "Custom text", source="build", status="up_to_date"),
+                self.mod.Step("alpacacpp", "Custom text", source="build", status="available"),
+                self.mod.Step("alpacacpp", "Custom text", source="build", status="up_to_date"),
             )
             ok_ctx = self.mod._ApplyContext(
-                host=host, helpers=("llamacpp",), steps=ok_steps, commands=(),
+                host=host, helpers=("alpacacpp",), steps=ok_steps, commands=(),
                 receipt=receipt, tessdata=tessdata, languages=(), missing=(),
                 sha256_overrides={}, record=False, tools_dir=None, opener=None, update=False,
             )

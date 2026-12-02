@@ -103,7 +103,7 @@ Moved to [Automation](docs/automation.md#one-time-activation-checklist).
 ## Docs and support
 
 - [User guides](docs/README.md): installation, CLI, inspection, extraction, formats, automation, reports, and troubleshooting.
-- [Optional dependencies](DEPENDENCIES.md): cross-platform helper installer (`scripts/install-helpers.py`), 14 opt-in tools, `tessdata_fast` packs, `--update`, `--prune`, `llamacpp`, and `--run`.
+- [Optional dependencies](DEPENDENCIES.md): cross-platform helper installer (`scripts/install-helpers.py`), 14 opt-in tools, `tessdata_fast` packs, `--update`, `--prune`, `alpacacpp`, and `--run`.
 - [CLI implementation](crates/litx/src/main.rs) and [CLI tests](crates/litx/tests/inspect_cli.rs).
 - [Inspection library](crates/litx-inspect/src/lib.rs).
 - [Issue tracker](https://github.com/sumergoconicio/glassbox/issues).

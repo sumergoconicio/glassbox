@@ -102,7 +102,7 @@ It handles 14 opt-in helpers in three tiers plus pinned `tessdata_fast` packs fo
 
 - **Invoked by Glassbox:** `libreoffice`, `ffmpeg`, `imagemagick`, and Tesseract language packs.
 - **Document and PDF companions:** `chromium`, `qpdf`, and `poppler`.
-- **Companion and local-engine tools:** `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `llamacpp`.
+- **Companion and local-engine tools:** `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `alpacacpp`.
 
 Run the script without `--apply` to preview actions, release digests, and build flags in read-only mode.
 Add `--apply` on an interactive terminal to confirm and execute the displayed plan.
@@ -110,7 +110,7 @@ The installer writes a schema v2 receipt at `~/.config/glassbox/helpers.json` an
 Use `--run` to launch commands with owned tool paths and `TESSDATA_PREFIX`.
 Use `--update` and `--prune` to upgrade or clean up managed tool versions.
 
-Read [Optional dependencies](../DEPENDENCIES.md) for the OS source matrix, CLI flags, `llamacpp` GPU backends, trust rules, and verification status.
+Read [Optional dependencies](../DEPENDENCIES.md) for the OS source matrix, CLI flags, `alpacacpp` GPU backends and flavors, trust rules, and verification status.
 
 ## Distribution
 

@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 import warnings
 import zipfile
 
@@ -114,6 +115,17 @@ class _FakeBuildConfig:
     devices_stdout: str = "Available devices:\n  CUDA0: NVIDIA RTX 4090 (24564 MiB)\n"
     devices_stderr: str = ""
     devices_rc: int = 0
+    include_ext_cmake: bool = True
+    include_bonsai_manifest: bool = True
+
+
+ALPACA_BASE_CMAKE = (
+    "-DALPACA_FLAVOR=upstream",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DLLAMA_BUILD_COMMON=ON",
+    "-DLLAMA_BUILD_TOOLS=ON",
+    "-DLLAMA_BUILD_SERVER=ON",
+)
 
 
 def _make_fake_build_runner(cfg: _FakeBuildConfig, calls: list[tuple[tuple[str, ...], dict]]):
@@ -129,6 +141,15 @@ def _make_fake_build_runner(cfg: _FakeBuildConfig, calls: list[tuple[tuple[str, 
         if exe == "git" and "rev-parse" in cmd:
             return mock.Mock(returncode=0, stdout=f"{cfg.head_commit}\n", stderr="")
         if exe == "git" and "checkout" in cmd:
+            src_dir = Path(cmd[cmd.index("-C") + 1])
+            if cfg.include_ext_cmake:
+                ext_dir = src_dir / "extensionalities"
+                ext_dir.mkdir(parents=True, exist_ok=True)
+                (ext_dir / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.18)\n", encoding="utf-8")
+                if cfg.include_bonsai_manifest:
+                    bonsai_dir = ext_dir / "bonsai"
+                    bonsai_dir.mkdir(parents=True, exist_ok=True)
+                    (bonsai_dir / "manifest.json").write_text('{"schema":"alpaca.bonsai-overlay/v1"}\n', encoding="utf-8")
             return mock.Mock(returncode=0, stdout="", stderr="")
         if exe == "cmake" and "-S" in cmd:
             Path(cmd[cmd.index("-B") + 1]).mkdir(parents=True, exist_ok=True)
@@ -136,7 +157,13 @@ def _make_fake_build_runner(cfg: _FakeBuildConfig, calls: list[tuple[tuple[str, 
         if exe == "cmake" and "--build" in cmd:
             bin_dir = Path(cmd[cmd.index("--build") + 1]) / "bin"
             bin_dir.mkdir(parents=True, exist_ok=True)
-            for name in ("llama-cli", "llama-server", "llama-mtmd-cli"):
+            for name in (
+                "llama-cli",
+                "llama-server",
+                "llama-mtmd-cli",
+                "alpaca-clairic-head",
+                "alpaca-clairic-live",
+            ):
                 (bin_dir / name).write_text("#!/bin/sh\n", encoding="utf-8")
             (bin_dir / "libllama.so.0").write_bytes(b"ELF")
             (bin_dir / "libllama.so").symlink_to("libllama.so.0")
@@ -304,7 +331,7 @@ class LlamaPlanningTests(unittest.TestCase):
                 self.assertEqual(step.commands, ())
                 self.assertIsNone(step.alternative)
                 self.assertEqual(step.build.backend, "cuda")
-                self.assertEqual(step.build.cmake_flags, ("-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON", *linux_rpath))
+                self.assertEqual(step.build.cmake_flags, (*ALPACA_BASE_CMAKE, "-DGGML_CUDA=ON", *linux_rpath))
                 self.assertEqual(step.build.nvcc_dir, str(Path(nvcc).parent))
 
     def test_missing_nvcc_apt_adds_toolkit_debian_note_and_vulkan_alternative(self):
@@ -324,7 +351,7 @@ class LlamaPlanningTests(unittest.TestCase):
         self.assertEqual(
             step.alternative.build.cmake_flags,
             (
-                "-DCMAKE_BUILD_TYPE=Release",
+                *ALPACA_BASE_CMAKE,
                 "-DGGML_VULKAN=ON",
                 "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
                 "-DCMAKE_INSTALL_RPATH=$ORIGIN",
@@ -384,7 +411,7 @@ class LlamaPlanningTests(unittest.TestCase):
                 with mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe()):
                     step = self.mod.llama_plan(host, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=opener)
                 self.assertEqual(step.commands[-1], expected_cmd)
-                self.assertEqual(step.build.cmake_flags, ("-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", *linux_rpath))
+                self.assertEqual(step.build.cmake_flags, (*ALPACA_BASE_CMAKE, "-DGGML_NATIVE=ON", *linux_rpath))
 
             mac_arm = self.mod.Host("Darwin", "arm64", None, "brew", False, "/opt/homebrew/bin/brew")
             mac_x64 = self.mod.Host("Darwin", "x86_64", None, "brew", False, "/usr/local/bin/brew")
@@ -397,13 +424,13 @@ class LlamaPlanningTests(unittest.TestCase):
                 arm_step = self.mod.llama_plan(mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
                 x64_step = self.mod.llama_plan(mac_x64, self.mod.PlanOptions(tools_dir=Path(tmp)), opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
                 vk_step = self.mod.llama_plan(
-                    mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp), llama_backend="vulkan", llama_backend_explicit=True),
+                    mac_arm, self.mod.PlanOptions(tools_dir=Path(tmp), alpaca_backend="vulkan", alpaca_backend_explicit=True),
                     opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())),
                 )
             self.assertEqual(arm_step.commands, (("/opt/homebrew/bin/brew", "install", "cmake", "git"),))
-            self.assertEqual(arm_step.build.cmake_flags, ("-DCMAKE_BUILD_TYPE=Release", *mac_rpath))
-            self.assertEqual(x64_step.build.cmake_flags, ("-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DGGML_METAL=OFF", *mac_rpath))
-            self.assertEqual(vk_step.build.cmake_flags, ("-DCMAKE_BUILD_TYPE=Release", "-DGGML_VULKAN=ON", "-DGGML_METAL=OFF", *mac_rpath))
+            self.assertEqual(arm_step.build.cmake_flags, (*ALPACA_BASE_CMAKE, *mac_rpath))
+            self.assertEqual(x64_step.build.cmake_flags, (*ALPACA_BASE_CMAKE, "-DGGML_NATIVE=ON", "-DGGML_METAL=OFF", *mac_rpath))
+            self.assertEqual(vk_step.build.cmake_flags, (*ALPACA_BASE_CMAKE, "-DGGML_VULKAN=ON", "-DGGML_METAL=OFF", *mac_rpath))
 
     def test_tag_validation_allowlist_url_encoding_and_bad_commit(self):
         """Confirm tags with leading '-', URL metacharacters, or bad SHAs fail closed and '+' is URL-encoded."""
@@ -479,15 +506,15 @@ class LlamaPromptAndCliTests(unittest.TestCase):
         self.assertEqual(rc_yes, 0)
         self.assertIn("Vulkan alternative:", out_yes)
         self.assertTrue(any("nvidia-cuda-toolkit" in cmd for cmd, _ in calls_yes))
-        self.assertEqual(saved_yes["helpers"]["llamacpp"]["backend"], "cuda")
+        self.assertEqual(saved_yes["helpers"]["alpacacpp"]["backend"], "cuda")
 
         rc_vk, _, calls_vk, saved_vk = self._run_apply(_PromptRunSpec(ubuntu, "vulkan", probe, "Available devices:\n  Vulkan0: RTX\n"))
         self.assertEqual(rc_vk, 0)
         self.assertFalse(any("nvidia-cuda-toolkit" in cmd for cmd, _ in calls_vk))
         self.assertTrue(any("libvulkan-dev" in cmd and "glslc" in cmd for cmd, _ in calls_vk))
-        self.assertEqual(saved_vk["helpers"]["llamacpp"]["backend"], "vulkan")
-        self.assertIn("-DGGML_VULKAN=ON", saved_vk["helpers"]["llamacpp"]["build_flags"])
-        self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", saved_vk["helpers"]["llamacpp"]["build_flags"])
+        self.assertEqual(saved_vk["helpers"]["alpacacpp"]["backend"], "vulkan")
+        self.assertIn("-DGGML_VULKAN=ON", saved_vk["helpers"]["alpacacpp"]["build_flags"])
+        self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", saved_vk["helpers"]["alpacacpp"]["build_flags"])
 
     def test_prompt_fedora_preview_shows_receipt_and_vulkan_succeeds(self):
         """Confirm Fedora missing ``nvcc`` shows receipt preview, fails on ``yes``, and succeeds on ``vulkan``."""
@@ -504,7 +531,7 @@ class LlamaPromptAndCliTests(unittest.TestCase):
         rc_vk, _, calls_vk, saved_vk = self._run_apply(_PromptRunSpec(fedora, "vulkan", probe, "Available devices:\n  Vulkan0: RTX\n"))
         self.assertEqual(rc_vk, 0)
         self.assertTrue(any("vulkan-loader-devel" in cmd and "glslc" in cmd for cmd, _ in calls_vk))
-        self.assertEqual(saved_vk["helpers"]["llamacpp"]["backend"], "vulkan")
+        self.assertEqual(saved_vk["helpers"]["alpacacpp"]["backend"], "vulkan")
 
     def test_prompt_multi_helper_vulkan_swap_preserves_apt_update_and_rejects_vulkan_when_nvcc_present(self):
         """Confirm ``vulkan`` swap keeps ``apt-get update`` for sibling helpers and rejects ``vulkan`` with nvcc."""
@@ -558,15 +585,17 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
             tag="v1.1.0",
             commit=COMMIT_A,
             backend="cuda",
-            cmake_flags=("-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON"),
-            targets=self.mod.LLAMACPP_TARGETS,
+            cmake_flags=(*ALPACA_BASE_CMAKE, "-DGGML_CUDA=ON"),
+            targets=self.mod.ALPACACPP_TARGETS,
             tools_dir=tools_dir,
             nvcc_dir=nvcc_dir,
+            ref="v1.1.0",
+            flavor="upstream",
         )
-        return self.mod.Step("llamacpp", "Build v1.1.0 from source (cuda)", source="build", build=plan)
+        return self.mod.Step("alpacacpp", "Build v1.1.0 from source (cuda)", source="build", build=plan)
 
     def test_llama_build_clones_verifies_builds_targets_and_writes_receipt(self):
-        """Confirm hardened ``--no-checkout`` clone, rev-parse before checkout, CMake flags, smoke, and receipt."""
+        """Confirm hardened ``--no-checkout`` clone, rev-parse before checkout, extensionalities CMake, smoke, and receipt."""
         calls: list[tuple[tuple[str, ...], dict]] = []
         runner = _make_fake_build_runner(_FakeBuildConfig(), calls)
         with tempfile.TemporaryDirectory() as tmp:
@@ -580,6 +609,8 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
                 final_cli = self.mod.llama_build(self._cuda_step(tools), receipt)
             saved = json.loads(receipt.read_text(encoding="utf-8"))
             self.assertTrue(final_cli.is_file())
+            self.assertTrue((final_cli.parent / "alpaca-clairic-head").is_file())
+            self.assertTrue((final_cli.parent / "alpaca-clairic-live").is_file())
             self.assertFalse((final_cli.parent.parent / "src").exists())
             self.assertFalse((final_cli.parent.parent / "build").exists())
             self.assertTrue((final_cli.parent / "libllama.so").is_symlink())
@@ -590,6 +621,8 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
         self.assertIn("submodule.recurse=false", clone_cmd)
         self.assertIn("protocol.file.allow=never", clone_cmd)
         self.assertIn("--no-checkout", clone_cmd)
+        self.assertIn("--depth", clone_cmd)
+        self.assertIn(self.mod.ALPACACPP_GIT_URL, clone_cmd)
         self.assertEqual(clone_kw["env"]["GIT_TERMINAL_PROMPT"], "0")
         self.assertNotIn("timeout", clone_kw)
         self.assertIn("rev-parse", rev_cmd)
@@ -599,14 +632,20 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
         self.assertEqual(co_kw["env"]["GIT_TERMINAL_PROMPT"], "0")
         cfg_cmd, cfg_kw = calls[3]
         self.assertEqual(cfg_cmd[0], "cmake")
+        self.assertTrue(cfg_cmd[cfg_cmd.index("-S") + 1].endswith("extensionalities"))
+        self.assertIn("-DALPACA_FLAVOR=upstream", cfg_cmd)
         self.assertIn("-DGGML_CUDA=ON", cfg_cmd)
         self.assertIn("/opt/cuda/bin", cfg_kw["env"]["PATH"].split(os.pathsep))
         bld_cmd, bld_kw = calls[4]
-        self.assertEqual(bld_cmd[bld_cmd.index("--target") + 1:bld_cmd.index("-j")], ("llama-cli", "llama-server", "llama-mtmd-cli"))
+        self.assertEqual(
+            bld_cmd[bld_cmd.index("--target") + 1:bld_cmd.index("-j")],
+            ("llama-cli", "llama-server", "llama-mtmd-cli", "alpaca-clairic-head", "alpaca-clairic-live"),
+        )
         self.assertEqual(bld_cmd[bld_cmd.index("-j") + 1], "8")
         self.assertNotIn("timeout", bld_kw)
-        self.assertEqual(saved["helpers"]["llamacpp"]["commit"], COMMIT_A)
-        self.assertEqual(saved["helpers"]["llamacpp"]["build_flags"], ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON"])
+        self.assertEqual(saved["helpers"]["alpacacpp"]["commit"], COMMIT_A)
+        self.assertEqual(saved["helpers"]["alpacacpp"]["flavor"], "upstream")
+        self.assertEqual(saved["helpers"]["alpacacpp"]["build_flags"], [*ALPACA_BASE_CMAKE, "-DGGML_CUDA=ON"])
 
     def test_llama_build_aborts_on_commit_mismatch_preserving_prior_receipt(self):
         """Confirm ``git rev-parse HEAD`` mismatch aborts before checkout and CMake, preserving receipt."""
@@ -615,10 +654,10 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tools, receipt = root / "tools", root / "helpers.json"
-            old_cli = tools / "llamacpp" / "v1.0.0" / "bin" / "llama-cli"
+            old_cli = tools / "alpacacpp" / "v1.0.0" / "bin" / "llama-cli"
             old_cli.parent.mkdir(parents=True)
             old_cli.write_text("#!/bin/sh\n", encoding="utf-8")
-            self.mod.activate(self.mod.ReceiptTarget(receipt, tools), "llamacpp", {"path": str(old_cli), "source": "build", "version": "v1.0.0"})
+            self.mod.activate(self.mod.ReceiptTarget(receipt, tools), "alpacacpp", {"path": str(old_cli), "source": "build", "version": "v1.0.0"})
             before = receipt.read_bytes()
             with (
                 mock.patch.object(self.mod.subprocess, "run", side_effect=runner),
@@ -626,7 +665,7 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
             ):
                 self.mod.llama_build(self._cuda_step(tools), receipt)
             self.assertEqual(receipt.read_bytes(), before)
-            self.assertEqual([p.name for p in (tools / "llamacpp").iterdir()], ["v1.0.0"])
+            self.assertEqual([p.name for p in (tools / "alpacacpp").iterdir()], ["v1.0.0"])
             self.assertFalse(any("checkout" in cmd for cmd, _ in calls))
             self.assertFalse(any(cmd[0] == "cmake" for cmd, _ in calls))
 
@@ -650,8 +689,8 @@ class LlamaBuildAndSmokeTests(unittest.TestCase):
                 ):
                     with self.assertRaises(ValueError) as ctx:
                         self.mod._smoke_test_llama(cli, "cuda")
-                    self.assertIn("--llama-backend vulkan", str(ctx.exception))
-                    self.assertIn("--llama-source prebuilt", str(ctx.exception))
+                    self.assertIn("--alpaca-backend vulkan", str(ctx.exception))
+                    self.assertIn("--alpaca-backend cpu", str(ctx.exception))
 
     def test_staged_entry_and_extra_merge_symlink_safety_and_subprocess_timeout_isolation(self):
         """Confirm safe extra-merge skip of existing soname symlinks, unsafe symlink rejection, and timeout isolation."""
@@ -696,7 +735,7 @@ class LlamaPrebuiltTests(unittest.TestCase):
         cls.mod = load_install_helpers()
 
     def test_windows_prebuilt_cuda_version_selection_and_cudart_apply(self):
-        """Confirm Windows CUDA prebuilt picks highest driver-compatible CUDA build + ``cudart`` and activates."""
+        """Confirm Windows defaults to source build while ``--alpaca-source prebuilt`` selects CUDA + ``cudart``."""
         win = self.mod.Host("Windows", "AMD64", None, "winget", False, "winget")
         main_zip = _zip_bytes([("llama-cli.exe", b"MZ-cli", 0o755)])
         cudart_zip = _zip_bytes([("cudart64_12.dll", b"MZ-dll", 0o644)])
@@ -720,33 +759,53 @@ class LlamaPrebuiltTests(unittest.TestCase):
         calls: list[tuple[tuple[str, ...], dict]] = []
         with tempfile.TemporaryDirectory() as tmp:
             tools, receipt = Path(tmp) / "tools", Path(tmp) / "helpers.json"
-            with mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe(cuda_driver=(12, 8))):
-                step = self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=opener)
+            win_probe = self.mod.LlamaProbe(
+                cuda_driver=(12, 8),
+                nvcc_path=r"C:\CUDA\bin\nvcc.exe",
+                compiler_path=r"C:\MSVC\cl.exe",
+                cmake_path=r"C:\CMake\bin\cmake.exe",
+                git_path=r"C:\Git\bin\git.exe",
+            )
+            with mock.patch.object(self.mod, "probe_llama_env", return_value=win_probe):
+                default_win = self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(routes))
+                step = self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools, alpaca_source="prebuilt"), opener=opener)
+            self.assertEqual(default_win.source, "build")
             self.assertEqual(step.source, "github")
             self.assertEqual([a.name for a in step.build.assets], ["llama-b12774-bin-win-cuda-12.8-x64.zip", "cudart-llama-bin-win-cuda-12.8-x64.zip"])
             with mock.patch.object(self.mod.subprocess, "run", side_effect=_make_fake_build_runner(_FakeBuildConfig(), calls)):
                 cli = self.mod.llama_build(step, receipt, opener=opener)
             self.assertTrue((cli.parent / "cudart64_12.dll").is_file())
-            saved = json.loads(receipt.read_text(encoding="utf-8"))["helpers"]["llamacpp"]
+            saved = json.loads(receipt.read_text(encoding="utf-8"))["helpers"]["alpacacpp"]
             self.assertEqual((saved["source"], saved["version"], saved["build"], saved["backend"]), ("github", "v1.1.0", "b12774", "cuda"))
             self.assertEqual([a["name"] for a in saved["assets"]], ["llama-b12774-bin-win-cuda-12.8-x64.zip", "cudart-llama-bin-win-cuda-12.8-x64.zip"])
 
-    def test_prebuilt_fails_closed_on_missing_pointer_digest_cudart_or_driver(self):
-        """Confirm missing ``nightly-tag.txt``, missing digest, bad tag, missing cudart/driver fail closed."""
+    def test_prebuilt_gates_empty_releases_and_fails_closed_on_bad_pointer_cudart_or_driver(self):
+        """Confirm absent/empty releases return manual guidance while bad pointer/digest/cudart/driver fail closed."""
         win = self.mod.Host("Windows", "AMD64", None, "winget", False, "winget")
         with tempfile.TemporaryDirectory() as tmp:
             tools = Path(tmp) / "tools"
+            empty_rel = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(nightly_tag=None)))
+            with mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe()):
+                gated = self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools, alpaca_source="prebuilt"), opener=empty_rel)
+            self.assertEqual(gated.source, "manual")
+            self.assertIn("No prebuilt GitHub release assets are published yet", gated.action)
+
+            no_ptr_routes = _stable_routes(self.mod, _StableRoutesSpec(nightly_tag=None))
+            rel_url = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.ALPACACPP_REPO}/releases/latest"
+            no_ptr_routes[rel_url] = _release_bytes("v1.1.0", [_asset_entry("other.txt", "https://x/o.txt", b"ok")])
             cases = [
-                (_StableRoutesSpec(nightly_tag=None), self.mod.LlamaProbe(), "nightly-tag.txt"),
-                (_StableRoutesSpec(include_pointer_digest=False), self.mod.LlamaProbe(), "nightly-tag.txt"),
-                (_StableRoutesSpec(nightly_tag="bad-tag"), self.mod.LlamaProbe(), "malformed"),
+                (no_ptr_routes, self.mod.LlamaProbe(), "nightly-tag.txt"),
+                (_stable_routes(self.mod, _StableRoutesSpec(include_pointer_digest=False)), self.mod.LlamaProbe(), "nightly-tag.txt"),
+                (_stable_routes(self.mod, _StableRoutesSpec(nightly_tag="bad-tag")), self.mod.LlamaProbe(), "malformed"),
             ]
-            for spec, probe, err_re in cases:
+            for case_routes, probe, err_re in cases:
                 with (
                     mock.patch.object(self.mod, "probe_llama_env", return_value=probe),
                     self.assertRaisesRegex(ValueError, err_re),
                 ):
-                    self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(_stable_routes(self.mod, spec)))
+                    self.mod.llama_plan(
+                        win, self.mod.PlanOptions(tools_dir=tools, alpaca_source="prebuilt"), opener=FakeOpener(case_routes)
+                    )
 
             routes = _stable_routes(self.mod, _StableRoutesSpec())
             b_url = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.LLAMACPP_REPO}/releases/tags/b12774"
@@ -759,13 +818,15 @@ class LlamaPrebuiltTests(unittest.TestCase):
                 mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe(cuda_driver=(12, 8))),
                 self.assertRaisesRegex(ValueError, "cudart"),
             ):
-                self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(routes))
+                self.mod.llama_plan(win, self.mod.PlanOptions(tools_dir=tools, alpaca_source="prebuilt"), opener=FakeOpener(routes))
             with (
                 mock.patch.object(self.mod, "probe_llama_env", return_value=self.mod.LlamaProbe()),
                 self.assertRaisesRegex(ValueError, "NVIDIA driver CUDA version"),
             ):
                 self.mod.llama_plan(
-                    win, self.mod.PlanOptions(tools_dir=tools, llama_backend="cuda", llama_backend_explicit=True), opener=FakeOpener(routes)
+                    win,
+                    self.mod.PlanOptions(tools_dir=tools, alpaca_source="prebuilt", alpaca_backend="cuda", alpaca_backend_explicit=True),
+                    opener=FakeOpener(routes),
                 )
 
     def test_linux_prebuilt_override_ubuntu_cuda_with_cudart_symlinks(self):
@@ -876,15 +937,15 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
         self.assertIsInstance(switched.build, self.mod.LlamaPrebuiltPlan)
 
     def test_owned_entry_not_reused_when_explicit_llama_backend_differs(self):
-        """Confirm requesting ``--llama-backend vulkan`` against an owned ``cpu`` build plans a Vulkan build."""
+        """Confirm requesting ``--alpaca-backend vulkan`` against an owned ``cpu`` build plans a Vulkan build."""
         ubuntu = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
-        helper = self.mod.CATALOG["llamacpp"]
+        helper = self.mod.CATALOG["alpacacpp"]
         with tempfile.TemporaryDirectory() as tmp:
             tools = Path(tmp) / "tools"
-            cli = tools / "llamacpp" / "v1.1.0" / "bin" / "llama-cli"
+            cli = tools / "alpacacpp" / "v1.1.0" / "bin" / "llama-cli"
             cli.parent.mkdir(parents=True)
             cli.write_text("#!/bin/sh\n", encoding="utf-8")
-            receipt = {"schema": 2, "helpers": {"llamacpp": {"path": str(cli), "source": "build", "version": "v1.1.0", "backend": "cpu"}}}
+            receipt = {"schema": 2, "helpers": {"alpacacpp": {"path": str(cli), "source": "build", "version": "v1.1.0", "backend": "cpu"}}}
             probe = self.mod.LlamaProbe(
                 vulkan_loader=True, vulkan_headers=True, glslc_path="/usr/bin/glslc",
                 compiler_path="/usr/bin/c++", cmake_path="/usr/bin/cmake", git_path="/usr/bin/git",
@@ -897,7 +958,7 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
                 reused = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(tools_dir=tools, receipt=receipt, opener=FakeOpener({})))
                 rebuilt = self.mod.plan_helper(
                     ubuntu, helper,
-                    self.mod.PlanOptions(tools_dir=tools, receipt=receipt, llama_backend="vulkan", llama_backend_explicit=True, opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))),
+                    self.mod.PlanOptions(tools_dir=tools, receipt=receipt, alpaca_backend="vulkan", alpaca_backend_explicit=True, opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec()))),
                 )
         self.assertTrue(reused.action.startswith("Available at "))
         self.assertEqual(rebuilt.source, "build")
@@ -906,8 +967,8 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
     def test_existing_host_llama_cli_stays_detected_and_untouched_on_update(self):
         """Confirm an existing host ``llama-cli`` stays ``detected`` and is skipped by ``--update``."""
         ubuntu = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
-        helper = self.mod.CATALOG["llamacpp"]
-        receipt = {"schema": 2, "helpers": {"llamacpp": {"path": "/usr/local/bin/llama-cli", "source": "detected"}}}
+        helper = self.mod.CATALOG["alpacacpp"]
+        receipt = {"schema": 2, "helpers": {"alpacacpp": {"path": "/usr/local/bin/llama-cli", "source": "detected"}}}
         with mock.patch.object(self.mod, "detect", return_value=self.mod.Detected("/usr/local/bin/llama-cli", "12774")):
             install_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(opener=FakeOpener({})))
             update_step = self.mod.plan_helper(ubuntu, helper, self.mod.PlanOptions(update=True, receipt=receipt, opener=FakeOpener({})))
@@ -915,6 +976,148 @@ class LlamaUpdateAndReuseTests(unittest.TestCase):
         self.assertEqual(install_step.action, "Available at /usr/local/bin/llama-cli")
         self.assertEqual(update_step.source, "detected")
         self.assertEqual(update_step.action, "Externally managed — skipped")
+
+
+class AlpacaRevisionFlavorAndAliasTests(unittest.TestCase):
+    """Verify Alpaca.cpp ``main`` fallback, ``bonsai`` flavor builds, and ``llamacpp`` alias migration."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_install_helpers()
+
+    def test_release_404_falls_back_to_verified_main_commit_while_500_propagates(self):
+        """Confirm 404 on ``releases/latest`` resolves ``commits/main`` while 500 errors fail closed."""
+        ubuntu = self.mod.Host("Linux", "aarch64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
+        base = f"{self.mod.GITHUB_API_BASE}/repos/{self.mod.ALPACACPP_REPO}"
+        rel_url = f"{base}/releases/latest"
+        main_url = f"{base}/commits/main"
+        routes = {
+            rel_url: urllib.error.HTTPError(rel_url, 404, "Not Found", {}, None),
+            main_url: json.dumps({"sha": COMMIT_A}).encode("utf-8"),
+        }
+        probe = self.mod.LlamaProbe(
+            cuda_driver=(13, 0),
+            nvcc_path="/usr/local/cuda/bin/nvcc",
+            compiler_path="/usr/bin/c++",
+            cmake_path="/usr/bin/cmake",
+            git_path="/usr/bin/git",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp) / "tools"
+            with mock.patch.object(self.mod, "probe_llama_env", return_value=probe):
+                step = self.mod.alpaca_plan(ubuntu, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(routes))
+                gated_pre = self.mod.alpaca_plan(
+                    ubuntu,
+                    self.mod.PlanOptions(tools_dir=tools, alpaca_source="prebuilt"),
+                    opener=FakeOpener(routes),
+                )
+            self.assertEqual(step.helper, "alpacacpp")
+            self.assertEqual(step.build.tag, f"main-{COMMIT_A[:12]}")
+            self.assertEqual(step.build.ref, "main")
+            self.assertEqual(step.build.commit, COMMIT_A)
+            self.assertEqual(gated_pre.source, "manual")
+            self.assertIn("No prebuilt GitHub release assets", gated_pre.action)
+
+            err_500 = {rel_url: urllib.error.HTTPError(rel_url, 500, "Server Error", {}, None)}
+            with (
+                mock.patch.object(self.mod, "probe_llama_env", return_value=probe),
+                self.assertRaises(urllib.error.HTTPError),
+            ):
+                self.mod.alpaca_plan(ubuntu, self.mod.PlanOptions(tools_dir=tools), opener=FakeOpener(err_500))
+
+    def test_bonsai_flavor_uses_full_clone_verifies_manifest_and_isolates_stage_dir(self):
+        """Confirm ``--alpaca-flavor bonsai`` clones full history, checks ``manifest.json``, and tags ``-bonsai``."""
+        ubuntu = self.mod.Host("Linux", "aarch64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
+        probe = self.mod.LlamaProbe(
+            compiler_path="/usr/bin/c++",
+            cmake_path="/usr/bin/cmake",
+            git_path="/usr/bin/git",
+        )
+        calls: list[tuple[tuple[str, ...], dict]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, receipt = root / "tools", root / "helpers.json"
+            opts = self.mod.PlanOptions(
+                tools_dir=tools,
+                alpaca_backend="cpu",
+                alpaca_backend_explicit=True,
+                alpaca_flavor="bonsai",
+                alpaca_flavor_explicit=True,
+            )
+            with mock.patch.object(self.mod, "probe_llama_env", return_value=probe):
+                step = self.mod.alpaca_plan(ubuntu, opts, opener=FakeOpener(_stable_routes(self.mod, _StableRoutesSpec())))
+            self.assertIn("bonsai", step.action)
+            self.assertIn("-DALPACA_FLAVOR=bonsai", step.build.cmake_flags)
+            self.assertTrue(any("PrismML" in note for note in step.notes))
+
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=_make_fake_build_runner(_FakeBuildConfig(), calls)):
+                final_cli = self.mod.alpaca_build(step, receipt)
+            self.assertEqual(final_cli.parent.parent.name, "v1.1.0-bonsai")
+            clone_cmd = calls[0][0]
+            self.assertNotIn("--depth", clone_cmd)
+            saved = json.loads(receipt.read_text(encoding="utf-8"))["helpers"]["alpacacpp"]
+            self.assertEqual(saved["flavor"], "bonsai")
+
+            no_bonsai_calls: list[tuple[tuple[str, ...], dict]] = []
+            no_bonsai_runner = _make_fake_build_runner(
+                _FakeBuildConfig(include_bonsai_manifest=False),
+                no_bonsai_calls,
+            )
+            with (
+                mock.patch.object(self.mod.subprocess, "run", side_effect=no_bonsai_runner),
+                self.assertRaisesRegex(ValueError, "bonsai/manifest.json"),
+            ):
+                self.mod.alpaca_build(step, root / "other.json")
+
+    def test_legacy_llamacpp_alias_and_receipt_migration_to_alpacacpp(self):
+        """Confirm ``llamacpp`` CLI alias and legacy ``helpers.llamacpp`` receipt migrate cleanly on apply."""
+        ubuntu = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "ubuntu")
+        probe = self.mod.LlamaProbe(compiler_path="/usr/bin/c++", cmake_path="/usr/bin/cmake", git_path="/usr/bin/git")
+        calls: list[tuple[tuple[str, ...], dict]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools, receipt = root / "tools", root / "helpers.json"
+            legacy_cli = tools / "llamacpp" / "v1.0.0" / "bin" / "llama-cli"
+            legacy_cli.parent.mkdir(parents=True)
+            legacy_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            receipt.write_text(
+                json.dumps({
+                    "schema": 2,
+                    "helpers": {
+                        "llamacpp": {"path": str(legacy_cli), "source": "build", "version": "v1.0.0", "backend": "cpu"}
+                    },
+                }),
+                encoding="utf-8",
+            )
+            opener = FakeOpener(_stable_routes(self.mod, _StableRoutesSpec(tag="v1.1.0", commit=COMMIT_A)))
+            out = io.StringIO()
+            with (
+                mock.patch.object(self.mod, "resolve_host", return_value=ubuntu),
+                mock.patch.object(self.mod, "detect", return_value=None),
+                mock.patch.object(self.mod, "_github_opener", return_value=opener),
+                mock.patch.object(self.mod, "probe_llama_env", return_value=probe),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=_make_fake_build_runner(_FakeBuildConfig(), calls)),
+                mock.patch.object(self.mod.sys.stdin, "isatty", return_value=True),
+                mock.patch("builtins.input", return_value="yes"),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = self.mod.main([
+                    "llamacpp",
+                    "--update",
+                    "--llama-backend",
+                    "cpu",
+                    "--tools-dir",
+                    str(tools),
+                    "--receipt",
+                    str(receipt),
+                    "--apply",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("alpacacpp — Update v1.0.0 -> v1.1.0 (build cpu)", out.getvalue())
+            saved = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertIn("alpacacpp", saved["helpers"])
+            self.assertNotIn("llamacpp", saved["helpers"])
+            self.assertEqual(saved["helpers"]["alpacacpp"]["version"], "v1.1.0")
 
 
 if __name__ == "__main__":

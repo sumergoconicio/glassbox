@@ -32,7 +32,7 @@ _EXPECTED_TIERS: dict[str, str] = {
     "7zz": "companion",
     "yt-dlp": "companion",
     "tree-sitter": "companion",
-    "llamacpp": "companion",
+    "alpacacpp": "companion",
 }
 
 _EXPECTED_NATIVE_PACKAGES: dict[str, dict[str, tuple[tuple[str, ...], bool] | None]] = {
@@ -127,7 +127,7 @@ _EXPECTED_NATIVE_PACKAGES: dict[str, dict[str, tuple[tuple[str, ...], bool] | No
         "brew": (("tree-sitter-cli",), False),
         "winget": (("tree-sitter.tree-sitter-cli",), False),
     },
-    "llamacpp": {
+    "alpacacpp": {
         "apt-get": None,
         "dnf": None,
         "pacman": None,
@@ -150,7 +150,7 @@ _EXPECTED_DEFAULT_SOURCES: dict[str, dict[str, str]] = {
     "7zz": {"apt-get": "native", "dnf": "native", "pacman": "native", "brew": "native", "winget": "native"},
     "yt-dlp": {"apt-get": "github", "dnf": "github", "pacman": "native", "brew": "native", "winget": "github"},
     "tree-sitter": {"apt-get": "github", "dnf": "native", "pacman": "native", "brew": "native", "winget": "native"},
-    "llamacpp": {"apt-get": "build", "dnf": "build", "pacman": "build", "brew": "build", "winget": "github"},
+    "alpacacpp": {"apt-get": "build", "dnf": "build", "pacman": "build", "brew": "build", "winget": "build"},
 }
 
 
@@ -680,7 +680,15 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
 
     def test_value_flags_and_split_run_args_for_new_flags(self):
         """Confirm all new value flags are in ``_VALUE_FLAGS`` and skipped by ``_split_run_args``."""
-        new_value_flags = ("--tools-dir", "--llama-backend", "--source", "--llama-source")
+        new_value_flags = (
+            "--tools-dir",
+            "--alpaca-backend",
+            "--alpaca-source",
+            "--alpaca-flavor",
+            "--llama-backend",
+            "--source",
+            "--llama-source",
+        )
         for flag in new_value_flags:
             with self.subTest(flag=flag):
                 self.assertIn(flag, self.mod._VALUE_FLAGS)
@@ -689,7 +697,7 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
                 self.assertEqual(cmd, ["echo", "ok"])
 
     def test_cli_flags_parse_and_run_accepts_tools_dir(self):
-        """Confirm new flags parse cleanly and ``--run`` accepts a valid ``--tools-dir``."""
+        """Confirm new flags and legacy aliases parse cleanly and ``--run`` accepts a valid ``--tools-dir``."""
         parser = self.mod._build_parser()
         parsed = parser.parse_args([
             "--update",
@@ -698,20 +706,29 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
             "github",
             "--tools-dir",
             "/tmp/glassbox-tools",
-            "--llama-backend",
+            "--alpaca-backend",
             "vulkan",
-            "--llama-source",
+            "--alpaca-source",
             "prebuilt",
-            "ffmpeg",
+            "--alpaca-flavor",
+            "bonsai",
+            "alpacacpp",
         ])
         self.assertTrue(parsed.update)
         self.assertTrue(parsed.prune)
         self.assertEqual(parsed.source, "github")
         self.assertEqual(parsed.tools_dir, Path("/tmp/glassbox-tools"))
-        self.assertEqual(parsed.llama_backend, "vulkan")
-        self.assertEqual(parsed.llama_source, "prebuilt")
-        self.assertEqual(parsed.helpers, ["ffmpeg"])
-        self.assertIsNone(parser.parse_args(["ffmpeg"]).llama_backend)
+        self.assertEqual(parsed.alpaca_backend, "vulkan")
+        self.assertEqual(parsed.alpaca_source, "prebuilt")
+        self.assertEqual(parsed.alpaca_flavor, "bonsai")
+        self.assertEqual(parsed.helpers, ["alpacacpp"])
+        self.assertIsNone(parser.parse_args(["ffmpeg"]).alpaca_backend)
+        self.assertIsNone(parser.parse_args(["ffmpeg"]).alpaca_flavor)
+
+        alias_parsed = parser.parse_args(["--llama-backend", "cuda", "--llama-source", "build", "llamacpp"])
+        self.assertEqual(alias_parsed.alpaca_backend, "cuda")
+        self.assertEqual(alias_parsed.alpaca_source, "build")
+        self.assertEqual(alias_parsed.helpers, ["llamacpp"])
 
         with tempfile.TemporaryDirectory() as tmp:
             receipt = Path(tmp) / "helpers.json"
@@ -736,6 +753,9 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
             ["--update", "--run", "--", "echo", "hi"],
             ["--prune", "--run", "--", "echo", "hi"],
             ["--source", "native", "--run", "--", "echo", "hi"],
+            ["--alpaca-source", "build", "--run", "--", "echo", "hi"],
+            ["--alpaca-backend", "cuda", "--run", "--", "echo", "hi"],
+            ["--alpaca-flavor", "bonsai", "--run", "--", "echo", "hi"],
             ["--llama-source", "build", "--run", "--", "echo", "hi"],
             ["--llama-backend", "cuda", "--run", "--", "echo", "hi"],
             ["--llama-backend", "auto", "--run", "--", "echo", "hi"],
@@ -754,7 +774,7 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 2)
 
     def test_default_preview_resolves_llama_backend_auto(self):
-        """Confirm omitted ``--llama-backend`` resolves to ``'auto'`` in ``PlanOptions``."""
+        """Confirm omitted ``--alpaca-backend`` resolves to ``'auto'`` and flavor to ``'upstream'``."""
         captured: list[object] = []
         host = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get")
 
@@ -772,7 +792,8 @@ class PreviewParityAndCliFlagsTests(unittest.TestCase):
                 rc = self.mod.main(["ffmpeg", "--receipt", str(receipt)])
         self.assertEqual(rc, 0)
         self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0].llama_backend, "auto")
+        self.assertEqual(captured[0].alpaca_backend, "auto")
+        self.assertEqual(captured[0].alpaca_flavor, "upstream")
 
     def test_rejects_symlinked_tools_dir_in_preview_and_run_modes(self):
         """Confirm symlinked ``--tools-dir`` raises ``ValueError`` in preview and ``--run``."""
@@ -1085,8 +1106,8 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
         )
 
     def test_llamacpp_detection_and_platform_sources(self):
-        """Confirm ``llamacpp`` reuses ``llama-cli`` and plans build (Linux/macOS) or github (Windows)."""
-        helper = self.mod.CATALOG["llamacpp"]
+        """Confirm ``alpacacpp`` reuses ``llama-cli`` and defaults to source build on all platforms."""
+        helper = self.mod.CATALOG["alpacacpp"]
         linux = self.mod.Host("Linux", "x86_64", "debian", "apt-get", False, "/usr/bin/apt-get", "debian")
         mac = self.mod.Host("Darwin", "arm64", None, "brew", False, "/opt/homebrew/bin/brew")
         win = self.mod.Host("Windows", "AMD64", None, "winget", False, "winget")
@@ -1110,9 +1131,9 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
         with mock.patch.object(self.mod, "detect", return_value=None):
             self.assertEqual(self.mod.plan_helper(linux, helper, self.mod.PlanOptions()).source, "build")
             self.assertEqual(self.mod.plan_helper(mac, helper, self.mod.PlanOptions()).source, "build")
-            self.assertEqual(self.mod.plan_helper(win, helper, self.mod.PlanOptions()).source, "github")
-            prebuilt = self.mod.plan_helper(linux, helper, self.mod.PlanOptions(llama_source="prebuilt"))
-            win_build = self.mod.plan_helper(win, helper, self.mod.PlanOptions(llama_source="build"))
+            self.assertEqual(self.mod.plan_helper(win, helper, self.mod.PlanOptions()).source, "build")
+            prebuilt = self.mod.plan_helper(linux, helper, self.mod.PlanOptions(alpaca_source="prebuilt"))
+            win_build = self.mod.plan_helper(win, helper, self.mod.PlanOptions(alpaca_source="build"))
         self.assertEqual(prebuilt.source, "github")
         self.assertEqual(win_build.source, "build")
 
@@ -1165,8 +1186,8 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
         debian = self.mod.Host("Linux", "x86_64", "debian", "apt-get", True, "/usr/bin/apt-get", "debian")
         windows = self.mod.Host("Windows", "AMD64", None, "winget", False, "winget")
         stubs = {
-            "Linux": self.mod.Step("llamacpp", "Build from latest stable llama.cpp tag", source="build"),
-            "Windows": self.mod.Step("llamacpp", "Install from official GitHub release", source="github"),
+            "Linux": self.mod.Step("alpacacpp", "Build from latest Alpaca.cpp release or main commit", source="build"),
+            "Windows": self.mod.Step("alpacacpp", "Install from official GitHub release", source="github"),
         }
         with tempfile.TemporaryDirectory() as tmp:
             root, receipt = Path(tmp), Path(tmp) / "helpers.json"
@@ -1178,16 +1199,16 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
                     contextlib.redirect_stdout(stdout),
                     contextlib.redirect_stderr(stderr),
                 ):
-                    rc = self.mod.main(["llamacpp", "--receipt", str(receipt), "--apply"])
+                    rc = self.mod.main(["alpacacpp", "--receipt", str(receipt), "--apply"])
                 self.assertEqual(rc, 1)
                 self.assertNotIn("Save parse environment", stdout.getvalue())
-                self.assertIn("llamacpp", stderr.getvalue())
+                self.assertIn("alpacacpp", stderr.getvalue())
                 self.assertFalse(receipt.exists())
 
             ffmpeg_bin = root / "ffmpeg"
             ffmpeg_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             mixed_err, real_plan = io.StringIO(), self.mod.plan_helper
-            fake_plan = lambda h, hlp, o=None: stubs["Linux"] if hlp.name == "llamacpp" else real_plan(h, hlp, o)
+            fake_plan = lambda h, hlp, o=None: stubs["Linux"] if hlp.name == "alpacacpp" else real_plan(h, hlp, o)
             fake_det = lambda _h, hlp: self.mod.Detected(str(ffmpeg_bin), "7.0") if hlp.name == "ffmpeg" else None
             with (
                 mock.patch.object(self.mod, "resolve_host", return_value=debian),
@@ -1198,12 +1219,12 @@ class FullCatalogEdgeCasesTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(mixed_err),
             ):
-                mixed_rc = self.mod.main(["ffmpeg", "llamacpp", "--receipt", str(receipt), "--apply"])
+                mixed_rc = self.mod.main(["ffmpeg", "alpacacpp", "--receipt", str(receipt), "--apply"])
             self.assertEqual(mixed_rc, 1)
-            self.assertIn("llamacpp", mixed_err.getvalue())
+            self.assertIn("alpacacpp", mixed_err.getvalue())
             saved = json.loads(receipt.read_text(encoding="utf-8"))
             self.assertEqual(saved["helpers"]["ffmpeg"]["path"], str(ffmpeg_bin))
-            self.assertNotIn("llamacpp", saved["helpers"])
+            self.assertNotIn("alpacacpp", saved["helpers"])
 
     def test_windows_chromium_detection_non_spawning_version_selection(self):
         """Confirm Windows Chrome reads highest sibling version dir without calling ``subprocess.run``."""
