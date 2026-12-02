@@ -132,7 +132,7 @@ Checks cover:
 
 - Formatting for `glassbox-cli` and `glassbox-inspect` without following upstream path dependencies.
 - Workflow syntax and expressions using pinned `actionlint`.
-- Clippy with warnings denied, full downstream workspace tests, and Python automation tests.
+- Clippy with warnings denied, full downstream workspace tests, and Python automation and helper-installer tests.
 - Release builds and smoke checks: schema v3 inspection, extraction, batch requests, and offline OCR failure behavior.
 - Linux x64, Linux ARM64, and macOS Apple Silicon (`macos-latest`) on standard GitHub-hosted runners.
 

@@ -3,7 +3,7 @@ schema: "chai.metadata/v2"
 id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 type: "documentation"
 title: "Glassbox user documentation"
-tags: ["glassbox", "documentation", "guides", "unified", "output", "authoritative", "prerequisites", "platforms", "parse", "commands"]
+tags: ["glassbox", "documentation", "guides", "unified", "output", "authoritative", "prerequisites", "platforms", "llamacpp", "cross"]
 ---
 # Glassbox user documentation
 
@@ -12,7 +12,8 @@ Glassbox provides local parsing, metadata inspection, and content extraction.
 Use these guides for the unified `glassbox` CLI.
 The `--help` output of your build is the authoritative reference for that build.
 
-- [Installation](installation.md) — build from source, prerequisites, platforms, and build verification.
+- [Installation](installation.md) — build from source, prerequisites, optional helpers, platforms, and build verification.
+- [Optional dependencies](../DEPENDENCIES.md) — cross-platform installer for 14 opt-in helpers, OCR language packs, `llamacpp`, receipts, and `--run`.
 - [CLI reference and parsing](cli.md) — downstream commands, flags, upstream `parse`, and migration notes.
 - [Metadata inspection](inspect.md) — schema v3 inspection reports, 23 format types, sampled fingerprints, and thumbnails.
 - [Content extraction](extract.md) — native-unit selection, `bodymatter:v1` Markdown markers, OCR, and caps.

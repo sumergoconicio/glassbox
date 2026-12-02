@@ -16,11 +16,12 @@
       "version": "doc/2026-11-20.1|chai.discovery-taxonomy/2026-11-20.1",
       "domains": {},
       "systems": {},
-      "content-types": [
+      "content_types": [
         "API Reference",
         "Guide",
         "Other",
-        "Runbook"
+        "Runbook",
+        "documentation"
       ]
     }
   },
@@ -30,20 +31,234 @@
     }
   ],
   "entries": {
+    "DEPENDENCIES.md": {
+      "id": null,
+      "title": "Optional dependencies",
+      "type": "documentation",
+      "content_type": "Other",
+      "tags": [
+        "optional",
+        "dependencies",
+        "deployments",
+        "invokes",
+        "conversion",
+        "handling",
+        "ffprobe",
+        "magick",
+        "convert",
+        "bundles"
+      ],
+      "domains": [],
+      "systems": [],
+      "classification": {
+        "status": "not_run"
+      },
+      "filename": "DEPENDENCIES.md",
+      "url": "./DEPENDENCIES.md",
+      "sha256": "70a9fd30583fefd3837c56aba33d74506ab383b1730c75860ac140ef1f6552a9",
+      "size": 19669,
+      "body_sha256": "70a9fd30583fefd3837c56aba33d74506ab383b1730c75860ac140ef1f6552a9",
+      "extensions": {
+        "docs": {
+          "schema": "chai.docs-atlas/v1",
+          "source_type": null,
+          "source_content_type": null,
+          "curated_tags": [],
+          "canonical_tags": [],
+          "primary_feature": null,
+          "parent_doc": null,
+          "section_tags": {},
+          "anchors": [
+            {
+              "anchor": "optional-dependencies",
+              "title": "Optional dependencies",
+              "start_line": 1,
+              "end_line": 286,
+              "parent": null
+            },
+            {
+              "anchor": "dependency-tiers",
+              "title": "Dependency tiers",
+              "start_line": 9,
+              "end_line": 43,
+              "parent": "optional-dependencies"
+            },
+            {
+              "anchor": "invoked-by-glassbox",
+              "title": "Invoked by Glassbox",
+              "start_line": 13,
+              "end_line": 21,
+              "parent": "dependency-tiers"
+            },
+            {
+              "anchor": "document--pdf-companions",
+              "title": "Document & PDF companions",
+              "start_line": 22,
+              "end_line": 30,
+              "parent": "dependency-tiers"
+            },
+            {
+              "anchor": "companion--local-engine-tools",
+              "title": "Companion & local-engine tools",
+              "start_line": 31,
+              "end_line": 43,
+              "parent": "dependency-tiers"
+            },
+            {
+              "anchor": "os-and-distro-source-matrix",
+              "title": "OS and distro source matrix",
+              "start_line": 44,
+              "end_line": 75,
+              "parent": "optional-dependencies"
+            },
+            {
+              "anchor": "platform-caveats",
+              "title": "Platform caveats",
+              "start_line": 65,
+              "end_line": 75,
+              "parent": "os-and-distro-source-matrix"
+            },
+            {
+              "anchor": "cli-reference-and-examples",
+              "title": "CLI reference and examples",
+              "start_line": 76,
+              "end_line": 167,
+              "parent": "optional-dependencies"
+            },
+            {
+              "anchor": "cli-flags",
+              "title": "CLI flags",
+              "start_line": 84,
+              "end_line": 103,
+              "parent": "cli-reference-and-examples"
+            },
+            {
+              "anchor": "common-examples",
+              "title": "Common examples",
+              "start_line": 104,
+              "end_line": 141,
+              "parent": "cli-reference-and-examples"
+            },
+            {
+              "anchor": "update-rules---update",
+              "title": "Update rules (--update)",
+              "start_line": 142,
+              "end_line": 153,
+              "parent": "cli-reference-and-examples"
+            },
+            {
+              "anchor": "prune-rules---prune",
+              "title": "Prune rules (--prune)",
+              "start_line": 154,
+              "end_line": 167,
+              "parent": "cli-reference-and-examples"
+            },
+            {
+              "anchor": "llamacpp-builds-prebuilts-and-gpu-backends",
+              "title": "llama.cpp builds, prebuilts, and GPU backends",
+              "start_line": 168,
+              "end_line": 204,
+              "parent": "optional-dependencies"
+            },
+            {
+              "anchor": "backend-auto-detection",
+              "title": "Backend auto-detection",
+              "start_line": 177,
+              "end_line": 184,
+              "parent": "llamacpp-builds-prebuilts-and-gpu-backends"
+            },
+            {
+              "anchor": "missing-cuda-toolkit-and-vulkan-alternative",
+              "title": "Missing CUDA toolkit and Vulkan alternative",
+              "start_line": 185,
+              "end_line": 197,
+              "parent": "llamacpp-builds-prebuilts-and-gpu-backends"
+            },
+            {
+              "anchor": "smoke-test",
+              "title": "Smoke test",
+              "start_line": 198,
+              "end_line": 204,
+              "parent": "llamacpp-builds-prebuilts-and-gpu-backends"
+            },
+            {
+              "anchor": "managed-layout-receipts-and-trust-boundary",
+              "title": "Managed layout, receipts, and trust boundary",
+              "start_line": 205,
+              "end_line": 242,
+              "parent": "optional-dependencies"
+            },
+            {
+              "anchor": "managed-tool-layout",
+              "title": "Managed tool layout",
+              "start_line": 207,
+              "end_line": 217,
+              "parent": "managed-layout-receipts-and-trust-boundary"
+            },
+            {
+              "anchor": "receipt-v2-and---run-path-rules",
+              "title": "Receipt v2 and --run PATH rules",
+              "start_line": 218,
+              "end_line": 229,
+              "parent": "managed-layout-receipts-and-trust-boundary"
+            },
+            {
+              "anchor": "trust-boundary-and-archive-safety",
+              "title": "Trust boundary and archive safety",
+              "start_line": 230,
+              "end_line": 242,
+              "parent": "managed-layout-receipts-and-trust-boundary"
+            },
+            {
+              "anchor": "verification-status",
+              "title": "Verification status",
+              "start_line": 243,
+              "end_line": 258,
+              "parent": "optional-dependencies"
+            },
+            {
+              "anchor": "copyable-prompt-for-an-installation-agent",
+              "title": "Copyable prompt for an installation agent",
+              "start_line": 259,
+              "end_line": 286,
+              "parent": "optional-dependencies"
+            }
+          ],
+          "path_base": "collection-root",
+          "bodymatter": [],
+          "keyword_policy": "document-only/v1",
+          "keywords": [
+            "optional",
+            "dependencies",
+            "deployments",
+            "invokes",
+            "conversion",
+            "handling",
+            "ffprobe",
+            "magick",
+            "convert",
+            "bundles"
+          ],
+          "collection_root": "."
+        }
+      }
+    },
     "README.md": {
+      "id": null,
       "title": "Glassbox",
       "type": "documentation",
+      "content_type": "Other",
       "tags": [
         "glassbox",
         "inspects",
         "extracts",
         "parses",
-        "structure",
         "adds",
+        "holds",
         "workspace",
-        "wave",
-        "passed",
-        "cloud"
+        "mib",
+        "cloud",
+        "fingerprints"
       ],
       "domains": [],
       "systems": [],
@@ -52,9 +267,9 @@
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "a8b581a1773da8213f158d37992d72607a42fcc0a8c632fa69e656c7d81dc296",
-      "size": 5032,
-      "body_sha256": "a8b581a1773da8213f158d37992d72607a42fcc0a8c632fa69e656c7d81dc296",
+      "sha256": "a341be17f4a358d432e92c4a564b91e3c614fb2441066b9a172b260fca1e21da",
+      "size": 5658,
+      "body_sha256": "a341be17f4a358d432e92c4a564b91e3c614fb2441066b9a172b260fca1e21da",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
@@ -70,135 +285,147 @@
               "anchor": "glassbox",
               "title": "Glassbox",
               "start_line": 1,
-              "end_line": 118,
+              "end_line": 120,
               "parent": null
             },
             {
               "anchor": "quickstart",
               "title": "Quickstart",
               "start_line": 15,
-              "end_line": 43,
+              "end_line": 44,
               "parent": "glassbox"
             },
             {
               "anchor": "prerequisites",
               "title": "Prerequisites",
               "start_line": 39,
-              "end_line": 43,
+              "end_line": 44,
               "parent": "quickstart"
             },
             {
               "anchor": "usage",
               "title": "Usage",
-              "start_line": 44,
-              "end_line": 66,
+              "start_line": 45,
+              "end_line": 67,
               "parent": "glassbox"
             },
             {
               "anchor": "inspect-before-extracting",
               "title": "inspect-before-extracting",
-              "start_line": 60,
-              "end_line": 60,
-              "parent": "usage"
-            },
-            {
-              "anchor": "extract-document-content",
-              "title": "extract-document-content",
               "start_line": 61,
               "end_line": 61,
               "parent": "usage"
             },
             {
-              "anchor": "preview-data",
-              "title": "preview-data",
+              "anchor": "extract-document-content",
+              "title": "extract-document-content",
               "start_line": 62,
               "end_line": 62,
               "parent": "usage"
             },
             {
-              "anchor": "save-markdown-and-json",
-              "title": "save-markdown-and-json",
+              "anchor": "preview-data",
+              "title": "preview-data",
               "start_line": 63,
               "end_line": 63,
               "parent": "usage"
             },
             {
-              "anchor": "process-json-lines",
-              "title": "process-json-lines",
+              "anchor": "save-markdown-and-json",
+              "title": "save-markdown-and-json",
               "start_line": 64,
               "end_line": 64,
               "parent": "usage"
             },
             {
-              "anchor": "read-completeness-and-provenance",
-              "title": "read-completeness-and-provenance",
+              "anchor": "process-json-lines",
+              "title": "process-json-lines",
               "start_line": 65,
               "end_line": 65,
               "parent": "usage"
             },
             {
+              "anchor": "read-completeness-and-provenance",
+              "title": "read-completeness-and-provenance",
+              "start_line": 66,
+              "end_line": 66,
+              "parent": "usage"
+            },
+            {
               "anchor": "format-support-and-limits",
               "title": "Format support and limits",
-              "start_line": 67,
-              "end_line": 101,
+              "start_line": 68,
+              "end_line": 102,
               "parent": "glassbox"
             },
             {
               "anchor": "development-checks",
               "title": "Development checks",
-              "start_line": 74,
-              "end_line": 85,
+              "start_line": 75,
+              "end_line": 86,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "downstream-continuous-integration",
               "title": "Downstream continuous integration",
-              "start_line": 86,
-              "end_line": 89,
+              "start_line": 87,
+              "end_line": 90,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "branch-and-merge-policy",
               "title": "Branch and merge policy",
-              "start_line": 90,
-              "end_line": 93,
+              "start_line": 91,
+              "end_line": 94,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "weekly-upstream-synchronization",
               "title": "Weekly upstream synchronization",
-              "start_line": 94,
-              "end_line": 97,
+              "start_line": 95,
+              "end_line": 98,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "activation-checklist",
               "title": "Activation checklist",
-              "start_line": 98,
-              "end_line": 101,
+              "start_line": 99,
+              "end_line": 102,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "docs-and-support",
               "title": "Docs and support",
-              "start_line": 102,
-              "end_line": 112,
+              "start_line": 103,
+              "end_line": 114,
               "parent": "glassbox"
             },
             {
               "anchor": "license-and-attribution",
               "title": "License and attribution",
-              "start_line": 113,
-              "end_line": 118,
+              "start_line": 115,
+              "end_line": 120,
               "parent": "glassbox"
             }
           ],
           "path_base": "collection-root",
+          "bodymatter": [],
+          "keyword_policy": "document-only/v1",
+          "keywords": [
+            "glassbox",
+            "inspects",
+            "extracts",
+            "parses",
+            "adds",
+            "holds",
+            "workspace",
+            "mib",
+            "cloud",
+            "fingerprints"
+          ],
           "collection_root": "."
         }
-      },
-      "id": null,
-      "content_type": "Other"
+      }
     }
   },
   "extensions": {
@@ -206,8 +433,9 @@
       "schema": "chai.docs-atlas/v1",
       "native_index": "target/documentation/settling-in/docs-index.json",
       "native_navigation": "target/documentation/settling-in/index.md",
-      "snapshot": "aee454ade9be0b5bb95b3e846d7ce44fd07b295059c791a077406a01b9924ed1",
+      "snapshot": "91f10caac6de697731581a0a8784ac7cffbdf18dbd104a46da59a8d7d4c7c1b8",
       "include": [
+        "DEPENDENCIES.md",
         "README.md",
         "docs"
       ]

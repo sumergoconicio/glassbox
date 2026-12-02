@@ -39,7 +39,7 @@ It contains no body text.
 ### Prerequisites
 
 Read [Installation](docs/installation.md) for toolchain, OCR data, platform coverage, and verification steps.
-See [Optional dependencies and the installation-agent prompt](DEPENDENCIES.md) for helper setup and saved parse paths.
+Use [the optional-dependencies guide](DEPENDENCIES.md) to preview and install 14 opt-in helpers, OCR language packs, and saved `--run` environments.
 Read [Local build cleanup](docs/automation.md#local-build-cleanup) for disposable test and build trees.
 
 ## Usage
@@ -103,6 +103,7 @@ Moved to [Automation](docs/automation.md#one-time-activation-checklist).
 ## Docs and support
 
 - [User guides](docs/README.md): installation, CLI, inspection, extraction, formats, automation, reports, and troubleshooting.
+- [Optional dependencies](DEPENDENCIES.md): cross-platform helper installer (`scripts/install-helpers.py`), 14 opt-in tools, `tessdata_fast` packs, `--update`, `--prune`, `llamacpp`, and `--run`.
 - [CLI implementation](crates/litx/src/main.rs) and [CLI tests](crates/litx/tests/inspect_cli.rs).
 - [Inspection library](crates/litx-inspect/src/lib.rs).
 - [Issue tracker](https://github.com/sumergoconicio/glassbox/issues).

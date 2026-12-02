@@ -40,6 +40,7 @@ Model lookup order:
 An explicit `TESSDATA_PREFIX` overrides automatic search; a bad directory does not fall back to system models.
 Without it, Glassbox selects the first candidate containing `eng.traineddata`, then checks the requested language models.
 A missing or oversized model stops OCR with a clear error. Fix it by installing language data and pointing `TESSDATA_PREFIX` at it.
+You can install pinned `tessdata_fast` packs with `extensionalities/scripts/install-helpers.py --tess-lang` and run commands with `--run`. See [Optional dependencies](../DEPENDENCIES.md).
 
 ## Resource limits
 
@@ -69,8 +70,8 @@ Both use upstream PDFium and OCR stages. Their selection, reports, output format
 | macOS inventory rejects `/tmp` or `/var` as a symbolic link | `/tmp` and `/var` are macOS symbolic links to `/private/tmp` and `/private/var`. Pass the real path under `/private/tmp` or `/private/var`. |
 | macOS inventory emits `cloud_placeholder_skipped` (`Partial`) | Glassbox skips iCloud or FileProvider dataless placeholders (`SF_DATALESS`) without triggering a network download. |
 | `metadata_cap_exceeded` or `content_limit` diagnostics | A fixed cap applied. Output is partial and disclosed. Caps are not configurable. |
-| OCR diagnostic mentions missing `eng.traineddata` | Install Tesseract language data and set `TESSDATA_PREFIX`. |
-| OCR diagnostic names another missing model, such as `zz.traineddata` | The requested `--ocr-language` has no local model. Install it or choose an available language. |
+| OCR diagnostic mentions missing `eng.traineddata` | Install Tesseract language data and set `TESSDATA_PREFIX`, or use `install-helpers.py --tess-lang`. See [Optional dependencies](../DEPENDENCIES.md). |
+| OCR diagnostic names another missing model, such as `zz.traineddata` | The requested `--ocr-language` has no local model. Install it with `install-helpers.py --tess-lang` or choose an available language. See [Optional dependencies](../DEPENDENCIES.md). |
 | OCR diagnostic says invalid local OCR language | The `--ocr-language` spelling is not accepted. Use codes such as `en`, `eng`, or `deu+fra`. |
 | OCR diagnostic says staging budget exhausted | Fewer concurrent jobs (`--jobs`) or a narrower `--pages` selection frees staging capacity. |
 | Report says `text_layer: present` but text is wrong | A text layer can embed bad text. Presence is a signal, not a quality guarantee. Check the page in a viewer. |
