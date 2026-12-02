@@ -23,6 +23,7 @@ Treat `extensionalities/` as a standalone downstream mini-repo inside `liteparse
 - Keep non-code development documentation under [`dev/`](dev/README.md), not beside the Cargo workspace files. This `AGENTS.md` remains at the downstream root as the agent entrypoint.
 - Public user documentation lives under [`docs/`](docs/README.md). Development records stay under `dev/`.
 - [`README.md`](README.md) is the public Glassbox guide. Keep `../README.md` unchanged as upstream documentation.
+- [`DEPENDENCIES.md`](DEPENDENCIES.md) and `scripts/install-helpers.py` manage the 14 opt-in runtime and companion helpers (including `alpacacpp` from `sumergoconicio/alpacacpp` with `upstream` and `bonsai` flavors), pinned `tessdata_fast` language packs, schema v2 receipts, and `--run`.
 - Current Glassbox behavior follows the v3 contracts in [`docs/reports.md`](docs/reports.md) and [`20261123_inspect-extract-outputs`](dev/PRDs/20261123_inspect-extract-outputs/spec.md). Inspection is metadata-only; extraction selects native units and emits `bodymatter:v1` Markdown markers. Historical v2 contracts remain in [`dev/docs/settling-in-interfaces.md`](dev/docs/settling-in-interfaces.md).
 - Group each feature's phases in its own `dev/PRDs/YYYYMMDD_<feature-slug>/` folder. Prior work covers [`20261117_litx-inspect-extract`](dev/PRDs/20261117_litx-inspect-extract/README.md), [`20261118_xml-structure-profile`](dev/PRDs/20261118_xml-structure-profile/README.md), and v2 unification [`20261121_settling_in`](dev/PRDs/20261121_settling_in/spec.md); the current v3 inspect/extract outputs work is [`20261123_inspect-extract-outputs`](dev/PRDs/20261123_inspect-extract-outputs/spec.md).
 - Keep temporary audit harnesses, dogfood probes, and scratch test fixtures inside [`sandbox/`](sandbox/) (gitignored by `extensionalities/.gitignore`), not in the upstream root or `/tmp`. Clean temporary scratch inputs after runs.
@@ -132,3 +133,6 @@ Its SHA-256 is `92ae9c00167b064b99278d17b7e2bbe2d644719303090b628a292bcd7e1d54be
 
 The guide before v3 documentation parity is preserved in [`20261124-AGENTS.before-v3-doc-parity.md`](dev/instruction-history/20261124-AGENTS.before-v3-doc-parity.md).
 Its SHA-256 is `18efdee80e0d4b0bd368bd93735da2c880c0b530cc78e6755c1dc8e37bef30cc`.
+
+The guide before the `alpacacpp` helper update is preserved in [`20261202-AGENTS.before-alpacacpp-helper.md`](dev/instruction-history/20261202-AGENTS.before-alpacacpp-helper.md).
+Its SHA-256 is `71f0d69cd62ba7cd97c1656a14d10c5cf421cc09fd539c70c2f3050da8c35e19`.

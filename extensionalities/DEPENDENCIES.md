@@ -39,7 +39,7 @@ Install these optional tools for document publishing, data queries, archives, me
 - **`7zz`**: 7-Zip archive CLI.
 - **`yt-dlp`**: Media downloader CLI.
 - **`tree-sitter`**: Tree-sitter parser generator and syntax-tree CLI.
-- **`llamacpp`**: Local `llama.cpp` inference tools (`llama-cli`, `llama-server`, `llama-mtmd-cli`).
+- **`alpacacpp`**: Local [Alpaca.cpp](https://github.com/sumergoconicio/alpacacpp) inference and extension tools (`llama-cli`, `llama-server`, `llama-mtmd-cli`, `alpaca-clairic-head`, `alpaca-clairic-live`), supporting `upstream` (`ggml-org/llama.cpp`) and `bonsai` (`PrismML-Eng/llama.cpp`) flavors.
 
 ## OS and distro source matrix
 
@@ -60,7 +60,7 @@ Legend: **N** = native package, **G** = GitHub release asset, **B** = source bui
 | `7zz` | **N** `7zip` | **N** `7zip` | **N** `7zip` | **N** `sevenzip` | **N** `7zip.7zip` |
 | `yt-dlp` | **G** `yt-dlp/yt-dlp` | **G** `yt-dlp/yt-dlp` | **N** `yt-dlp` | **N** `yt-dlp` | **G** `yt-dlp/yt-dlp` |
 | `tree-sitter` | **G** `tree-sitter/tree-sitter` (`tree-sitter-cli` with `--source native`) | **N** `tree-sitter-cli` | **N** `tree-sitter-cli` | **N** `tree-sitter-cli` | **N** `tree-sitter.tree-sitter-cli` |
-| `llamacpp` | **B** stable tag | **B** stable tag | **B** stable tag | **B** stable tag | **G** stable prebuilt |
+| `alpacacpp` | **B** release or `main` | **B** release or `main` | **B** release or `main` | **B** release or `main` | **B** release or `main` |
 
 ### Platform caveats
 
@@ -96,10 +96,11 @@ Any other input or non-interactive stdin cancels the run with exit code 1.
 | `--prune` | Boolean flag | Off | Preview or remove older owned versions and leftover staging directories. |
 | `--source` | `native`, `github` | Catalog matrix | Override the default install source for requested helpers. |
 | `--tools-dir` | `PATH` | OS default | Root directory for managed `github` and `build` tools. |
-| `--llama-backend` | `auto`, `cpu`, `vulkan`, `cuda`, `metal` | `auto` | Compute backend for building or installing `llamacpp`. |
-| `--llama-source` | `build`, `prebuilt` | OS default | Override `llamacpp` source (`build` on Linux/macOS, `prebuilt` on Windows). |
+| `--alpaca-backend` | `auto`, `cpu`, `vulkan`, `cuda`, `metal` | `auto` | Compute backend for building or installing `alpacacpp`. |
+| `--alpaca-source` | `build`, `prebuilt` | `build` | Override `alpacacpp` source (`prebuilt` is gated until release assets exist). |
+| `--alpaca-flavor` | `upstream`, `bonsai` | `upstream` | Select Alpaca.cpp engine flavor (`upstream` for `ggml-org/llama.cpp`, `bonsai` for PrismML `PQ2_0`/`PTQ1_0`). |
 
-Catalog helper names: `libreoffice`, `ffmpeg`, `imagemagick`, `chromium`, `qpdf`, `poppler`, `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, `llamacpp`.
+Catalog helper names: `libreoffice`, `ffmpeg`, `imagemagick`, `chromium`, `qpdf`, `poppler`, `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, `alpacacpp`.
 
 ### Common examples
 
@@ -121,11 +122,11 @@ Install managed companion tools:
 python3 extensionalities/scripts/install-helpers.py typst duckdb yt-dlp --apply
 ```
 
-Preview `llamacpp` with explicit backend or source overrides:
+Preview `alpacacpp` with explicit backend or flavor overrides:
 
 ```sh
-python3 extensionalities/scripts/install-helpers.py llamacpp --llama-backend vulkan
-python3 extensionalities/scripts/install-helpers.py llamacpp --llama-source prebuilt
+python3 extensionalities/scripts/install-helpers.py alpacacpp --alpaca-backend vulkan
+python3 extensionalities/scripts/install-helpers.py alpacacpp --alpaca-flavor bonsai
 ```
 
 Launch Glassbox or LiteParse using the saved environment:
@@ -147,7 +148,7 @@ Update behavior depends on the ownership recorded in the receipt:
 | Receipt `source` | `--update` behavior |
 | --- | --- |
 | `github` | Previews `installed -> latest` and performs a verified staged swap. |
-| `build` | Previews `installed tag -> latest stable tag` and rebuilds with the recorded backend unless `--llama-backend` overrides it. |
+| `build` | Previews `installed -> latest` and rebuilds with the recorded backend and flavor unless `--alpaca-backend` or `--alpaca-flavor` overrides them. |
 | `native` | Previews the package manager upgrade command with no version claim. |
 | `detected` | Prints `Externally managed — skipped` and leaves reused host tools untouched. |
 
@@ -165,18 +166,22 @@ python3 extensionalities/scripts/install-helpers.py --prune
 python3 extensionalities/scripts/install-helpers.py --prune --apply
 ```
 
-## `llama.cpp` builds, prebuilts, and GPU backends
+## `alpacacpp` builds, flavors, and GPU backends
 
-On Linux and macOS, `llamacpp` builds from the latest stable tag on GitHub (`releases/latest`).
-The installer verifies the commit SHA of the tag before checkout and never builds from `main`.
-Builds configure relocatable RPATH (`$ORIGIN` on Linux, `@loader_path` on macOS).
-Each build compiles three targets in parallel (`-j` set to CPU count): `llama-cli`, `llama-server`, and `llama-mtmd-cli`.
-On Windows, `llamacpp` downloads the pinned prebuilt named in `nightly-tag.txt` and adds `cudart` for CUDA.
-Pass `--llama-source build` or `--llama-source prebuilt` to override the OS default.
+On all supported platforms (Linux, macOS, and Windows), `alpacacpp` builds from [sumergoconicio/alpacacpp](https://github.com/sumergoconicio/alpacacpp).
+The installer prefers the latest stable GitHub release (`releases/latest`) when present.
+When no release is published yet, it resolves `origin/main` via the GitHub commits API (`main-<12-hex>`) and verifies the exact 40-character commit SHA before checkout.
+Builds configure `extensionalities/CMakeLists.txt` with `-DALPACA_FLAVOR=<flavor>`, `-DLLAMA_BUILD_COMMON=ON`, `-DLLAMA_BUILD_TOOLS=ON`, `-DLLAMA_BUILD_SERVER=ON`, and relocatable RPATH (`$ORIGIN` on Linux, `@loader_path` on macOS).
+Each build compiles five targets in parallel (`-j` set to CPU count): `llama-cli`, `llama-server`, `llama-mtmd-cli`, `alpaca-clairic-head`, and `alpaca-clairic-live`.
+
+- **`upstream` flavor (default)**: Builds the primary `ggml-org/llama.cpp` backbone with a shallow clone (`--depth 1`).
+- **`bonsai` flavor (`--alpaca-flavor bonsai`)**: Builds the `PrismML-Eng/llama.cpp` overlay (`PQ2_0` / `PTQ1_0` kernels). This flavor uses a full Git clone (so `extensionalities/scripts/bonsai_sync.py` can materialize `ggml_merge_base`) and requires Python 3 during CMake configure.
+
+Prebuilt mode (`--alpaca-source prebuilt`) is gated with manual guidance until `sumergoconicio/alpacacpp` publishes GitHub release assets.
 
 ### Backend auto-detection
 
-When `--llama-backend` is `auto`, the installer selects the first matching backend:
+When `--alpaca-backend` is `auto`, the installer selects the first matching backend:
 
 - **macOS `arm64`**: `metal`.
 - **macOS `x64`**: `cpu`.
@@ -193,11 +198,11 @@ If `nvcc` is missing on Linux, behavior depends on the package manager:
 
 Whenever a CUDA build needs a missing toolkit, the preview also displays a complete Vulkan alternative.
 During `--apply`, type `yes` for the CUDA plan or `vulkan` for the Vulkan alternative.
-Scripted runs can select Vulkan directly with `--llama-backend vulkan`.
+Scripted runs can select Vulkan directly with `--alpaca-backend vulkan`.
 
 ### Smoke test
 
-After building or unpacking `llamacpp`, the installer runs `llama-cli --version`.
+After building `alpacacpp`, the installer runs `llama-cli --version`.
 For GPU backends (`cuda`, `vulkan`, `metal`), it also runs `llama-cli --list-devices`.
 At least one matching GPU device must appear.
 Zero matching devices aborts activation with a diagnostic message and no unpreviewed fallback.
@@ -247,14 +252,14 @@ Live installer checks ran on `2026-12-01` with isolated receipts and tool direct
 
 | Platform / Scope | Status | Evidence summary |
 | --- | --- | --- |
-| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, NVIDIA CUDA 13.0) | **Verified live** (`2026-12-01`) | Full catalog previews reused existing Chrome and host tools as `detected`. Live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, `typst`, and `tree-sitter`. `--update` passed for `typst` and `tree-sitter`, and `llamacpp` CUDA and Vulkan previews passed. |
-| macOS 26.7.2 Apple Silicon `arm64` host (`psychedervish`, Homebrew) | **Verified live** (`2026-12-01`) | Full catalog previews detected Chrome, Homebrew tools, and existing `llama-cli`. Live `--source github --apply`, `--run`, `--update`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, `typst`, and `tree-sitter`. The `llamacpp` Metal source-build preview passed. |
+| Ubuntu 24.04 `aarch64` host (`glytchbot-1`, NVIDIA CUDA 13.0) | **Verified live** (`2026-12-02`) | Full catalog previews reused existing Chrome and host tools as `detected`. Live `--apply`, `--run`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, `typst`, and `tree-sitter`. `--update` passed for `typst` and `tree-sitter`, and `alpacacpp` CUDA (`upstream` and `bonsai`) and Vulkan previews passed. |
+| macOS 26.7.2 Apple Silicon `arm64` host (`psychedervish`, Homebrew) | **Verified live** (`2026-12-01`) | Full catalog previews detected Chrome, Homebrew tools, and existing `llama-cli`. Live `--source github --apply`, `--run`, `--update`, `--prune`, and reuse passed for `yt-dlp`, `duckdb`, `typst`, and `tree-sitter`, plus Metal source-build preview. |
 | Debian 13 `trixie` (`debian:stable`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 14-helper preview selected GitHub `tree-sitter`, glibc `yt-dlp` and `duckdb`, and static musl `typst`. Live native `--apply` and schema v2 receipts passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
 | Fedora 45 (`fedora:latest`, `aarch64` container) | **Verified live** (`2026-12-01`) | The refreshed 14-helper preview planned `tree-sitter-cli` and selected glibc `yt-dlp` and `duckdb` plus static musl `typst`. It also added missing `which`, noted `ffmpeg-free`, and planned `pandoc-cli`. Live native `--apply` passed for `qpdf`, `poppler`, `pandoc-cli`, `exiftool`, and `7zz`. |
 | Ubuntu 24.04 (`ubuntu:24.04`, `aarch64` container) | **Verified live** (`2026-12-01`) | The Ubuntu `chromium` manual snap gate passed preview and `--apply` exit checks. Native APT previews passed for `qpdf`, `poppler`, `pandoc`, `exiftool`, and `7zz`. |
 | Arch Linux (`archlinux:latest` container) | **Waived** (metadata verified) | `archlinux:latest` lacks an `arm64` manifest on the `aarch64` host. The operator waived the container run. The official Arch Linux Package JSON API verified all Arch package IDs. |
 | Windows (`winget`) | **UNTESTED** (live) | Offline unit tests cover Windows installs; live installs remain untested. Manifest checks in `winget-pkgs` verified all WinGet package IDs. |
-| End-to-end `llama.cpp` source builds and Windows prebuilt downloads | **UNTESTED** (live) | Offline unit tests cover end-to-end source builds and Windows prebuilt downloads. Both `glytchbot-1` and `psychedervish` proved local buildability and passed live previews. |
+| End-to-end `alpacacpp` source builds (including `bonsai` flavor) | **UNTESTED** (live `--apply`) | Live previews on `glytchbot-1` (`2026-12-02`) verified `sumergoconicio/alpacacpp` `main` commit resolution (`main-4d5b0ec6c8a8`), `upstream` and `bonsai` CMake plans, and gated `prebuilt` guidance. Offline unit tests cover full source builds, `bonsai` full-clone checks, and prebuilts. |
 
 ## Copyable prompt for an installation agent
 
@@ -263,24 +268,24 @@ Live installer checks ran on `2026-12-01` with isolated receipts and tool direct
 > Use the three tiers from `extensionalities/DEPENDENCIES.md`.
 > Tier 1 (Invoked by Glassbox): `libreoffice`, `ffmpeg`, `imagemagick`, and Tesseract language packs.
 > Tier 2 (Document & PDF companions): `chromium`, `qpdf`, and `poppler`.
-> Tier 3 (Companion & local-engine tools): `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `llamacpp`.
+> Tier 3 (Companion & local-engine tools): `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `alpacacpp`.
 > Detect the OS, architecture, package manager, and any working requested helpers.
 > Reuse working host tools and keep them recorded as `detected`.
 >
 > Run `python3 extensionalities/scripts/install-helpers.py` without `--apply` first to preview the exact plan.
 > Pass setup flags only as needed: `--receipt`, `--tessdata-dir`, `--tess-lang`, `--tess-sha256`, `--source {native,github}`, and `--tools-dir`.
-> Use `--llama-backend {auto,cpu,vulkan,cuda,metal}`, `--llama-source {build,prebuilt}`, `--update`, `--prune`, and `--run` as needed.
+> Use `--alpaca-backend {auto,cpu,vulkan,cuda,metal}`, `--alpaca-flavor {upstream,bonsai}`, `--alpaca-source {build,prebuilt}`, `--update`, `--prune`, and `--run` as needed.
 > Show me all previewed commands, release URLs, SHA-256 digests, build flags, any Vulkan alternative, target directories, and the receipt path.
-> Wait for my explicit approval before installing packages, downloading data, building `llama.cpp`, or pruning directories.
+> Wait for my explicit approval before installing packages, downloading data, building `alpacacpp`, or pruning directories.
 >
 > Skip Docker, Gotenberg, external package repositories, and persistent shell startup edits.
 > For Tesseract, download only approved language packs plus the English baseline from the pinned `tessdata_fast` revision.
 > Verify each downloaded language pack with `--tess-sha256`.
-> When a CUDA toolkit is missing for `llamacpp`, show both the CUDA plan and the Vulkan alternative.
+> When a CUDA toolkit is missing for `alpacacpp`, show both the CUDA plan and the Vulkan alternative.
 > Ask whether I want to answer `yes` or `vulkan`.
 >
 > After approval, run `--apply` and verify each installed helper.
-> Confirm LibreOffice with `--headless --version`, managed tools via `--run`, and `llamacpp` via `--version` and `--list-devices` for GPU backends.
+> Confirm LibreOffice with `--headless --version`, managed tools via `--run`, and `alpacacpp` via `--version` and `--list-devices` for GPU backends.
 > Smoke-test `glassbox parse` and `lit parse` through `--run` when local CLIs and fixtures exist.
 > Run read-only `--update` or `--prune` previews only if I ask for maintenance.
 > Report installed and reused helpers, versions, saved paths, exact `--run` syntax, and any checks that could not run.

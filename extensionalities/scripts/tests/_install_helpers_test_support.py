@@ -60,6 +60,8 @@ class FakeOpener:
     def open(self, url, timeout=30):
         self.opened_urls.append(url)
         target = self._responses[url] if isinstance(self._responses, dict) else self._responses
+        if isinstance(target, BaseException):
+            raise target
         if isinstance(target, bytes):
             return FakeResponse(target, url=url, headers={"Content-Length": str(len(target))})
         return target

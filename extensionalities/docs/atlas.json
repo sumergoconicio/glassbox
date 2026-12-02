@@ -41,7 +41,7 @@
         "authoritative",
         "prerequisites",
         "platforms",
-        "llamacpp",
+        "alpacacpp",
         "cross"
       ],
       "domains": [],
@@ -57,8 +57,8 @@
           "authoritative",
           "prerequisites",
           "platforms",
-          "parse",
-          "commands"
+          "alpacacpp",
+          "cross"
         ],
         "tags_source": "atlas",
         "generated_tags": [
@@ -70,15 +70,15 @@
           "authoritative",
           "prerequisites",
           "platforms",
-          "llamacpp",
+          "alpacacpp",
           "cross"
         ]
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "890b8af54cdf8a5f0c722805abe1bd76c1d21d0f721c4adbea829a14a0e908c0",
-      "size": 1721,
-      "body_sha256": "d8c5c6091db53c651e9e7934a527c3a1961b0b3e743bcc94901790a32b861b8f",
+      "sha256": "52c4506158db2a0fa24bb6f4c3838dc8652e80111eb3c804aedb5f3717d1c8e1",
+      "size": 1723,
+      "body_sha256": "28f752e037f4ee9fb233a705ccfa1c85cbe04f22df18d0daf25ebde99762be76",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -95,8 +95,8 @@
             "authoritative",
             "prerequisites",
             "platforms",
-            "parse",
-            "commands"
+            "alpacacpp",
+            "cross"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -123,7 +123,7 @@
             "authoritative",
             "prerequisites",
             "platforms",
-            "llamacpp",
+            "alpacacpp",
             "cross"
           ],
           "collection_root": ".."
@@ -344,11 +344,11 @@
           "parsing",
           "args",
           "liteparse",
-          "runtime",
           "authoritative",
-          "library",
-          "configuration",
-          "complex"
+          "manage",
+          "persistent",
+          "complex",
+          "routes"
         ],
         "tags_source": "atlas",
         "generated_tags": [
@@ -382,11 +382,11 @@
             "parsing",
             "args",
             "liteparse",
-            "runtime",
             "authoritative",
-            "library",
-            "configuration",
-            "complex"
+            "manage",
+            "persistent",
+            "complex",
+            "routes"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -775,9 +775,9 @@
           "lists",
           "classifies",
           "overrides",
-          "doc",
           "inconclusive",
-          "longest"
+          "longest",
+          "decides"
         ],
         "tags_source": "atlas",
         "generated_tags": [
@@ -813,9 +813,9 @@
             "lists",
             "classifies",
             "overrides",
-            "doc",
             "inconclusive",
-            "longest"
+            "longest",
+            "decides"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -929,14 +929,14 @@
         "authored_tags": [
           "metadata",
           "inspection",
-          "exposing",
           "subject",
           "keywords",
           "serializes",
           "properties",
           "advice",
           "hop",
-          "routing"
+          "routing",
+          "block"
         ],
         "tags_source": "atlas",
         "generated_tags": [
@@ -967,14 +967,14 @@
           "curated_tags": [
             "metadata",
             "inspection",
-            "exposing",
             "subject",
             "keywords",
             "serializes",
             "properties",
             "advice",
             "hop",
-            "routing"
+            "routing",
+            "block"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -1141,9 +1141,9 @@
       },
       "filename": "installation.md",
       "url": "./installation.md",
-      "sha256": "83f8eebbf98560d8bc793b264ce2831e8584584ba8e127c8c44675a5e0b653bc",
-      "size": 6288,
-      "body_sha256": "2797fc3354a1f14a8b2a41b720c1185c6f46758c3ba809b1713e775a99f117ea",
+      "sha256": "33beda5d360914cab4e40f5e18721d621535ab5fa837589b342d9d9d32479802",
+      "size": 6302,
+      "body_sha256": "5168e0074b3e697e99682b394602b5a15bcc18cd4abc8243de8f5181abf8ac24",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1441,7 +1441,7 @@
           "examples",
           "placeholders",
           "row",
-          "values"
+          "larger"
         ],
         "tags_source": "atlas",
         "generated_tags": [
@@ -1479,7 +1479,7 @@
             "examples",
             "placeholders",
             "row",
-            "values"
+            "larger"
           ],
           "canonical_tags": [],
           "primary_feature": null,

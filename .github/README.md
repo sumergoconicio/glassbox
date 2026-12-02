@@ -24,6 +24,6 @@ Read the [Glassbox workspace overview and quickstart](../extensionalities/README
 
 - [Glassbox workspace overview and quickstart](../extensionalities/README.md) — build instructions, quickstart command, and development checks.
 - [User guides](../extensionalities/docs/README.md) — installation, CLI reference, metadata inspection, content extraction, formats, reports, automation, and troubleshooting.
-- [Optional dependencies](../extensionalities/DEPENDENCIES.md) — cross-platform helper installer (`install-helpers.py`) for 14 opt-in tools, OCR language packs, and `llamacpp`.
+- [Optional dependencies](../extensionalities/DEPENDENCIES.md) — cross-platform helper installer (`install-helpers.py`) for 14 opt-in tools, OCR language packs, and `alpacacpp`.
 - [Upstream LiteParse documentation](../README.md) — untouched upstream repository README.
 - [License](../LICENSE) — Apache License 2.0.

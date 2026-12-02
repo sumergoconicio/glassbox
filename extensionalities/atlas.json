@@ -55,9 +55,9 @@
       },
       "filename": "DEPENDENCIES.md",
       "url": "./DEPENDENCIES.md",
-      "sha256": "70a9fd30583fefd3837c56aba33d74506ab383b1730c75860ac140ef1f6552a9",
-      "size": 19669,
-      "body_sha256": "70a9fd30583fefd3837c56aba33d74506ab383b1730c75860ac140ef1f6552a9",
+      "sha256": "21c2c08a0bb6ab46dc95e43c1a60e91c2e26c00a6c8447f37e4b455108cdbccb",
+      "size": 21024,
+      "body_sha256": "21c2c08a0bb6ab46dc95e43c1a60e91c2e26c00a6c8447f37e4b455108cdbccb",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
@@ -73,7 +73,7 @@
               "anchor": "optional-dependencies",
               "title": "Optional dependencies",
               "start_line": 1,
-              "end_line": 286,
+              "end_line": 291,
               "parent": null
             },
             {
@@ -122,105 +122,105 @@
               "anchor": "cli-reference-and-examples",
               "title": "CLI reference and examples",
               "start_line": 76,
-              "end_line": 167,
+              "end_line": 168,
               "parent": "optional-dependencies"
             },
             {
               "anchor": "cli-flags",
               "title": "CLI flags",
               "start_line": 84,
-              "end_line": 103,
+              "end_line": 104,
               "parent": "cli-reference-and-examples"
             },
             {
               "anchor": "common-examples",
               "title": "Common examples",
-              "start_line": 104,
-              "end_line": 141,
+              "start_line": 105,
+              "end_line": 142,
               "parent": "cli-reference-and-examples"
             },
             {
               "anchor": "update-rules---update",
               "title": "Update rules (--update)",
-              "start_line": 142,
-              "end_line": 153,
+              "start_line": 143,
+              "end_line": 154,
               "parent": "cli-reference-and-examples"
             },
             {
               "anchor": "prune-rules---prune",
               "title": "Prune rules (--prune)",
-              "start_line": 154,
-              "end_line": 167,
+              "start_line": 155,
+              "end_line": 168,
               "parent": "cli-reference-and-examples"
             },
             {
-              "anchor": "llamacpp-builds-prebuilts-and-gpu-backends",
-              "title": "llama.cpp builds, prebuilts, and GPU backends",
-              "start_line": 168,
-              "end_line": 204,
+              "anchor": "alpacacpp-builds-flavors-and-gpu-backends",
+              "title": "alpacacpp builds, flavors, and GPU backends",
+              "start_line": 169,
+              "end_line": 209,
               "parent": "optional-dependencies"
             },
             {
               "anchor": "backend-auto-detection",
               "title": "Backend auto-detection",
-              "start_line": 177,
-              "end_line": 184,
-              "parent": "llamacpp-builds-prebuilts-and-gpu-backends"
+              "start_line": 182,
+              "end_line": 189,
+              "parent": "alpacacpp-builds-flavors-and-gpu-backends"
             },
             {
               "anchor": "missing-cuda-toolkit-and-vulkan-alternative",
               "title": "Missing CUDA toolkit and Vulkan alternative",
-              "start_line": 185,
-              "end_line": 197,
-              "parent": "llamacpp-builds-prebuilts-and-gpu-backends"
+              "start_line": 190,
+              "end_line": 202,
+              "parent": "alpacacpp-builds-flavors-and-gpu-backends"
             },
             {
               "anchor": "smoke-test",
               "title": "Smoke test",
-              "start_line": 198,
-              "end_line": 204,
-              "parent": "llamacpp-builds-prebuilts-and-gpu-backends"
+              "start_line": 203,
+              "end_line": 209,
+              "parent": "alpacacpp-builds-flavors-and-gpu-backends"
             },
             {
               "anchor": "managed-layout-receipts-and-trust-boundary",
               "title": "Managed layout, receipts, and trust boundary",
-              "start_line": 205,
-              "end_line": 242,
+              "start_line": 210,
+              "end_line": 247,
               "parent": "optional-dependencies"
             },
             {
               "anchor": "managed-tool-layout",
               "title": "Managed tool layout",
-              "start_line": 207,
-              "end_line": 217,
+              "start_line": 212,
+              "end_line": 222,
               "parent": "managed-layout-receipts-and-trust-boundary"
             },
             {
               "anchor": "receipt-v2-and---run-path-rules",
               "title": "Receipt v2 and --run PATH rules",
-              "start_line": 218,
-              "end_line": 229,
+              "start_line": 223,
+              "end_line": 234,
               "parent": "managed-layout-receipts-and-trust-boundary"
             },
             {
               "anchor": "trust-boundary-and-archive-safety",
               "title": "Trust boundary and archive safety",
-              "start_line": 230,
-              "end_line": 242,
+              "start_line": 235,
+              "end_line": 247,
               "parent": "managed-layout-receipts-and-trust-boundary"
             },
             {
               "anchor": "verification-status",
               "title": "Verification status",
-              "start_line": 243,
-              "end_line": 258,
+              "start_line": 248,
+              "end_line": 263,
               "parent": "optional-dependencies"
             },
             {
               "anchor": "copyable-prompt-for-an-installation-agent",
               "title": "Copyable prompt for an installation agent",
-              "start_line": 259,
-              "end_line": 286,
+              "start_line": 264,
+              "end_line": 291,
               "parent": "optional-dependencies"
             }
           ],
@@ -267,9 +267,9 @@
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "a341be17f4a358d432e92c4a564b91e3c614fb2441066b9a172b260fca1e21da",
-      "size": 5658,
-      "body_sha256": "a341be17f4a358d432e92c4a564b91e3c614fb2441066b9a172b260fca1e21da",
+      "sha256": "284ea106756e72121574b28668621c6e6a43300f6883a3e948892e991ce15065",
+      "size": 5659,
+      "body_sha256": "284ea106756e72121574b28668621c6e6a43300f6883a3e948892e991ce15065",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
@@ -431,9 +431,9 @@
   "extensions": {
     "docs": {
       "schema": "chai.docs-atlas/v1",
-      "native_index": "target/documentation/settling-in/docs-index.json",
-      "native_navigation": "target/documentation/settling-in/index.md",
-      "snapshot": "91f10caac6de697731581a0a8784ac7cffbdf18dbd104a46da59a8d7d4c7c1b8",
+      "native_index": "sandbox/docs-index-alpacacpp/docs-index.json",
+      "native_navigation": "sandbox/docs-index-alpacacpp/index.md",
+      "snapshot": "0216894143efade3bf5b9a972b79c0aad843536ac558767ed263cc99ccd4b8af",
       "include": [
         "DEPENDENCIES.md",
         "README.md",
