@@ -84,6 +84,7 @@ impl OcrEngine for PixelOcr {
                     polygon: None,
                     words: Vec::new(),
                     rotation: None,
+                    faint: false,
                 },
                 OcrResult {
                     text: "DROP".into(),
@@ -92,6 +93,7 @@ impl OcrEngine for PixelOcr {
                     polygon: None,
                     words: Vec::new(),
                     rotation: None,
+                    faint: false,
                 },
             ])
         })
@@ -345,6 +347,7 @@ async fn http_ocr_preserves_original_jpeg_png_bytes_and_content_types() {
                         ("return_word_boxes".into(), "true".into()),
                     ]
                     .into(),
+                    tiling: false,
                 },
             )
             .await
