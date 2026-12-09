@@ -78,6 +78,9 @@ pub enum NativeUnit {
     Column,
     Record,
     Document,
+    Tensor,
+    ModelShard,
+    RecordBatch,
     #[default]
     Unknown,
 }
@@ -441,6 +444,10 @@ pub struct DocumentMetadata {
     /// non-structured files so existing outputs stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<crate::shape::ShapeProfile>,
+    /// Structural and companion metadata for AI model artifacts; omitted for
+    /// non-model files so existing outputs stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<crate::models::ModelMetadata>,
     pub status: OperationStatus,
     pub completeness: Completeness,
     pub diagnostics: Vec<Diagnostic>,
@@ -505,12 +512,55 @@ impl Default for SessionBudget {
     }
 }
 
+/// Helper for serde to default [`InspectOptions::allow_companions`] to `true`.
+///
+/// Accepts no parameters. Returns `true`. Performs no I/O and cannot fail.
+fn default_true() -> bool {
+    true
+}
+
 /// Metadata inspection controls; content, selection, and OCR controls are intentionally absent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectOptions {
     pub thumbnail: Option<ThumbnailOptions>,
     pub budget: SessionBudget,
+    /// Whether AI model inspection may consult allowlisted local companion files.
+    #[serde(default = "default_true")]
+    pub allow_companions: bool,
+    /// Optional command-scoped directory companion cache shared across workers.
+    #[serde(skip)]
+    pub companion_cache: Option<std::sync::Arc<crate::models::DirCompanionCache>>,
 }
+
+impl Default for InspectOptions {
+    /// Creates metadata inspection defaults with companion enrichment enabled.
+    ///
+    /// Accepts no parameters. Returns options with no thumbnail, sequential
+    /// single-slot budget, `allow_companions: true`, and no shared directory
+    /// companion cache. Performs no I/O and cannot fail.
+    fn default() -> Self {
+        Self {
+            thumbnail: None,
+            budget: SessionBudget::default(),
+            allow_companions: true,
+            companion_cache: None,
+        }
+    }
+}
+
+impl PartialEq for InspectOptions {
+    /// Compares inspection options by serialized policy fields, ignoring runtime cache handles.
+    ///
+    /// Accepts `&self` and `other`. Returns `true` when `thumbnail`, `budget`,
+    /// and `allow_companions` are equal. Performs no I/O and cannot fail.
+    fn eq(&self, other: &Self) -> bool {
+        self.thumbnail == other.thumbnail
+            && self.budget == other.budget
+            && self.allow_companions == other.allow_companions
+    }
+}
+
+impl Eq for InspectOptions {}
 
 /// One-based inclusive native-unit range; readers reject zero or descending bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

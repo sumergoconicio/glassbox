@@ -388,6 +388,9 @@ struct MetadataArgs {
     /// Include reader provenance details in v3 JSON and summary outputs.
     #[arg(long)]
     verbose: bool,
+    /// Disable local companion file lookups (config.json, README.md, shard stats) for AI models.
+    #[arg(long)]
+    no_companions: bool,
 }
 
 #[derive(Debug, Args)]
@@ -613,12 +616,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Parse => unreachable!("parse is routed before downstream Clap"),
         Commands::Inspect(args) => {
             validate_jobs(args.jobs);
+            let allow_companions = !args.no_companions;
+            let companion_cache = allow_companions
+                .then(|| std::sync::Arc::new(glassbox_inspect::models::DirCompanionCache::new()));
             let options = InspectOptions {
                 thumbnail: args.thumbnail.clone().map(|path| ThumbnailOptions {
                     path,
                     max_edge: args.thumbnail_max_edge,
                 }),
                 budget: session_budget(args.jobs),
+                allow_companions,
+                companion_cache: companion_cache.clone(),
             };
             if args.batch {
                 if let Some(directory) = args.output_dir.as_deref() {
@@ -634,6 +642,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 finish_batch(outcome)?;
             } else {
                 let path = args.path.as_ref().unwrap();
+                let _no_materialize = glassbox_inspect::hashing::NoMaterializeGuard::enter()
+                    .map_err(|error| {
+                        std::io::Error::other(format!(
+                            "failed to enter macOS no-materialize guard: {error}"
+                        ))
+                    })?;
                 let is_directory = std::fs::symlink_metadata(path)
                     .map(|metadata| metadata.is_dir())
                     .unwrap_or(false);
@@ -676,6 +690,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         args.output_dir.as_deref(),
                         args.full_hash,
                         args.verbose,
+                        allow_companions,
+                        companion_cache,
                         &mut output,
                     )?;
                     finish_inspect(status)?;
@@ -1237,9 +1253,23 @@ fn run_metadata_batch(
         produce_jsonl,
         |budget, _cancellation| {
             let mut inspector = Inspector::with_shared_budget(budget).with_full_hash(full_hash);
+            let worker_options = options.clone();
             move |request| {
+                let _no_materialize = match glassbox_inspect::hashing::NoMaterializeGuard::enter() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        return batch::BatchCompletion::error(
+                            request.id,
+                            &request.path,
+                            OperationStatus::Failed,
+                            "input",
+                            "no_materialize_guard_failed",
+                            format!("failed to enter macOS no-materialize guard: {error}"),
+                        );
+                    }
+                };
                 let sequence = request.sequence;
-                let mut report = inspector.inspect(&request.path, options);
+                let mut report = inspector.inspect(&request.path, &worker_options);
                 if let Some(directory) = output_dir {
                     crate::output::persist_metadata(
                         &mut report,

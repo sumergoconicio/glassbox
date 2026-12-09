@@ -55,7 +55,7 @@ pub struct FileBlockV3 {
 
 /// Format classification and literal filename suffix facts in schema v3.
 ///
-/// `format_type` serializes as `"type"` using one of the 23 lowercase identifiers
+/// `format_type` serializes as `"type"` using one of the 24 lowercase identifiers
 /// in [`ALL_FORMAT_TYPES`]. `extension_mismatch` is serialized only when `Some(true)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatBlockV3 {
@@ -185,6 +185,97 @@ pub struct PdfStructureV3 {
     pub permissions: Option<u64>,
 }
 
+/// Atomic input and output modalities in schema v3 `structure.model.modalities`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ModelModalitiesV3 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+}
+
+/// Multi-shard checkpoint membership summary in schema v3 `structure.model.shard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelShardV3 {
+    pub index: u32,
+    pub count: u32,
+    pub complete: bool,
+}
+
+/// Bounded ONNX graph input or output tensor descriptor in schema v3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnnxTensorDescV3 {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dims: Vec<String>,
+}
+
+/// Bounded ONNX-specific structural summary in schema v3 `structure.model.onnx`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OnnxStructureV3 {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opsets: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initializer_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<OnnxTensorDescV3>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OnnxTensorDescV3>,
+    pub external_weights: bool,
+    #[serde(default, skip_serializing_if = "is_not_true")]
+    pub io_truncated: Option<bool>,
+}
+
+/// Additive schema v3 AI model structural and companion enrichment block (`structure.model`).
+///
+/// Always omitted on non-model reports (`StructureBlockV3.model == None`). Emits
+/// `companion_files` whenever non-empty, and gates per-field `sources` behind
+/// `--verbose` (`verbose == true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStructureV3 {
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<ModelModalitiesV3>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dtypes: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocab_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huggingface_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<ModelShardV3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx: Option<OnnxStructureV3>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<BTreeMap<String, crate::models::ModelFactSource>>,
+}
+
 /// Keyed native-unit counts, optional grouped identifier names, and optional format geometry.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct StructureBlockV3 {
@@ -198,6 +289,8 @@ pub struct StructureBlockV3 {
     pub image: Option<RasterDimensions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<crate::shape::ShapeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelStructureV3>,
 }
 
 /// Single-hop extraction readiness summary in schema v3.
@@ -364,7 +457,7 @@ fn document_metadata_to_v3(metadata: &DocumentMetadata, verbose: bool) -> Inspec
     };
 
     let description = build_description(metadata, &mut diagnostics);
-    let structure = build_structure(metadata);
+    let structure = build_structure(metadata, verbose);
     let readiness = build_readiness(metadata, format_type);
 
     InspectReportV3 {
@@ -518,6 +611,9 @@ fn native_unit_count_key(unit: &NativeUnit) -> Option<&'static str> {
         NativeUnit::MobiTextRecord | NativeUnit::Record => Some("records"),
         NativeUnit::Column => Some("columns"),
         NativeUnit::Document => Some("documents"),
+        NativeUnit::Tensor => Some("tensors"),
+        NativeUnit::ModelShard => Some("shards"),
+        NativeUnit::RecordBatch => Some("record_batches"),
         NativeUnit::PageBreak => Some("page_breaks"),
         NativeUnit::TimeInterval => Some("time_intervals"),
         NativeUnit::Byte | NativeUnit::PdfObject(_) | NativeUnit::Unknown => None,
@@ -609,14 +705,81 @@ fn json_schema_path_to_pointer(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// Projects internal [`crate::models::ModelMetadata`] into schema v3 [`ModelStructureV3`].
+///
+/// Accepts an internal model metadata reference and `verbose`. Always preserves
+/// `companion_files` when non-empty and emits `sources` only when `verbose == true`
+/// and non-empty. Performs no I/O and cannot fail.
+fn build_model_structure(model: &crate::models::ModelMetadata, verbose: bool) -> ModelStructureV3 {
+    let modalities = model
+        .modalities
+        .as_ref()
+        .filter(|m| !m.is_empty())
+        .map(|m| ModelModalitiesV3 {
+            inputs: m.inputs.clone(),
+            outputs: m.outputs.clone(),
+        });
+    let shard = model.shard.as_ref().map(|s| ModelShardV3 {
+        index: s.index,
+        count: s.count,
+        complete: s.complete,
+    });
+    let onnx = model.onnx.as_ref().map(|o| OnnxStructureV3 {
+        opsets: o.opsets.clone(),
+        node_count: o.node_count,
+        initializer_count: o.initializer_count,
+        inputs: o
+            .inputs
+            .iter()
+            .map(|t| OnnxTensorDescV3 {
+                name: t.name.clone(),
+                dtype: t.dtype.clone(),
+                dims: t.dims.clone(),
+            })
+            .collect(),
+        outputs: o
+            .outputs
+            .iter()
+            .map(|t| OnnxTensorDescV3 {
+                name: t.name.clone(),
+                dtype: t.dtype.clone(),
+                dims: t.dims.clone(),
+            })
+            .collect(),
+        external_weights: o.external_weights,
+        io_truncated: o.io_truncated.then_some(true),
+    });
+    ModelStructureV3 {
+        format: model.format.as_str().to_owned(),
+        format_version: model.format_version.clone(),
+        architecture: model.architecture.clone(),
+        task: model.task.clone(),
+        modalities,
+        capabilities: model.capabilities.clone(),
+        parameter_count: model.parameter_count,
+        quantization: model.quantization.clone(),
+        dtypes: model.dtypes.clone(),
+        context_length: model.context_length,
+        vocab_size: model.vocab_size,
+        license: model.license.clone(),
+        base_model: model.base_model.clone(),
+        huggingface_repo: model.huggingface_repo.clone(),
+        package_bytes: model.package_bytes,
+        shard,
+        onnx,
+        companion_files: model.companion_files.clone(),
+        sources: (verbose && !model.sources.is_empty()).then(|| model.sources.clone()),
+    }
+}
+
 /// Builds the keyed v3 structure block from internal counts, schema identifiers, and geometry.
 ///
-/// Accepts internal metadata. Returns [`StructureBlockV3`] with plural keyed counts
-/// (including `columns` when column names are reported), grouped identifier names
-/// omitted when empty (including RFC 6901-escaped `json_pointers` and any
-/// `xml_namespaces` prefix-to-URI map), and optional `pdf` / `image` geometry
-/// blocks. Performs no I/O.
-fn build_structure(metadata: &DocumentMetadata) -> StructureBlockV3 {
+/// Accepts internal metadata and `verbose` (which gates `structure.model.sources`).
+/// Returns [`StructureBlockV3`] with plural keyed counts (including `columns` when
+/// column names are reported), grouped identifier names omitted when empty (including
+/// RFC 6901-escaped `json_pointers` and any `xml_namespaces` prefix-to-URI map),
+/// and optional `pdf`, `image`, `shape`, and `model` blocks. Performs no I/O.
+fn build_structure(metadata: &DocumentMetadata, verbose: bool) -> StructureBlockV3 {
     let mut counts = BTreeMap::new();
     for count in &metadata.counts {
         if let (Some(key), Some(value)) = (native_unit_count_key(&count.unit), count.value) {
@@ -648,6 +811,10 @@ fn build_structure(metadata: &DocumentMetadata) -> StructureBlockV3 {
     }
 
     let pdf = build_pdf_structure(metadata, counts.get("pages").copied());
+    let model = metadata
+        .model
+        .as_ref()
+        .map(|model| build_model_structure(model, verbose));
 
     StructureBlockV3 {
         counts,
@@ -655,6 +822,7 @@ fn build_structure(metadata: &DocumentMetadata) -> StructureBlockV3 {
         pdf,
         image: metadata.raster,
         shape: metadata.shape.clone(),
+        model,
     }
 }
 

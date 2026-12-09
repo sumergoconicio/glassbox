@@ -13,14 +13,30 @@ fn le32(b: &[u8], i: usize) -> xml::Result<u32> {
     Ok(u32::from_le_bytes(slice(b, i, 4)?.try_into()?))
 }
 
+/// Lists RAR4/RAR5 entry headers from a validated filesystem path without decompressing payloads.
+///
+/// Accepts a source path and mutable [`InspectReport`]. Records any open, signature, or header-cap
+/// error onto `report`.
 pub(crate) fn inspect(path: &Path, report: &mut InspectReport) {
-    if let Err(error) = inner(path, report) {
+    let result = Source::open(path).and_then(|source| inner_source(source, report));
+    if let Err(error) = result {
         report.error("rar", error);
     }
 }
 
-fn inner(path: &Path, report: &mut InspectReport) -> xml::Result<()> {
-    let mut source = Source::open(path)?;
+/// Lists RAR4/RAR5 entry headers from an already-opened regular [`std::fs::File`] without reopening
+/// by pathname or decompressing payloads.
+///
+/// Accepts an owned regular file handle, its verified byte length `file_len`, and mutable
+/// [`InspectReport`]. Records any rewind, signature, or header-cap error onto `report`.
+pub(crate) fn inspect_from_file(file: std::fs::File, file_len: u64, report: &mut InspectReport) {
+    let result = Source::from_file(file, file_len).and_then(|source| inner_source(source, report));
+    if let Err(error) = result {
+        report.error("rar", error);
+    }
+}
+
+fn inner_source(mut source: Source, report: &mut InspectReport) -> xml::Result<()> {
     let signature = source.range(0, source.len.min(8) as usize)?;
     let version = if signature.starts_with(b"Rar!\x1a\x07\x00") {
         4

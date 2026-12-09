@@ -86,6 +86,289 @@ pub struct PdfGeometry {
     pub height_points: f32,
 }
 
+/// Byte cap for loading PDF bytes from a pinned file descriptor when the loaded PDFium binary
+/// lacks native `FPDFPage_GetUserUnit` (or on hosts without `/proc/self/fd` or `/dev/fd`).
+const MAX_PDF_LEGACY_BYTES: u64 = 256 << 20;
+
+/// Mutable utilization state tracked by [`LegacyPdfByteBudget`].
+#[derive(Default)]
+struct LegacyPdfBudgetState {
+    in_use: u64,
+    peak_in_use: u64,
+}
+
+/// Shared aggregate memory budget capping concurrent legacy `PdfInput::Bytes` buffers across
+/// worker threads so multi-worker inspection cannot amplify memory past `limit`.
+struct LegacyPdfByteBudget {
+    limit: u64,
+    state: std::sync::Mutex<LegacyPdfBudgetState>,
+    available: std::sync::Condvar,
+}
+
+impl LegacyPdfByteBudget {
+    /// Creates a new aggregate legacy PDF byte budget with the specified `limit` in bytes.
+    ///
+    /// Accepts `limit`. Returns a zero-utilization [`LegacyPdfByteBudget`]. Cannot fail.
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            state: std::sync::Mutex::new(LegacyPdfBudgetState::default()),
+            available: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Returns the process-wide aggregate legacy PDF byte budget capped at `MAX_PDF_LEGACY_BYTES`.
+    ///
+    /// Accepts no parameters. Lazily initializes one shared [`LegacyPdfByteBudget`] per process.
+    /// Cannot fail.
+    fn global() -> &'static Self {
+        static GLOBAL: std::sync::OnceLock<LegacyPdfByteBudget> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(|| Self::new(MAX_PDF_LEGACY_BYTES))
+    }
+
+    /// Blocks until `bytes` fits within `self.limit`, then returns a RAII reservation guard.
+    ///
+    /// Accepts initial reservation size `bytes`. Fails immediately with a cap error without
+    /// waiting when `bytes > self.limit`. Recovers gracefully from mutex poison. Returns
+    /// [`LegacyPdfBufferReservation`] whose `Drop` releases `reserved` and wakes waiting workers.
+    fn reserve_blocking(&self, bytes: u64) -> xml::Result<LegacyPdfBufferReservation<'_>> {
+        if bytes > self.limit {
+            return Err(
+                "PDF legacy aggregate memory budget exceeded without native FPDFPage_GetUserUnit"
+                    .into(),
+            );
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.in_use.saturating_add(bytes) > self.limit {
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        guard.in_use = guard.in_use.saturating_add(bytes);
+        if guard.in_use > guard.peak_in_use {
+            guard.peak_in_use = guard.in_use;
+        }
+        Ok(LegacyPdfBufferReservation {
+            budget: self,
+            reserved: bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    #[cfg(test)]
+    fn in_use(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_use
+    }
+
+    #[cfg(test)]
+    fn peak_in_use(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .peak_in_use
+    }
+}
+
+/// RAII byte reservation against a [`LegacyPdfByteBudget`] released on drop.
+struct LegacyPdfBufferReservation<'a> {
+    budget: &'a LegacyPdfByteBudget,
+    reserved: u64,
+}
+
+impl LegacyPdfBufferReservation<'_> {
+    /// Non-blocking growth of an active reservation by `additional` bytes to prevent
+    /// hold-and-wait deadlocks when a file grows in place or a `Vec` over-allocates capacity.
+    ///
+    /// Accepts `additional` bytes. Returns `Ok(())` when `in_use + additional <= limit`, or a
+    /// cap error immediately without waiting when aggregate budget would be exceeded.
+    fn try_grow(&mut self, additional: u64) -> xml::Result<()> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = guard
+            .in_use
+            .checked_add(additional)
+            .ok_or("PDF legacy aggregate memory budget overflow")?;
+        if next > self.budget.limit {
+            return Err(
+                "PDF legacy aggregate memory budget exceeded without native FPDFPage_GetUserUnit"
+                    .into(),
+            );
+        }
+        guard.in_use = next;
+        if guard.in_use > guard.peak_in_use {
+            guard.peak_in_use = guard.in_use;
+        }
+        self.reserved = self.reserved.saturating_add(additional);
+        Ok(())
+    }
+
+    /// Reconciles the reservation upward if the backing `Vec`'s actual allocated capacity exceeds
+    /// the currently reserved byte count.
+    ///
+    /// Accepts `actual_capacity` (`bytes.capacity() as u64`). Calls non-blocking [`Self::try_grow`]
+    /// for any positive delta. Returns `Ok(())` or a cap error.
+    fn sync_capacity(&mut self, actual_capacity: u64) -> xml::Result<()> {
+        if actual_capacity > self.reserved {
+            self.try_grow(actual_capacity - self.reserved)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LegacyPdfBufferReservation<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.in_use = guard.in_use.saturating_sub(self.reserved);
+        self.reserved = 0;
+        self.budget.available.notify_all();
+    }
+}
+
+/// Reads a pinned PDF descriptor into a single fixed-capacity buffer under both a per-file byte
+/// cap and a shared [`LegacyPdfByteBudget`], with zero `Vec` reallocation.
+///
+/// Accepts a mutable pinned [`std::fs::File`], observed `file_len`, per-file `legacy_cap_bytes`,
+/// and shared `budget`. Fails immediately if `file_len > legacy_cap_bytes.min(budget.limit)`,
+/// reserves `file_len` via [`LegacyPdfByteBudget::reserve_blocking`], allocates `bytes` ONCE
+/// with `try_reserve_exact(exact_len)` (reconciling any allocator rounding via `sync_capacity`),
+/// and reads at most `exact_len` bytes directly into `bytes` without ever resizing or growing the
+/// buffer. Immediately follows with a 1-byte stack probe; if any extra byte is present, the file
+/// grew in place beyond its reservation, so `bytes` and `reservation` are dropped immediately and
+/// a clean error is returned before touching PDFium. Returns `(bytes, reservation)`.
+fn read_legacy_pdf_bytes_bounded<'a>(
+    file: &mut std::fs::File,
+    file_len: u64,
+    legacy_cap_bytes: u64,
+    budget: &'a LegacyPdfByteBudget,
+) -> xml::Result<(Vec<u8>, LegacyPdfBufferReservation<'a>)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let effective_cap = legacy_cap_bytes.min(budget.limit);
+    if file_len > effective_cap {
+        return Err(
+            "PDF legacy /UserUnit byte cap exceeded without native FPDFPage_GetUserUnit".into(),
+        );
+    }
+    let exact_len = usize::try_from(file_len).map_err(|_| "PDF legacy buffer capacity overflow")?;
+    let mut reservation = budget.reserve_blocking(file_len)?;
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    if exact_len > 0 {
+        bytes
+            .try_reserve_exact(exact_len)
+            .map_err(|_| "PDF legacy buffer allocation failed")?;
+        if bytes.capacity() as u64 > reservation.reserved {
+            reservation.sync_capacity(bytes.capacity() as u64)?;
+        }
+        bytes.resize(exact_len, 0);
+    }
+
+    let mut total_read = 0usize;
+    while total_read < exact_len {
+        let n = file.read(&mut bytes[total_read..])?;
+        if n == 0 {
+            bytes.truncate(total_read);
+            break;
+        }
+        total_read += n;
+    }
+
+    // 1-byte stack probe: detects in-place file growth beyond `file_len` with zero reallocation.
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 {
+        drop(bytes);
+        drop(reservation);
+        return Err(
+            "PDF source grew in place beyond legacy byte reservation (cap exceeded)".into(),
+        );
+    }
+
+    Ok((bytes, reservation))
+}
+
+/// Cached result of probing whether the loaded PDFium binary exports native `FPDFPage_GetUserUnit`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+static NATIVE_USER_UNIT_API: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Probes whether the loaded PDFium binary supports native `FPDFPage_GetUserUnit` without
+/// touching upstream FFI symbols directly.
+///
+/// Accepts no parameters. Loads an in-memory ~350-byte PDF whose `/Pages` dictionary declares
+/// `/MediaBox [0 0 100 100]` and whose child `/Page` inherits `/MediaBox` while declaring
+/// `/UserUnit 2.0`. Per upstream `crates/pdfium/src/user_unit.rs`, the byte-scan fallback skips
+/// pages with inherited `/MediaBox` (reporting `user_unit() == 1.0`), whereas native
+/// `FPDFPage_GetUserUnit` reads the page dictionary directly (`user_unit() == 2.0`). Returns
+/// `true` iff `page.user_unit() > 1.5`. Never panics.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn probe_native_user_unit_api() -> bool {
+    let mut pdf = Vec::with_capacity(384);
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let o1 = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let o2 = pdf.len();
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>\nendobj\n",
+    );
+    let o3 = pdf.len();
+    pdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /UserUnit 2.0 >>\nendobj\n");
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n\
+             trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let library = stages::Library::init();
+                let Ok(doc) = stages::open(&library, &PdfInput::Bytes(pdf), None, &[]) else {
+                    return false;
+                };
+                let Ok(page) = doc.page(0) else {
+                    return false;
+                };
+                page.user_unit() > 1.5
+            })
+            .join()
+            .unwrap_or(false)
+    })
+}
+
+/// Returns the cached runtime probe indicating whether the loaded PDFium binary exports
+/// native `FPDFPage_GetUserUnit`.
+///
+/// Accepts no parameters. Computes [`probe_native_user_unit_api`] at most once per process.
+/// Returns `true` when native `FPDFPage_GetUserUnit` is active and `false` when upstream's
+/// raw-byte `/UserUnit` fallback scanner would run. Never panics.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn pdfium_has_native_user_unit_api() -> bool {
+    *NATIVE_USER_UNIT_API.get_or_init(probe_native_user_unit_api)
+}
+
 /// Reads PDF geometry, security, bounded object-kind structure, and `/Info`.
 ///
 /// Accepts a PDF path, destination metadata, and optional thumbnail controls.
@@ -96,23 +379,150 @@ pub struct PdfGeometry {
 /// dictionary values are published as bounded embedded properties, clipped and
 /// disclosed past the character cap. No text, extraction, page-complexity, or
 /// OCR stage is called.
+#[allow(dead_code)]
 pub(crate) fn metadata(
     path: &Path,
     metadata: &mut crate::reports::DocumentMetadata,
     thumbnail: Option<&crate::reports::ThumbnailOptions>,
+) -> xml::Result<()> {
+    metadata_with_input(
+        PdfInput::Path(path.to_string_lossy().into_owned()),
+        metadata,
+        thumbnail,
+        || Ok(()),
+    )
+}
+
+/// Reads PDF geometry, security, bounded object-kind structure, and `/Info` directly from an
+/// already-opened pinned [`std::fs::File`] without reopening the caller's pathname.
+///
+/// Accepts a mutable pinned regular file handle, its observed `file_len`, destination metadata,
+/// and optional thumbnail controls. Queries [`pdfium_has_native_user_unit_api`] on Linux/macOS
+/// and delegates to [`metadata_from_file_with_policy`] with `MAX_PDF_LEGACY_BYTES` (256 MiB).
+/// Returns unit or an I/O, byte-cap, or PDFium open error.
+pub(crate) fn metadata_from_file(
+    file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut crate::reports::DocumentMetadata,
+    thumbnail: Option<&crate::reports::ThumbnailOptions>,
+) -> xml::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let native_user_unit_api = pdfium_has_native_user_unit_api();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let native_user_unit_api = false;
+    metadata_from_file_with_policy(
+        file,
+        file_len,
+        metadata,
+        thumbnail,
+        native_user_unit_api,
+        MAX_PDF_LEGACY_BYTES,
+        LegacyPdfByteBudget::global(),
+    )
+}
+
+/// Opens PDFium's file-backed random-access loader against an already-opened pinned descriptor
+/// path (`/proc/self/fd/<fd>` on Linux, rewound `/dev/fd/<fd>` on macOS) without reopening the
+/// caller's pathname.
+///
+/// Accepts a mutable pinned [`std::fs::File`], destination metadata, and optional thumbnail
+/// controls. Rewinds the descriptor on macOS before metadata inspection, before thumbnail
+/// rendering, and before return. Returns unit or an I/O / PDFium open error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn metadata_from_descriptor_path(
+    file: &mut std::fs::File,
+    metadata: &mut crate::reports::DocumentMetadata,
+    thumbnail: Option<&crate::reports::ThumbnailOptions>,
+) -> xml::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        metadata_with_input(PdfInput::Path(fd_path), metadata, thumbnail, || Ok(()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::AsRawFd;
+        file.seek(SeekFrom::Start(0))?;
+        let fd_path = format!("/dev/fd/{}", file.as_raw_fd());
+        let outcome = metadata_with_input(PdfInput::Path(fd_path), metadata, thumbnail, || {
+            file.seek(SeekFrom::Start(0)).map(|_| ())
+        });
+        let _ = file.seek(SeekFrom::Start(0));
+        outcome
+    }
+}
+
+/// Executes descriptor-backed PDF metadata inspection under an explicit `FPDFPage_GetUserUnit`
+/// capability flag, per-file legacy byte cap, and shared [`LegacyPdfByteBudget`].
+///
+/// Accepts a mutable pinned [`std::fs::File`], observed `file_len`, destination metadata,
+/// optional thumbnail controls, `native_user_unit_api`, `legacy_cap_bytes`, and shared `budget`.
+/// - When `native_user_unit_api` is `true` (Glassbox's bundled PDFium fork exporting
+///   `FPDFPage_GetUserUnit`), upstream `crates/pdfium/src/library.rs` never invokes
+///   `file_mentions_user_unit(path)` or `std::fs::read(path)`: Linux/macOS open the pinned
+///   descriptor directly via [`metadata_from_descriptor_path`] with O(1) RAM, unlimited >256 MiB
+///   PDF support, and zero pathname reopen.
+/// - When `native_user_unit_api` is `false` (legacy PDFium lacking `FPDFPage_GetUserUnit`) or on
+///   non-Linux/non-macOS hosts, no upstream descriptor-backed loader exists that avoids unbounded
+///   whole-file `std::fs::read(path)` under concurrent in-place inode mutation. Therefore this
+///   path ALWAYS fails closed past `legacy_cap_bytes` and routes strictly through
+///   [`read_legacy_pdf_bytes_bounded`] under `budget` into `PdfInput::Bytes` (never passing a
+///   descriptor path to legacy `load_document`), keeping the RAII reservation live across
+///   metadata inspection and thumbnail rendering until `PdfInput::Bytes` is dropped.
+///
+/// Returns unit or an I/O, byte-cap, or PDFium open error.
+fn metadata_from_file_with_policy(
+    file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut crate::reports::DocumentMetadata,
+    thumbnail: Option<&crate::reports::ThumbnailOptions>,
+    native_user_unit_api: bool,
+    legacy_cap_bytes: u64,
+    budget: &LegacyPdfByteBudget,
+) -> xml::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if native_user_unit_api {
+        return metadata_from_descriptor_path(file, metadata, thumbnail);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = native_user_unit_api;
+
+    let (bytes, reservation) =
+        read_legacy_pdf_bytes_bounded(file, file_len, legacy_cap_bytes, budget)?;
+    let outcome = metadata_with_input(PdfInput::Bytes(bytes), metadata, thumbnail, || Ok(()));
+    drop(reservation);
+    outcome
+}
+
+/// Shared implementation for [`metadata`] and [`metadata_from_file`] operating on a [`PdfInput`].
+///
+/// Accepts a path- or byte-backed [`PdfInput`], destination metadata, optional thumbnail controls,
+/// and a `before_thumbnail` hook (used on macOS to rewind shared `/dev/fd/<fd>` offsets before
+/// rendering an explicit thumbnail). Runs native PDFium metadata inspection and optional first-page
+/// thumbnail rendering against `input` without invoking OCR or text extraction. Returns unit or a
+/// PDFium/I/O error.
+fn metadata_with_input(
+    input: PdfInput,
+    metadata: &mut crate::reports::DocumentMetadata,
+    thumbnail: Option<&crate::reports::ThumbnailOptions>,
+    before_thumbnail: impl FnOnce() -> std::io::Result<()>,
 ) -> xml::Result<()> {
     use crate::reports::{
         Completeness, DiagnosticSeverity, DiagnosticStage, EmbeddedMetadataField, EncryptionStatus,
         FactSource, NativePageSignal, NativeUnit, OcrRecommendation, PdfDocumentSignals,
         PdfObjectKind, QualifiedCount, SupportStatus, TextLayerStatus, Uncertainty,
     };
-    use liteparse::{stages, types::PdfInput};
+    use liteparse::stages;
     use std::collections::HashSet;
 
-    let input = PdfInput::Path(path.to_string_lossy().into_owned());
     let result = std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<(), String> {
+                let _no_materialize = crate::hashing::NoMaterializeGuard::enter().map_err(
+                    |error| format!("failed to enable dataless no-materialization policy: {error}"),
+                )?;
                 let library = stages::Library::init();
                 let document = stages::open(&library, &input, None, &[])
                     .map_err(|error| error.to_string())?;
@@ -359,13 +769,16 @@ pub(crate) fn metadata(
         Err(_) => return Err("upstream PDF metadata inspection panicked".into()),
     }
     if let Some(options) = thumbnail {
-        let result = thumbnail_bytes(path, options.max_edge).and_then(|bytes| {
-            crate::metadata::write_thumbnail(
-                std::io::Cursor::new(bytes),
-                options,
-                FactSource::GeneratedArtifact,
-            )
-        });
+        let result = before_thumbnail()
+            .map_err(Into::into)
+            .and_then(|()| thumbnail_input(input, Some(options.max_edge)))
+            .and_then(|bytes| {
+                crate::metadata::write_thumbnail(
+                    std::io::Cursor::new(bytes),
+                    options,
+                    FactSource::GeneratedArtifact,
+                )
+            });
         crate::metadata::thumbnail_result(metadata, result);
     }
     Ok(())
@@ -377,6 +790,7 @@ pub(crate) fn metadata(
 /// bytes from the native renderer with the raster long edge capped at the
 /// requested edge. Open, geometry, and render failures are returned; no OCR
 /// or text extraction occurs.
+#[allow(dead_code)]
 pub(crate) fn thumbnail_bytes(path: &Path, max_edge: u32) -> xml::Result<Vec<u8>> {
     thumbnail_input(
         liteparse::types::PdfInput::Path(path.to_string_lossy().into_owned()),
@@ -409,6 +823,10 @@ fn thumbnail_input(
     let result = std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<Vec<u8>, String> {
+                let _no_materialize =
+                    crate::hashing::NoMaterializeGuard::enter().map_err(|error| {
+                        format!("failed to enable dataless no-materialization policy: {error}")
+                    })?;
                 let library = liteparse::stages::Library::init();
                 let document = liteparse::stages::open(&library, &input, None, &[])
                     .map_err(|error| error.to_string())?;
@@ -2069,5 +2487,542 @@ mod tests {
             "staging continued past the first unaffordable page: {}",
             staging_errors[0].message
         );
+    }
+
+    /// Verifies `metadata_from_file_with_policy` enforces `legacy_cap_bytes` strictly at the read
+    /// itself when `native_user_unit_api == false`, even when the file grows in place after
+    /// `file_len` was captured, and never invokes PDFium on over-cap reads.
+    ///
+    /// Accepts no parameters. Writes a valid PDF under `cap_bytes`, records `initial_len`, appends
+    /// bytes in place beyond `cap_bytes`, and calls `metadata_from_file_with_policy(..., false, cap)`.
+    /// Panics if the cap error is not returned or if any PDF metadata is populated.
+    #[test]
+    fn legacy_pdf_policy_enforces_cap_at_read_even_under_in_place_growth() {
+        use std::io::Write;
+
+        let base_pdf = synthetic_pdf(&[PageSpec::Empty]);
+        let path = write_temp_pdf("legacy-cap-growth.pdf", &base_pdf);
+        let mut file = std::fs::File::open(&path).expect("open pdf");
+        let initial_len = file.metadata().expect("meta").len();
+        let cap_bytes = initial_len + 16;
+
+        // Grow the file in place past `cap_bytes` AFTER capturing `initial_len`.
+        {
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open append");
+            appender.write_all(&vec![b' '; 256]).expect("append bytes");
+        }
+
+        let budget = LegacyPdfByteBudget::new(MAX_PDF_LEGACY_BYTES);
+        let mut metadata = crate::reports::DocumentMetadata::default();
+        let err = metadata_from_file_with_policy(
+            &mut file,
+            initial_len,
+            &mut metadata,
+            None,
+            false,
+            cap_bytes,
+            &budget,
+        )
+        .expect_err("in-place growth past legacy_cap_bytes must fail closed at read");
+        assert!(
+            err.to_string().contains("cap exceeded"),
+            "expected cap exceeded error, got: {err}"
+        );
+        assert_eq!(
+            budget.in_use(),
+            0,
+            "reservation must be released after cap failure"
+        );
+        assert!(
+            metadata.pdf.is_none() && metadata.native_page_signals.is_empty(),
+            "PDFium must never run when bounded read exceeds legacy_cap_bytes"
+        );
+    }
+
+    /// Verifies `metadata_from_file_with_policy` with `native_user_unit_api == false` preserves
+    /// non-default `/UserUnit 2.0` geometry and explicit thumbnail rendering via `PdfInput::Bytes`
+    /// without invoking upstream's path-based `std::fs::read` fallback or `/dev/fd` offset sharing.
+    ///
+    /// Accepts no parameters. Constructs a valid 1-page PDF declaring `/MediaBox [0 0 100 100]`
+    /// and `/UserUnit 2.0`, runs `metadata_from_file_with_policy(..., false, MAX_PDF_LEGACY_BYTES)`
+    /// with an explicit thumbnail target, and verifies metadata + scaled `200x200` thumbnail output.
+    #[test]
+    fn legacy_pdf_policy_preserves_user_unit_geometry_and_thumbnail() {
+        let mut pdf = Vec::with_capacity(512);
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let o3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /UserUnit 2.0 >>\nendobj\n",
+        );
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n\
+                 trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let path = write_temp_pdf("legacy-user-unit-2x.pdf", &pdf);
+        let mut file = std::fs::File::open(&path).expect("open user-unit pdf");
+        let file_len = file.metadata().expect("meta").len();
+
+        let directory = canonical_temp_dir().join(format!(
+            "litx-pdf-legacy-uu-thumb-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("create thumb dir");
+        let thumbnail_path = directory.join("thumb.png");
+
+        let budget = LegacyPdfByteBudget::new(MAX_PDF_LEGACY_BYTES);
+        let mut metadata = crate::reports::DocumentMetadata::default();
+        metadata_from_file_with_policy(
+            &mut file,
+            file_len,
+            &mut metadata,
+            Some(&crate::reports::ThumbnailOptions {
+                path: thumbnail_path.clone(),
+                max_edge: 320,
+            }),
+            false,
+            MAX_PDF_LEGACY_BYTES,
+            &budget,
+        )
+        .expect("legacy byte-backed policy succeeds on /UserUnit 2.0 PDF");
+        assert_eq!(budget.in_use(), 0);
+        assert!(budget.peak_in_use() >= file_len);
+
+        assert_eq!(metadata.native_page_signals.len(), 1);
+        let signal = &metadata.native_page_signals[0];
+        assert_eq!(signal.width_points, Some(100.0));
+        assert_eq!(signal.height_points, Some(100.0));
+        assert!(
+            !metadata
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "thumbnail_failed"),
+            "unexpected thumbnail failure: {:?}",
+            metadata.diagnostics
+        );
+        let thumb = image::open(&thumbnail_path).expect("open rendered thumbnail");
+        assert!(
+            thumb.width() >= 198
+                && thumb.width() <= 202
+                && thumb.height() >= 198
+                && thumb.height() <= 202,
+            "expected ~200x200 scaled /UserUnit 2.0 thumbnail, got {}x{}",
+            thumb.width(),
+            thumb.height()
+        );
+        // Runtime capability probe remains deterministic.
+        let _ = pdfium_has_native_user_unit_api();
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Verifies `LegacyPdfByteBudget` caps aggregate concurrent `PdfInput::Bytes` memory across
+    /// 4 concurrent workers without deadlocking, releases all reserved bytes on completion, and
+    /// immediately rejects an oversized PDF exceeding `budget.limit()` without allocating.
+    ///
+    /// Accepts no parameters. Runs 4 concurrent threads against a shared budget sized for ~1.5
+    /// PDFs at a time. Panics on deadlock, peak utilization exceeding `budget.limit()`, leaked
+    /// reservation bytes, or missing oversized-file rejection.
+    #[test]
+    fn legacy_pdf_budget_caps_aggregate_concurrent_memory_across_workers() {
+        let base_pdf = synthetic_pdf(&[PageSpec::Empty]);
+        let path = write_temp_pdf("legacy-budget-concurrent.pdf", &base_pdf);
+        let pdf_len = std::fs::metadata(&path).expect("meta").len();
+
+        // Size the aggregate budget for ~1.5 PDFs so 4 concurrent workers must serialize cleanly.
+        let budget_limit = pdf_len + (pdf_len / 2);
+        let budget = LegacyPdfByteBudget::new(budget_limit);
+
+        // 1. Oversized PDF > budget.limit() fails immediately with zero reservation/allocation.
+        let oversized_bytes = {
+            let mut v = base_pdf.clone();
+            v.resize((budget_limit + 512) as usize, b' ');
+            v
+        };
+        let oversized_path = write_temp_pdf("legacy-budget-oversized.pdf", &oversized_bytes);
+        let mut oversized_file = std::fs::File::open(&oversized_path).expect("open oversized");
+        let oversized_len = oversized_file.metadata().expect("meta").len();
+        let mut oversized_meta = crate::reports::DocumentMetadata::default();
+        let err = metadata_from_file_with_policy(
+            &mut oversized_file,
+            oversized_len,
+            &mut oversized_meta,
+            None,
+            false,
+            MAX_PDF_LEGACY_BYTES,
+            &budget,
+        )
+        .expect_err("PDF exceeding aggregate budget limit must fail immediately");
+        assert!(err.to_string().contains("cap exceeded") || err.to_string().contains("budget"));
+        assert_eq!(budget.in_use(), 0);
+        assert_eq!(budget.peak_in_use(), 0);
+
+        // 2. 4 concurrent workers inspect the valid PDF under the tight ~1.5-PDF budget.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let path_ref = &path;
+                    let budget_ref = &budget;
+                    scope.spawn(move || {
+                        let mut file = std::fs::File::open(path_ref).expect("open worker pdf");
+                        let mut meta = crate::reports::DocumentMetadata::default();
+                        metadata_from_file_with_policy(
+                            &mut file,
+                            pdf_len,
+                            &mut meta,
+                            None,
+                            false,
+                            MAX_PDF_LEGACY_BYTES,
+                            budget_ref,
+                        )
+                        .expect("worker inspection under shared budget succeeds");
+                        assert_eq!(meta.native_page_signals.len(), 1);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("worker thread joined cleanly");
+            }
+        });
+
+        assert!(
+            budget.peak_in_use() >= pdf_len && budget.peak_in_use() <= budget.limit(),
+            "expected peak_in_use in [{}..={}], got {}",
+            pdf_len,
+            budget.limit(),
+            budget.peak_in_use()
+        );
+        assert_eq!(
+            budget.in_use(),
+            0,
+            "all reservations must be released after concurrent workers finish"
+        );
+    }
+
+    /// Verifies that while Worker A holds a live reservation on a tight `LegacyPdfByteBudget`,
+    /// Worker B inspecting a PDF that grew in place after capturing `file_len` fails cleanly via
+    /// the 1-byte stack probe with zero reallocation, never exceeds `budget.limit()`, and allows
+    /// Worker A to complete cleanly.
+    ///
+    /// Accepts no parameters. Panics if Worker B succeeds, reallocates past the budget limit,
+    /// leaks reservation bytes, or prevents Worker A from completing.
+    #[test]
+    fn legacy_pdf_in_place_growth_under_live_contention_fails_without_reallocation() {
+        use std::io::Write;
+
+        let base_pdf = synthetic_pdf(&[PageSpec::Empty]);
+        let path_a = write_temp_pdf("legacy-contend-a.pdf", &base_pdf);
+        let path_b = write_temp_pdf("legacy-contend-b.pdf", &base_pdf);
+        let len_a = std::fs::metadata(&path_a).expect("meta a").len();
+        let len_b = std::fs::metadata(&path_b).expect("meta b").len();
+
+        // Budget fits Worker A + Worker B's initial `len_b` EXACTLY (0 spare bytes for growth!).
+        let budget = LegacyPdfByteBudget::new(len_a + len_b);
+
+        // Worker A acquires a live reservation first (simulating active PDFium inspection).
+        let reservation_a = budget
+            .reserve_blocking(len_a)
+            .expect("Worker A acquires initial reservation");
+        assert_eq!(budget.in_use(), len_a);
+
+        // Open Worker B's descriptor, then grow `path_b` in place BEFORE Worker B reads.
+        let mut file_b = std::fs::File::open(&path_b).expect("open b");
+        {
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path_b)
+                .expect("open b append");
+            appender.write_all(&[b' '; 128]).expect("append b");
+        }
+
+        // Worker B runs under live contention: its 1-byte stack probe catches growth with zero
+        // reallocation and releases its reservation immediately.
+        let mut meta_b = crate::reports::DocumentMetadata::default();
+        let err_b = metadata_from_file_with_policy(
+            &mut file_b,
+            len_b,
+            &mut meta_b,
+            None,
+            false,
+            MAX_PDF_LEGACY_BYTES,
+            &budget,
+        )
+        .expect_err("Worker B must fail cleanly via 1-byte probe on in-place growth");
+        assert!(
+            err_b.to_string().contains("grew in place"),
+            "expected in-place growth diagnostic, got: {err_b}"
+        );
+        assert!(meta_b.pdf.is_none());
+        assert!(
+            budget.peak_in_use() <= budget.limit(),
+            "peak {} exceeded budget limit {}",
+            budget.peak_in_use(),
+            budget.limit()
+        );
+        // Only Worker A's reservation remains live; releasing it lets Worker A finish cleanly.
+        assert_eq!(budget.in_use(), len_a);
+        drop(reservation_a);
+        assert_eq!(budget.in_use(), 0);
+
+        let mut file_a = std::fs::File::open(&path_a).expect("open a");
+        let mut meta_a = crate::reports::DocumentMetadata::default();
+        metadata_from_file_with_policy(
+            &mut file_a,
+            len_a,
+            &mut meta_a,
+            None,
+            false,
+            MAX_PDF_LEGACY_BYTES,
+            &budget,
+        )
+        .expect("Worker A completes cleanly");
+        assert_eq!(meta_a.native_page_signals.len(), 1);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    /// Verifies >256 MiB PDF handling across both capability tiers and concurrent in-place inode
+    /// mutations:
+    /// 1. Under `native_user_unit_api == true` (Glassbox's bundled PDFium fork), 257 MiB sparse
+    ///    PDFs both without and with `/UserUnit 2.0` succeed via `metadata_from_descriptor_path`
+    ///    with `budget.peak_in_use() == 0` and exact v3 parity against a small reference PDF.
+    /// 2. Under `native_user_unit_api == false` (legacy PDFium lacking `FPDFPage_GetUserUnit`),
+    ///    a 257 MiB sparse PDF (even without `/UserUnit`) and a 257 MiB sparse PDF mutated in
+    ///    place to inject `/UserUnit 2.0` BOTH fail closed BEFORE touching PDFium with
+    ///    `budget.peak_in_use() == 0` (zero allocation, zero `std::fs::read` window).
+    /// 3. Under `native_user_unit_api == false`, a PDF initially `<= legacy_cap_bytes` without
+    ///    `/UserUnit` that is mutated in place to inject `/UserUnit 2.0` and grow past
+    ///    `legacy_cap_bytes` fails closed via the 1-byte stack probe with zero reallocation and
+    ///    never invokes PDFium.
+    ///
+    /// Accepts no parameters. Uses ~4 KiB disk space via sparse files. Panics if any invariant
+    /// is violated.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pdf_over_256mib_succeeds_with_native_api_and_fails_closed_under_legacy_api_and_in_place_mutation()
+     {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let write_sparse_pdf = |name: &str, extra_page_key: &str| -> std::path::PathBuf {
+            let path = canonical_temp_dir().join(format!(
+                "litx-pdf-sparse-{}-{name}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut f = std::fs::File::create(&path).expect("create sparse pdf");
+            f.write_all(b"%PDF-1.4\n%").expect("write header");
+            // Create a 257 MiB sparse hole inside a comment line (allocates minimal disk blocks).
+            let body_offset: u64 = 257 << 20;
+            f.seek(SeekFrom::Start(body_offset)).expect("seek sparse");
+            f.write_all(b"\n").expect("newline");
+            let o1 = f.stream_position().expect("o1");
+            f.write_all(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+                .expect("o1 write");
+            let o2 = f.stream_position().expect("o2");
+            f.write_all(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+                .expect("o2 write");
+            let o3 = f.stream_position().expect("o3");
+            f.write_all(
+                format!(
+                    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]{extra_page_key} >>\nendobj\n"
+                )
+                .as_bytes(),
+            )
+            .expect("o3 write");
+            let xref = f.stream_position().expect("xref");
+            f.write_all(
+                format!(
+                    "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n\
+                     trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+                )
+                .as_bytes(),
+            )
+            .expect("trailer write");
+            path
+        };
+
+        let large_plain_path = write_sparse_pdf("plain-257m.pdf", "");
+        let mut large_plain_file =
+            std::fs::File::open(&large_plain_path).expect("open sparse plain pdf");
+        let large_plain_len = large_plain_file.metadata().expect("meta").len();
+        assert!(large_plain_len > MAX_PDF_LEGACY_BYTES);
+
+        let large_uu_path = write_sparse_pdf("user-unit-257m.pdf", " /UserUnit 2.0");
+        let mut large_uu_file = std::fs::File::open(&large_uu_path).expect("open sparse uu pdf");
+        let large_uu_len = large_uu_file.metadata().expect("meta").len();
+        assert!(large_uu_len > MAX_PDF_LEGACY_BYTES);
+
+        let budget = LegacyPdfByteBudget::new(MAX_PDF_LEGACY_BYTES);
+
+        // 1. Native `FPDFPage_GetUserUnit` path (`native_user_unit_api = true`):
+        //    both 257 MiB plain and 257 MiB `/UserUnit 2.0` PDFs succeed with O(1) memory
+        //    (`budget.peak_in_use() == 0`) and exact v3 parity against a small reference PDF.
+        if pdfium_has_native_user_unit_api() {
+            let mut large_meta = crate::reports::DocumentMetadata::default();
+            large_meta.identity.path = large_plain_path.clone();
+            large_meta.format.bucket = "PDF".to_owned();
+            large_meta.format.extension = "pdf".to_owned();
+            large_meta.format.detected_mime = Some("application/pdf".to_owned());
+            metadata_from_file_with_policy(
+                &mut large_plain_file,
+                large_plain_len,
+                &mut large_meta,
+                None,
+                true,
+                MAX_PDF_LEGACY_BYTES,
+                &budget,
+            )
+            .expect(">256 MiB plain PDF must succeed with native FPDFPage_GetUserUnit");
+            assert_eq!(budget.peak_in_use(), 0);
+            assert_eq!(large_meta.native_page_signals.len(), 1);
+            assert_eq!(large_meta.native_page_signals[0].width_points, Some(612.0));
+            assert_eq!(large_meta.native_page_signals[0].height_points, Some(792.0));
+
+            let small_pdf = synthetic_pdf_sized(612.0, 792.0, &[PageSpec::Empty]);
+            let small_path = write_temp_pdf("small-ref-612x792.pdf", &small_pdf);
+            let mut small_meta = crate::reports::DocumentMetadata::default();
+            small_meta.identity.path = small_path.clone();
+            small_meta.format.bucket = "PDF".to_owned();
+            small_meta.format.extension = "pdf".to_owned();
+            small_meta.format.detected_mime = Some("application/pdf".to_owned());
+            metadata(&small_path, &mut small_meta, None).expect("small reference pdf");
+
+            let large_v3 = crate::reports::MetadataReport {
+                metadata: large_meta,
+                ..Default::default()
+            }
+            .to_v3(false);
+            let small_v3 = crate::reports::MetadataReport {
+                metadata: small_meta,
+                ..Default::default()
+            }
+            .to_v3(false);
+            assert_eq!(large_v3.format.format_type, "pdf");
+            assert_eq!(large_v3.structure.counts, small_v3.structure.counts);
+            assert_eq!(large_v3.structure.counts.get("pages"), Some(&1));
+            assert_eq!(large_v3.readiness, small_v3.readiness);
+
+            let mut uu_native_meta = crate::reports::DocumentMetadata::default();
+            metadata_from_file_with_policy(
+                &mut large_uu_file,
+                large_uu_len,
+                &mut uu_native_meta,
+                None,
+                true,
+                MAX_PDF_LEGACY_BYTES,
+                &budget,
+            )
+            .expect(">256 MiB /UserUnit PDF must succeed with native FPDFPage_GetUserUnit");
+            assert_eq!(budget.peak_in_use(), 0);
+            assert_eq!(uu_native_meta.native_page_signals.len(), 1);
+        }
+
+        // 2a. Legacy PDFium (`native_user_unit_api = false`): 257 MiB PDF WITHOUT `/UserUnit`
+        //     must ALWAYS fail closed BEFORE touching PDFium with zero allocation (`peak == 0`),
+        //     never passing a descriptor path to legacy `load_document`.
+        let mut legacy_plain_meta = crate::reports::DocumentMetadata::default();
+        let err_plain = metadata_from_file_with_policy(
+            &mut large_plain_file,
+            large_plain_len,
+            &mut legacy_plain_meta,
+            None,
+            false,
+            MAX_PDF_LEGACY_BYTES,
+            &budget,
+        )
+        .expect_err(
+            ">256 MiB plain PDF must fail closed when native FPDFPage_GetUserUnit is absent",
+        );
+        assert!(
+            err_plain.to_string().contains("cap exceeded"),
+            "got: {err_plain}"
+        );
+        assert_eq!(budget.peak_in_use(), 0);
+        assert!(legacy_plain_meta.native_page_signals.is_empty());
+
+        // 2b. Legacy PDFium (`native_user_unit_api = false`): same 257 MiB PDF mutated in place
+        //     to inject `/UserUnit 2.0` still fails closed with zero allocation (`peak == 0`).
+        {
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&large_plain_path)
+                .expect("open sparse plain for in-place mutation");
+            appender
+                .write_all(b"\n% /UserUnit 2.0\n")
+                .expect("inject /UserUnit in place");
+        }
+        let mut legacy_mutated_large_meta = crate::reports::DocumentMetadata::default();
+        let err_mut_large = metadata_from_file_with_policy(
+            &mut large_plain_file,
+            large_plain_len,
+            &mut legacy_mutated_large_meta,
+            None,
+            false,
+            MAX_PDF_LEGACY_BYTES,
+            &budget,
+        )
+        .expect_err("mutated >256 MiB PDF must fail closed under legacy PDFium");
+        assert!(
+            err_mut_large.to_string().contains("cap exceeded"),
+            "got: {err_mut_large}"
+        );
+        assert_eq!(budget.peak_in_use(), 0);
+        assert!(legacy_mutated_large_meta.native_page_signals.is_empty());
+
+        // 3. Legacy PDFium (`native_user_unit_api = false`): a PDF initially `<= legacy_cap_bytes`
+        //    without `/UserUnit` that is mutated in place to inject `/UserUnit 2.0` and grow past
+        //    `legacy_cap_bytes` after `file_len` was captured fails closed via the 1-byte stack
+        //    probe with zero reallocation and never invokes PDFium.
+        let small_plain = synthetic_pdf(&[PageSpec::Empty]);
+        let grow_path = write_temp_pdf("legacy-grow-inject-user-unit.pdf", &small_plain);
+        let mut grow_file = std::fs::File::open(&grow_path).expect("open grow pdf");
+        let initial_len = grow_file.metadata().expect("meta").len();
+        let tight_cap = initial_len + 8;
+        let tight_budget = LegacyPdfByteBudget::new(tight_cap);
+        {
+            let mut appender = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&grow_path)
+                .expect("open grow pdf append");
+            appender
+                .write_all(b"\n% /UserUnit 2.0 padded-in-place-growth-past-cap\n")
+                .expect("mutate in place");
+        }
+        let mut grow_meta = crate::reports::DocumentMetadata::default();
+        let err_grow = metadata_from_file_with_policy(
+            &mut grow_file,
+            initial_len,
+            &mut grow_meta,
+            None,
+            false,
+            tight_cap,
+            &tight_budget,
+        )
+        .expect_err("in-place /UserUnit growth past legacy_cap_bytes must fail closed");
+        assert!(
+            err_grow.to_string().contains("grew in place")
+                && err_grow.to_string().contains("cap exceeded"),
+            "got: {err_grow}"
+        );
+        assert!(grow_meta.native_page_signals.is_empty());
+        assert!(tight_budget.peak_in_use() <= tight_cap);
+        assert_eq!(tight_budget.in_use(), 0);
+
+        let _ = std::fs::remove_file(&large_plain_path);
+        let _ = std::fs::remove_file(&large_uu_path);
     }
 }

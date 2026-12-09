@@ -1,6 +1,6 @@
 //! Module: glassbox-inspect schema v3 projection and format classification tests.
 //! File: reports_v3.rs.
-//! Responsibility: Verify the 23-family `format.type` table, literal filename suffix preservation, mismatch rules, RFC 3339 date normalization, envelope omission rules, readiness mappings, ExtractReportV3 projection, and v3 text/Markdown summaries.
+//! Responsibility: Verify the 24-family `format.type` table, literal filename suffix preservation, mismatch rules, RFC 3339 date normalization, envelope omission rules, `structure.model` projection, inspect-only early-stop extraction, readiness mappings, ExtractReportV3 projection, and v3 text/Markdown summaries.
 
 use file_format::{FileFormat, Kind};
 use glassbox_inspect::hashing::{HashPolicy, SAMPLED_FINGERPRINT_SCHEME};
@@ -56,12 +56,12 @@ fn write_fixture(directory: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-/// Verifies all 23 canonical `format.type` identifiers and every documented suffix mapping.
+/// Verifies all 24 canonical `format.type` identifiers and every documented suffix mapping.
 ///
-/// Accepts no parameters. Panics if any suffix from `design.md §3.3` or any `FileFormat`
-/// variant maps outside the exact 23 lowercase identifiers.
+/// Accepts no parameters. Panics if any suffix from `design.md` or any `FileFormat`
+/// variant maps outside the exact 24 lowercase identifiers.
 #[test]
-fn all_23_format_types_and_every_file_format_variant_map_cleanly() {
+fn all_24_format_types_and_every_file_format_variant_map_cleanly() {
     let expected_types: BTreeSet<&str> = [
         "pdf",
         "office_docs",
@@ -85,11 +85,13 @@ fn all_23_format_types_and_every_file_format_variant_map_cleanly() {
         "fonts",
         "3d_cad",
         "applications",
+        "ai_models",
         "other",
     ]
     .into_iter()
     .collect();
-    assert_eq!(ALL_FORMAT_TYPES.len(), 23);
+    assert_eq!(ALL_FORMAT_TYPES.len(), 24);
+    assert_eq!(ALL_FORMAT_TYPES.last().copied(), Some("other"));
     let actual_types: BTreeSet<&str> = ALL_FORMAT_TYPES.iter().copied().collect();
     assert_eq!(actual_types, expected_types);
 
@@ -117,6 +119,9 @@ fn all_23_format_types_and_every_file_format_variant_map_cleanly() {
         ("tsv", "tabular_data"),
         ("parquet", "tabular_data"),
         ("arrow", "tabular_data"),
+        ("feather", "tabular_data"),
+        ("arrows", "tabular_data"),
+        ("ipc", "tabular_data"),
         ("json", "structured_data"),
         ("jsonl", "structured_data"),
         ("xml", "structured_data"),
@@ -218,6 +223,9 @@ fn all_23_format_types_and_every_file_format_variant_map_cleanly() {
         ("deb", "applications"),
         ("rpm", "applications"),
         ("appimage", "applications"),
+        ("safetensors", "ai_models"),
+        ("gguf", "ai_models"),
+        ("onnx", "ai_models"),
         ("unknownext", "other"),
         ("", "other"),
     ];
@@ -1713,6 +1721,398 @@ fn generic_zips_named_iwork_or_cbz_fall_through_while_legitimate_archives_match(
             .iter()
             .any(|p| p.reader == "cbz-index")
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies `structure.model` is omitted on non-model reports and projects cleanly on model reports
+/// with `companion_files` emitted by default, `sources` gated on `verbose`, and new `NativeUnit` counts.
+///
+/// Accepts no parameters. Panics if non-model JSON contains `structure.model`, if verbose gating
+/// leaks `sources` in quiet mode, or if round-trip serde fails.
+#[test]
+fn structure_model_omission_and_verbose_sources_projection() {
+    use glassbox_inspect::models::{
+        ModelFactSource, ModelFormatKind, ModelMetadata, ModelModalities, ModelShard, OnnxSummary,
+        OnnxTensorDesc,
+    };
+    use std::collections::BTreeMap;
+
+    // 1. Non-model report must omit `structure.model` completely.
+    let pdf_v3 = inspect(&fixtures().join("native.pdf"), &InspectOptions::default()).to_v3(false);
+    let pdf_json = serde_json::to_value(&pdf_v3).unwrap();
+    assert!(pdf_json["structure"].get("model").is_none());
+
+    // 2. Populated model report projects all fields and gates `sources` behind `verbose == true`.
+    let mut model = ModelMetadata::new(ModelFormatKind::Onnx);
+    model.format_version = Some("ir_v10".to_owned());
+    model.architecture = Some("qwen3".to_owned());
+    model.task = Some("text_generation".to_owned());
+    model.modalities = Some(ModelModalities {
+        inputs: vec!["text".to_owned()],
+        outputs: vec!["text".to_owned()],
+    });
+    model.capabilities = vec!["quantized".to_owned(), "reasoning".to_owned()];
+    model.parameter_count = Some(7_600_000_000);
+    model.quantization = Some("Q4_K_M".to_owned());
+    model.dtypes.insert("Q4_K".to_owned(), 291);
+    model.context_length = Some(32_768);
+    model.vocab_size = Some(151_936);
+    model.license = Some("apache-2.0".to_owned());
+    model.base_model = Some("Qwen/Qwen3-8B".to_owned());
+    model.huggingface_repo = Some("https://huggingface.co/Qwen/Qwen3-8B".to_owned());
+    model.package_bytes = Some(4_500_000_000);
+    model.shard = Some(ModelShard {
+        index: 1,
+        count: 2,
+        complete: true,
+    });
+    model.onnx = Some(OnnxSummary {
+        opsets: BTreeMap::from([("".to_owned(), 17)]),
+        node_count: Some(120),
+        initializer_count: Some(64),
+        inputs: vec![OnnxTensorDesc {
+            name: "input_ids".to_owned(),
+            dtype: Some("INT64".to_owned()),
+            dims: vec!["batch".to_owned(), "seq".to_owned()],
+        }],
+        outputs: vec![OnnxTensorDesc {
+            name: "logits".to_owned(),
+            dtype: Some("FLOAT".to_owned()),
+            dims: vec!["batch".to_owned(), "seq".to_owned(), "vocab".to_owned()],
+        }],
+        external_weights: true,
+        io_truncated: false,
+    });
+    model.companion_files = vec!["README.md".to_owned(), "config.json".to_owned()];
+    model
+        .sources
+        .insert("architecture".to_owned(), ModelFactSource::SiblingConfig);
+    model
+        .sources
+        .insert("license".to_owned(), ModelFactSource::ReadmeFrontmatter);
+
+    let mut report = MetadataReport::default();
+    report.metadata.status = OperationStatus::Complete;
+    report.metadata.identity.path = PathBuf::from("/models/model.onnx");
+    report.metadata.format.bucket = "AI Models".to_owned();
+    report.metadata.format.extension = "onnx".to_owned();
+    report.metadata.extraction_support = SupportStatus::IdentificationOnly;
+    report.metadata.counts.push(QualifiedCount {
+        unit: NativeUnit::Tensor,
+        value: Some(291),
+        source: FactSource::NativeStructure,
+        completeness: Completeness::Exact,
+    });
+    report.metadata.counts.push(QualifiedCount {
+        unit: NativeUnit::ModelShard,
+        value: Some(2),
+        source: FactSource::NativeStructure,
+        completeness: Completeness::Exact,
+    });
+    report.metadata.counts.push(QualifiedCount {
+        unit: NativeUnit::RecordBatch,
+        value: Some(5),
+        source: FactSource::NativeStructure,
+        completeness: Completeness::Exact,
+    });
+    report.metadata.model = Some(model);
+
+    let quiet = report.to_v3(false);
+    let quiet_json = serde_json::to_value(&quiet).unwrap();
+    assert_eq!(quiet_json["format"]["type"], "ai_models");
+    assert_eq!(quiet_json["structure"]["counts"]["tensors"], 291);
+    assert_eq!(quiet_json["structure"]["counts"]["shards"], 2);
+    assert_eq!(quiet_json["structure"]["counts"]["record_batches"], 5);
+    assert_eq!(quiet_json["structure"]["model"]["format"], "onnx");
+    assert_eq!(
+        quiet_json["structure"]["model"]["companion_files"],
+        serde_json::json!(["README.md", "config.json"])
+    );
+    assert!(quiet_json["structure"]["model"].get("sources").is_none());
+    assert!(
+        quiet_json["structure"]["model"]["onnx"]
+            .get("io_truncated")
+            .is_none()
+    );
+    assert_eq!(quiet_json["structure"]["model"]["onnx"]["node_count"], 120);
+    assert_eq!(
+        quiet_json["structure"]["model"]["onnx"]["initializer_count"],
+        64
+    );
+    let round_trip: InspectReportV3 = serde_json::from_value(quiet_json).unwrap();
+    assert_eq!(round_trip, quiet);
+
+    let verbose = report.to_v3(true);
+    let verbose_json = serde_json::to_value(&verbose).unwrap();
+    assert_eq!(
+        verbose_json["structure"]["model"]["sources"],
+        serde_json::json!({
+            "architecture": "sibling_config",
+            "license": "readme_frontmatter"
+        })
+    );
+    let verbose_round_trip: InspectReportV3 = serde_json::from_value(verbose_json).unwrap();
+    assert_eq!(verbose_round_trip, verbose);
+}
+
+/// Builds a minimal valid FlatBuffers Arrow IPC Stream `Schema` message prefixed by `0xFFFFFFFF + meta_len`.
+///
+/// Accepts no parameters. Returns a valid Arrow IPC Stream header byte vector whose
+/// `Message` root table has `version = V5 (4)`, `header_type = Schema (1)`, and a
+/// valid in-bounds `Schema` subtable. Cannot fail.
+fn minimal_arrow_stream_schema_bytes() -> Vec<u8> {
+    // 0..4: root uoffset = 4 (Message table starts at 4)
+    // Message table at 4 (table_len = 16):
+    //   4..8:   soffset to vtable = -(16) => vtable at 20
+    //   8..10:  version (i16) = 4 (V5)
+    //   10:     header_type (u8) = 1 (Schema)
+    //   11:     pad
+    //   12..16: header uoffset = 24 => Schema table at 12 + 24 = 36
+    // Message vtable at 20 (vtable_len = 10, padded to 16 bytes -> 20..36):
+    //   20..22: vtable_len = 10
+    //   22..24: table_len = 16
+    //   24..26: field 0 (version) offset = 4
+    //   26..28: field 1 (header_type) offset = 6
+    //   28..30: field 2 (header) offset = 8
+    // Schema table at 36 (table_len = 4):
+    //   36..40: soffset to vtable = -4 => vtable at 40
+    // Schema vtable at 40 (vtable_len = 4):
+    //   40..42: vtable_len = 4
+    //   42..44: table_len = 4
+    let mut fb = vec![0u8; 44];
+    fb[0..4].copy_from_slice(&4u32.to_le_bytes());
+    fb[4..8].copy_from_slice(&(-16i32).to_le_bytes());
+    fb[8..10].copy_from_slice(&4i16.to_le_bytes());
+    fb[10] = 1u8;
+    fb[12..16].copy_from_slice(&24u32.to_le_bytes());
+    fb[20..22].copy_from_slice(&10u16.to_le_bytes());
+    fb[22..24].copy_from_slice(&16u16.to_le_bytes());
+    fb[24..26].copy_from_slice(&4u16.to_le_bytes());
+    fb[26..28].copy_from_slice(&6u16.to_le_bytes());
+    fb[28..30].copy_from_slice(&8u16.to_le_bytes());
+    fb[36..40].copy_from_slice(&(-4i32).to_le_bytes());
+    fb[40..42].copy_from_slice(&4u16.to_le_bytes());
+    fb[42..44].copy_from_slice(&4u16.to_le_bytes());
+
+    let mut stream = Vec::with_capacity(8 + fb.len());
+    stream.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    stream.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&fb);
+    stream
+}
+
+/// Builds a minimal valid 0-batch Apache Arrow IPC File (`ARROW1\0\0` + EOS + `Footer` + trailer).
+///
+/// Accepts no parameters. Returns a valid Arrow IPC File byte vector whose FlatBuffers `Footer`
+/// carries `version = V5 (4)`, an empty `Schema` table, and an empty `recordBatches` vector.
+/// Cannot fail.
+fn minimal_arrow_ipc_file_bytes() -> Vec<u8> {
+    // Footer FlatBuffer (52 bytes):
+    //   0..4:   root uoffset = 4 (Footer table at 4)
+    //   Footer table at 4 (table_len = 16):
+    //     4..8:   soffset to vtable = -16 => vtable at 20
+    //     8..10:  version (i16) = 4 (V5)
+    //     10..12: pad
+    //     12..16: schema uoffset = 24 => Schema table at 12 + 24 = 36
+    //     (recordBatches omitted / default empty, or vtable slot 3 -> 0)
+    //   Footer vtable at 20 (vtable_len = 12, padded to 16 -> 20..36):
+    //     20..22: vtable_len = 12
+    //     22..24: table_len = 16
+    //     24..26: field 0 (version) offset = 4
+    //     26..28: field 1 (schema) offset = 8
+    //     28..30: field 2 (dictionaries) offset = 0
+    //     30..32: field 3 (recordBatches) offset = 0
+    //   Schema table at 36 (table_len = 4):
+    //     36..40: soffset to vtable = -4 => vtable at 40
+    //   Schema vtable at 40 (vtable_len = 4):
+    //     40..42: vtable_len = 4
+    //     42..44: table_len = 4
+    let mut footer = vec![0u8; 44];
+    footer[0..4].copy_from_slice(&4u32.to_le_bytes());
+    footer[4..8].copy_from_slice(&(-16i32).to_le_bytes());
+    footer[8..10].copy_from_slice(&4i16.to_le_bytes());
+    footer[12..16].copy_from_slice(&24u32.to_le_bytes());
+    footer[20..22].copy_from_slice(&12u16.to_le_bytes());
+    footer[22..24].copy_from_slice(&16u16.to_le_bytes());
+    footer[24..26].copy_from_slice(&4u16.to_le_bytes());
+    footer[26..28].copy_from_slice(&8u16.to_le_bytes());
+    footer[36..40].copy_from_slice(&(-4i32).to_le_bytes());
+    footer[40..42].copy_from_slice(&4u16.to_le_bytes());
+    footer[42..44].copy_from_slice(&4u16.to_le_bytes());
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"ARROW1\0\0");
+    file.extend_from_slice(&minimal_arrow_stream_schema_bytes());
+    file.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"ARROW1");
+    file
+}
+
+/// Verifies Tier A bounded magic detection (GGUF, Arrow IPC File, Feather v1, Arrow IPC Stream)
+/// and `Inspector::extract` early-stop ahead of legacy content readers on model and Arrow inputs.
+///
+/// Accepts no parameters. Panics if Tier A magic fails to classify extensionless GGUF/Arrow files,
+/// fails to flag suffix mismatches, or if `extract` runs legacy content readers instead of returning
+/// `status: Unsupported`, empty `content.units`, and `identification_only` readiness.
+#[test]
+fn tier_a_magic_detection_and_extract_early_stop_on_models_and_arrow() {
+    use glassbox_inspect::reports::OmissionStatus;
+
+    let dir = scratch("model-arrow-detect-extract");
+
+    let mut gguf_bytes = Vec::new();
+    gguf_bytes.extend_from_slice(b"GGUF");
+    gguf_bytes.extend_from_slice(&3u32.to_le_bytes());
+    gguf_bytes.extend_from_slice(&[0u8; 32]);
+
+    // Extensionless Ollama-style GGUF blob classifies as ai_models with no mismatch.
+    let ollama_blob = write_fixture(&dir, "sha256-deadbeef", &gguf_bytes);
+    let ollama_v3 = inspect(&ollama_blob, &InspectOptions::default()).to_v3(false);
+    assert_eq!(ollama_v3.format.format_type, "ai_models");
+    assert_eq!(ollama_v3.format.mime.as_deref(), Some("application/x-gguf"));
+    assert_eq!(ollama_v3.format.extension, None);
+    assert_eq!(ollama_v3.format.extension_mismatch, None);
+
+    // GGUF bytes renamed to `.txt` flags extension_mismatch: true and stops extract early.
+    let gguf_as_txt = write_fixture(&dir, "disguised.txt", &gguf_bytes);
+    let gguf_txt_v3 = inspect(&gguf_as_txt, &InspectOptions::default()).to_v3(false);
+    assert_eq!(gguf_txt_v3.format.format_type, "ai_models");
+    assert_eq!(gguf_txt_v3.format.extension.as_deref(), Some("txt"));
+    assert_eq!(gguf_txt_v3.format.extension_mismatch, Some(true));
+
+    // Arrow IPC File, Feather v1, and Arrow IPC Stream magic detection.
+    let arrow_file = write_fixture(&dir, "data.arrow", &minimal_arrow_ipc_file_bytes());
+    let arrow_v3 = inspect(&arrow_file, &InspectOptions::default()).to_v3(false);
+    assert_eq!(arrow_v3.format.format_type, "tabular_data");
+    assert_eq!(
+        arrow_v3.format.mime.as_deref(),
+        Some("application/vnd.apache.arrow.file")
+    );
+    assert_eq!(arrow_v3.format.extension_mismatch, None);
+
+    let feather_file = write_fixture(&dir, "legacy.feather", b"FEA1stub");
+    let feather_v3 = inspect(&feather_file, &InspectOptions::default()).to_v3(false);
+    assert_eq!(feather_v3.format.format_type, "tabular_data");
+    assert_eq!(
+        feather_v3.format.mime.as_deref(),
+        Some("application/vnd.apache.arrow.feather")
+    );
+
+    let stream_file = write_fixture(&dir, "stream_no_ext", &minimal_arrow_stream_schema_bytes());
+    let stream_v3 = inspect(&stream_file, &InspectOptions::default()).to_v3(false);
+    assert_eq!(stream_v3.format.format_type, "tabular_data");
+    assert_eq!(
+        stream_v3.format.mime.as_deref(),
+        Some("application/vnd.apache.arrow.stream")
+    );
+    assert_eq!(stream_v3.format.extension, None);
+
+    // `extract` early-stop on `.gguf`, `.safetensors`, `.onnx`, `.arrow`, and disguised GGUF `.txt`.
+    let gguf_file = write_fixture(&dir, "model.gguf", &gguf_bytes);
+    let safetensors_file = write_fixture(
+        &dir,
+        "weights.safetensors",
+        b"\x02\x00\x00\x00\x00\x00\x00\x00{}",
+    );
+    let onnx_file = write_fixture(
+        &dir,
+        "graph.onnx",
+        &[
+            0x08, 0x0A, // ir_version = 10
+            0x12, 0x04, b't', b'e', b's', b't', // producer_name = "test"
+            0x42, 0x02, 0x10, 0x11, // opset_import { version: 17 }
+        ],
+    );
+
+    for target in [
+        &gguf_file,
+        &gguf_as_txt,
+        &safetensors_file,
+        &onnx_file,
+        &arrow_file,
+    ] {
+        let extracted = extract(target, &ExtractOptions::default());
+        assert_eq!(
+            extracted.status,
+            OperationStatus::Unsupported,
+            "expected Unsupported for {}",
+            target.display()
+        );
+        assert_eq!(extracted.selection.omitted, OmissionStatus::Unsupported);
+        assert!(extracted.content.units.is_empty());
+        assert_eq!(
+            extracted.metadata.extraction_support,
+            SupportStatus::IdentificationOnly
+        );
+        let extracted_v3 = extracted.to_v3(false);
+        assert_eq!(extracted_v3.status, OperationStatus::Unsupported);
+        assert_eq!(
+            extracted_v3.metadata.readiness.extractable,
+            "identification_only"
+        );
+        assert!(
+            extracted_v3
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "extract_unsupported_format"),
+            "expected content-free extract_unsupported_format diagnostic for {}",
+            target.display()
+        );
+    }
+
+    // [B6]: A byte-confirmed PAR1 Parquet file named `misnamed.arrow` must NOT trigger the
+    // Arrow early-stop; it preserves Parquet byte identity and Parquet reader provenance.
+    {
+        use parquet_reader::data_type::Int64Type;
+        use parquet_reader::file::properties::WriterProperties;
+        use parquet_reader::file::writer::SerializedFileWriter;
+        use parquet_reader::schema::parser::parse_message_type;
+        use std::sync::Arc;
+
+        let misnamed_parquet = dir.join("misnamed.arrow");
+        let schema = Arc::new(parse_message_type("message row { REQUIRED INT64 id; }").unwrap());
+        let mut writer = SerializedFileWriter::new(
+            std::fs::File::create(&misnamed_parquet).unwrap(),
+            schema,
+            Arc::new(WriterProperties::default()),
+        )
+        .unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>()
+            .write_batch(&[1, 2, 3], None, None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        writer.close().unwrap();
+
+        let extracted_pq = extract(&misnamed_parquet, &ExtractOptions::default());
+        assert_eq!(
+            extracted_pq.metadata.format.detected_mime.as_deref(),
+            Some("application/vnd.apache.parquet")
+        );
+        assert!(
+            extracted_pq
+                .metadata
+                .provenance
+                .iter()
+                .any(|p| p.reader == "parquet-footer"),
+            "expected parquet-footer provenance: {:?}",
+            extracted_pq.metadata.provenance
+        );
+        assert!(extracted_pq.metadata.shape.is_some());
+        assert!(
+            !extracted_pq
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "extract_unsupported_format"),
+            "byte-confirmed Parquet named .arrow must not trigger Arrow early-stop: {:?}",
+            extracted_pq.diagnostics
+        );
+    }
 
     std::fs::remove_dir_all(&dir).ok();
 }
