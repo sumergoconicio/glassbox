@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH84ZF509VHFNJB9PZT"
-tags: ["automation", "directory", "inventories", "scripted", "flows", "optional", "duplicated", "error", "carrying", "carries"]
+tags: ["automation", "directory", "inventories", "scripted", "dircompanioncache", "command", "scoped", "capped", "directories", "optional"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -12,7 +12,8 @@ container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 
 Glassbox supports two scripted flows: JSONL batch mode and directory inventory.
 Both stream ordered JSONL records to stdout and write diagnostics to stderr.
-Both accept `--jobs N`, `--output-dir DIR`, `--full-hash`, and `--verbose`.
+Both accept `--jobs N`, `--output-dir DIR`, `--full-hash`, `--verbose`, and (for `inspect`) `--no-companions`.
+Unless `--no-companions` is set, both `inspect` flows share one command-scoped `DirCompanionCache` (capped at 64 directories) across workers.
 
 ## JSONL batch mode
 
@@ -60,7 +61,8 @@ Pass a directory path to `glassbox inspect` to inventory its regular files:
 
 By default, this inspects immediate regular files only.
 Add `--recursive` to descend into real subdirectories on the same mount.
-Add `--full-hash` to stream full SHA-256 above 128 MiB, or `--verbose` to include reader provenance.
+Add `--full-hash` to stream full SHA-256 above 128 MiB, or `--verbose` for provenance and `structure.model.sources`.
+Pass `--no-companions` to skip sibling companion reads for AI models.
 Output is ordered JSONL using the same envelope as batch mode, with the admission number as `id`:
 
 ```json
@@ -70,12 +72,22 @@ Output is ordered JSONL using the same envelope as batch mode, with the admissio
 The `report` object above is abbreviated.
 Directory inspection rejects `--pretty`, `--thumbnail`, and non-JSON `--format` with exit 64.
 
-Safety rules enforced by traversal:
+Safety rules enforced by traversal and explicit file paths:
 
-- Symbolic links are never followed; each link emits a partial `symlink_skipped` record.
-- Every entry stays on the root mount; different mounts (including bind mounts) emit partial `cross_mount_skipped` records.
+- Explicit single-file and `--batch` inspection rejects disallowed symbolic links with `input_symlink_rejected`.
+- For explicit model paths, one narrow exception admits a repo-local Hugging Face snapshot leaf (`models--<org>--<repo>/snapshots/<rev>/<model>` for `.safetensors`, `.gguf`, or `.onnx`).
+- That one-hop link must target a same-device (`st_dev`) regular file at verbatim `../../blobs/<blob>`. Glassbox preserves the logical snapshot path and rechecks the link binding after reading.
+- Directory inventory rejects other symbolic links with partial `symlink_skipped` records.
+- For directory inventory only, Linux also checks descriptor `mnt_id` alongside `st_dev` on admitted Hugging Face leaves.
+- Both modes reject two-hop Xet links, chained symlinks, non-model leaves, and escaping targets (`input_symlink_rejected` or `symlink_skipped`).
+- Explicit inspection rejects cross-device blobs with `input_symlink_rejected`, while directory inventory skips them with `cross_mount_skipped`.
+- Every admitted file reuses one pinned read-only descriptor across hashing, detection, and structural parsing without reopening by pathname.
+- Directory inventory keeps every entry on the root mount; cross-mount and bind-mount entries emit partial `cross_mount_skipped` records.
 - Unknown mount identity fails closed as a failed record.
-- Network, FUSE, and unknown filesystem roots are rejected before traversal begins.
+- Directory inventory rejects network, FUSE (including `fuse.sshfs`), and unknown filesystem roots before traversal with `non_local_root_rejected`. Explicit single regular-file inspection still works on SSHFS mounts.
+- On macOS, Glassbox holds `NoMaterializeGuard` (`IOPOL_MATERIALIZE_DATALESS_FILES_OFF`) across explicit single-file, `--batch`, direct library, and directory inspection.
+- Pre-open `SF_DATALESS` checks use `fstatat(..., AT_SYMLINK_NOFOLLOW)` without opening leaves. Post-open checks read `st_flags` from the opened descriptor (`is_dataless_descriptor`), preventing cloud-evicted model and companion hydration.
+- Directory inventory classifies rejected Hugging Face leaves distinctly as `cloud_placeholder_skipped`, `cross_mount_skipped`, or `symlink_skipped`.
 - Non-regular, non-link entries are skipped without records; subdirectories require `--recursive`.
 - Non-UTF-8 paths emit a failed diagnostic record instead of a report.
 - Linux and macOS support directory inventory and private artifact publication. Other platforms report these operations as unsupported.

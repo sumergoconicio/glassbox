@@ -26,6 +26,7 @@ mod json_profile;
 mod markdown;
 pub mod metadata;
 mod mobi;
+pub mod models;
 mod odf;
 mod office;
 mod parquet;
@@ -930,6 +931,31 @@ impl Inspector {
         finalize_public_inspection(report)
     }
 
+    /// Inspects an already-admitted [`hashing::PinnedInspectSource`] under the shared lease
+    /// without reopening its logical pathname or running body extraction/OCR.
+    ///
+    /// Accepts a validated [`hashing::PinnedInspectSource`] (from anchored regular-file
+    /// admission or [`hashing::open_admitted_hf_snapshot_leaf`]) and metadata-only
+    /// [`reports::InspectOptions`]. Hashes directly from the pinned file descriptor under this
+    /// inspector's configured [`hashing::HashPolicy`], reuses that same handle through format
+    /// detection and structural readers, and verifies post-read identity and any original
+    /// Hugging Face snapshot link binding. Returns a finalized [`reports::MetadataReport`].
+    pub fn inspect_pinned_source(
+        &mut self,
+        source: hashing::PinnedInspectSource,
+        options: &reports::InspectOptions,
+    ) -> reports::MetadataReport {
+        if !self.ocr.begin_file() {
+            return finalize_public_inspection(unadmitted_metadata(
+                source.path(),
+                "operation cancelled before file admission",
+            ));
+        }
+        let report = metadata::inspect_pinned_source_with_policy(source, options, self.hash_policy);
+        self.ocr.end_file();
+        finalize_public_inspection(report)
+    }
+
     /// Extracts native units through the canonical reader and owned OCR session.
     ///
     /// Accepts a source path and extraction controls. Returns a typed report
@@ -947,7 +973,7 @@ impl Inspector {
         if !self.ocr.begin_file() {
             return unadmitted_extract(path, options, "operation cancelled before file admission");
         }
-        let (mut metadata, expected_observation) = metadata::inspect_with_policy_and_observation(
+        let (metadata, expected_observation) = metadata::inspect_with_policy_and_observation(
             path,
             &reports::InspectOptions {
                 thumbnail: options.thumbnail.clone(),
@@ -955,21 +981,62 @@ impl Inspector {
             },
             self.hash_policy,
         );
+        self.extract_after_metadata(
+            metadata,
+            expected_observation,
+            options,
+            inspect_with_session,
+        )
+    }
+
+    /// Completes extraction after metadata inspection, short-circuiting before `legacy_reader`
+    /// whenever source preparation, hashing/rewind, or detection failed, or when the format is
+    /// inspect-only (AI models or Apache Arrow / Feather).
+    ///
+    /// Accepts the metadata-stage [`reports::MetadataReport`], optional initial
+    /// [`hashing::IdentityObservation`], [`reports::ExtractOptions`], and `legacy_reader`
+    /// (`inspect_with_session` in production). Releases the active file lease before assembly
+    /// and returns the finalized [`reports::ExtractReport`]. Never panics.
+    fn extract_after_metadata(
+        &mut self,
+        mut metadata: reports::MetadataReport,
+        expected_observation: Option<hashing::IdentityObservation>,
+        options: &reports::ExtractOptions,
+        legacy_reader: impl FnOnce(&Path, &InspectOptions, &mut images::OcrSession) -> InspectReport,
+    ) -> reports::ExtractReport {
         let validated_path = metadata.metadata.identity.path.clone();
-        // A rejected input (bad path, link component, unopenable or
-        // non-regular source) already failed the metadata stage; it must not
-        // reach the native readers, whose own path opens follow links.
-        let input_rejected = metadata.metadata.diagnostics.iter().any(|diagnostic| {
-            diagnostic.stage == reports::DiagnosticStage::Input
-                && diagnostic.severity == reports::DiagnosticSeverity::Error
+        // A source-preparation, hashing/rewind, or detection failure already
+        // failed the metadata stage; it must never reach legacy native readers,
+        // whose own path opens would bypass the pinned-handle checks.
+        let prep_or_detect_failed = metadata.metadata.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == reports::DiagnosticSeverity::Error
+                && matches!(
+                    diagnostic.stage,
+                    reports::DiagnosticStage::Input
+                        | reports::DiagnosticStage::Hashing
+                        | reports::DiagnosticStage::Detection
+                )
         });
-        let mut legacy = if input_rejected {
+        // Inspect-only AI models and Apache Arrow / Feather formats never enter
+        // legacy content readers: stop early with empty content units and
+        // `identification_only` readiness while preserving any metadata-stage failure.
+        let inspect_only_model_or_arrow = !prep_or_detect_failed
+            && is_inspect_only_model_or_arrow_format(&metadata.metadata.format);
+        let mut legacy = if prep_or_detect_failed {
             let mut rejected = InspectReport {
                 source_path: validated_path.clone(),
                 ..InspectReport::default()
             };
             rejected.error("input", "input was rejected before native extraction");
             rejected
+        } else if inspect_only_model_or_arrow {
+            metadata.metadata.extraction_support = reports::SupportStatus::IdentificationOnly;
+            let mut stopped = InspectReport {
+                source_path: validated_path.clone(),
+                ..InspectReport::default()
+            };
+            selection::unsupported(&mut stopped);
+            stopped
         } else {
             let legacy_options = InspectOptions {
                 identify: options.ocr.enabled,
@@ -982,9 +1049,9 @@ impl Inspector {
                 ocr_language: options.ocr.language.clone(),
                 ..InspectOptions::default()
             };
-            inspect_with_session(&validated_path, &legacy_options, &mut self.ocr)
+            legacy_reader(&validated_path, &legacy_options, &mut self.ocr)
         };
-        if !input_rejected
+        if !prep_or_detect_failed
             && let Some(ref expected) = expected_observation
             && !hashing::verify_identity(&validated_path, expected)
         {
@@ -997,7 +1064,19 @@ impl Inspector {
         } else if legacy.dataset.is_some() || legacy.json.is_some() || legacy.xml.is_some() {
             selection::dataset_fallback(&mut legacy, &options.selection);
         }
-        selection::assemble(metadata, legacy, options)
+        let mut assembled = selection::assemble(metadata, legacy, options);
+        if inspect_only_model_or_arrow && assembled.status == reports::OperationStatus::Unsupported
+        {
+            assembled.diagnostics.push(reports::Diagnostic {
+                stage: reports::DiagnosticStage::Extraction,
+                severity: reports::DiagnosticSeverity::Info,
+                code: "extract_unsupported_format".to_owned(),
+                message: "format is metadata-only (identification_only); content extraction is unsupported"
+                    .to_owned(),
+                unit_index: None,
+            });
+        }
+        assembled
     }
 
     /// Extracts through the explicitly transitional legacy content adapter.
@@ -1019,6 +1098,32 @@ impl Inspector {
         report
     }
 }
+/// Reports whether `format` belongs to an inspect-only AI model or Arrow/Feather format
+/// that must short-circuit before entering legacy content readers during extraction.
+///
+/// Accepts a [`reports::FormatIdentity`] produced by the metadata stage. Returns
+/// `true` for `"AI Models"`, byte-confirmed Apache Arrow IPC File / IPC Stream /
+/// Feather v1 detections, or suffix-only (`basis != "bytes"`) Arrow/Feather tabular
+/// extensions. Byte-confirmed non-Arrow tabular formats (such as a `PAR1` Parquet
+/// file renamed to `.arrow`) return `false` so Parquet handling is preserved.
+/// Performs no I/O and cannot fail.
+fn is_inspect_only_model_or_arrow_format(format: &reports::FormatIdentity) -> bool {
+    if format.bucket == "AI Models" {
+        return true;
+    }
+    if format.basis == "bytes" {
+        return matches!(
+            format.detected_name.as_deref(),
+            Some("Apache Arrow IPC File" | "Apache Arrow IPC Stream" | "Apache Feather v1")
+        );
+    }
+    format.bucket == "Tabular Data"
+        && matches!(
+            format.extension.as_str(),
+            "arrow" | "feather" | "arrows" | "ipc"
+        )
+}
+
 /// Inspect one file while reusing the caller's lazy OCR session when supported.
 ///
 /// Accepts a source path, inspection limits and output options, and a mutable
@@ -1438,5 +1543,77 @@ mod session_tests {
             &inspector.ocr.api.as_ref().unwrap().handle
         ));
         assert_eq!(second.image.unwrap().probe.unwrap().word_count, 0);
+    }
+
+    /// Verifies `Inspector::extract` stops before invoking the legacy native reader
+    /// (`inspect_with_session`) on source rewind, pre-hash swap, and detection errors.
+    ///
+    /// Accepts no parameters. Exercises `extract_after_metadata` with a counting legacy reader
+    /// closure across `source_rewind_failed`, `source_changed_before_hash`, and `detection_failed`.
+    /// Panics if the legacy reader is invoked or if status is not `OperationStatus::Failed`.
+    #[test]
+    fn extract_short_circuits_before_legacy_reader_on_rewind_and_detection_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cases = [
+            (
+                reports::DiagnosticStage::Hashing,
+                "source_rewind_failed",
+                "failed to rewind pinned source handle after hashing",
+            ),
+            (
+                reports::DiagnosticStage::Hashing,
+                "source_changed_before_hash",
+                "admitted source identity changed before hashing",
+            ),
+            (
+                reports::DiagnosticStage::Detection,
+                "detection_failed",
+                "magic detection I/O failure on pinned handle",
+            ),
+        ];
+
+        for (stage, code, message) in cases {
+            let mut inspector = Inspector::default();
+            assert!(inspector.ocr.begin_file());
+            let mut meta = reports::MetadataReport::default();
+            meta.metadata.identity.path = PathBuf::from("/tmp/nonexistent-short-circuit.pdf");
+            meta.metadata.status = reports::OperationStatus::Failed;
+            meta.metadata.diagnostics.push(reports::Diagnostic {
+                stage,
+                severity: reports::DiagnosticSeverity::Error,
+                code: code.to_owned(),
+                message: message.to_owned(),
+                unit_index: None,
+            });
+            let calls = AtomicUsize::new(0);
+            let extracted = inspector.extract_after_metadata(
+                meta,
+                None,
+                &reports::ExtractOptions::default(),
+                |_path, _opts, _ocr| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    InspectReport::default()
+                },
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "legacy reader must never run after {code}"
+            );
+            assert_eq!(
+                extracted.status,
+                reports::OperationStatus::Failed,
+                "expected Failed status for {code}"
+            );
+            assert!(
+                extracted
+                    .metadata
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == code),
+                "diagnostic {code} must be preserved on extract metadata report"
+            );
+        }
     }
 }

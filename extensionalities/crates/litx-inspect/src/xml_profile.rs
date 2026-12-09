@@ -857,8 +857,29 @@ fn summary(profile: &XmlProfile) -> (String, bool) {
 /// Accepts an XML path. Returns a fully validated bounded structural profile.
 /// Source, input-cap, syntax, entity, and serialization-cap failures are
 /// returned; no document text or attribute value is retained in the profile.
+/// Produces a bounded, value-free [`XmlProfile`] from a validated regular file path.
+///
+/// Accepts a filesystem path. Opens the file via [`Source::open`] and delegates to
+/// [`metadata_from_source`]. Returns [`XmlProfile`] or a byte-cap/XML/serialization error.
+#[allow(dead_code)]
 pub(crate) fn metadata(path: &Path) -> xml::Result<XmlProfile> {
-    let mut source = Source::open(path)?;
+    metadata_from_source(Source::open(path)?)
+}
+
+/// Produces a bounded, value-free [`XmlProfile`] from an already-opened regular [`std::fs::File`]
+/// without reopening by pathname.
+///
+/// Accepts an owned regular file handle and its verified byte length `file_len`. Enforces
+/// `INPUT_CAP` and delegates to [`metadata_from_source`]. Returns [`XmlProfile`] or an error.
+pub(crate) fn metadata_from_file(file: std::fs::File, file_len: u64) -> xml::Result<XmlProfile> {
+    metadata_from_source(Source::from_file(file, file_len)?)
+}
+
+/// Profiles a standalone XML document from a bounded random-access [`Source`].
+///
+/// Accepts a [`Source`]. Enforces `INPUT_CAP` and `PROFILE_BYTE_CAP` without retaining element or
+/// attribute values. Returns [`XmlProfile`] or a byte-cap/XML/serialization error.
+fn metadata_from_source(mut source: Source) -> xml::Result<XmlProfile> {
     if source.len > INPUT_CAP {
         return Err("XML input byte cap exceeded".into());
     }

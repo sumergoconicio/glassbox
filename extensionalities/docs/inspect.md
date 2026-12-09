@@ -23,7 +23,7 @@ It contains `status` (`complete`, `partial`, `unsupported`, or `failed`) and fiv
 - **`file`**: `path`, `name`, `bytes`, optional `sha256`, optional `fingerprint`, and optional `file_id`.
 - **`format`**: `type`, optional `mime`, optional `extension`, and optional `extension_mismatch: true`.
 - **`description`**: embedded properties (`title`, `authors`, `subject`, `keywords`, `language`, `created_at`, `modified_at`, and `software`). Serializes as `{}` when empty.
-- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` geometry, optional `image` geometry, and optional `shape` profile.
+- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` geometry, optional `image` geometry, optional `shape` profile, and optional `model` metadata.
 - **`readiness`**: single-hop routing flags (`extractable`, `encrypted`, `text_layer`, and `ocr`).
 
 Glassbox omits `diagnostics` and `artifacts` when empty.
@@ -32,8 +32,16 @@ No `next_step` or `advice` block appears in v3 reports.
 
 ## Format classification
 
-`format.type` classifies every file into one of 23 lowercase identifiers.
+`format.type` classifies every file into one of 24 lowercase identifiers.
 Conclusive byte detection overrides the filename suffix.
+Tier A magic probes match these signatures without reading weight or batch payloads:
+
+- `GGUF` with little-endian v2 or v3, or big-endian v3 (including extensionless Ollama `sha256-*` blobs).
+- Exact 8-byte `ARROW1\0\0` (Arrow IPC File) and 4-byte `FEA1` (Feather v1).
+- `0xFFFFFFFF` Arrow IPC Stream continuation runs byte-first regardless of suffix, including `.onnx`. It requires a `16 B..=4 MiB` in-file length and a valid 4-byte FlatBuffers root offset at bytes `8..12`. The message bytes must validate as a zero-body `Schema`. Failed `0xFFFFFFFF` candidates never fall through to a generic 64 KiB payload read.
+- Legacy length-prefixed Arrow IPC streams only for `.arrows` and `.ipc` extensions. The 4-byte length must be `16 B..=4 MiB`, divisible by 4, and fit inside the file. The bytes must validate as a zero-body `Schema` message.
+
+Zero-payload guarantees apply to detection and structural parsing; hashing follows [Digest and sampled fingerprint](#digest-and-sampled-fingerprint).
 When byte detection is inconclusive, the longest known suffix decides (`tar.gz` before `gz`).
 Unknown or absent suffixes map to `other`.
 
@@ -51,7 +59,7 @@ Unsupported raster formats such as PSD classify as `images` and return `unsuppor
 | `presentations` | `ppt`, `pptx`, `odp`, `key` |
 | `spreadsheets` | `xls`, `xlsx`, `xlsm`, `ods`, `numbers` |
 | `text` | `txt`, `md`, `rst`, `tex` |
-| `tabular_data` | `csv`, `tsv`, `parquet`, `arrow` |
+| `tabular_data` | `csv`, `tsv`, `parquet`, `arrow`, `feather`, `arrows`, `ipc` |
 | `structured_data` | `json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml` |
 | `images` | `jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `tif`, `tiff`, `bmp` |
 | `vector_graphics` | `svg`, `eps` |
@@ -68,6 +76,7 @@ Unsupported raster formats such as PSD classify as `images` and return `unsuppor
 | `fonts` | `ttf`, `otf`, `woff`, `woff2` |
 | `3d_cad` | `stl`, `obj`, `gltf`, `glb`, `step`, `stp`, `dwg`, `dxf` |
 | `applications` | `exe`, `msi`, `apk`, `deb`, `rpm`, `appimage` |
+| `ai_models` | `safetensors`, `gguf`, `onnx` |
 | `other` | unmapped or missing suffix |
 
 ## Description and date normalization
@@ -85,7 +94,9 @@ Glassbox normalizes embedded `created_at` and `modified_at` timestamps without e
 ## Structure and readiness
 
 `structure.counts` maps plural unit names to integer totals.
-Keys include `pages`, `sheets`, `slides`, `tables`, `chapters`, `paragraphs`, `blocks`, `lines`, `entries`, `rows`, `columns`, `previews`, `images`, `scalars`, `elements`, `records`, `documents`, and `page_breaks`.
+Document keys include `pages`, `sheets`, `slides`, `tables`, `chapters`, `paragraphs`, `blocks`, `lines`, `entries`, and `page_breaks`.
+Dataset keys include `rows`, `columns`, `previews`, `images`, `scalars`, `elements`, `records`, and `documents`.
+Model, Arrow, and media keys add `tensors`, `shards`, `record_batches`, and `time_intervals`.
 `structure.names` appears only when non-empty.
 It groups names under `sheets`, `columns`, `entries`, `xml_paths`, `xml_namespaces`, `json_pointers`, `documents`, and `embedded`.
 These entries contain schema names and namespace URIs only, never cell or body values.
@@ -108,8 +119,25 @@ Five `kind` values organize structured profiles:
 - `tree`: JSON, XML, TOML, and single-document YAML (`root`).
 - `record_stream`: JSONL and NDJSON (`record_count`, `uniform`, and folded `root`).
 - `multi_doc`: multi-document YAML (`document_count`, `uniform`, and `documents`).
-- `table`: CSV, TSV, and Parquet (`table`, plus optional nested `root` for nested Parquet schemas).
+- `table`: CSV, TSV, Parquet, Arrow IPC, and Feather v1 (`table`, plus optional nested `root` for nested schemas).
 - `multi_table`: XLSX, XLSM, ODS, and SQLite (`tables`).
+
+Arrow IPC File (`ARROW1\0\0`) counts exact `rows` for `0..=5` record batches under 8 seeks and 4 MiB + 18 B framing.
+That budget covers the full framed scan: embedded `Schema`, dictionary frames, and record batches.
+After footer parsing succeeds, `> 5` batches or scan budget hits retain footer `record_batches` and schema.
+In those cases, Glassbox omits `rows`, sets `partial` status, and emits `shape_scan_cap_exceeded`.
+An oversized IPC File footer returns `metadata_cap_exceeded` and `failed` (exit 1) with no retained prefix.
+
+Arrow IPC Stream reports exact `rows` and `record_batches` on clean EOF or EOS within 256 seeks and 4 MiB framing.
+It skips `DictionaryBatch` row counts while hopping frames.
+If a post-schema stream scan exhausts its budget, Glassbox keeps observed `record_batches` and omits `rows`.
+That capped scan sets `partial` status and emits `shape_scan_cap_exceeded`.
+A length above 4 MiB returns `metadata_cap_exceeded` when framed with continuation or fitting inside remaining bytes.
+An oversized legacy length extending past EOF returns `arrow_ipc_malformed`.
+Both fatal cases return `failed` (exit 1) with no retained prefix.
+
+Feather v1 (`FEA1`) reads the FlatBuffers `CTable` footer under 8 seeks and 4 MiB + 12 B framing.
+It projects binary `CTable.num_rows` into the v3 count field `rows`.
 
 Canonical types use `string`, `integer`, `float`, `boolean`, `null`, `object`, `array`, `map`, and `mixed`.
 Observing both `integer` and `float` widens the type to `float`.
@@ -123,6 +151,55 @@ Objects with more than 64 distinct keys and at least 90% identical child structu
 Collapsed maps emit `*` wildcards in `structure.names.json_pointers`.
 Heterogeneous objects stop at 1,024 keys, set `truncated: true`, and mark the report `partial`.
 
+### AI model metadata (`structure.model`)
+
+AI model structural readers (`GGUF`, `Safetensors`, and `ONNX`) populate `structure.model` without reading weight payloads.
+Hashing still follows [Digest and sampled fingerprint](#digest-and-sampled-fingerprint).
+Glassbox omits `structure.model` and `structure.counts.tensors` whenever they are not populated.
+
+`structure.model` carries `format` (`gguf`, `safetensors`, or `onnx`) plus optional fields when established:
+
+- Core identity: `format_version`, `architecture`, `task`, `modalities` (`inputs` and `outputs`), and `capabilities`.
+- Weights and precision: `parameter_count`, `quantization`, and `dtypes` (tensor counts by wire dtype).
+- Model limits and provenance: `context_length`, `vocab_size`, `license`, `base_model`, and `huggingface_repo`.
+- Packaging: `package_bytes`, `shard` (`index`, `count`, `complete`), `companion_files`, and `--verbose`-gated `sources`.
+- ONNX graph summary (`onnx`): `opsets`, optional `node_count`, optional `initializer_count`, `inputs`, `outputs`, required boolean `external_weights`, and optional `io_truncated: true`.
+
+ONNX omits `node_count` and `initializer_count` on a global traversal cap or an unsupported unpacked tensor payload.
+Hitting the nested subgraph depth cap can leave external-data and consumer-role analysis incomplete while preserving root-graph totals.
+ONNX omits empty maps or arrays and always emits `external_weights` whenever `onnx` is present.
+Each ONNX input or output descriptor holds `name`, optional `dtype`, and optional `dims` (string array, omitted when empty).
+Tensor totals appear in `structure.counts.tensors` when populated, and shard totals appear in `structure.counts.shards`.
+Glassbox constrains `task`, `modalities`, and `capabilities` to closed vocabularies:
+
+- `task` (12 values): `text_generation`, `feature_extraction`, `reranking`, `image_generation`, `video_generation`, `speech_recognition`, `text_to_speech`, `image_classification`, `object_detection`, `ocr`, `adapter`, `projector`.
+- `modalities` (5 atomic tokens): `audio`, `embedding`, `image`, `text`, `video`.
+- `capabilities` (5 tokens): `lora_adapter`, `quantized`, `reasoning`, `tool_use`, `vision_projector`.
+
+Glassbox reports only proven parameter counts:
+
+- **Safetensors**: omits `parameter_count` for unproven packed quantization layouts. Keeps native per-element FP8 counts and proven GPTQ (with `g_idx`) or AWQ (with `scales` or `bias`) counts.
+- **ONNX**: computes logical `K * N` weight counts for `com.microsoft::MatMulNBits` and seek-skips opaque attributes and tensor payloads.
+
+By default, Glassbox enriches AI models from a fixed sibling allowlist without calling `readdir`:
+
+- JSON manifests (`<= 4 MiB` each): `config.json`, `adapter_config.json`, `model_index.json`, `tokenizer_config.json`, and lazy `tokenizer.json` (read only when `vocab_size` is missing).
+- Safetensors shard index (`<= 4 MiB`): at most two deduplicated candidates in order — `<validated_checkpoint_prefix_or_file_stem>.safetensors.index.json`, then `model.safetensors.index.json`. The selected index must reference the inspected basename in `weight_map` to supply shard facts.
+- Documentation and license: fence-stopped `README.md` YAML frontmatter (`<= 64 KiB`) and stat-only `LICENSE`.
+- ONNX sidecars: confined same-directory stat-only checks for referenced `external_data` basenames (rejecting path separators or traversal).
+- Glassbox never reads `quantize_config.json`.
+
+Field merges follow strict precedence: `binary_header > sibling_config > readme_frontmatter > path_hint`.
+Pass `--no-companions` to skip all sibling companion reads, shard `stat()` checks, and ONNX `external_data` stat checks.
+`package_bytes` deduplicates aliased or hard-linked files by `(dev, ino)`.
+Glassbox omits `package_bytes` on sharded ONNX models and incomplete shard sets.
+When a candidate Safetensors index is unreadable, malformed, or exceeds 4 MiB, Glassbox treats sharding as unresolved.
+Glassbox then omits `package_bytes` unless canonical shard filenames independently verify the complete shard set.
+It never reports one shard's size as the whole package when sharding stays unresolved.
+Pass `--verbose` to include `structure.model.sources` when tracked provenance exists for that report.
+
+### Extraction readiness (`readiness`)
+
 `readiness` summarizes extraction signals in four fields:
 
 | Field | Values |
@@ -133,6 +210,8 @@ Heterogeneous objects stop at 1,024 keys, set `truncated: true`, and mark the re
 | `ocr` | `not_needed`, `recommended`, `required`, `unknown` |
 
 Non-textual containers (`audio`, `video`, `archives`, `databases`, `fonts`, `3d_cad`, `applications`) report `text_layer: "not_applicable"` and `ocr: "not_needed"`.
+Clean AI models (`ai_models`) and Arrow/Feather files report `extractable: "identification_only"` and `encrypted: "none"`.
+They also report `text_layer: "unknown"` and `ocr: "not_needed"`.
 
 ## Digest and sampled fingerprint
 
@@ -162,10 +241,25 @@ These checks do not create an immutable snapshot against concurrent writes.
 | `failed` | Input or reader failure | 1 |
 | Invalid invocation | Bad flags or arguments | 64 |
 
-Identification-only formats complete inspection cleanly with exit 0 and `readiness.extractable: "identification_only"`.
-This group includes generic ZIP, CBZ, Parquet, SQLite, JSONL, NDJSON, YAML, and TOML.
+Readiness (`readiness.extractable`) stays separate from operation `status` and CLI exit code.
+Identification-only formats report `readiness.extractable: "identification_only"`.
+This group covers generic ZIP, CBZ, Parquet, Arrow IPC, Feather v1, GGUF, Safetensors, ONNX, SQLite, JSONL, NDJSON, YAML, and TOML.
+Exit codes follow final operation status: `complete` exits 0, `partial` or `unsupported` exits 2, and `failed` exits 1.
+Metadata readers or finalization can set `partial` status.
+Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
 Non-SQLite `.db` files lack a SQLite 3 header and return `status: "unsupported"` with exit 2.
 DjVu reports `readiness.extractable: "identification_only"` with `status: "unsupported"` and exit 2.
+
+### Model and Arrow diagnostic codes
+
+Model, Arrow/Feather, and input-handling stages emit typed content-free diagnostic codes:
+
+| Area | Codes |
+| --- | --- |
+| Model headers and formats | `model_header_malformed`, `model_header_cap_exceeded`, `model_read_failed`, `model_io_error`, `model_format_unsupported`, `gguf_unknown_tensor_type`, `onnx_unpacked_payload_unsupported`, `model_external_data_unsafe_path`, `model_external_data_invalid_range`, `metadata_cap_exceeded` |
+| Model companions and shards | `companion_cap_exceeded`, `companion_parse_failed`, `model_shard_incomplete`, `model_shard_mismatch`, `model_external_weights_missing` |
+| Arrow and Feather | `arrow_footer_malformed`, `arrow_ipc_malformed`, `metadata_cap_exceeded`, `shape_scan_cap_exceeded` |
+| Input, handle, and extract boundary | `input_symlink_rejected`, `source_handle_unavailable`, `source_rewind_failed`, `extract_unsupported_format` |
 
 ## Read a report
 
@@ -180,6 +274,9 @@ Add `--pretty` for indented JSON, or `--verbose` to include reader `provenance`.
 Both summaries display `SHA-256` or `Fingerprint (glassbox-sampled-sha256/v1)` and omit empty sections.
 When `structure.shape` is present, `--format text` and `--format markdown` include a compact `Shape` section.
 The `Shape` section prints kind, top-level field, column, or table counts, map-collapse presence, and truncation status.
+When `structure.model` is present, `--format text` and `--format markdown` include a `Model` section.
+The `Model` section prints format, architecture, task, modalities, capabilities, parameters, quantization, and dtypes.
+It also prints context length, vocabulary size, shard or ONNX facts, companion files, and `Sources` when `--verbose` is active.
 
 ## Thumbnails are opt-in
 

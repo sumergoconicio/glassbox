@@ -64,14 +64,29 @@ impl Archive {
     /// errors, ZIP parsing failures, or safety-cap violations return
     /// [`ArchiveError`].
     pub fn open(path: &Path, report: &mut InspectReport) -> Result<Self, ArchiveError> {
-        let mut file = crate::hashing::open_no_follow(path)?;
+        let file = crate::hashing::open_no_follow(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(ArchiveError::Limit("ZIP input is not a regular file"));
         }
-        if metadata.len() > MAX_TOTAL_BYTES {
+        Self::open_file(file, metadata.len(), report)
+    }
+
+    /// Validates and opens a ZIP central directory from an already-opened regular [`File`] handle.
+    ///
+    /// Accepts an owned regular [`File`], its verified byte length `file_len`, and a mutable
+    /// inspection report. Rewinds `file` to byte `0`, enforces `MAX_TOTAL_BYTES`, audits the
+    /// central directory (`check_directory`, `MAX_ENTRIES`, duplicate names, uncompressed byte
+    /// and entry-name caps) without reopening any pathname. Returns [`Archive`] or [`ArchiveError`].
+    pub fn open_file(
+        mut file: File,
+        file_len: u64,
+        report: &mut InspectReport,
+    ) -> Result<Self, ArchiveError> {
+        if file_len > MAX_TOTAL_BYTES {
             return Err(ArchiveError::Limit("ZIP physical byte cap exceeded"));
         }
+        file.seek(SeekFrom::Start(0))?;
         check_directory(&mut file)?;
         let inner = ZipArchive::new(file)?;
         if inner.len() > MAX_ENTRIES {

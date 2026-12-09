@@ -2,12 +2,16 @@
 //! File: inventory.rs.
 //! Responsibility: Produce deterministic bounded schema v3 JSONL for local files without links or mount crossing.
 
+use glassbox_inspect::models::DirCompanionCache;
 use glassbox_inspect::reports::OperationStatus;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use glassbox_inspect::Inspector;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use glassbox_inspect::hashing::PinnedInspectSource;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use glassbox_inspect::reports::{
     Completeness, ConsistencyStatus, Diagnostic, DiagnosticSeverity, DiagnosticStage,
@@ -15,6 +19,15 @@ use glassbox_inspect::reports::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use serde_json::Value;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::collections::HashMap;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::Mutex;
+
+/// Bounded side-table handing admitted [`PinnedInspectSource`] descriptors from
+/// directory traversal to workers without reopening by pathname.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type PinnedSourceMap = Arc<Mutex<HashMap<u64, PinnedInspectSource>>>;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt;
@@ -674,12 +687,16 @@ fn classify_entry(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Re
     }
 }
 
-/// Linux root mount context backed by `/proc/self/mountinfo`.
+/// Linux root mount context backed by `/proc/self/mountinfo` and root descriptor identity.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct RootMount {
     /// Kernel mount identifier that every visited entry must retain.
     root_mount: u64,
+    /// Descriptor-level Linux mount ID (`mnt_id` from `/proc/self/fdinfo/<fd>`).
+    root_mnt_id: Option<u64>,
+    /// Device number (`st_dev`) observed on the anchored root directory handle.
+    root_dev: Option<u64>,
     /// Current-process mount snapshot, never a recursive mount scan.
     mounts: MountTable,
 }
@@ -705,24 +722,29 @@ struct Inventory<'a> {
     sequence: usize,
     /// Bounded producer that blocks traversal when outstanding responses reach N.
     producer: &'a mut crate::batch::BatchProducer,
+    /// Optional bounded map passing admitted [`PinnedInspectSource`] handles to workers.
+    pinned_sources: Option<PinnedSourceMap>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<'a> Inventory<'a> {
     /// Creates traversal state without reading file contents.
     ///
-    /// Accepts root mount context, recursion flag, and bounded batch producer.
+    /// Accepts root mount context, recursion flag, bounded batch producer, and
+    /// optional shared [`PinnedSourceMap`] for zero-reopen worker inspection.
     /// Returns an empty-sequence enumerator. No directory or native reader runs.
     fn new(
         mount: RootMount,
         recursive: bool,
         producer: &'a mut crate::batch::BatchProducer,
+        pinned_sources: Option<PinnedSourceMap>,
     ) -> Self {
         Self {
             mount,
             recursive,
             sequence: 0,
             producer,
+            pinned_sources,
         }
     }
 
@@ -805,6 +827,55 @@ impl<'a> Inventory<'a> {
             expected.map(str::to_owned),
             pinned_file,
         )
+    }
+
+    /// Admits one already-opened [`PinnedInspectSource`] for zero-reopen worker inspection.
+    ///
+    /// Accepts the logical path, opaque `dev:ino` identity string, and admitted
+    /// [`PinnedInspectSource`] (either a regular file or verified Hugging Face
+    /// snapshot leaf). Stores the descriptor in `self.pinned_sources` keyed by
+    /// `self.sequence` and submits a bounded batch request carrying the same ID.
+    /// Removes the map entry immediately if submission is cancelled or errors.
+    /// Returns `Ok(true)` on admission, `Ok(false)` on cancellation, or `Err` on
+    /// queue disconnect.
+    fn admit_pinned_source(
+        &mut self,
+        path: &Path,
+        expected: Option<&str>,
+        source: PinnedInspectSource,
+    ) -> Result<bool, String> {
+        if path.to_str().is_none() {
+            return self.error(
+                path,
+                "non_utf8_path_unsupported",
+                "report JSON cannot preserve this non-Unicode path; file was not inspected",
+                OperationStatus::Failed,
+            );
+        }
+        let Some(ref map) = self.pinned_sources else {
+            return self.error(
+                path,
+                "pinned_source_unavailable",
+                "pinned source handoff map was not configured for this traversal",
+                OperationStatus::Failed,
+            );
+        };
+        self.sequence += 1;
+        let seq_id = self.sequence as u64;
+        map.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seq_id, source);
+        let admitted = self.producer.request(
+            Value::from(seq_id),
+            path.to_path_buf(),
+            expected.map(str::to_owned),
+        );
+        if !matches!(admitted, Ok(true)) {
+            map.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&seq_id);
+        }
+        admitted
     }
 
     /// Checks one Linux path's mount identity against the root before any entry read.
@@ -938,6 +1009,175 @@ impl<'a> Inventory<'a> {
         self.same_mount_device(path, opened.dev(), "entry")
     }
 
+    /// Re-verifies an opened Linux file or directory descriptor stays on the root mount and device.
+    ///
+    /// Accepts the logical path, opened descriptor, `fstat` metadata, and diagnostic
+    /// scope label (`"subtree"` or `"entry"`). Checks `/proc/self/fdinfo/<fd>`
+    /// `mnt_id` against `self.mount.root_mnt_id` and `st_dev` against
+    /// `self.mount.root_dev`. Returns `Ok(Some(true))` on match, `Ok(Some(false))`
+    /// after emitting `cross_mount_skipped`, `Ok(None)` on cancellation, or `Err`
+    /// on queue disconnect.
+    #[cfg(target_os = "linux")]
+    fn verify_opened_linux_mount(
+        &mut self,
+        path: &Path,
+        handle: &std::fs::File,
+        opened: &std::fs::Metadata,
+        label: &str,
+    ) -> Result<Option<bool>, String> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(root_mnt) = self.mount.root_mnt_id {
+            match glassbox_inspect::hashing::fd_mount_id(handle) {
+                Some(fd_mnt) if fd_mnt == root_mnt => {}
+                Some(fd_mnt) => {
+                    let detail = format!(
+                        "opened descriptor mount ID {fd_mnt} differs from root mount {root_mnt}; {label} skipped"
+                    );
+                    if !self.error(
+                        path,
+                        "cross_mount_skipped",
+                        detail,
+                        OperationStatus::Partial,
+                    )? {
+                        return Ok(None);
+                    }
+                    return Ok(Some(false));
+                }
+                None => {
+                    if !self.error(
+                        path,
+                        "mount_identity_unavailable",
+                        format!("descriptor mount ID unavailable for {label}; skipped"),
+                        OperationStatus::Failed,
+                    )? {
+                        return Ok(None);
+                    }
+                    return Ok(Some(false));
+                }
+            }
+        }
+        if let Some(root_dev) = self.mount.root_dev
+            && opened.dev() != root_dev
+        {
+            let detail = format!(
+                "device {} differs from root device {root_dev}; {label} skipped",
+                opened.dev()
+            );
+            if !self.error(
+                path,
+                "cross_mount_skipped",
+                detail,
+                OperationStatus::Partial,
+            )? {
+                return Ok(None);
+            }
+            return Ok(Some(false));
+        }
+        Ok(Some(true))
+    }
+
+    /// Attempts to admit a verified one-hop Hugging Face `models--<org>--<repo>/snapshots/<rev>/<model>`
+    /// leaf symlink into the inventory via a single anchored open without weakening mount-ID or
+    /// macOS cloud-placeholder checks.
+    ///
+    /// Accepts the currently enumerated `anchored_dir` handle, `dir_path`, `entry_name`, and
+    /// logical `child` path. Delegates confinement, single-walk repo pinning, descriptor-level
+    /// Linux `mnt_id`/device checks, and macOS pre/post `SF_DATALESS` checks to
+    /// [`glassbox_inspect::hashing::admit_hf_snapshot_leaf`], matching on the typed
+    /// [`glassbox_inspect::hashing::HfLeafAdmission`] outcome so dataless placeholders,
+    /// cross-mount/device rejections, and symlink/non-regular rejections are never conflated.
+    /// Hands admitted [`PinnedInspectSource`] handles directly to workers via
+    /// [`Self::admit_pinned_source`] (never reopening by pathname). Returns `Ok(Some(true))`
+    /// when admitted or handled by a mount or cloud-placeholder diagnostic, `Ok(Some(false))`
+    /// when the caller should emit `symlink_skipped`, `Ok(None)` on cancellation, or `Err` on
+    /// queue disconnect.
+    fn try_admit_hf_snapshot_leaf(
+        &mut self,
+        anchored_dir: &std::fs::File,
+        dir_path: &Path,
+        entry_name: &std::ffi::OsStr,
+        child: &Path,
+    ) -> Result<Option<bool>, String> {
+        use glassbox_inspect::hashing::HfLeafAdmission;
+
+        #[cfg(target_os = "linux")]
+        let (expected_root_mnt_id, expected_root_dev) =
+            (self.mount.root_mnt_id, self.mount.root_dev);
+        #[cfg(target_os = "macos")]
+        let (expected_root_mnt_id, expected_root_dev) = (None, Some(self.mount.root_dev));
+
+        let pinned_source = match glassbox_inspect::hashing::admit_hf_snapshot_leaf(
+            anchored_dir,
+            dir_path,
+            entry_name,
+            expected_root_mnt_id,
+            expected_root_dev,
+        ) {
+            Ok(HfLeafAdmission::Admitted(source)) => source,
+            Ok(HfLeafAdmission::NotCandidate | HfLeafAdmission::SymlinkOrNonRegular(_))
+            | Err(_) => return Ok(Some(false)),
+            Ok(HfLeafAdmission::DatalessPlaceholder) => {
+                if !self.error(
+                    child,
+                    "cloud_placeholder_skipped",
+                    "cloud-evicted dataless placeholder skipped without hydrating",
+                    OperationStatus::Partial,
+                )? {
+                    return Ok(None);
+                }
+                return Ok(Some(true));
+            }
+            Ok(HfLeafAdmission::CrossMountOrDevice(detail)) => {
+                if !self.error(
+                    child,
+                    "cross_mount_skipped",
+                    detail,
+                    OperationStatus::Partial,
+                )? {
+                    return Ok(None);
+                }
+                return Ok(Some(true));
+            }
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(opened) = pinned_source.file().metadata() else {
+                return Ok(Some(false));
+            };
+            let Some(same_mount) = self.verify_opened_file_mount(child, &opened)? else {
+                return Ok(None);
+            };
+            if !same_mount {
+                return Ok(Some(true));
+            }
+        }
+        match glassbox_inspect::hashing::is_dataless_descriptor(pinned_source.file()) {
+            Ok(true) => {
+                if !self.error(
+                    child,
+                    "cloud_placeholder_skipped",
+                    "cloud-evicted dataless placeholder skipped without hydrating",
+                    OperationStatus::Partial,
+                )? {
+                    return Ok(None);
+                }
+                return Ok(Some(true));
+            }
+            Ok(false) => {}
+            Err(_) => return Ok(Some(false)),
+        }
+
+        let Some(stat) = pinned_source.file_stat() else {
+            return Ok(Some(false));
+        };
+        let expected = format!("{:x}:{:x}", stat.dev, stat.ino);
+        if !self.admit_pinned_source(child, Some(&expected), pinned_source)? {
+            return Ok(None);
+        }
+        Ok(Some(true))
+    }
+
     /// Visits one sorted directory level with bounded production and opt-in recursion.
     ///
     /// Accepts an absolute reporting path, an owned anchored no-follow
@@ -991,6 +1231,18 @@ impl<'a> Inventory<'a> {
                 };
             match kind {
                 EntryKind::Symlink => {
+                    if self.pinned_sources.is_some() {
+                        match self.try_admit_hf_snapshot_leaf(
+                            handle.as_ref().expect("directory handle is open"),
+                            path,
+                            &name,
+                            &child,
+                        )? {
+                            None => return Ok(false),
+                            Some(true) => continue,
+                            Some(false) => {}
+                        }
+                    }
                     if !self.error(
                         &child,
                         "symlink_skipped",
@@ -1040,7 +1292,20 @@ impl<'a> Inventory<'a> {
                     ) {
                         Ok((child_handle, opened)) => {
                             #[cfg(target_os = "linux")]
-                            let _ = opened;
+                            {
+                                let Some(same_mount) = self.verify_opened_linux_mount(
+                                    &child,
+                                    &child_handle,
+                                    &opened,
+                                    "subtree",
+                                )?
+                                else {
+                                    return Ok(false);
+                                };
+                                if !same_mount {
+                                    continue;
+                                }
+                            }
                             #[cfg(target_os = "macos")]
                             {
                                 let Some(same_mount) = self.verify_opened_directory_mount(
@@ -1119,6 +1384,42 @@ impl<'a> Inventory<'a> {
                         false,
                     ) {
                         Ok((file, opened)) => {
+                            match glassbox_inspect::hashing::is_dataless_descriptor(&file) {
+                                Ok(true) => {
+                                    if !self.error(
+                                        &child,
+                                        "cloud_placeholder_skipped",
+                                        "cloud-evicted dataless placeholder skipped without hydrating",
+                                        OperationStatus::Partial,
+                                    )? {
+                                        return Ok(false);
+                                    }
+                                    continue;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    if !self.error(
+                                        &child,
+                                        "file_open_failed",
+                                        error,
+                                        OperationStatus::Failed,
+                                    )? {
+                                        return Ok(false);
+                                    }
+                                    continue;
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                let Some(same_mount) = self
+                                    .verify_opened_linux_mount(&child, &file, &opened, "entry")?
+                                else {
+                                    return Ok(false);
+                                };
+                                if !same_mount {
+                                    continue;
+                                }
+                            }
                             #[cfg(target_os = "macos")]
                             {
                                 let Some(same_mount) =
@@ -1132,7 +1433,29 @@ impl<'a> Inventory<'a> {
                             }
                             use std::os::unix::fs::MetadataExt;
                             let expected = format!("{:x}:{:x}", opened.dev(), opened.ino());
-                            if !self.file(&child, Some(&expected), Some(file))? {
+                            if self.pinned_sources.is_some() {
+                                match PinnedInspectSource::from_admitted_file(child.clone(), file) {
+                                    Ok(pinned_source) => {
+                                        if !self.admit_pinned_source(
+                                            &child,
+                                            Some(&expected),
+                                            pinned_source,
+                                        )? {
+                                            return Ok(false);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if !self.error(
+                                            &child,
+                                            "file_open_failed",
+                                            error,
+                                            OperationStatus::Failed,
+                                        )? {
+                                            return Ok(false);
+                                        }
+                                    }
+                                }
+                            } else if !self.file(&child, Some(&expected), Some(file))? {
                                 return Ok(false);
                             }
                         }
@@ -1164,24 +1487,31 @@ impl<'a> Inventory<'a> {
     }
 }
 
-/// Produces safe Linux inventory requests while retaining the current mount snapshot.
+/// Produces safe Linux inventory requests while retaining the current mount snapshot
+/// and optional zero-reopen [`PinnedSourceMap`].
 ///
-/// Accepts root, recursion flag, and bounded producer. Returns unit after full
-/// traversal or cancellation. Unsafe roots and mountinfo errors become one failed
-/// record; producer disconnect errors are returned without further filesystem work.
+/// Accepts root, recursion flag, bounded producer, and optional shared [`PinnedSourceMap`].
+/// Captures the opened root directory's Linux descriptor `mnt_id` and `st_dev` before
+/// enumerating entries so both ordinary files and admitted Hugging Face snapshot leaves
+/// enforce descriptor-level mount confinement. Returns unit after full traversal or
+/// cancellation. Unsafe roots and mountinfo errors become one failed record; producer
+/// disconnect errors are returned without further filesystem work.
 #[cfg(target_os = "linux")]
-fn produce(
+fn produce_with_pinned_sources(
     root: &Path,
     recursive: bool,
     producer: &mut crate::batch::BatchProducer,
+    pinned_sources: Option<PinnedSourceMap>,
 ) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     let root = match absolute_lexical(root).and_then(|root| {
         reject_symlink_components(&root)?;
         Ok(root)
     }) {
         Ok(root) => root,
         Err(error) => {
-            let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
             inventory.error(
                 root,
                 "inventory_root_rejected",
@@ -1194,7 +1524,8 @@ fn produce(
     let mounts = match MountTable::current() {
         Ok(mounts) => mounts,
         Err(error) => {
-            let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
             inventory.error(
                 Path::new(""),
                 "mountinfo_unavailable",
@@ -1207,9 +1538,11 @@ fn produce(
     let root_record = mounts.find(&root).cloned();
     let mount = RootMount {
         root_mount: root_record.as_ref().map_or(0, |mount| mount.id),
+        root_mnt_id: None,
+        root_dev: None,
         mounts,
     };
-    let mut inventory = Inventory::new(mount, recursive, producer);
+    let mut inventory = Inventory::new(mount, recursive, producer, pinned_sources);
     match root_record {
         Some(mount) if !known_local_filesystem(&mount.filesystem) => {
             let detail = format!(
@@ -1233,6 +1566,42 @@ fn produce(
         }
         Some(_) => match open_directory(&root) {
             Ok(handle) => {
+                let Some(observed_mnt) = glassbox_inspect::hashing::fd_mount_id(&handle) else {
+                    inventory.error(
+                        &root,
+                        "mount_identity_unavailable",
+                        "opened inventory root descriptor mount ID is unavailable; failing closed",
+                        OperationStatus::Failed,
+                    )?;
+                    return Ok(());
+                };
+                if observed_mnt != inventory.mount.root_mount {
+                    let detail = format!(
+                        "opened root mount ID {observed_mnt} differs from mountinfo root mount {}",
+                        inventory.mount.root_mount
+                    );
+                    inventory.error(
+                        &root,
+                        "cross_mount_skipped",
+                        detail,
+                        OperationStatus::Failed,
+                    )?;
+                    return Ok(());
+                }
+                let root_dev = match handle.metadata() {
+                    Ok(meta) => Some(meta.dev()),
+                    Err(error) => {
+                        inventory.error(
+                            &root,
+                            "mount_identity_unavailable",
+                            format!("fstat failed for inventory root: {error}"),
+                            OperationStatus::Failed,
+                        )?;
+                        return Ok(());
+                    }
+                };
+                inventory.mount.root_mnt_id = Some(observed_mnt);
+                inventory.mount.root_dev = root_dev;
                 inventory.directory(&root, handle, 0)?;
             }
             Err(error) => {
@@ -1248,27 +1617,58 @@ fn produce(
     Ok(())
 }
 
-/// Produces safe macOS inventory requests anchored to an `fstatfs`-verified local root.
+/// Produces safe Linux inventory requests without a zero-reopen side-table (used by unit tests).
 ///
-/// Accepts root, recursion flag, and bounded producer. Returns unit after full
-/// traversal or cancellation. Rejects symlink components before opening the root
-/// via `open_directory`, verifies local filesystem status through `fstatfs` on
-/// the opened descriptor before enumerating any entries, and turns validation or
-/// open errors into one failed record; producer disconnect errors return Err.
-#[cfg(target_os = "macos")]
+/// Accepts root, recursion flag, and bounded producer. Delegates to
+/// [`produce_with_pinned_sources`] with `pinned_sources = None`. Returns unit or
+/// producer disconnect error.
+#[cfg(all(target_os = "linux", test))]
 fn produce(
     root: &Path,
     recursive: bool,
     producer: &mut crate::batch::BatchProducer,
 ) -> Result<(), String> {
+    produce_with_pinned_sources(root, recursive, producer, None)
+}
+
+/// Produces safe macOS inventory requests anchored to an `fstatfs`-verified local root
+/// with optional zero-reopen [`PinnedSourceMap`].
+///
+/// Accepts root, recursion flag, bounded producer, and optional shared [`PinnedSourceMap`].
+/// Returns unit after full traversal or cancellation. Rejects symlink components before
+/// opening the root via `open_directory`, verifies local filesystem status through `fstatfs`
+/// on the opened descriptor before enumerating any entries, and turns validation or open
+/// errors into one failed record; producer disconnect errors return Err.
+#[cfg(target_os = "macos")]
+fn produce_with_pinned_sources(
+    root: &Path,
+    recursive: bool,
+    producer: &mut crate::batch::BatchProducer,
+    pinned_sources: Option<PinnedSourceMap>,
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
+    let _no_materialize = match glassbox_inspect::hashing::NoMaterializeGuard::enter() {
+        Ok(guard) => guard,
+        Err(error) => {
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
+            inventory.error(
+                root,
+                "no_materialize_guard_failed",
+                format!("failed to enter macOS no-materialize guard: {error}"),
+                OperationStatus::Failed,
+            )?;
+            return Ok(());
+        }
+    };
     let root = match absolute_lexical(root).and_then(|root| {
         reject_symlink_components(&root)?;
         Ok(root)
     }) {
         Ok(root) => root,
         Err(error) => {
-            let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
             inventory.error(
                 root,
                 "inventory_root_rejected",
@@ -1281,7 +1681,8 @@ fn produce(
     let handle = match open_directory(&root) {
         Ok(handle) => handle,
         Err(error) => {
-            let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
             inventory.error(
                 &root,
                 "directory_open_failed",
@@ -1294,7 +1695,8 @@ fn produce(
     let fs = match fstatfs_handle(&handle) {
         Ok(fs) => fs,
         Err(error) => {
-            let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
             inventory.error(
                 &root,
                 "mount_identity_unavailable",
@@ -1307,7 +1709,8 @@ fn produce(
     let root_meta = match handle.metadata() {
         Ok(meta) => meta,
         Err(error) => {
-            let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+            let mut inventory =
+                Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
             inventory.error(
                 &root,
                 "mount_identity_unavailable",
@@ -1321,7 +1724,8 @@ fn produce(
     if !known_local_macos_filesystem(fs.f_flags, &filesystem) {
         let detail =
             format!("inventory root filesystem '{filesystem}' is not an approved local filesystem");
-        let mut inventory = Inventory::new(RootMount::default(), recursive, producer);
+        let mut inventory =
+            Inventory::new(RootMount::default(), recursive, producer, pinned_sources);
         inventory.error(
             &root,
             "non_local_root_rejected",
@@ -1334,18 +1738,39 @@ fn produce(
         root_dev: root_meta.dev(),
         root_fsid: fsid_value(fs.f_fsid),
     };
-    let mut inventory = Inventory::new(mount, recursive, producer);
+    let mut inventory = Inventory::new(mount, recursive, producer, pinned_sources);
     inventory.directory(&root, handle, 0)?;
     Ok(())
+}
+
+/// Produces safe macOS inventory requests without a zero-reopen side-table (used by unit tests).
+///
+/// Accepts root, recursion flag, and bounded producer. Delegates to
+/// [`produce_with_pinned_sources`] with `pinned_sources = None`. Returns unit or
+/// producer disconnect error.
+#[cfg(all(target_os = "macos", test))]
+fn produce(
+    root: &Path,
+    recursive: bool,
+    producer: &mut crate::batch::BatchProducer,
+) -> Result<(), String> {
+    produce_with_pinned_sources(root, recursive, producer, None)
 }
 
 /// Runs deterministic ordered inventory with bounded shared file/OCR workers.
 ///
 /// Accepts root, recursion flag, positive jobs, optional external artifact
-/// directory, `full_hash` override, `verbose` provenance flag, and JSONL
-/// writer. Returns aggregate status after all schema v3 responses flush and
-/// workers join. Output/input transport errors are returned directly.
+/// directory, `full_hash` override, `verbose` provenance flag, `allow_companions`
+/// toggle, optional command-shared [`DirCompanionCache`], and JSONL writer.
+/// Constructs one shared [`DirCompanionCache`] outside the worker factory when
+/// `allow_companions` is enabled and no cache was supplied, cloning it into every
+/// worker's [`InspectOptions`]. Passes already-opened [`PinnedInspectSource`]
+/// handles from traversal directly into [`Inspector::inspect_pinned_source`]
+/// without reopening any entry by pathname. Returns aggregate status after all
+/// schema v3 responses flush and workers join. Output/input transport errors
+/// return `Err`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run<W: Write>(
     root: &Path,
     recursive: bool,
@@ -1353,21 +1778,73 @@ pub(crate) fn run<W: Write>(
     output_dir: Option<&Path>,
     full_hash: bool,
     verbose: bool,
+    allow_companions: bool,
+    companion_cache: Option<Arc<DirCompanionCache>>,
     mut output: W,
 ) -> std::io::Result<OperationStatus> {
-    crate::batch::run(
+    let _no_materialize =
+        glassbox_inspect::hashing::NoMaterializeGuard::enter().map_err(|error| {
+            std::io::Error::other(format!(
+                "failed to enter macOS no-materialize guard: {error}"
+            ))
+        })?;
+    let shared_cache = if allow_companions {
+        Some(companion_cache.unwrap_or_else(|| Arc::new(DirCompanionCache::new())))
+    } else {
+        None
+    };
+    let pinned_sources: PinnedSourceMap = Arc::new(Mutex::new(HashMap::new()));
+    let producer_sources = Arc::clone(&pinned_sources);
+    let worker_sources = Arc::clone(&pinned_sources);
+    let result = crate::batch::run(
         jobs,
-        move |producer| produce(root, recursive, producer),
-        |budget, _cancellation| {
+        move |producer| {
+            produce_with_pinned_sources(root, recursive, producer, Some(producer_sources))
+        },
+        move |budget, _cancellation| {
             let mut inspector = Inspector::with_shared_budget(budget).with_full_hash(full_hash);
-            let options = InspectOptions::default();
+            let options = InspectOptions {
+                allow_companions,
+                companion_cache: shared_cache.clone(),
+                ..InspectOptions::default()
+            };
+            let worker_sources = Arc::clone(&worker_sources);
             move |mut request| {
                 let sequence = request.sequence as usize;
                 let expected = request.expected.clone();
-                let pinned = request.pinned_file.take();
-                let mut report = inspector.inspect(&request.path, &options);
+                // Drain legacy BatchRequest::pinned_file slot (unused when pinned_sources is active).
+                let _legacy_pinned = request.pinned_file.take();
+                let pinned_source = request.id.as_u64().and_then(|seq_id| {
+                    worker_sources
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&seq_id)
+                });
+                let Some(pinned_source) = pinned_source else {
+                    return crate::batch::BatchCompletion::error(
+                        request.id,
+                        &request.path,
+                        OperationStatus::Failed,
+                        "inventory",
+                        "pinned_source_missing",
+                        "admitted file descriptor was unavailable for zero-reopen inspection",
+                    );
+                };
+                let _no_materialize = match glassbox_inspect::hashing::NoMaterializeGuard::enter() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        return crate::batch::BatchCompletion::error(
+                            request.id,
+                            &request.path,
+                            OperationStatus::Failed,
+                            "inventory",
+                            "no_materialize_guard_failed",
+                            format!("failed to enter macOS no-materialize guard: {error}"),
+                        );
+                    }
+                };
+                let mut report = inspector.inspect_pinned_source(pinned_source, &options);
                 Inventory::check_identity(&mut report, expected.as_deref());
-                drop(pinned);
                 if let Some(directory) = output_dir {
                     crate::output::persist_metadata(&mut report, directory, sequence, verbose);
                 }
@@ -1382,16 +1859,22 @@ pub(crate) fn run<W: Write>(
         &mut output,
     )
     .map(|outcome| outcome.status)
-    .map_err(std::io::Error::other)
+    .map_err(std::io::Error::other);
+    pinned_sources
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    result
 }
 
 /// Reports unsupported directory inventory without touching the host filesystem.
 ///
 /// Accepts root, recursion flag, jobs, artifact directory, `full_hash`
-/// override, `verbose` flag, and output writer. Returns an I/O unsupported
-/// error; no paths, mounts, network endpoints, or output files are accessed on
-/// unsupported hosts.
+/// override, `verbose` flag, `allow_companions` toggle, optional shared cache,
+/// and output writer. Returns an I/O unsupported error; no paths, mounts,
+/// network endpoints, or output files are accessed on unsupported hosts.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run<W: Write>(
     _root: &Path,
     _recursive: bool,
@@ -1399,6 +1882,8 @@ pub(crate) fn run<W: Write>(
     _output_dir: Option<&Path>,
     _full_hash: bool,
     _verbose: bool,
+    _allow_companions: bool,
+    _companion_cache: Option<Arc<DirCompanionCache>>,
     _output: W,
 ) -> std::io::Result<OperationStatus> {
     Err(std::io::Error::new(
@@ -1903,7 +2388,7 @@ mod tests {
         std::fs::write(&skipped_leaf, b"too deep").expect("deep leaf created");
 
         let mut output = Vec::new();
-        let status = run(&base, true, 2, None, false, false, &mut output)
+        let status = run(&base, true, 2, None, false, false, true, None, &mut output)
             .expect("inventory run completes without transport error");
         assert_eq!(status, OperationStatus::Partial);
 

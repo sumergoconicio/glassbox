@@ -24,6 +24,19 @@ impl Source {
     /// physical byte cap stays enforced. On non-Linux Unix the open carries
     /// no custom flags, so the guard relies on path-level link rejection and
     /// the descriptor check alone.
+    /// Wraps an already-opened regular [`File`] handle as a bounded random-access reader.
+    ///
+    /// Accepts an owned regular file descriptor and its verified byte length `len`.
+    /// Rewinds the descriptor to offset `0` and enforces the 256 MiB physical byte cap
+    /// without reopening any pathname. Returns `Source` or an I/O / byte-cap error.
+    pub fn from_file(mut file: File, len: u64) -> xml::Result<Self> {
+        if len > 256 << 20 {
+            return Err("container physical byte cap exceeded".into());
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Self { file, len, read: 0 })
+    }
+
     pub fn open(path: &Path) -> xml::Result<Self> {
         let (absolute, _) = crate::hashing::validate_regular_file(path)?;
         let file = crate::hashing::open_no_follow(&absolute)?;
@@ -31,11 +44,7 @@ impl Source {
         if !metadata.is_file() {
             return Err("input is not a regular file".into());
         }
-        let len = metadata.len();
-        if len > 256 << 20 {
-            return Err("container physical byte cap exceeded".into());
-        }
-        Ok(Self { file, len, read: 0 })
+        Self::from_file(file, metadata.len())
     }
     pub fn range(&mut self, offset: u64, size: usize) -> xml::Result<Vec<u8>> {
         if size > 16 << 20

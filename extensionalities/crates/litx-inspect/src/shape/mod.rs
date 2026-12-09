@@ -2,6 +2,7 @@
 //! File: shape/mod.rs.
 //! Responsibility: Expose the unified ShapeProfile AST types and organize bounded format-specific profilers.
 
+pub(crate) mod arrow;
 pub mod ast;
 pub(crate) mod io;
 pub(crate) mod json;

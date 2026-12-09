@@ -4,20 +4,30 @@ type: "documentation"
 content_type: "Guide"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH859QZ4H83EXA9HRA7"
-tags: ["formats", "limits", "identifies", "implies", "lists", "classifies", "overrides", "inconclusive", "longest", "decides"]
+tags: ["formats", "limits", "identifies", "implies", "lists", "classifies", "overrides", "signatures", "ollama", "runs"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
 # Formats and limits
 
-Glassbox identifies files from a 64 KiB byte prefix and their filename suffix.
+Glassbox identifies files from bounded header probes and their filename suffix.
 Format identification never implies extraction support.
-This page lists the 23 canonical format types, per-format behavior, and fixed safety caps.
+This page lists the 24 canonical format types, per-format behavior, and fixed safety caps.
 
 ## Canonical `format.type` families
 
-Schema v3 classifies every file into one of 23 lowercase `format.type` identifiers.
+Schema v3 classifies every file into one of 24 lowercase `format.type` identifiers.
 Conclusive byte detection overrides the filename suffix.
+Tier A magic probes match these signatures without reading weight or batch payloads:
+
+- `GGUF` with little-endian v2 or v3, or big-endian v3 (including extensionless Ollama `sha256-*` blobs).
+- Exact 8-byte `ARROW1\0\0` (Arrow IPC File) and 4-byte `FEA1` (Feather v1).
+- `0xFFFFFFFF` Arrow IPC Stream continuation runs byte-first regardless of suffix, including `.onnx`. It requires a `16 B..=4 MiB` in-file length and a valid 4-byte FlatBuffers root offset at bytes `8..12`. The message bytes must validate as a zero-body `Schema`. Failed `0xFFFFFFFF` candidates never fall through to a generic 64 KiB payload read.
+- Legacy length-prefixed Arrow IPC streams only for `.arrows` and `.ipc` suffixes. The 4-byte length must be `16 B..=4 MiB`, divisible by 4, and fit inside the file. The bytes must validate as a zero-body `Schema` message.
+
+Zero-payload guarantees apply to detection and structural parsing.
+Hashing follows [Digest and sampled fingerprint](inspect.md#digest-and-sampled-fingerprint).
+Glassbox hashes full SHA-256 up to 128 MiB (or with `--full-hash`), otherwise three 1 MiB windows.
 When byte detection is inconclusive, the longest known suffix decides (`tar.gz`, `tar.bz2`, `tar.xz`, and `tar.zst` match before single suffixes).
 Unknown or missing suffixes map to `other`.
 
@@ -26,7 +36,7 @@ Unknown or missing suffixes map to `other`.
 - `presentations` (`ppt`, `pptx`, `odp`, `key`)
 - `spreadsheets` (`xls`, `xlsx`, `xlsm`, `ods`, `numbers`)
 - `text` (`txt`, `md`, `rst`, `tex`)
-- `tabular_data` (`csv`, `tsv`, `parquet`, `arrow`)
+- `tabular_data` (`csv`, `tsv`, `parquet`, `arrow`, `feather`, `arrows`, `ipc`)
 - `structured_data` (`json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml`)
 - `images` (`jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `tif`, `tiff`, `bmp`)
 - `vector_graphics` (`svg`, `eps`)
@@ -43,6 +53,7 @@ Unknown or missing suffixes map to `other`.
 - `fonts` (`ttf`, `otf`, `woff`, `woff2`)
 - `3d_cad` (`stl`, `obj`, `gltf`, `glb`, `step`, `stp`, `dwg`, `dxf`)
 - `applications` (`exe`, `msi`, `apk`, `deb`, `rpm`, `appimage`)
+- `ai_models` (`safetensors`, `gguf`, `onnx`)
 - `other` (unmapped or missing suffix)
 
 `format.extension` keeps the literal normalized lowercase suffix without a leading dot, and is omitted when absent.
@@ -75,6 +86,12 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 | Apple iWork (Pages, Numbers, Key) | Embedded previews | Preview only | Derived preview | No complete native decoder |
 | DjVu (`djvu`, `djv`) | Identification | Identification only | None | No text, image, OCR, or page-count extraction |
 | Parquet | Thrift footer schema, row count, row-group count, and `structure.shape` table | Identification only | Dataset row | 4 MiB footer seek cap; encrypted `PARE` footers rejected; extraction deferred |
+| Apache Arrow IPC File (`arrow`, `feather` v2, `ipc`, `ARROW1\0\0`) | FlatBuffers `Footer` schema, `structure.shape` table, exact `record_batches`, and exact `rows` for `0..=5` batches within budget | Identification only | Record batch, Dataset row | 4 MiB + 18 B framing cap; 8 seeks; `> 5` batches or post-footer scan cap omit `rows` (`partial`, `shape_scan_cap_exceeded`); oversized footer returns `metadata_cap_exceeded` and `failed` (exit 1); zero payload reads in detection/parsing |
+| Apache Arrow IPC Stream (`arrows`, `ipc`, `0xFFFFFFFF`, legacy length-prefixed) | FlatBuffers `Schema` message, `structure.shape` table, and frame hopping skipping `DictionaryBatch` row counts | Identification only | Record batch, Dataset row | 4 MiB framing cap; 256 seeks; post-schema scan cap keeps observed `record_batches` and omits `rows` (`partial`, `shape_scan_cap_exceeded`); length `> 4 MiB` with continuation or in-file legacy length returns `metadata_cap_exceeded`, while legacy length past EOF returns `arrow_ipc_malformed` (both `failed`, exit 1, no retained prefix); zero payload reads in detection/parsing |
+| Apache Feather v1 (`feather`, `FEA1`) | FlatBuffers `CTable` schema, `structure.shape` table, and `CTable.num_rows` projected into `rows` | Identification only | Dataset row | 4 MiB + 12 B framing cap; 8 seeks; zero payload reads in detection/parsing |
+| GGUF (`gguf`, extensionless `GGUF`) | LE v2–v3 and BE v3 binary header, KV metadata, tensor directory, and `structure.model` | Identification only | Tensor, Model shard | 64 MiB metadata; 4,096 seeks; 262,144 tensors; 65,536 KV entries; zero payload reads in detection/parsing |
+| Safetensors (`safetensors`) | Streaming RFC 8259 JSON tensor directory, 22 wire dtypes, packed-quant checks, and `structure.model` | Identification only | Tensor, Model shard | 32 MiB header; 24 MiB retained budget; 262,144 tensors; 1,024 `__metadata__` entries; zero payload reads in detection/parsing |
+| ONNX (`onnx`) | Protobuf `ModelProto` opsets, nodes, initializers, I/O descriptors, `MatMulNBits` logical `K * N`, `external_data`, and `structure.model` | Identification only | Tensor, Model shard | 16 MiB metadata; 16,384 seeks; depth 16; subgraph depth 4; 500,000 elements; seek-only payloads in detection/parsing |
 | SQLite | Read-only `O_RDONLY` page-1 `sqlite_schema` tables, views, and DDL columns | Identification only | Table | 16 MiB read cap; 256 pages; `rows` omitted; zero WAL/SHM sidecars; non-SQLite `.db` unsupported |
 | Audio (`mp3`, `m4a`, `aac`, `flac`, `wav`, `ogg`, `opus`, `aiff`) | Metadata-only identification | Opt-in (`--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) | Requires FFmpeg; `--asr` needs an ASR backend; `--extract-audio` requires `--output-dir` |
 | Video (`mp4`, `mkv`, `mov`, `avi`, `webm`, `m4v`, `mpeg`) | Metadata-only identification | Opt-in (`--imagegrid`, `--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) for `--asr` | `--imagegrid` requires motion video and `-o` or `--output-dir` (250-tile custom cap); `--asr` and `--extract-audio` require an audio track |
@@ -118,17 +135,27 @@ Glassbox never bypasses passwords or DRM.
 
 ## Unsupported and identification-only inputs
 
-Unknown formats still report `file`, `format`, and hashing facts with `readiness.extractable: "unsupported"` and exit 2.
-Unreadable files report `status: "failed"` and exit 1.
-Generic ZIP, CBZ, Parquet, SQLite, JSONL, NDJSON, YAML, and TOML complete inspection with exit 0 and `readiness.extractable: "identification_only"`.
+Readiness (`readiness.extractable`) stays separate from operation `status` and CLI exit code.
+Unknown formats report `file`, `format`, and hashing facts with `readiness.extractable: "unsupported"`, `status: "unsupported"`, and exit 2.
+Fatal input, hashing, detection, or parser errors report `status: "failed"` and exit 1.
+
+Identification-only formats report `readiness.extractable: "identification_only"`.
+This group covers generic ZIP, CBZ, Parquet, Arrow IPC, Feather v1, GGUF, Safetensors, ONNX, SQLite, JSONL, NDJSON, YAML, and TOML.
+Exit codes follow final operation status: `complete` exits 0, `partial` or `unsupported` exits 2, and `failed` exits 1.
+Metadata readers or finalization can set `partial` status.
+Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
+For inspect-only AI models and Arrow/Feather files, `extract` returns `status: "unsupported"` (exit 2) with `extract_unsupported_format` and empty content units.
+This applies whenever inspect-only routing succeeds, including warning-only `partial` metadata.
+Fatal input, hashing, detection, or metadata failures make `extract` return `status: "failed"` (exit 1).
 Non-SQLite `.db` files lack the 16-byte SQLite 3 header and return `status: "unsupported"` with exit 2.
 DjVu reports `readiness.extractable: "identification_only"` with `status: "unsupported"` and exit 2.
 
 ## Safety cap inventory
 
-All reader caps are fixed; no flag raises them:
+All reader caps are fixed; no flag raises them.
+Zero-payload guarantees apply to detection and structural parsing; see [Digest and sampled fingerprint](inspect.md#digest-and-sampled-fingerprint) for hashing reads.
 
-- PDF: 4,096 pages, 64 MiB decoded text, 128 MiB shared OCR staging.
+- PDF: 4,096 pages, 64 MiB decoded text, 128 MiB shared OCR staging. Bundled Glassbox PDFium uses native `FPDFPage_GetUserUnit` and inspects PDFs above 256 MiB in constant memory. Legacy `PDFIUM_LIB_PATH` builds without `FPDFPage_GetUserUnit` buffer up to 256 MiB and fail closed above that cap.
 - Container reader: 256 MiB physical input, 16 MiB per range, 64 MiB cumulative.
 - Archives: 4,096 entries, 16 MiB per entry, 256 MiB total; zero per-entry local-header seeks during ZIP listing.
 - Spreadsheets: 1,048,576 rows, 262,144 profiled cells, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers.
@@ -136,6 +163,13 @@ All reader caps are fixed; no flag raises them:
 - CSV and TSV records: 16,384 columns, 1 MiB header cap, and 2 MiB per data row.
 - TOML slice reader: 16 MiB UTF-8 input.
 - Parquet Thrift footer: 4 MiB footer seek cap and 8 seeks.
+- Arrow IPC File: 4 MiB + 18 B framing cap, 8 seeks, nested field depth 64, and 250,000 FlatBuffers steps. Exact row counting covers up to 5 record batches when all framed blocks fit the budget.
+- Arrow IPC Stream: 4 MiB framing cap, 256 seeks, nested field depth 64, and 250,000 FlatBuffers steps.
+- Feather v1: 4 MiB + 12 B framing cap, 8 seeks, and 250,000 FlatBuffers steps. It checks flat `CTable`/`Column`/`PrimitiveArray`/`TypeMetadata` bounds without a nested Arrow `Field` tree.
+- GGUF header reader: 64 MiB metadata, 4,096 seeks, 262,144 tensors, and 65,536 KV entries (LE v2–v3 and BE v3). Tensor headers allow 8 dimensions, 4 KiB keys, and 1 KiB names.
+- Safetensors header reader: 32 MiB JSON header, 24 MiB retained memory budget, and 262,144 tensors. Headers allow 1,024 `__metadata__` entries, 4 KiB keys, and rank 16.
+- ONNX wire reader: 16 MiB metadata, 16,384 seeks, Protobuf depth 16, subgraph depth 4, and 500,000 elements. Retention allows 64 inputs and 64 outputs (separate caps), 64 opsets, 512 op types, and 256 unique `external_data` filenames. Name tables allow 65,536 initializer names (4 MiB) and 65,536 consumer roles (4 MiB).
+- Model companions and cache: 4 MiB per JSON manifest, 64 KiB `README.md` YAML frontmatter, and 128 KiB retained index basenames. Shard verification caps at 512 shards. `DirCompanionCache` holds at most 64 directories and an 8 MiB aggregate memory budget (`COMPANION_CACHE_MAX_TOTAL_BYTES`). It bounds both transient companion parser buffers and retained cache entries with `O(1)` shared immutable hits. That budget spans all cached directories, index slots, shard tables, and sidecar stats. Each directory keeps separate 64-slot caches for index manifests, shard packages, and ONNX sidecar stats.
 - SQLite catalog reader: 16 MiB total reads, 256 B-tree pages, 512 seeks, and 4,096 tables or views.
 - Shape AST limits: 16,384 unique AST nodes, 1 MiB retained key bytes, and depth 64 (128 for XML).
 - Object map collapse: objects above 64 keys collapse one-way into `map` at `>= 90%` homogeneity. Heterogeneous objects cap at 1,024 keys.
@@ -143,13 +177,13 @@ All reader caps are fixed; no flag raises them:
 - Images: 16,384 x 16,384 pixels, 128 MiB allocation.
 - Plain text: 16 MiB read window, 65,536 emitted selected units.
 - DOCX and PPTX: 65,536 characters per unit; Word tables nest at most 16 levels.
-- Media extraction: 250-tile custom `--imagegrid` cap, 600-second lead-in VAD scan cap for `--asr short`, and 15 s / 30 s per-call FFmpeg subprocess timeouts.
+- Media extraction: 250-tile custom `--imagegrid` cap and 600-second lead-in VAD scan cap for `--asr short`. FFmpeg subprocess timeouts cap at 15 s or 30 s per call.
 
 Every cap hit discloses the omission through a diagnostic, truncation marker, or partial status.
 
 ## Where to go next
 
 - [CLI reference and parsing](cli.md) for all flags and exits.
-- [Metadata inspection](inspect.md) for the full 23-format table and v3 readiness mapping.
+- [Metadata inspection](inspect.md) for the full 24-format table and v3 readiness mapping.
 - [Content extraction](extract.md) for `bodymatter:v1` markers and native selection.
 - [OCR and troubleshooting](ocr-and-troubleshooting.md) for OCR behavior per format.

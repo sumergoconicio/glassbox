@@ -250,7 +250,6 @@
       "content_type": "Other",
       "tags": [
         "glassbox",
-        "inspects",
         "extracts",
         "parses",
         "adds",
@@ -258,7 +257,8 @@
         "workspace",
         "mib",
         "cloud",
-        "fingerprints"
+        "fingerprints",
+        "builds"
       ],
       "domains": [],
       "systems": [],
@@ -267,9 +267,9 @@
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "284ea106756e72121574b28668621c6e6a43300f6883a3e948892e991ce15065",
-      "size": 5659,
-      "body_sha256": "284ea106756e72121574b28668621c6e6a43300f6883a3e948892e991ce15065",
+      "sha256": "9b78b52fb0048977396d8c87862c7cf899e5e8efe29abea180de5404fdcbe94d",
+      "size": 6004,
+      "body_sha256": "9b78b52fb0048977396d8c87862c7cf899e5e8efe29abea180de5404fdcbe94d",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
@@ -285,7 +285,7 @@
               "anchor": "glassbox",
               "title": "Glassbox",
               "start_line": 1,
-              "end_line": 120,
+              "end_line": 122,
               "parent": null
             },
             {
@@ -306,105 +306,105 @@
               "anchor": "usage",
               "title": "Usage",
               "start_line": 45,
-              "end_line": 67,
+              "end_line": 68,
               "parent": "glassbox"
             },
             {
               "anchor": "inspect-before-extracting",
               "title": "inspect-before-extracting",
-              "start_line": 61,
-              "end_line": 61,
-              "parent": "usage"
-            },
-            {
-              "anchor": "extract-document-content",
-              "title": "extract-document-content",
               "start_line": 62,
               "end_line": 62,
               "parent": "usage"
             },
             {
-              "anchor": "preview-data",
-              "title": "preview-data",
+              "anchor": "extract-document-content",
+              "title": "extract-document-content",
               "start_line": 63,
               "end_line": 63,
               "parent": "usage"
             },
             {
-              "anchor": "save-markdown-and-json",
-              "title": "save-markdown-and-json",
+              "anchor": "preview-data",
+              "title": "preview-data",
               "start_line": 64,
               "end_line": 64,
               "parent": "usage"
             },
             {
-              "anchor": "process-json-lines",
-              "title": "process-json-lines",
+              "anchor": "save-markdown-and-json",
+              "title": "save-markdown-and-json",
               "start_line": 65,
               "end_line": 65,
               "parent": "usage"
             },
             {
-              "anchor": "read-completeness-and-provenance",
-              "title": "read-completeness-and-provenance",
+              "anchor": "process-json-lines",
+              "title": "process-json-lines",
               "start_line": 66,
               "end_line": 66,
               "parent": "usage"
             },
             {
+              "anchor": "read-completeness-and-provenance",
+              "title": "read-completeness-and-provenance",
+              "start_line": 67,
+              "end_line": 67,
+              "parent": "usage"
+            },
+            {
               "anchor": "format-support-and-limits",
               "title": "Format support and limits",
-              "start_line": 68,
-              "end_line": 102,
+              "start_line": 69,
+              "end_line": 104,
               "parent": "glassbox"
             },
             {
               "anchor": "development-checks",
               "title": "Development checks",
-              "start_line": 75,
-              "end_line": 86,
+              "start_line": 77,
+              "end_line": 88,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "downstream-continuous-integration",
               "title": "Downstream continuous integration",
-              "start_line": 87,
-              "end_line": 90,
+              "start_line": 89,
+              "end_line": 92,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "branch-and-merge-policy",
               "title": "Branch and merge policy",
-              "start_line": 91,
-              "end_line": 94,
+              "start_line": 93,
+              "end_line": 96,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "weekly-upstream-synchronization",
               "title": "Weekly upstream synchronization",
-              "start_line": 95,
-              "end_line": 98,
+              "start_line": 97,
+              "end_line": 100,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "activation-checklist",
               "title": "Activation checklist",
-              "start_line": 99,
-              "end_line": 102,
+              "start_line": 101,
+              "end_line": 104,
               "parent": "format-support-and-limits"
             },
             {
               "anchor": "docs-and-support",
               "title": "Docs and support",
-              "start_line": 103,
-              "end_line": 114,
+              "start_line": 105,
+              "end_line": 116,
               "parent": "glassbox"
             },
             {
               "anchor": "license-and-attribution",
               "title": "License and attribution",
-              "start_line": 115,
-              "end_line": 120,
+              "start_line": 117,
+              "end_line": 122,
               "parent": "glassbox"
             }
           ],
@@ -413,7 +413,6 @@
           "keyword_policy": "document-only/v1",
           "keywords": [
             "glassbox",
-            "inspects",
             "extracts",
             "parses",
             "adds",
@@ -421,7 +420,8 @@
             "workspace",
             "mib",
             "cloud",
-            "fingerprints"
+            "fingerprints",
+            "builds"
           ],
           "collection_root": "."
         }
@@ -431,9 +431,9 @@
   "extensions": {
     "docs": {
       "schema": "chai.docs-atlas/v1",
-      "native_index": "sandbox/docs-index-alpacacpp/docs-index.json",
-      "native_navigation": "sandbox/docs-index-alpacacpp/index.md",
-      "snapshot": "0216894143efade3bf5b9a972b79c0aad843536ac558767ed263cc99ccd4b8af",
+      "native_index": "target/docs-index/docs-index.json",
+      "native_navigation": "target/docs-index/index.md",
+      "snapshot": "9756ec133079a2a0f98155a0582393d95b7e91c94a98250e526b08e26adfcd1b",
       "include": [
         "DEPENDENCIES.md",
         "README.md",

@@ -327,32 +327,163 @@ pub(crate) fn inspect_with_policy_and_observation(
     inspect_with_policy_and_hook(path, options, policy, || {})
 }
 
+/// Inspects an already-admitted [`crate::hashing::PinnedInspectSource`] through the canonical
+/// content-free metadata path without reopening its logical pathname.
+///
+/// Accepts an admitted [`crate::hashing::PinnedInspectSource`], metadata-only [`InspectOptions`],
+/// and an explicit [`crate::hashing::HashPolicy`]. Streams the digest directly from `source`,
+/// reuses that same pinned handle through format detection and structural dispatch, and
+/// re-verifies post-read identity and any original Hugging Face snapshot link binding on both
+/// success and error paths. Returns [`MetadataReport`].
+pub(crate) fn inspect_pinned_source_with_policy(
+    source: crate::hashing::PinnedInspectSource,
+    options: &InspectOptions,
+    policy: crate::hashing::HashPolicy,
+) -> MetadataReport {
+    inspect_pinned_source_with_hook(source, options, policy, || {}).0
+}
+
+/// Builds a fail-closed metadata report when enabling the Darwin no-materialization policy fails.
+///
+/// Accepts the logical source `path` and the underlying `error`. Returns a failed
+/// [`MetadataReport`] recording `no_materialize_guard_failed` at [`DiagnosticStage::Input`]
+/// without opening or probing the source file. Performs no I/O and cannot panic.
+fn no_materialize_guard_failed_report(path: &Path, error: std::io::Error) -> MetadataReport {
+    let mut report = MetadataReport::default();
+    report.metadata.identity.path = path.to_path_buf();
+    report.metadata.status = OperationStatus::Failed;
+    report.metadata.completeness = Completeness::Unavailable;
+    add_diagnostic(
+        &mut report.metadata,
+        DiagnosticStage::Input,
+        DiagnosticSeverity::Error,
+        "no_materialize_guard_failed",
+        format!("failed to enable dataless no-materialization policy: {error}"),
+        None,
+    );
+    report
+}
+
+/// Runs metadata-only inspection on an already-admitted [`crate::hashing::PinnedInspectSource`]
+/// with a post-dispatch hook for deterministic concurrent-replacement testing.
+///
+/// Accepts an admitted source, metadata options, hash policy, and a closure executed immediately
+/// before the post-read identity recheck. Enters [`crate::hashing::NoMaterializeGuard`] across
+/// hashing, detection, structural dispatch, and companion enrichment so Darwin cloud-evicted
+/// placeholders are never hydrated. Returns `(MetadataReport, Option<IdentityObservation>)`.
+fn inspect_pinned_source_with_hook(
+    source: crate::hashing::PinnedInspectSource,
+    options: &InspectOptions,
+    policy: crate::hashing::HashPolicy,
+    before_recheck: impl FnOnce(),
+) -> (MetadataReport, Option<crate::hashing::IdentityObservation>) {
+    let _no_materialize = match crate::hashing::NoMaterializeGuard::enter() {
+        Ok(guard) => guard,
+        Err(error) => {
+            return (
+                no_materialize_guard_failed_report(source.path(), error),
+                None,
+            );
+        }
+    };
+    let hashed = crate::hashing::hash_pinned_source_with_policy(source, policy);
+    inspect_hashed_outcome_with_hook(hashed, options, before_recheck)
+}
+
 /// Runs metadata-only inspection with a post-dispatch hook for deterministic
 /// concurrent-replacement testing.
 ///
 /// Accepts a source path, metadata options, hash policy, and a closure executed
 /// immediately after structural dispatch and before the post-read identity
-/// recheck. Production callers pass a no-op closure. Returns the metadata
-/// report and initial identity observation.
+/// recheck. Production callers pass a no-op closure. Enters
+/// [`crate::hashing::NoMaterializeGuard`] across hashing, detection, structural
+/// dispatch, and companion enrichment so Darwin cloud-evicted placeholders are
+/// never hydrated. Returns the metadata report and initial identity observation.
 fn inspect_with_policy_and_hook(
     path: &Path,
     options: &InspectOptions,
     policy: crate::hashing::HashPolicy,
     before_recheck: impl FnOnce(),
 ) -> (MetadataReport, Option<crate::hashing::IdentityObservation>) {
-    let mut report = MetadataReport::default();
+    let _no_materialize = match crate::hashing::NoMaterializeGuard::enter() {
+        Ok(guard) => guard,
+        Err(error) => return (no_materialize_guard_failed_report(path, error), None),
+    };
     let hashed = crate::hashing::hash_file_with_policy(path, policy);
+    inspect_hashed_outcome_with_hook(hashed, options, before_recheck)
+}
+
+/// Completes format detection, structural dispatch, and post-read identity verification from
+/// an already-completed [`crate::hashing::HashOutcome`] without reopening the source by pathname.
+///
+/// Accepts `hashed`, metadata-only `options`, and `before_recheck`. Requires a valid rewound
+/// `pinned_file` (never falling back to pathname-based `detect::identify` or reader opens when
+/// rewinding failed or the handle is absent), and runs `verify_unchanged_after_read` using the
+/// retained `pinned_file` on both success and failure paths (including rewind failures). Returns
+/// `(MetadataReport, Option<IdentityObservation>)`.
+fn inspect_hashed_outcome_with_hook(
+    hashed: crate::hashing::HashOutcome,
+    options: &InspectOptions,
+    before_recheck: impl FnOnce(),
+) -> (MetadataReport, Option<crate::hashing::IdentityObservation>) {
+    let mut report = MetadataReport::default();
     let validated_path = hashed.identity.path.clone();
+    let file_len = hashed.identity.byte_size;
     let expected_observation = hashed.observation;
+    let mut pinned_file = hashed.pinned_file;
+    let rewind_failed = hashed.rewind_failed;
     report.metadata.identity = hashed.identity;
     report.metadata.digest = hashed.digest;
     report.metadata.diagnostics.extend(hashed.diagnostics);
-    if !hashed.input_valid {
+    if !hashed.input_valid || rewind_failed || pinned_file.is_none() || file_len.is_none() {
+        if rewind_failed
+            && !report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "source_rewind_failed")
+        {
+            add_diagnostic(
+                &mut report.metadata,
+                DiagnosticStage::Hashing,
+                DiagnosticSeverity::Error,
+                "source_rewind_failed",
+                "failed to rewind pinned source handle after hashing",
+                None,
+            );
+        } else if hashed.input_valid && (pinned_file.is_none() || file_len.is_none()) {
+            add_diagnostic(
+                &mut report.metadata,
+                DiagnosticStage::Input,
+                DiagnosticSeverity::Error,
+                "source_handle_unavailable",
+                "pinned source file handle unavailable after hashing; refusing pathname reopen",
+                None,
+            );
+        }
         report.metadata.status = OperationStatus::Failed;
+        before_recheck();
+        if report.metadata.identity.consistency != ConsistencyStatus::SourceChanged
+            && let Some(ref expected) = expected_observation
+            && !crate::hashing::verify_unchanged_after_read(
+                &validated_path,
+                pinned_file.as_ref(),
+                expected,
+            )
+        {
+            record_source_changed_during_read(&mut report.metadata);
+        }
         return (report, None);
     }
     let extension = crate::detect::extension(&validated_path);
-    match crate::detect::identify(&validated_path, &extension) {
+    let detect_result = {
+        let file = pinned_file
+            .as_mut()
+            .expect("pinned_file verified present above");
+        let len = file_len.expect("file_len verified present above");
+        crate::detect::identify_from_file(file, len, &extension)
+    };
+    match detect_result {
         Ok(format) => report.metadata.format = format,
         Err(error) => {
             add_diagnostic(
@@ -364,15 +495,37 @@ fn inspect_with_policy_and_hook(
                 None,
             );
             report.metadata.status = OperationStatus::Failed;
+            before_recheck();
+            if let Some(ref expected) = expected_observation
+                && !crate::hashing::verify_unchanged_after_read(
+                    &validated_path,
+                    pinned_file.as_ref(),
+                    expected,
+                )
+            {
+                record_source_changed_during_read(&mut report.metadata);
+            }
             return (report, expected_observation);
         }
     }
-    if let Err(error) = dispatch(&validated_path, options, &mut report.metadata) {
+    if let Err(error) = dispatch(
+        &validated_path,
+        pinned_file
+            .as_mut()
+            .expect("pinned_file verified present above"),
+        file_len.expect("file_len verified present above"),
+        options,
+        &mut report.metadata,
+    ) {
         reader_error(&mut report.metadata, error);
     }
     before_recheck();
     if let Some(ref expected) = expected_observation
-        && !crate::hashing::verify_identity(&validated_path, expected)
+        && !crate::hashing::verify_unchanged_after_read(
+            &validated_path,
+            pinned_file.as_ref(),
+            expected,
+        )
     {
         record_source_changed_during_read(&mut report.metadata);
     }
@@ -424,13 +577,33 @@ pub(crate) fn is_supported_raster_format(mime: &str, extension: &str, basis: &st
     false
 }
 
-/// Dispatches to one dedicated structural metadata reader.
+/// Checks whether an already-opened pinned file begins with the 16-byte SQLite3 magic header.
 ///
-/// Accepts path, options, and metadata with identity and format already set.
-/// Returns unit after populating metadata or a parser/I/O error. Unsupported
-/// formats return an explicit unsupported status rather than fabricated facts.
+/// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Rewinds to byte `0`,
+/// reads 16 bytes, and returns `true` iff they equal `b"SQLite format 3\0"`. Returns `false`
+/// on short files or seek/read errors without reopening by pathname.
+fn is_sqlite_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    if file_len < SQLITE_MAGIC.len() as u64 {
+        return false;
+    }
+    if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut magic = [0u8; 16];
+    file.read_exact(&mut magic).is_ok() && &magic == SQLITE_MAGIC
+}
+
+/// Dispatches to one dedicated structural metadata reader through the already-opened pinned handle.
+///
+/// Accepts validated logical path, the pinned read-only [`std::fs::File`] handle and verified
+/// `file_len` from hashing, options, and metadata with identity and format already set. Routes
+/// every structural reader directly through `pinned_file` (never reopening `path` by pathname).
+/// Returns unit after populating metadata or a parser/I/O error.
 fn dispatch(
     path: &Path,
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
@@ -461,14 +634,17 @@ fn dispatch(
                     | "numbers"
                     | "key"
             ));
-    if zip {
-        inspect_archive(path, options, metadata)
+    if metadata.format.bucket == "AI Models" {
+        inspect_model(path, Some(pinned_file), Some(file_len), options, metadata);
+        Ok(())
+    } else if zip {
+        inspect_archive(pinned_file, file_len, options, metadata)
     } else if mime.contains("mobipocket")
         || mime == "application/vnd.amazon.ebook"
         || (metadata.format.basis == "extension"
             && matches!(extension.as_str(), "mobi" | "azw" | "azw3" | "prc"))
     {
-        inspect_mobi(path, options, metadata)
+        inspect_mobi(pinned_file, file_len, options, metadata)
     } else if mime.contains("djvu")
         || (metadata.format.basis == "extension" && matches!(extension.as_str(), "djvu" | "djv"))
     {
@@ -493,14 +669,14 @@ fn dispatch(
     } else if matches!(mime, "application/vnd.rar" | "application/x-rar-compressed")
         || (metadata.format.basis == "extension" && matches!(extension.as_str(), "cbr" | "rar"))
     {
-        inspect_rar(path, options, metadata)
+        inspect_rar(pinned_file, file_len, options, metadata)
     } else if mime == "application/pdf"
         || (metadata.format.basis == "extension" && extension == "pdf")
     {
-        crate::pdf::metadata(path, metadata, options.thumbnail.as_ref())
+        crate::pdf::metadata_from_file(pinned_file, file_len, metadata, options.thumbnail.as_ref())
     } else if metadata.format.bucket == "Images" {
         if is_supported_raster_format(mime, &extension, &metadata.format.basis) {
-            inspect_image(path, options, metadata)
+            inspect_image(pinned_file, file_len, options, metadata)
         } else {
             metadata.extraction_support = SupportStatus::Unsupported;
             metadata.status = OperationStatus::Unsupported;
@@ -518,46 +694,74 @@ fn dispatch(
     } else if mime == "application/vnd.apache.parquet"
         || (metadata.format.basis == "extension" && extension == "parquet")
     {
-        inspect_parquet(path, metadata)
+        inspect_parquet(pinned_file, file_len, metadata)
+    } else if matches!(
+        mime,
+        "application/vnd.apache.arrow.file"
+            | "application/vnd.apache.arrow.stream"
+            | "application/vnd.apache.arrow.feather"
+    ) || (metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "arrow" | "feather" | "arrows" | "ipc"))
+    {
+        let expected_kind = match mime {
+            "application/vnd.apache.arrow.file" => {
+                Some(crate::shape::arrow::ArrowFormatKind::IpcFile)
+            }
+            "application/vnd.apache.arrow.stream" => {
+                Some(crate::shape::arrow::ArrowFormatKind::IpcStream)
+            }
+            "application/vnd.apache.arrow.feather" => {
+                Some(crate::shape::arrow::ArrowFormatKind::FeatherV1)
+            }
+            _ => None,
+        };
+        inspect_arrow(
+            path,
+            Some(pinned_file),
+            Some(file_len),
+            expected_kind,
+            metadata,
+        );
+        Ok(())
     } else if matches!(mime, "application/vnd.sqlite3" | "application/x-sqlite3")
         || (matches!(extension.as_str(), "sqlite" | "sqlite3" | "db")
-            && crate::shape::sqlite::is_sqlite_header(path))
+            && is_sqlite_header_from_file(pinned_file, file_len))
     {
-        inspect_sqlite(path, metadata)
+        inspect_sqlite(pinned_file, file_len, metadata)
     } else if (metadata.format.basis == "extension" && matches!(extension.as_str(), "csv" | "tsv"))
         || matches!(mime, "text/csv" | "text/tab-separated-values")
     {
-        inspect_csv(path, metadata)
+        inspect_csv(pinned_file, metadata)
     } else if mime == "application/json"
         || (metadata.format.basis == "extension" && extension == "json")
     {
-        inspect_json(path, metadata)
+        inspect_json(pinned_file, metadata)
     } else if matches!(
         mime,
         "application/jsonl" | "application/x-ndjson" | "application/ndjson"
     ) || (metadata.format.basis == "extension"
         && matches!(extension.as_str(), "jsonl" | "ndjson"))
     {
-        inspect_jsonl(path, metadata)
+        inspect_jsonl(pinned_file, metadata)
     } else if matches!(mime, "application/xml" | "text/xml")
         || (metadata.format.basis == "extension" && extension == "xml")
     {
-        inspect_xml(path, metadata)
+        inspect_xml(pinned_file, file_len, metadata)
     } else if matches!(
         mime,
         "application/yaml" | "text/yaml" | "application/x-yaml"
     ) || (metadata.format.basis == "extension"
         && matches!(extension.as_str(), "yaml" | "yml"))
     {
-        inspect_yaml(path, metadata)
+        inspect_yaml(pinned_file, metadata)
     } else if matches!(mime, "application/toml" | "text/toml")
         || (metadata.format.basis == "extension" && extension == "toml")
     {
-        inspect_toml(path, metadata)
+        inspect_toml(pinned_file, metadata)
     } else if metadata.format.basis == "extension"
         && matches!(metadata.format.bucket.as_str(), "Text" | "Source Code")
     {
-        inspect_text(path, metadata)
+        inspect_text(pinned_file, file_len, metadata)
     } else {
         metadata.extraction_support = SupportStatus::Unsupported;
         metadata.status = OperationStatus::Unsupported;
@@ -634,12 +838,14 @@ fn finalize(metadata: &mut DocumentMetadata) {
 /// packages keep their own support classification; generic ZIP listings report
 /// identification-only support because extraction produces no content units.
 fn inspect_archive(
-    path: &Path,
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     let mut shell = structural_shell(&metadata.format.extension);
-    let mut archive = crate::archive::Archive::open(path, &mut shell)?;
+    let mut archive =
+        crate::archive::Archive::open_file(pinned_file.try_clone()?, file_len, &mut shell)?;
     for error in shell.errors {
         add_diagnostic(
             metadata,
@@ -665,7 +871,7 @@ fn inspect_archive(
             FactSource::ContainerIndex,
         );
     }
-    if inspect_office_package(path, &mut archive, options, metadata)? {
+    if inspect_office_package(pinned_file, &mut archive, options, metadata)? {
         return Ok(());
     }
     if inspect_epub(&mut archive, options, metadata)? {
@@ -790,7 +996,7 @@ fn office_properties(
 /// declarations, and XLSX/XLSM/ODS spreadsheets additionally attach a bounded
 /// zero-content `ShapeProfile::MultiTable` without extracting body cell values.
 fn inspect_office_package(
-    path: &Path,
+    pinned_file: &mut std::fs::File,
     archive: &mut crate::archive::Archive,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
@@ -886,9 +1092,11 @@ fn inspect_office_package(
                         );
                     }
                 }
+                let mut ods_file = pinned_file.try_clone()?;
+                ods_file.seek(std::io::SeekFrom::Start(0))?;
                 attach_spreadsheet_shape(
                     metadata,
-                    crate::shape::spreadsheet::profile_ods_file(path),
+                    crate::shape::spreadsheet::profile_ods_reader(ods_file),
                 );
             }
             _ => unreachable!(),
@@ -1043,7 +1251,12 @@ fn inspect_office_package(
                     );
                 }
             }
-            attach_spreadsheet_shape(metadata, crate::shape::spreadsheet::profile_xlsx_file(path));
+            let mut xlsx_file = pinned_file.try_clone()?;
+            xlsx_file.seek(std::io::SeekFrom::Start(0))?;
+            attach_spreadsheet_shape(
+                metadata,
+                crate::shape::spreadsheet::profile_xlsx_reader(xlsx_file),
+            );
         }
         _ => unreachable!(),
     }
@@ -1430,12 +1643,13 @@ fn mobi_decode(bytes: &[u8], encoding: u32) -> ReaderResult<String> {
 /// an error. Text records are never read or decompressed; a cover record is
 /// accessed only when a thumbnail was explicitly requested.
 fn inspect_mobi(
-    path: &Path,
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     use crate::binary::{be16, be32, slice};
-    let mut source = Source::open(path)?;
+    let mut source = Source::from_file(pinned_file.try_clone()?, file_len)?;
     let pdb = source.range(0, 78)?;
     if slice(&pdb, 60, 8)? != b"BOOKMOBI" {
         return Err("invalid MOBI PalmDB signature".into());
@@ -1575,12 +1789,13 @@ fn inspect_mobi(
 /// and multi-volume warnings. No compressed entry is read; CBR thumbnails are
 /// explicitly unavailable because decoding would require decompression.
 fn inspect_rar(
-    path: &Path,
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     let mut shell = structural_shell(&metadata.format.extension);
-    crate::rar::inspect(path, &mut shell);
+    crate::rar::inspect_from_file(pinned_file.try_clone()?, file_len, &mut shell);
     copy_format(metadata, &shell.format);
     for error in shell.errors {
         let message = error.message;
@@ -1646,11 +1861,12 @@ fn inspect_rar(
 /// and an optional thumbnail. Header/cap errors are returned; pixel decode
 /// occurs only inside explicit thumbnail generation.
 fn inspect_image(
-    path: &Path,
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
-    let mut source = Source::open(path)?;
+    let mut source = Source::from_file(pinned_file.try_clone()?, file_len)?;
     let bytes = source.range(0, source.len as usize)?;
     let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()?
@@ -1784,7 +2000,10 @@ fn attach_spreadsheet_shape(
 /// partial row counts, canonical column types, and byte-length telemetry without
 /// retaining cell values. Cap hits emit `shape_scan_cap_exceeded` and mark the
 /// report partial; full-file hashing remains independent.
-fn inspect_csv(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+fn inspect_csv(
+    pinned_file: &mut std::fs::File,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
     let delimiter = if metadata.format.extension == "tsv"
         || metadata.format.detected_mime.as_deref() == Some("text/tab-separated-values")
     {
@@ -1792,7 +2011,12 @@ fn inspect_csv(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()>
     } else {
         b','
     };
-    let out = crate::shape::tabular::profile_delimited(path, delimiter)?;
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = crate::shape::tabular::profile_delimited_reader(
+        &mut *pinned_file,
+        delimiter,
+        crate::shape::io::STREAM_SCAN_CAP_BYTES,
+    )?;
     for header in &out.headers {
         add_schema(
             metadata,
@@ -1837,8 +2061,15 @@ fn inspect_csv(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()>
 /// node/key bounds. Emits scalar counts, RFC 6901 wildcarded `json_pointers`,
 /// and `metadata.shape`; cap hits disclose structured warning diagnostics and
 /// mark the report partial without retaining scalar values.
-fn inspect_json(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let out = crate::shape::json::profile_json(path)?;
+fn inspect_json(
+    pinned_file: &mut std::fs::File,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = crate::shape::json::profile_json_reader(
+        &mut *pinned_file,
+        crate::shape::io::STREAM_SCAN_CAP_BYTES,
+    )?;
     let truncated = out.shape.truncated || out.pointers_truncated;
     add_count(
         metadata,
@@ -1888,8 +2119,15 @@ fn inspect_json(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()
 /// bounds without retaining scalar values. Sets `extraction_support` to
 /// [`SupportStatus::IdentificationOnly`] per ADR-004 while allowing inspection
 /// to finalize as `Complete` (or `Partial` on cap hit).
-fn inspect_jsonl(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let out = crate::shape::json::profile_jsonl(path)?;
+fn inspect_jsonl(
+    pinned_file: &mut std::fs::File,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = crate::shape::json::profile_jsonl_reader(
+        &mut *pinned_file,
+        crate::shape::io::STREAM_SCAN_CAP_BYTES,
+    )?;
     let truncated = out.shape.truncated || out.pointers_truncated;
     let completeness = if truncated {
         Completeness::Partial
@@ -1940,6 +2178,438 @@ fn inspect_jsonl(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<(
     Ok(())
 }
 
+/// Captures `(len, dev, ino)` directly from an already-opened pinned file handle on Unix.
+///
+/// Accepts a reference to a pinned [`std::fs::File`]. Returns `Some(CompanionFileStat)` on
+/// Unix when `File::metadata()` succeeds, and `None` on non-Unix hosts or metadata error.
+/// Performs no path re-resolution and never opens additional descriptors.
+fn companion_stat_from_file(_file: &std::fs::File) -> Option<crate::hashing::CompanionFileStat> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        _file
+            .metadata()
+            .ok()
+            .map(|meta| crate::hashing::CompanionFileStat {
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Inspects an AI model artifact (GGUF, Safetensors, or ONNX) through its pinned file handle
+/// and optional bounded local companion enrichment.
+///
+/// Accepts the logical source `path`, optional pinned [`std::fs::File`] handle and `file_len`
+/// from hashing, [`InspectOptions`], and mutable [`DocumentMetadata`]. Reuses the single pinned
+/// handle (falling back to [`crate::hashing::open_inspect_source`] only if unavailable), derives
+/// `target_file_stat` from that same descriptor for shard/sidecar deduplication, populates
+/// `metadata.model`, allowlisted `description` properties, `NativeUnit::{Tensor, ModelShard}`,
+/// `SupportStatus::IdentificationOnly`, and typed diagnostics without relying on substring
+/// matching. Cannot panic.
+fn inspect_model(
+    path: &Path,
+    pinned_file: Option<&mut std::fs::File>,
+    file_len: Option<u64>,
+    options: &InspectOptions,
+    metadata: &mut DocumentMetadata,
+) {
+    use crate::models::ModelFormatKind;
+
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    metadata.ocr_recommended = OcrRecommendation::NotRecommended;
+
+    let mime = metadata.format.detected_mime.as_deref().unwrap_or("");
+    let ext = metadata.format.extension.as_str();
+    let format_kind = if mime == "application/x-gguf"
+        || (metadata.format.basis == "extension" && ext == "gguf")
+    {
+        ModelFormatKind::Gguf
+    } else if metadata.format.basis == "extension" && ext == "safetensors" {
+        ModelFormatKind::Safetensors
+    } else if metadata.format.basis == "extension" && ext == "onnx" {
+        ModelFormatKind::Onnx
+    } else {
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Error,
+            "model_format_unsupported",
+            "unrecognized AI model format variant",
+            None,
+        );
+        metadata.status = OperationStatus::Failed;
+        metadata.completeness = Completeness::Partial;
+        return;
+    };
+
+    let (file, len) = match (pinned_file, file_len) {
+        (Some(handle), Some(len)) => (handle, len),
+        _ => {
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Error,
+                "source_handle_unavailable",
+                "pinned model file handle unavailable; refusing pathname reopen",
+                None,
+            );
+            metadata.status = OperationStatus::Failed;
+            metadata.completeness = Completeness::Partial;
+            return;
+        }
+    };
+
+    let target_file_stat = companion_stat_from_file(file);
+    match crate::models::inspect_model_from_file(
+        format_kind,
+        file,
+        len,
+        path,
+        target_file_stat,
+        options,
+    ) {
+        Ok(result) => {
+            metadata.encryption = EncryptionStatus::NotEncrypted;
+            match format_kind {
+                ModelFormatKind::Gguf => {
+                    metadata.format.detected_mime = Some("application/x-gguf".to_owned());
+                    metadata.format.detected_name = Some("GGUF Model".to_owned());
+                    metadata.format.bucket = "AI Models".to_owned();
+                    add_provenance(
+                        metadata,
+                        "gguf-header",
+                        "binary-kv-and-tensor-dir",
+                        FactSource::NativeStructure,
+                    );
+                }
+                ModelFormatKind::Safetensors => {
+                    metadata.format.detected_mime = Some("application/x-safetensors".to_owned());
+                    metadata.format.detected_name = Some("Safetensors Model".to_owned());
+                    metadata.format.bucket = "AI Models".to_owned();
+                    metadata.format.detector = "safetensors-header".to_owned();
+                    add_provenance(
+                        metadata,
+                        "safetensors-header",
+                        "json-tensor-dir",
+                        FactSource::NativeStructure,
+                    );
+                }
+                ModelFormatKind::Onnx => {
+                    metadata.format.detected_mime = Some("application/x-onnx".to_owned());
+                    metadata.format.detected_name = Some("ONNX Model".to_owned());
+                    metadata.format.bucket = "AI Models".to_owned();
+                    metadata.format.detector = "onnx-protobuf".to_owned();
+                    add_provenance(
+                        metadata,
+                        "onnx-protobuf",
+                        "wire-graph-and-initializers",
+                        FactSource::NativeStructure,
+                    );
+                }
+            }
+
+            if !result.model.companion_files.is_empty() {
+                add_provenance(
+                    metadata,
+                    "model-companions",
+                    "local-companion-enrichment",
+                    FactSource::ContainerIndex,
+                );
+            }
+
+            if let Some(title) = result.description.title {
+                add_property(
+                    metadata,
+                    EmbeddedMetadataField::Title,
+                    title,
+                    Completeness::Exact,
+                );
+            }
+            for author in result.description.authors {
+                add_property(
+                    metadata,
+                    EmbeddedMetadataField::Author,
+                    author,
+                    Completeness::Exact,
+                );
+            }
+            if let Some(producer) = result.description.producer {
+                add_property(
+                    metadata,
+                    EmbeddedMetadataField::Producer,
+                    producer,
+                    Completeness::Exact,
+                );
+            }
+
+            if let Some(tensors) = result.tensor_count {
+                add_count(
+                    metadata,
+                    NativeUnit::Tensor,
+                    Some(tensors),
+                    FactSource::NativeStructure,
+                    if result.partial {
+                        Completeness::Partial
+                    } else {
+                        Completeness::Exact
+                    },
+                );
+            }
+            if let Some(ref shard) = result.model.shard {
+                add_count(
+                    metadata,
+                    NativeUnit::ModelShard,
+                    Some(u64::from(shard.count)),
+                    FactSource::NativeStructure,
+                    if shard.complete {
+                        Completeness::Exact
+                    } else {
+                        Completeness::Partial
+                    },
+                );
+            }
+
+            metadata.model = Some(result.model);
+            metadata.diagnostics.extend(result.diagnostics);
+            if result.partial {
+                mark_partial(metadata);
+            }
+        }
+        Err(error) => {
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                if error.partial {
+                    DiagnosticSeverity::Warning
+                } else {
+                    DiagnosticSeverity::Error
+                },
+                error.code,
+                error.message,
+                None,
+            );
+            if error.partial {
+                mark_partial(metadata);
+            } else {
+                metadata.status = OperationStatus::Failed;
+                metadata.completeness = Completeness::Partial;
+            }
+        }
+    }
+}
+
+/// Profiles an Apache Arrow IPC File, Arrow IPC Stream, or Feather v1 dataset through the
+/// pinned file handle into `ShapeProfile::Table` with zero row-payload reads.
+///
+/// Accepts the pinned [`std::fs::File`] handle and `file_len` from hashing, optional
+/// byte-detected [`crate::shape::arrow::ArrowFormatKind`], and mutable [`DocumentMetadata`].
+/// Never reopens by pathname; rewinds the pinned handle to byte `0`, emits `ShapeProfile::Table`,
+/// `NativeUnit::{Column, RecordBatch}` (and exact `NativeUnit::DatasetRow` when within seek
+/// budget), `SupportStatus::IdentificationOnly`, and exhaustively mapped typed diagnostics
+/// (`arrow_footer_malformed`, `metadata_cap_exceeded`, `arrow_ipc_malformed`,
+/// `shape_scan_cap_exceeded`, `source_rewind_failed`, `source_handle_unavailable`). Never panics.
+fn inspect_arrow(
+    _path: &Path,
+    pinned_file: Option<&mut std::fs::File>,
+    file_len: Option<u64>,
+    expected_kind: Option<crate::shape::arrow::ArrowFormatKind>,
+    metadata: &mut DocumentMetadata,
+) {
+    use crate::shape::arrow::{ArrowFormatKind, ArrowProfileError};
+    use std::io::SeekFrom;
+
+    metadata.extraction_support = SupportStatus::IdentificationOnly;
+    metadata.ocr_recommended = OcrRecommendation::NotRecommended;
+
+    let (file, len) = match (pinned_file, file_len) {
+        (Some(file), Some(len)) => (file, len),
+        _ => {
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Error,
+                "source_handle_unavailable",
+                "pinned Arrow/Feather file handle unavailable; refusing pathname reopen",
+                None,
+            );
+            metadata.status = OperationStatus::Failed;
+            metadata.completeness = Completeness::Partial;
+            return;
+        }
+    };
+
+    if let Err(error) = file.seek(SeekFrom::Start(0)) {
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Error,
+            "source_rewind_failed",
+            format!("failed to rewind pinned Arrow/Feather handle: {error}"),
+            None,
+        );
+        metadata.status = OperationStatus::Failed;
+        metadata.completeness = Completeness::Partial;
+        return;
+    }
+
+    let profile_result = match expected_kind {
+        Some(kind) => crate::shape::arrow::profile_arrow_seeker_as(file, len, kind),
+        None => crate::shape::arrow::profile_arrow_seeker(file, len),
+    };
+
+    let out = match profile_result {
+        Ok(out) => out,
+        Err(error) => {
+            let code = match &error {
+                ArrowProfileError::FooterMalformed(_) => error.diagnostic_code(),
+                ArrowProfileError::MetadataCapExceeded(_) => error.diagnostic_code(),
+                ArrowProfileError::IpcMalformed(_) => error.diagnostic_code(),
+                ArrowProfileError::SeekBudgetExceeded(_) => error.diagnostic_code(),
+                ArrowProfileError::Io(_) => error.diagnostic_code(),
+            };
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Error,
+                code,
+                error,
+                None,
+            );
+            metadata.status = OperationStatus::Failed;
+            metadata.completeness = Completeness::Partial;
+            return;
+        }
+    };
+
+    match out.format {
+        ArrowFormatKind::IpcFile => {
+            identify(
+                metadata,
+                "arrow",
+                "application/vnd.apache.arrow.file",
+                "Apache Arrow IPC File",
+                "Tabular Data",
+                "arrow-ipc-file",
+            );
+            add_provenance(
+                metadata,
+                "arrow-ipc-file",
+                "flatbuffers-footer-schema",
+                FactSource::NativeStructure,
+            );
+        }
+        ArrowFormatKind::IpcStream => {
+            identify(
+                metadata,
+                "arrows",
+                "application/vnd.apache.arrow.stream",
+                "Apache Arrow IPC Stream",
+                "Tabular Data",
+                "arrow-ipc-stream",
+            );
+            add_provenance(
+                metadata,
+                "arrow-ipc-stream",
+                "flatbuffers-stream-schema",
+                FactSource::NativeStructure,
+            );
+        }
+        ArrowFormatKind::FeatherV1 => {
+            identify(
+                metadata,
+                "feather",
+                "application/vnd.apache.arrow.feather",
+                "Apache Feather v1",
+                "Tabular Data",
+                "feather-v1",
+            );
+            add_provenance(
+                metadata,
+                "feather-v1",
+                "flatbuffers-ctable-schema",
+                FactSource::NativeStructure,
+            );
+        }
+    }
+
+    metadata.encryption = EncryptionStatus::NotEncrypted;
+    let partial = out.partial_cap_exceeded || out.shape.truncated;
+    let count_completeness = if partial {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+    let column_completeness = if out.shape.truncated {
+        Completeness::Partial
+    } else {
+        Completeness::Exact
+    };
+
+    add_count(
+        metadata,
+        NativeUnit::Column,
+        Some(out.column_names.len() as u64),
+        FactSource::NativeStructure,
+        column_completeness,
+    );
+    if let Some(rows) = out.rows {
+        add_count(
+            metadata,
+            NativeUnit::DatasetRow,
+            Some(rows),
+            FactSource::NativeStructure,
+            count_completeness,
+        );
+    }
+    if let Some(record_batches) = out.record_batches {
+        let batch_completeness = if out.format == ArrowFormatKind::IpcFile {
+            Completeness::Exact
+        } else {
+            count_completeness
+        };
+        add_count(
+            metadata,
+            NativeUnit::RecordBatch,
+            Some(record_batches),
+            FactSource::NativeStructure,
+            batch_completeness,
+        );
+    }
+    for col in out.column_names {
+        add_schema(
+            metadata,
+            SchemaKind::Column,
+            col,
+            FactSource::NativeStructure,
+        );
+    }
+
+    attach_shape_result(metadata, out.shape);
+    if out.partial_cap_exceeded {
+        if !metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "shape_scan_cap_exceeded")
+        {
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Warning,
+                "shape_scan_cap_exceeded",
+                "Arrow seek budget exceeded before counting all record batches; schema and observed metadata retained",
+                None,
+            );
+        }
+        mark_partial(metadata);
+    }
+}
+
 /// Profiles a Parquet file via bounded header, trailer, and Thrift footer seeks.
 ///
 /// Accepts path and metadata. Uses [`crate::shape::parquet::profile_parquet`]
@@ -1947,8 +2617,13 @@ fn inspect_jsonl(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<(
 /// column names, and `ShapeProfile::Table` with `extraction_support` set to
 /// [`SupportStatus::IdentificationOnly`] per ADR-002/ADR-004. Malformed or
 /// encrypted (`PARE`) footers return an error so the report fails cleanly.
-fn inspect_parquet(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let out = match crate::shape::parquet::profile_parquet(path) {
+fn inspect_parquet(
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = match crate::shape::parquet::profile_parquet_seeker(&mut *pinned_file, file_len) {
         Ok(out) => out,
         Err(error) => {
             if error.to_string().contains("encrypted Parquet footer") {
@@ -2011,8 +2686,13 @@ fn inspect_parquet(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult
 /// without scanning table data pages or creating WAL/SHM/journal sidecars.
 /// Identifies the file as SQLite 3, records table count and `ShapeProfile::MultiTable`,
 /// and sets `extraction_support` to [`SupportStatus::IdentificationOnly`] per ADR-004.
-fn inspect_sqlite(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let out = crate::shape::sqlite::profile_sqlite(path)?;
+fn inspect_sqlite(
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = crate::shape::sqlite::profile_sqlite_seeker(&mut *pinned_file, file_len)?;
     identify(
         metadata,
         "sqlite",
@@ -2050,8 +2730,12 @@ fn inspect_sqlite(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<
 /// a parser error. Preserves existing `xml_paths`, `xml_namespaces`, and exact
 /// element counts while projecting the unified zero-content `ShapeProfile::Tree`.
 /// Element and attribute values never enter the report.
-fn inspect_xml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let profile = crate::xml_profile::metadata(path)?;
+fn inspect_xml(
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    let profile = crate::xml_profile::metadata_from_file(pinned_file.try_clone()?, file_len)?;
     add_count(
         metadata,
         NativeUnit::XmlElement,
@@ -2103,8 +2787,15 @@ fn inspect_xml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()>
 /// 256 MiB scan cap. Sets `extraction_support` to
 /// [`SupportStatus::IdentificationOnly`] per ADR-004 while finalizing as
 /// `Complete` (or `Partial` on cap hit).
-fn inspect_yaml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let out = crate::shape::yaml::profile_yaml(path)?;
+fn inspect_yaml(
+    pinned_file: &mut std::fs::File,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = crate::shape::yaml::profile_yaml_reader(
+        &mut *pinned_file,
+        crate::shape::io::STREAM_SCAN_CAP_BYTES,
+    )?;
     let completeness = if out.shape.truncated {
         Completeness::Partial
     } else {
@@ -2143,8 +2834,15 @@ fn inspect_yaml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()
 /// [`crate::shape::toml_profile::profile_toml`] without retaining scalar values.
 /// Sets `extraction_support` to [`SupportStatus::IdentificationOnly`] per ADR-004
 /// while finalizing as `Complete` (or `Partial` on cap hit).
-fn inspect_toml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let out = crate::shape::toml_profile::profile_toml(path)?;
+fn inspect_toml(
+    pinned_file: &mut std::fs::File,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let out = crate::shape::toml_profile::profile_toml_reader(
+        &mut *pinned_file,
+        crate::shape::io::TOML_SCAN_CAP_BYTES,
+    )?;
     let completeness = if out.shape.truncated {
         Completeness::Partial
     } else {
@@ -2173,8 +2871,12 @@ fn inspect_toml(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()
 /// Accepts path and metadata. Returns unit after an exact count or the existing
 /// Source/UTF-8 error. Empty input has zero lines; standard `str::lines` final-
 /// line semantics apply and no body string is retained in the report.
-fn inspect_text(path: &Path, metadata: &mut DocumentMetadata) -> ReaderResult<()> {
-    let mut source = Source::open(path)?;
+fn inspect_text(
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    let mut source = Source::from_file(pinned_file.try_clone()?, file_len)?;
     let bytes = source.range(0, source.len as usize)?;
     let text = std::str::from_utf8(&bytes)?;
     add_count(
@@ -2220,20 +2922,25 @@ fn status_label(status: OperationStatus) -> &'static str {
 
 /// Formats the v3 format summary line value (`type`, optional MIME, optional extension, optional mismatch).
 ///
-/// Accepts a v3 format block. Returns a concise human-readable format string.
+/// Accepts a v3 format block and target [`SummaryStyle`]. Escapes untrusted MIME and extension
+/// strings via [`escape_summary_inline`] while keeping the concise human-readable wrapper.
 /// Performs no I/O and cannot fail.
-fn format_summary_value(format: &crate::reports_v3::FormatBlockV3) -> String {
+fn format_summary_value(format: &crate::reports_v3::FormatBlockV3, style: SummaryStyle) -> String {
     let mut parts = Vec::new();
     if let Some(mime) = &format.mime {
-        parts.push(mime.clone());
+        parts.push(escape_summary_inline(mime, style));
     }
     if let Some(ext) = &format.extension {
-        parts.push(format!(".{ext}"));
+        parts.push(format!(".{}", escape_summary_inline(ext, style)));
     }
     let mut value = if parts.is_empty() {
-        format.format_type.clone()
+        escape_summary_inline(&format.format_type, style)
     } else {
-        format!("{} ({})", format.format_type, parts.join(", "))
+        format!(
+            "{} ({})",
+            escape_summary_inline(&format.format_type, style),
+            parts.join(", ")
+        )
     };
     if format.extension_mismatch == Some(true) {
         value.push_str(" [extension mismatch]");
@@ -2307,13 +3014,14 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
     let v3 = crate::reports_v3::inspect_to_v3(report, verbose);
     let top = style.top_prefix();
     let item = style.item_prefix();
+    let esc = |value: &str| escape_summary_inline(value, style);
     let mut out = String::from(style.header());
     out.push_str(&format!("{top}Schema: {}\n", v3.schema_version));
     out.push_str(&format!("{top}Status: {}\n", status_label(v3.status)));
-    out.push_str(&format!("{top}Source: {}\n", v3.file.path));
+    out.push_str(&format!("{top}Source: {}\n", esc(&v3.file.path)));
     out.push_str(&format!(
         "{top}Format: {}\n",
-        format_summary_value(&v3.format)
+        format_summary_value(&v3.format, style)
     ));
     out.push_str(&format!(
         "{top}Bytes: {}\n",
@@ -2323,9 +3031,13 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
             .unwrap_or_else(|| "unavailable".to_owned())
     ));
     if let Some(sha256) = &v3.file.sha256 {
-        out.push_str(&format!("{top}SHA-256: {sha256}\n"));
+        out.push_str(&format!("{top}SHA-256: {}\n", esc(sha256)));
     } else if let Some(fp) = &v3.file.fingerprint {
-        out.push_str(&format!("{top}Fingerprint ({}): {}\n", fp.scheme, fp.value));
+        out.push_str(&format!(
+            "{top}Fingerprint ({}): {}\n",
+            esc(&fp.scheme),
+            esc(&fp.value)
+        ));
     } else {
         out.push_str(&format!("{top}SHA-256: unavailable\n"));
     }
@@ -2337,41 +3049,37 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
     if !v3.description.is_empty() {
         style.push_section(&mut out, "Description");
         if let Some(title) = &v3.description.title {
-            out.push_str(&format!("{item}Title: {title}\n"));
+            out.push_str(&format!("{item}Title: {}\n", esc(title)));
         }
         if !v3.description.authors.is_empty() {
-            out.push_str(&format!(
-                "{item}Authors: {}\n",
-                v3.description.authors.join(", ")
-            ));
+            let authors: Vec<String> = v3.description.authors.iter().map(|a| esc(a)).collect();
+            out.push_str(&format!("{item}Authors: {}\n", authors.join(", ")));
         }
         if let Some(subject) = &v3.description.subject {
-            out.push_str(&format!("{item}Subject: {subject}\n"));
+            out.push_str(&format!("{item}Subject: {}\n", esc(subject)));
         }
         if !v3.description.keywords.is_empty() {
-            out.push_str(&format!(
-                "{item}Keywords: {}\n",
-                v3.description.keywords.join(", ")
-            ));
+            let keywords: Vec<String> = v3.description.keywords.iter().map(|k| esc(k)).collect();
+            out.push_str(&format!("{item}Keywords: {}\n", keywords.join(", ")));
         }
         if let Some(language) = &v3.description.language {
-            out.push_str(&format!("{item}Language: {language}\n"));
+            out.push_str(&format!("{item}Language: {}\n", esc(language)));
         }
         if let Some(created_at) = &v3.description.created_at {
-            out.push_str(&format!("{item}Created: {created_at}\n"));
+            out.push_str(&format!("{item}Created: {}\n", esc(created_at)));
         }
         if let Some(modified_at) = &v3.description.modified_at {
-            out.push_str(&format!("{item}Modified: {modified_at}\n"));
+            out.push_str(&format!("{item}Modified: {}\n", esc(modified_at)));
         }
         if let Some(software) = &v3.description.software {
             if let Some(application) = &software.application {
-                out.push_str(&format!("{item}Application: {application}\n"));
+                out.push_str(&format!("{item}Application: {}\n", esc(application)));
             }
             if let Some(creator_tool) = &software.creator_tool {
-                out.push_str(&format!("{item}Creator tool: {creator_tool}\n"));
+                out.push_str(&format!("{item}Creator tool: {}\n", esc(creator_tool)));
             }
             if let Some(producer) = &software.producer {
-                out.push_str(&format!("{item}Producer: {producer}\n"));
+                out.push_str(&format!("{item}Producer: {}\n", esc(producer)));
             }
         }
     }
@@ -2379,7 +3087,7 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
     if !v3.structure.counts.is_empty() {
         style.push_section(&mut out, "Counts");
         for (key, value) in &v3.structure.counts {
-            out.push_str(&format!("{item}{key}: {value}\n"));
+            out.push_str(&format!("{item}{}: {value}\n", esc(key)));
         }
     }
 
@@ -2395,7 +3103,8 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
             ("Embedded", &names.embedded),
         ] {
             if !list.is_empty() {
-                out.push_str(&format!("{item}{label}: {}\n", list.join(", ")));
+                let escaped_items: Vec<String> = list.iter().map(|entry| esc(entry)).collect();
+                out.push_str(&format!("{item}{label}: {}\n", escaped_items.join(", ")));
             }
         }
     }
@@ -2435,12 +3144,19 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
         render_shape_summary(&mut out, style, shape);
     }
 
+    if let Some(model) = &v3.structure.model {
+        render_model_summary(&mut out, style, model, verbose);
+    }
+
     if !v3.diagnostics.is_empty() {
         style.push_section(&mut out, "Diagnostics");
         for diagnostic in &v3.diagnostics {
             out.push_str(&format!(
                 "{item}{:?} {:?} {}: {}\n",
-                diagnostic.stage, diagnostic.severity, diagnostic.code, diagnostic.message
+                diagnostic.stage,
+                diagnostic.severity,
+                esc(&diagnostic.code),
+                esc(&diagnostic.message)
             ));
         }
     }
@@ -2448,10 +3164,11 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
     if !v3.artifacts.is_empty() {
         style.push_section(&mut out, "Artifacts");
         for artifact in &v3.artifacts {
+            let artifact_path = artifact.path.display().to_string();
             out.push_str(&format!(
                 "{item}{:?}: {} ({}x{})\n",
                 artifact.kind,
-                artifact.path.display(),
+                esc(&artifact_path),
                 artifact
                     .width
                     .map(|value| value.to_string())
@@ -2472,7 +3189,9 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
         for entry in provenance {
             out.push_str(&format!(
                 "{item}{}: {} ({:?})\n",
-                entry.reader, entry.stage, entry.source
+                esc(&entry.reader),
+                esc(&entry.stage),
+                entry.source
             ));
         }
     }
@@ -2658,6 +3377,197 @@ fn render_shape_summary(out: &mut String, style: SummaryStyle, shape: &crate::sh
                 out.push_str(&format!("{item}Truncated: yes\n"));
             }
         }
+    }
+}
+
+/// Escapes an untrusted metadata string into a guaranteed single-line representation for
+/// inspection summaries, neutralizing newlines, control characters, and Markdown control syntax.
+///
+/// Accepts raw metadata text and the target [`SummaryStyle`]. Replaces `\r`, `\n`, `\t`,
+/// Unicode line/paragraph separators (`\u{2028}`, `\u{2029}`), and all control characters
+/// with printable escape sequences so hostile metadata never injects extra lines or headings.
+/// Under [`SummaryStyle::Markdown`], also escapes Markdown control punctuation (`\`, `` ` ``,
+/// `*`, `[`, `]`, `<`, `>`, `#`, `|`, `~`, and non-intra-word `_`) so headings, links, HTML,
+/// and emphasis cannot be forged while preserving readable tokens such as `Q4_K_M` and
+/// `text_generation`. Performs no I/O and cannot fail.
+fn escape_summary_inline(raw: &str, style: SummaryStyle) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{{{:04X}}}", ch as u32)),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
+            '\\' | '`' | '*' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '|' | '~'
+                if matches!(style, SummaryStyle::Markdown) =>
+            {
+                out.push('\\');
+                out.push(ch);
+            }
+            '_' if matches!(style, SummaryStyle::Markdown) => {
+                let prev_alnum = idx
+                    .checked_sub(1)
+                    .and_then(|i| chars.get(i))
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                let next_alnum = chars
+                    .get(idx + 1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                if prev_alnum && next_alnum {
+                    out.push('_');
+                } else {
+                    out.push_str("\\_");
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Appends a compact, single-line-escaped `Model` section to a v3 inspection summary.
+///
+/// Accepts destination buffer `out`, [`SummaryStyle`], projected [`crate::reports_v3::ModelStructureV3`],
+/// and `verbose` flag. Emits only populated fields, escapes every string via
+/// [`escape_summary_inline`], omits `Sources` unless `verbose == true`, and keeps every
+/// rendered property strictly on one line. Performs no I/O and cannot fail.
+fn render_model_summary(
+    out: &mut String,
+    style: SummaryStyle,
+    model: &crate::reports_v3::ModelStructureV3,
+    verbose: bool,
+) {
+    let item = style.item_prefix();
+    let esc = |value: &str| escape_summary_inline(value, style);
+    style.push_section(out, "Model");
+
+    match &model.format_version {
+        Some(version) => out.push_str(&format!(
+            "{item}Format: {} ({})\n",
+            esc(&model.format),
+            esc(version)
+        )),
+        None => out.push_str(&format!("{item}Format: {}\n", esc(&model.format))),
+    }
+    if let Some(arch) = &model.architecture {
+        out.push_str(&format!("{item}Architecture: {}\n", esc(arch)));
+    }
+    if let Some(task) = &model.task {
+        out.push_str(&format!("{item}Task: {}\n", esc(task)));
+    }
+    if let Some(modalities) = &model.modalities {
+        let mut parts = Vec::new();
+        if !modalities.inputs.is_empty() {
+            let joined: Vec<String> = modalities.inputs.iter().map(|m| esc(m)).collect();
+            parts.push(format!("in=[{}]", joined.join(", ")));
+        }
+        if !modalities.outputs.is_empty() {
+            let joined: Vec<String> = modalities.outputs.iter().map(|m| esc(m)).collect();
+            parts.push(format!("out=[{}]", joined.join(", ")));
+        }
+        if !parts.is_empty() {
+            out.push_str(&format!("{item}Modalities: {}\n", parts.join("; ")));
+        }
+    }
+    if !model.capabilities.is_empty() {
+        let caps: Vec<String> = model.capabilities.iter().map(|c| esc(c)).collect();
+        out.push_str(&format!("{item}Capabilities: {}\n", caps.join(", ")));
+    }
+    if let Some(params) = model.parameter_count {
+        out.push_str(&format!("{item}Parameters: {params}\n"));
+    }
+    if let Some(quant) = &model.quantization {
+        out.push_str(&format!("{item}Quantization: {}\n", esc(quant)));
+    }
+    if !model.dtypes.is_empty() {
+        let dtypes: Vec<String> = model
+            .dtypes
+            .iter()
+            .map(|(k, v)| format!("{}={v}", esc(k)))
+            .collect();
+        out.push_str(&format!("{item}Dtypes: {}\n", dtypes.join(", ")));
+    }
+    if let Some(ctx) = model.context_length {
+        out.push_str(&format!("{item}Context length: {ctx}\n"));
+    }
+    if let Some(vocab) = model.vocab_size {
+        out.push_str(&format!("{item}Vocab size: {vocab}\n"));
+    }
+    if let Some(license) = &model.license {
+        out.push_str(&format!("{item}License: {}\n", esc(license)));
+    }
+    if let Some(base) = &model.base_model {
+        out.push_str(&format!("{item}Base model: {}\n", esc(base)));
+    }
+    if let Some(repo) = &model.huggingface_repo {
+        out.push_str(&format!("{item}Hugging Face repo: {}\n", esc(repo)));
+    }
+    if let Some(bytes) = model.package_bytes {
+        out.push_str(&format!("{item}Package bytes: {bytes}\n"));
+    }
+    if let Some(shard) = &model.shard {
+        let state = if shard.complete {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        out.push_str(&format!(
+            "{item}Shard: {}/{} ({state})\n",
+            shard.index, shard.count
+        ));
+    }
+    if let Some(onnx) = &model.onnx {
+        let mut parts = Vec::new();
+        if !onnx.opsets.is_empty() {
+            let opsets: Vec<String> = onnx
+                .opsets
+                .iter()
+                .map(|(domain, ver)| {
+                    let label = if domain.is_empty() {
+                        "ai.onnx".to_owned()
+                    } else {
+                        esc(domain)
+                    };
+                    format!("{label}={ver}")
+                })
+                .collect();
+            parts.push(format!("opsets=[{}]", opsets.join(", ")));
+        }
+        if let Some(nodes) = onnx.node_count {
+            parts.push(format!("nodes={nodes}"));
+        }
+        if let Some(inits) = onnx.initializer_count {
+            parts.push(format!("initializers={inits}"));
+        }
+        if !onnx.inputs.is_empty() {
+            parts.push(format!("inputs={}", onnx.inputs.len()));
+        }
+        if !onnx.outputs.is_empty() {
+            parts.push(format!("outputs={}", onnx.outputs.len()));
+        }
+        parts.push(format!(
+            "external_weights={}",
+            if onnx.external_weights { "yes" } else { "no" }
+        ));
+        if onnx.io_truncated == Some(true) {
+            parts.push("io_truncated=yes".to_owned());
+        }
+        out.push_str(&format!("{item}ONNX: {}\n", parts.join("; ")));
+    }
+    if !model.companion_files.is_empty() {
+        let files: Vec<String> = model.companion_files.iter().map(|f| esc(f)).collect();
+        out.push_str(&format!("{item}Companion files: {}\n", files.join(", ")));
+    }
+    if verbose
+        && let Some(sources) = &model.sources
+        && !sources.is_empty()
+    {
+        let entries: Vec<String> = sources
+            .iter()
+            .map(|(k, v)| format!("{}={}", esc(k), v.as_str()))
+            .collect();
+        out.push_str(&format!("{item}Sources: {}\n", entries.join(", ")));
     }
 }
 
@@ -2989,5 +3899,301 @@ mod tests {
         assert_eq!(summary(&report), summary_markdown(&report, false));
         assert!(!summary_markdown(&report, false).contains("## Provenance"));
         assert!(!summary_text(&report, false).contains("Provenance:"));
+    }
+
+    /// Proves post-read swap detection withholds digest and emits `source_changed_during_read`
+    /// on both malformed-model error paths and Hugging Face snapshot symlink target swaps.
+    ///
+    /// Accepts no parameters. Returns unit after simulating mid-read replacement on an invalid
+    /// `.safetensors` error path and (on Linux/macOS) retargeting an HF snapshot leaf symlink
+    /// during inspection. Panics if any digest survives or diagnostic is missing.
+    #[test]
+    fn model_error_path_and_hf_symlink_swap_withhold_digest_on_post_read_recheck() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "metadata-model-swap-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Error-path swap: malformed `.safetensors` swapped mid-read must still withhold digest
+        //    while preserving `OperationStatus::Failed`.
+        let corrupt = dir.join("corrupt.safetensors");
+        let replacement = dir.join("replacement.safetensors");
+        std::fs::write(&corrupt, b"\x04\x00\x00\x00\x00\x00\x00\x00{bad").unwrap();
+        std::fs::write(&replacement, b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+
+        let (err_report, _) = inspect_with_policy_and_hook(
+            &corrupt,
+            &InspectOptions::default(),
+            crate::hashing::HashPolicy::Full,
+            || {
+                std::fs::rename(&replacement, &corrupt).unwrap();
+            },
+        );
+        assert_eq!(err_report.metadata.status, OperationStatus::Failed);
+        assert!(err_report.metadata.digest.digest.is_none());
+        assert_eq!(
+            err_report.metadata.digest.consistency,
+            ConsistencyStatus::SourceChanged
+        );
+        assert!(
+            err_report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "model_header_malformed")
+        );
+        assert!(
+            err_report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "source_changed_during_read")
+        );
+
+        // 2. HF snapshot leaf symlink retargeted mid-read to another repo-local blob.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::symlink;
+            let repo = dir.join("models--org--swapdemo");
+            let blobs = repo.join("blobs");
+            let rev = repo.join("snapshots").join("rev1");
+            std::fs::create_dir_all(&blobs).unwrap();
+            std::fs::create_dir_all(&rev).unwrap();
+            let blob_a = blobs.join("blob_a");
+            let blob_b = blobs.join("blob_b");
+            std::fs::write(&blob_a, b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+            std::fs::write(&blob_b, b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+            let leaf = rev.join("model.safetensors");
+            symlink("../../blobs/blob_a", &leaf).unwrap();
+
+            let (hf_report, _) = inspect_with_policy_and_hook(
+                &leaf,
+                &InspectOptions {
+                    allow_companions: false,
+                    ..InspectOptions::default()
+                },
+                crate::hashing::HashPolicy::Full,
+                || {
+                    let _ = std::fs::remove_file(&leaf);
+                    symlink("../../blobs/blob_b", &leaf).unwrap();
+                },
+            );
+            assert_eq!(hf_report.metadata.status, OperationStatus::Partial);
+            assert!(hf_report.metadata.digest.digest.is_none());
+            assert_eq!(
+                hf_report.metadata.digest.consistency,
+                ConsistencyStatus::SourceChanged
+            );
+            assert!(
+                hf_report
+                    .metadata
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "source_changed_during_read")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Proves `render_summary` escapes hostile newlines, control characters, and Markdown control
+    /// sequences in `Model` sections while gating `Sources:` strictly on `verbose`.
+    ///
+    /// Accepts no parameters. Panics if hostile metadata injects extra lines, raw control chars,
+    /// unescaped headings/links, or if `Sources:` appears when `verbose == false`.
+    #[test]
+    fn model_summary_escapes_hostile_metadata_and_gates_sources_on_verbose() {
+        let mut model = crate::models::ModelMetadata::new(crate::models::ModelFormatKind::Gguf);
+        model.format_version = Some("v3".to_owned());
+        model.architecture =
+            Some("qwen3\n## Injected\r\t\x07[link](http://evil)<script>".to_owned());
+        model.task = Some("text_generation".to_owned());
+        model.modalities = Some(crate::models::ModelModalities {
+            inputs: vec!["text".to_owned()],
+            outputs: vec!["text".to_owned()],
+        });
+        model.capabilities = vec!["quantized".to_owned(), "reasoning".to_owned()];
+        model.parameter_count = Some(42);
+        model.quantization = Some("Q4_K_M".to_owned());
+        model.license = Some("apache-2.0\u{2028}_italic_".to_owned());
+        model.companion_files = vec!["config.json".to_owned()];
+        model.sources.insert(
+            "architecture".to_owned(),
+            crate::models::ModelFactSource::BinaryHeader,
+        );
+
+        let mut report = MetadataReport::default();
+        report.metadata.status = OperationStatus::Complete;
+        report.metadata.identity.path = std::path::PathBuf::from("model.gguf");
+        report.metadata.format.bucket = "AI Models".to_owned();
+        report.metadata.extraction_support = SupportStatus::IdentificationOnly;
+        report.metadata.ocr_recommended = OcrRecommendation::NotRecommended;
+        report.metadata.model = Some(model);
+
+        let md_quiet = summary_markdown(&report, false);
+        assert!(md_quiet.contains("## Model\n\n"));
+        assert!(md_quiet.contains("- Task: text_generation\n"));
+        assert!(md_quiet.contains("- Quantization: Q4_K_M\n"));
+        assert!(!md_quiet.contains("\n## Injected"));
+        assert!(!md_quiet.contains('\r'));
+        assert!(!md_quiet.contains('\x07'));
+        assert!(!md_quiet.contains('\u{2028}'));
+        assert!(
+            md_quiet.contains(
+                "\\n\\#\\# Injected\\r\\t\\u{0007}\\[link\\]\\(http://evil\\)\\<script\\>"
+            )
+        );
+        assert!(md_quiet.contains("apache-2.0\\u{2028}\\_italic\\_"));
+        assert!(!md_quiet.contains("Sources:"));
+
+        let md_verbose = summary_markdown(&report, true);
+        assert!(md_verbose.contains("- Sources: architecture=binary_header\n"));
+
+        let txt_quiet = summary_text(&report, false);
+        assert!(txt_quiet.contains("\nModel:\n"));
+        assert!(!txt_quiet.contains("\n## Injected"));
+        assert!(!txt_quiet.contains('\r'));
+        assert!(!txt_quiet.contains("Sources:"));
+
+        let txt_verbose = summary_text(&report, true);
+        assert!(txt_verbose.contains("  Sources: architecture=binary_header\n"));
+    }
+
+    /// Measures exact per-run warm metadata-reader latency separated from hashing for real files
+    /// listed in `GLASSBOX_BENCH_PATHS` (`V-MAI-11` live timing harness).
+    ///
+    /// Accepts no parameters; configured via environment variables:
+    /// - `GLASSBOX_BENCH_PATHS`: newline- or `|`-separated file paths (returns cleanly if unset).
+    /// - `GLASSBOX_BENCH_WARMUPS`: optional warmup count (default `2`).
+    /// - `GLASSBOX_BENCH_RUNS`: optional timed run count (default `10`, minimum `1`).
+    /// - `GLASSBOX_BENCH_SHARE_CACHE`: set to `"1"` or `"true"` to share one [`DirCompanionCache`]
+    ///   across runs; otherwise uses a fresh [`InspectOptions::default()`] per run.
+    ///
+    /// Runs `hash_file_with_policy` followed immediately by `inspect_hashed_outcome_with_hook`
+    /// (the exact body of `inspect_with_policy_and_hook`), timing both end-to-end `total_us` and
+    /// post-hash `reader_us` (detection + format reader + companions + post-read verification +
+    /// finalize). Emits one compact `GLASSBOX_BENCH_JSON:` line per path. Never modifies files.
+    #[test]
+    #[ignore = "explicit V-MAI-11 live warm reader latency harness"]
+    fn measure_live_metadata_reader_latency_from_env() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let Ok(raw_paths) = std::env::var("GLASSBOX_BENCH_PATHS") else {
+            return;
+        };
+        let paths: Vec<String> = raw_paths
+            .split(['\n', '|'])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let warmups = std::env::var("GLASSBOX_BENCH_WARMUPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2);
+        let runs = std::env::var("GLASSBOX_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(10)
+            .max(1);
+        let share_cache = std::env::var("GLASSBOX_BENCH_SHARE_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+
+        let median_us = |sorted: &[u64]| -> u64 {
+            let n = sorted.len();
+            if n == 0 {
+                return 0;
+            }
+            if n % 2 == 1 {
+                sorted[n / 2]
+            } else {
+                (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+            }
+        };
+        let p95_us = |sorted: &[u64]| -> u64 {
+            let n = sorted.len();
+            if n == 0 {
+                return 0;
+            }
+            let idx = (n * 95).div_ceil(100).saturating_sub(1).min(n - 1);
+            sorted[idx]
+        };
+
+        for path_str in &paths {
+            let target = Path::new(path_str);
+            let shared_cache = if share_cache {
+                Some(Arc::new(crate::models::DirCompanionCache::new()))
+            } else {
+                None
+            };
+            let make_options = || InspectOptions {
+                companion_cache: shared_cache.clone(),
+                ..InspectOptions::default()
+            };
+
+            for _ in 0..warmups {
+                let options = make_options();
+                let hashed = crate::hashing::hash_file_with_policy(
+                    target,
+                    crate::hashing::HashPolicy::SampledAboveThreshold,
+                );
+                let _ = inspect_hashed_outcome_with_hook(hashed, &options, || {});
+            }
+
+            let mut reader_samples_us = Vec::with_capacity(runs);
+            let mut total_samples_us = Vec::with_capacity(runs);
+            let mut last_report: Option<MetadataReport> = None;
+
+            for _ in 0..runs {
+                let options = make_options();
+                let t_start = Instant::now();
+                let hashed = crate::hashing::hash_file_with_policy(
+                    target,
+                    crate::hashing::HashPolicy::SampledAboveThreshold,
+                );
+                let t_after_hash = Instant::now();
+                let (report, _) = inspect_hashed_outcome_with_hook(hashed, &options, || {});
+                let t_end = Instant::now();
+
+                total_samples_us.push(t_end.duration_since(t_start).as_micros() as u64);
+                reader_samples_us.push(t_end.duration_since(t_after_hash).as_micros() as u64);
+                last_report = Some(report);
+            }
+
+            let mut reader_sorted = reader_samples_us.clone();
+            reader_sorted.sort_unstable();
+            let mut total_sorted = total_samples_us.clone();
+            total_sorted.sort_unstable();
+
+            let report = last_report.expect("runs >= 1");
+            let v3 = report.to_v3(false);
+            let line = serde_json::json!({
+                "path": path_str,
+                "file_bytes": report.metadata.identity.byte_size,
+                "format_type": v3.format.format_type,
+                "status": status_label(report.metadata.status),
+                "warmups": warmups,
+                "runs": runs,
+                "reader_samples_us": reader_samples_us,
+                "reader_p50_us": median_us(&reader_sorted),
+                "reader_p95_us": p95_us(&reader_sorted),
+                "reader_min_us": reader_sorted.first().copied().unwrap_or(0),
+                "reader_max_us": reader_sorted.last().copied().unwrap_or(0),
+                "total_p50_us": median_us(&total_sorted),
+                "total_p95_us": p95_us(&total_sorted),
+            });
+            println!("GLASSBOX_BENCH_JSON:{line}");
+        }
     }
 }

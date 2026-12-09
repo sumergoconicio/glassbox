@@ -49,14 +49,29 @@ Downstream flags do not apply to `parse`.
 | `--format` | `json` (default), `text`, or `markdown`. Text and Markdown print content-free v3 summaries. |
 | `--pretty` | Indent JSON output. Single-file JSON only. |
 | `--full-hash` | Stream full SHA-256 even for files larger than 128 MiB. Works in single-file, directory, and batch modes. |
-| `--verbose` | Include reader `provenance` in v3 JSON and summary outputs. Works in single-file, directory, and batch modes. |
+| `--verbose` | Include reader `provenance` and tracked `structure.model.sources` in v3 JSON and summary outputs. Works in single-file, directory, and batch modes. |
+| `--no-companions` | Disable local sibling companion reads (`config.json`, `README.md`, index manifests), shard stats, and ONNX `external_data` stat checks. Works in single-file, directory, and batch modes. |
 
-File inspection never returns body text, row values, or OCR output.
+File inspection never returns body text, row values, tensor weights, or OCR output.
 Files up to 128 MiB receive `file.sha256`.
 Larger files receive a `glassbox-sampled-sha256/v1` `file.fingerprint` unless `--full-hash` is set.
+Every admitted file uses one pinned read-only descriptor across hashing, detection, and structural parsing.
+Unless `--no-companions` is set, single-file, directory, and batch inspection share one bounded `DirCompanionCache` (up to 64 directories) per command.
+
+Explicit file paths reject disallowed symlinks with `input_symlink_rejected`.
+One narrow exception admits a repo-local Hugging Face snapshot model leaf (`models--<org>--<repo>/snapshots/<rev>/<model>` for `.safetensors`, `.gguf`, or `.onnx`).
+The one-hop link must target a same-device (`st_dev`) regular file at verbatim `../../blobs/<blob>`.
+Glassbox preserves the logical snapshot path and rechecks the link binding after reading.
+Single regular-file inspection also works on SSHFS mounts; directory inventory requires an approved local filesystem root.
+On macOS, Glassbox holds `NoMaterializeGuard` (`IOPOL_MATERIALIZE_DATALESS_FILES_OFF`) across single-file, `--batch`, direct library, and directory inspection.
+Pre-open `SF_DATALESS` checks use `fstatat(..., AT_SYMLINK_NOFOLLOW)` without opening leaves.
+Post-open checks read `st_flags` from the opened descriptor (`is_dataless_descriptor`), preventing cloud hydration of models and companions.
 
 Directory inspection emits ordered JSONL carrying schema v3 inspect reports.
 By default it scans immediate regular files only; add `--recursive` for same-mount subdirectories.
+Directory inventory applies the same repo-local Hugging Face leaf exception and adds Linux descriptor `mnt_id` checks.
+It rejects remote or FUSE roots with `non_local_root_rejected`.
+Inventory classifies rejected Hugging Face leaves distinctly as `cloud_placeholder_skipped`, `cross_mount_skipped`, or `symlink_skipped`.
 Directory inspection rejects `--pretty`, `--thumbnail`, and non-JSON `--format` with exit 64.
 Saved `--output-dir` artifacts must sit outside the scanned directory.
 
@@ -102,10 +117,14 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `--batch`, `--jobs N`, `--pretty` | Same behavior as `inspect`. |
 
 Selection indices are one-based, inclusive, deduplicated, and returned in source order.
-Place `PATH` before bare `--pages`, `--imagegrid`, `--asr`, or `--extract-audio` (or use `--flag=value`) so `PATH` is not parsed as a flag value.
+Place `PATH` before bare `--pages`, `--imagegrid`, `--asr`, or `--extract-audio` (or use `--flag=value`).
+Otherwise Glassbox parses `PATH` as a flag value.
 A bare count above the document total completes with all available units.
 An explicit range wholly past the document total fails with exit 1.
 Dataset outputs stay bounded previews.
+For inspect-only AI models and Arrow/Feather files, `glassbox extract` returns `status: "unsupported"` (exit 2) with `extract_unsupported_format` and empty content units.
+This applies whenever inspect-only routing succeeds, including warning-only `partial` metadata.
+Fatal input, hashing, detection, or metadata failures return `status: "failed"` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
 `--extract-audio` requires `--output-dir`. It runs standalone or with `--asr full` only, and exits 64 with `--asr short` or `--asr adaptive`.
 `glassbox inspect` rejects all media flags with exit 64.
 See [Formats and limits](formats.md) for native units per format and [Content extraction](extract.md#media-extraction) for media workflows.
@@ -159,6 +178,9 @@ Setting both `GLASSBOX_ASR_URL` and `GLASSBOX_ASR_MODEL_DIR` without `--asr-back
 | Operational failure | 1 |
 | Invalid invocation | 64 |
 
+Both `inspect` and `extract` map final status directly: `complete` exits 0, `partial` or `unsupported` exits 2, `failed` exits 1.
+Metadata readers or finalization can mark an `inspect` report `partial`.
+Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
 `glassbox parse` keeps upstream exit codes.
 Batch runs aggregate by severity: invalid requests (64) beat failures (1), which beat partial results (2), which beat complete (0).
 Reports print to stdout; diagnostics print to stderr or inside report JSON.

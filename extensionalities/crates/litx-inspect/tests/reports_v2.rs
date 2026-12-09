@@ -68,6 +68,7 @@ fn metadata_fixture() -> DocumentMetadata {
         pdf: None,
         raster: None,
         shape: None,
+        model: None,
         status: OperationStatus::Complete,
         completeness: Completeness::Exact,
         diagnostics: vec![],
@@ -229,9 +230,16 @@ fn default_reports_emit_exact_markers_and_qualified_unknowns() {
 /// Panics on an unexpected default; adding a field fails this test at compile time.
 #[test]
 fn inspect_options_compile_boundary_contains_only_metadata_controls() {
-    let InspectOptions { thumbnail, budget } = InspectOptions::default();
+    let InspectOptions {
+        thumbnail,
+        budget,
+        allow_companions,
+        companion_cache,
+    } = InspectOptions::default();
     assert!(thumbnail.is_none());
     assert_eq!(budget.shared_job_slots, 1);
+    assert!(allow_companions);
+    assert!(companion_cache.is_none());
 
     let options = InspectOptions {
         thumbnail: Some(ThumbnailOptions {
@@ -239,6 +247,7 @@ fn inspect_options_compile_boundary_contains_only_metadata_controls() {
             max_edge: DEFAULT_THUMBNAIL_MAX_EDGE,
         }),
         budget: SessionBudget::default(),
+        ..InspectOptions::default()
     };
     let value = serde_json::to_value(options).unwrap();
     let keys: BTreeSet<_> = value
@@ -247,7 +256,10 @@ fn inspect_options_compile_boundary_contains_only_metadata_controls() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, BTreeSet::from(["budget", "thumbnail"]));
+    assert_eq!(
+        keys,
+        BTreeSet::from(["allow_companions", "budget", "thumbnail"])
+    );
     assert_forbidden_keys(
         &value,
         &[

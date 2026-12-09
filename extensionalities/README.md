@@ -49,11 +49,12 @@ Glassbox handles three tasks:
 | Task | Command | Output |
 | --- | --- | --- |
 | Parse like upstream LiteParse | `glassbox parse FILE [ARGS]` | Full upstream behavior: commands, options, exit codes, and files. |
-| Triage a file without reading content | `glassbox inspect PATH` | Schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness. No body text, row values, or OCR output. |
+| Triage a file without reading content | `glassbox inspect PATH` | Schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness. Inspects documents, datasets, Apache Arrow/Feather, and AI models (`GGUF`, `Safetensors`, `ONNX`) with zero body, row, weight, or OCR output. |
 | Extract document content | `glassbox extract PATH [--pages ...]` | Full document or selected units as `bodymatter:v1` Markdown, plain text, or v3 JSON. Local OCR runs only where needed. |
 
 Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
 Pass `--batch` to `inspect` or `extract` to read JSONL requests from stdin.
+Pass `--no-companions` to `glassbox inspect` to disable sibling companion reads for AI models.
 See the [CLI reference](docs/cli.md) for every flag and migration note.
 
 These older README sections live in the user guides:
@@ -67,8 +68,9 @@ These older README sections live in the user guides:
 
 ## Format support and limits
 
-Read [Formats and limits](docs/formats.md) for the support matrix and fixed caps.
+Read [Formats and limits](docs/formats.md) for the 24 canonical format types, support matrix, and fixed caps.
 Format identification never implies extraction support.
+AI models (`ai_models`) and Apache Arrow or Feather files (`tabular_data`) remain metadata-only (`identification_only`).
 Dataset outputs stay bounded previews.
 Glassbox is not a malware scanner or a security sandbox.
 
