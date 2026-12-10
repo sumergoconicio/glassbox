@@ -25,21 +25,18 @@ pub use normalize::{
     NormalizeConfigRequest, RawGgufInput, normalize_from_gguf, normalize_from_hf_config,
 };
 pub use registry::{
-    EMBEDDED_CALIBRATION_RECEIPTS_JSON, EMBEDDED_HARDWARE_PROFILES_JSON,
-    EMBEDDED_QUANT_CATALOG_JSON, MAX_EMBEDDED_REGISTRY_BYTES, embedded_registry_total_bytes,
-    load_embedded_calibration_receipts, load_embedded_hardware_profiles,
-    load_embedded_quant_catalog, parse_calibration_receipts_json, parse_hardware_profiles_json,
-    parse_quant_catalog_json, validate_hardware_profiles, validate_quant_catalog,
-    validate_receipt_registry,
+    EMBEDDED_HARDWARE_PROFILES_JSON, EMBEDDED_QUANT_CATALOG_JSON, MAX_EMBEDDED_REGISTRY_BYTES,
+    embedded_registry_total_bytes, load_embedded_hardware_profiles, load_embedded_quant_catalog,
+    parse_hardware_profiles_json, parse_quant_catalog_json, validate_hardware_profiles,
+    validate_quant_catalog,
 };
 pub use types::{
-    AllocatorModel, ArchitectureKind, ArtifactFormat, AttentionKind, AuxiliaryArtifact, CacheState,
-    CalibrationReceipt, CalibrationReceiptRegistry, ComputeCeilings, DecodeScope, EvidenceSource,
-    FfnKind, GeometryCompleteness, GpuRank, HardwareProfile, HardwareProfileRegistry, KernelRegime,
-    KvQuantFormat, LayerGeometry, MemoryTopology, ModelGeometry, ObservedArtifact,
-    PROJECTION_REPORT_SCHEMA_VERSION, PlacementPlan, PoolBudget, PoolKind, ProbeConfidence,
-    ProjectionReport, ProjectionRow, QuantCatalog, QuantSpec, REGISTRY_SCHEMA_VERSION,
-    ReceiptMetricDefinitions, RowOrigin, SetupSummary, SpeedForecast, SpeedRange,
+    AllocatorModel, ArchitectureKind, ArtifactFormat, AttentionKind, AuxiliaryArtifact,
+    ComputeCeilings, EvidenceSource, FfnKind, GeometryCompleteness, GpuRank, HardwareProfile,
+    HardwareProfileRegistry, KernelRegime, KvQuantFormat, LayerGeometry, MemoryTopology,
+    ModelGeometry, ObservedArtifact, PROJECTION_REPORT_SCHEMA_VERSION, PlacementPlan, PoolBudget,
+    PoolKind, ProbeConfidence, ProjectionReport, ProjectionRow, QuantCatalog, QuantSpec,
+    REGISTRY_SCHEMA_VERSION, RowOrigin, SetupSummary, SpeedForecast, SpeedRange,
     TaskDurationEstimate, TaskProfile, Verdict, WorkloadSpec,
 };
 pub use variants::{

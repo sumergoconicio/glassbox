@@ -160,7 +160,6 @@ mod tests {
                     "Estimated speed unavailable for this hardware profile.".to_string(),
                 ),
                 evidence_source: EvidenceSource::UnknownBandwidth,
-                receipt_ids: Vec::new(),
                 regime_bounds_used: Vec::new(),
                 unknown_reason: Some("Host memory bandwidth could not be determined.".to_string()),
             }
@@ -194,7 +193,6 @@ mod tests {
                 }),
                 task_duration_unavailable_reason: None,
                 evidence_source: EvidenceSource::RegimeEstimated,
-                receipt_ids: Vec::new(),
                 regime_bounds_used: vec!["gpu_bandwidth_sustained".to_string()],
                 unknown_reason: None,
             }
@@ -257,12 +255,11 @@ mod tests {
             serde_json::json!(20_u64 * 1024 * 1024 * 1024)
         );
         assert_eq!(value["setup"]["effective_ctx"], serde_json::json!(32_768));
-        assert!(
-            value["rows"][0]["speed"]
-                .as_object()
-                .expect("speed JSON object")
-                .contains_key("task_duration_unavailable_reason")
-        );
+        let speed_obj = value["rows"][0]["speed"]
+            .as_object()
+            .expect("speed JSON object");
+        assert!(speed_obj.contains_key("task_duration_unavailable_reason"));
+        assert!(!speed_obj.contains_key("receipt_ids"));
         assert!(value["rows"][0]["speed"]["task_duration_unavailable_reason"].is_null());
 
         let round_trip: ProjectionReport =

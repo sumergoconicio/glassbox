@@ -1,6 +1,6 @@
 //! Module: glassbox-calc core domain contracts.
 //! File: types.rs.
-//! Responsibility: Define serializable geometry, hardware, quantization, allocator, placement, receipt, and report types.
+//! Responsibility: Define serializable geometry, hardware, quantization, allocator, placement, and report types.
 
 use crate::error::CalcError;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ pub enum GeometryCompleteness {
     Insufficient,
 }
 
-/// High-level model attention/state topology used for receipt matching and presentation.
+/// High-level model attention/state topology used for architecture classification and presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchitectureKind {
@@ -624,7 +624,7 @@ impl AllocatorModel {
         }
     }
 
-    /// Returns the canonical CLI/receipt engine identifier string for this allocator.
+    /// Returns the canonical CLI engine identifier string for this allocator.
     ///
     /// Accepts `self`. Returns `"llamacpp"`, `"llamacpp-partitioned"`, `"vllm"`, or `"mlx"`.
     /// Cannot fail.
@@ -837,10 +837,6 @@ pub struct PlacementPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSource {
-    /// Direct match to one or more single-run calibration receipts.
-    MeasuredMatch,
-    /// Single-axis log-linear interpolation strictly inside a bracket of calibration receipts.
-    Interpolated,
     /// Bottleneck-specific regime derating applied to hardware bandwidth/compute ceilings.
     RegimeEstimated,
     /// Only the theoretical roofline ceiling could be computed.
@@ -903,8 +899,6 @@ pub struct SpeedForecast {
     pub task_duration_unavailable_reason: Option<String>,
     /// Provenance classification for this forecast.
     pub evidence_source: EvidenceSource,
-    /// Single-run calibration receipt IDs used when `evidence_source` is receipt-backed.
-    pub receipt_ids: Vec<String>,
     /// Bottleneck regime labels applied when `evidence_source` is `RegimeEstimated`.
     pub regime_bounds_used: Vec<String>,
     /// Plain explanation when speed could not be estimated.
@@ -1007,90 +1001,6 @@ impl ProjectionReport {
     }
 }
 
-/// Prompt prefix cache state recorded on a single-run calibration receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheState {
-    /// No prompt prefix reuse; full prompt prefilled from scratch.
-    Cold,
-    /// Prompt prefix cache hit active during measurement.
-    WarmPrefix,
-}
-
-/// Decode throughput accounting scope recorded on a single-run calibration receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecodeScope {
-    /// Measured decode rate is per individual sequence/chat.
-    PerSequence,
-    /// Measured decode rate is aggregate throughput summed across all concurrent sequences.
-    Aggregate,
-}
-
-/// Explicit metric definitions bound to a single-run calibration receipt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReceiptMetricDefinitions {
-    /// Whether `tg_tok_s` is reported per sequence or as aggregate concurrency throughput.
-    pub decode_scope: DecodeScope,
-    /// Exact definition of time to first streamed token (`ttft_ms`).
-    pub ttft_definition: String,
-    /// Optional definition of time to first visible answer token (`ttvt_ms`) for reasoning models.
-    pub ttvt_definition: Option<String>,
-}
-
-/// Single-run empirical benchmark receipt enforcing one-run provenance (`ADR-003`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationReceipt {
-    /// Globally unique identifier for this single-run receipt.
-    pub receipt_id: String,
-    /// Auditable source reference (benchmark archive path, log ID, or report anchor).
-    pub source_ref: String,
-    /// Single individual benchmark run identifier; mixed runs are structurally prohibited.
-    pub run_id: String,
-    /// Optional per-metric prefill run identifier; when present, must equal `run_id` (`ADR-003`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pp_run_id: Option<String>,
-    /// Optional per-metric decode run identifier; when present, must equal `run_id` (`ADR-003`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tg_run_id: Option<String>,
-    /// Declarative host profile ID on which the run executed.
-    pub host_profile_id: String,
-    /// Inference engine identifier (`"llamacpp"`, `"vllm"`, `"mlx"`, etc.).
-    pub engine: String,
-    /// Exact engine version or commit tag.
-    pub engine_version: String,
-    /// Normalized model family identifier.
-    pub model_family: String,
-    /// Coarse architecture category (`full_attention`, `hybrid_ssm`, or `mla`).
-    pub architecture_kind: ArchitectureKind,
-    /// Quantization identifier tested in this run.
-    pub quant: String,
-    /// Canonical list of effective runtime flags affecting memory or speed.
-    pub effective_flags: Vec<String>,
-    /// Prompt length in tokens.
-    pub prompt_tokens: u64,
-    /// Generated output length in tokens.
-    pub gen_tokens: u64,
-    /// Concurrent sequence count (`Q >= 1`).
-    pub concurrency: u32,
-    /// Prefix cache state (`cold` or `warm_prefix`).
-    pub cache_state: CacheState,
-    /// Metric definitions governing how throughput and latency fields were measured.
-    pub metric_definitions: ReceiptMetricDefinitions,
-    /// Measured prompt-processing throughput in tokens per second (finite, `> 0.0`).
-    pub pp_tok_s: f64,
-    /// Measured token-generation throughput in tokens per second (finite, `> 0.0`).
-    pub tg_tok_s: f64,
-    /// Optional measured time to first streamed token in milliseconds (finite, `> 0.0`).
-    pub ttft_ms: Option<f64>,
-    /// Optional measured time to first visible token in milliseconds (finite, `> 0.0`).
-    pub ttvt_ms: Option<f64>,
-    /// Optional measured startup allocation peak in MiB (finite, `> 0.0`).
-    pub startup_peak_mib: Option<f64>,
-    /// Optional measured steady-state serving peak in MiB (finite, `> 0.0`).
-    pub serving_peak_mib: Option<f64>,
-}
-
 /// Versioned container for declarative hardware profiles (`hardware_profiles.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HardwareProfileRegistry {
@@ -1133,15 +1043,6 @@ impl QuantCatalog {
             .iter()
             .find(|spec| spec.quant_id.eq_ignore_ascii_case(needle))
     }
-}
-
-/// Versioned container for single-run calibration receipts (`calibration_receipts.json`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationReceiptRegistry {
-    /// Registry schema version (must equal [`REGISTRY_SCHEMA_VERSION`]).
-    pub schema_version: u32,
-    /// Single-run calibration receipt entries (empty in Milestone 1 before VS0 promotion).
-    pub receipts: Vec<CalibrationReceipt>,
 }
 
 #[cfg(test)]

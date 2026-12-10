@@ -1,11 +1,11 @@
 //! Module: glassbox-calc embedded registries and schema validation.
 //! File: registry.rs.
-//! Responsibility: Load and strictly validate hardware profiles, quantization specs, and single-run calibration receipts.
+//! Responsibility: Load and strictly validate declarative hardware profiles and single-counted quantization specs.
 
 use crate::error::CalcError;
 use crate::types::{
-    CalibrationReceipt, CalibrationReceiptRegistry, GpuRank, HardwareProfile,
-    HardwareProfileRegistry, MemoryTopology, QuantCatalog, QuantSpec, REGISTRY_SCHEMA_VERSION,
+    GpuRank, HardwareProfile, HardwareProfileRegistry, MemoryTopology, QuantCatalog, QuantSpec,
+    REGISTRY_SCHEMA_VERSION,
 };
 use std::collections::BTreeSet;
 
@@ -15,20 +15,14 @@ pub const EMBEDDED_HARDWARE_PROFILES_JSON: &str = include_str!("../data/hardware
 /// Raw embedded JSON for the single-counted quantization catalog.
 pub const EMBEDDED_QUANT_CATALOG_JSON: &str = include_str!("../data/quant_catalog.json");
 
-/// Raw embedded JSON for single-run calibration receipts.
-pub const EMBEDDED_CALIBRATION_RECEIPTS_JSON: &str =
-    include_str!("../data/calibration_receipts.json");
-
 /// Maximum permitted total byte size across all embedded JSON registries (`512 KiB`).
 pub const MAX_EMBEDDED_REGISTRY_BYTES: usize = 512 * 1024;
 
-/// Returns the combined byte size of all three embedded JSON registry payloads.
+/// Returns the combined byte size of both embedded JSON registry payloads.
 ///
 /// Accepts no arguments. Returns the total byte length as `usize`. Cannot fail.
 pub fn embedded_registry_total_bytes() -> usize {
-    EMBEDDED_HARDWARE_PROFILES_JSON.len()
-        + EMBEDDED_QUANT_CATALOG_JSON.len()
-        + EMBEDDED_CALIBRATION_RECEIPTS_JSON.len()
+    EMBEDDED_HARDWARE_PROFILES_JSON.len() + EMBEDDED_QUANT_CATALOG_JSON.len()
 }
 
 /// Loads and validates the embedded declarative hardware profile registry.
@@ -45,14 +39,6 @@ pub fn load_embedded_hardware_profiles() -> Result<HardwareProfileRegistry, Calc
 /// Returns [`CalcError`] if embedded JSON is malformed or violates single-counting invariants.
 pub fn load_embedded_quant_catalog() -> Result<QuantCatalog, CalcError> {
     parse_quant_catalog_json(EMBEDDED_QUANT_CATALOG_JSON)
-}
-
-/// Loads and validates the embedded single-run calibration receipt registry.
-///
-/// Accepts no arguments. Returns a validated [`CalibrationReceiptRegistry`].
-/// Returns [`CalcError`] if embedded JSON is malformed or violates single-run receipt invariants.
-pub fn load_embedded_calibration_receipts() -> Result<CalibrationReceiptRegistry, CalcError> {
-    parse_calibration_receipts_json(EMBEDDED_CALIBRATION_RECEIPTS_JSON)
 }
 
 /// Parses and validates a declarative hardware profiles JSON payload.
@@ -83,22 +69,6 @@ pub fn parse_quant_catalog_json(raw: &str) -> Result<QuantCatalog, CalcError> {
         })?;
     validate_quant_catalog(&catalog)?;
     Ok(catalog)
-}
-
-/// Parses and validates a single-run calibration receipts JSON payload.
-///
-/// Accepts `raw: &str`. Returns a validated [`CalibrationReceiptRegistry`].
-/// Returns [`CalcError::InvalidRegistryJson`], [`CalcError::UnsupportedSchemaVersion`],
-/// [`CalcError::DuplicateReceiptId`], [`CalcError::MissingReceiptField`], or
-/// [`CalcError::InvalidReceiptMetric`] on failure.
-pub fn parse_calibration_receipts_json(raw: &str) -> Result<CalibrationReceiptRegistry, CalcError> {
-    let registry: CalibrationReceiptRegistry =
-        serde_json::from_str(raw).map_err(|source| CalcError::InvalidRegistryJson {
-            registry: "calibration_receipts",
-            source,
-        })?;
-    validate_receipt_registry(&registry)?;
-    Ok(registry)
 }
 
 /// Validates schema version, uniqueness, capacity bounds, and bandwidth invariants for hardware profiles.
@@ -431,243 +401,15 @@ fn validate_single_quant_spec(
     Ok(())
 }
 
-/// Validates schema version and single-run provenance/metric invariants for calibration receipts.
-///
-/// Accepts `registry: &CalibrationReceiptRegistry`. Returns `Ok(())` when `schema_version == 1`
-/// and every receipt (if any) satisfies uniqueness, required provenance, and positive metric checks.
-/// Returns [`CalcError`] on any schema or single-run invariant violation.
-pub fn validate_receipt_registry(registry: &CalibrationReceiptRegistry) -> Result<(), CalcError> {
-    if registry.schema_version != REGISTRY_SCHEMA_VERSION {
-        return Err(CalcError::UnsupportedSchemaVersion {
-            registry: "calibration_receipts",
-            expected: REGISTRY_SCHEMA_VERSION,
-            found: registry.schema_version,
-        });
-    }
-
-    let mut seen_ids = BTreeSet::new();
-    for receipt in &registry.receipts {
-        validate_single_receipt(receipt, &mut seen_ids)?;
-    }
-    Ok(())
-}
-
-/// Validates one [`CalibrationReceipt`] against single-run provenance and positive metric rules.
-///
-/// Accepts `receipt: &CalibrationReceipt` and `seen_ids: &mut BTreeSet<String>`.
-/// Enforces unique non-empty IDs, single-run provenance (`pp_run_id` and `tg_run_id`, when present,
-/// must be non-blank and equal to `run_id`), required metric definitions (including
-/// `metric_definitions.ttvt_definition` whenever `ttvt_ms` is populated), positive token/concurrency
-/// bounds, and finite positive metrics with `ttvt_ms >= ttft_ms`.
-/// Returns `Ok(())` when valid and unique. Returns [`CalcError::MissingReceiptField`],
-/// [`CalcError::DuplicateReceiptId`], or [`CalcError::InvalidReceiptMetric`] on violation.
-fn validate_single_receipt(
-    receipt: &CalibrationReceipt,
-    seen_ids: &mut BTreeSet<String>,
-) -> Result<(), CalcError> {
-    let id = receipt.receipt_id.trim();
-    if id.is_empty() {
-        return Err(CalcError::MissingReceiptField {
-            receipt_id: "<empty>".to_string(),
-            field: "receipt_id",
-        });
-    }
-    if !seen_ids.insert(id.to_string()) {
-        return Err(CalcError::DuplicateReceiptId {
-            receipt_id: id.to_string(),
-        });
-    }
-
-    require_non_empty_receipt_field(id, "source_ref", &receipt.source_ref)?;
-    require_non_empty_receipt_field(id, "run_id", &receipt.run_id)?;
-    let canonical_run_id = receipt.run_id.trim();
-    if let Some(pp_run_id) = receipt.pp_run_id.as_deref() {
-        let trimmed = pp_run_id.trim();
-        if trimmed.is_empty() || trimmed != canonical_run_id {
-            return Err(CalcError::InvalidReceiptMetric {
-                receipt_id: id.to_string(),
-                field: "pp_run_id",
-                detail: format!(
-                    "pp_run_id ('{trimmed}') must match single-run run_id ('{canonical_run_id}')"
-                ),
-            });
-        }
-    }
-    if let Some(tg_run_id) = receipt.tg_run_id.as_deref() {
-        let trimmed = tg_run_id.trim();
-        if trimmed.is_empty() || trimmed != canonical_run_id {
-            return Err(CalcError::InvalidReceiptMetric {
-                receipt_id: id.to_string(),
-                field: "tg_run_id",
-                detail: format!(
-                    "tg_run_id ('{trimmed}') must match single-run run_id ('{canonical_run_id}')"
-                ),
-            });
-        }
-    }
-    require_non_empty_receipt_field(id, "host_profile_id", &receipt.host_profile_id)?;
-    require_non_empty_receipt_field(id, "engine", &receipt.engine)?;
-    require_non_empty_receipt_field(id, "engine_version", &receipt.engine_version)?;
-    require_non_empty_receipt_field(id, "model_family", &receipt.model_family)?;
-    require_non_empty_receipt_field(id, "quant", &receipt.quant)?;
-    require_non_empty_receipt_field(
-        id,
-        "metric_definitions.ttft_definition",
-        &receipt.metric_definitions.ttft_definition,
-    )?;
-    if receipt.ttvt_ms.is_some()
-        && receipt
-            .metric_definitions
-            .ttvt_definition
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        return Err(CalcError::MissingReceiptField {
-            receipt_id: id.to_string(),
-            field: "metric_definitions.ttvt_definition",
-        });
-    }
-
-    if receipt.prompt_tokens < 1 {
-        return Err(CalcError::InvalidReceiptMetric {
-            receipt_id: id.to_string(),
-            field: "prompt_tokens",
-            detail: "must be >= 1".to_string(),
-        });
-    }
-    if receipt.gen_tokens < 1 {
-        return Err(CalcError::InvalidReceiptMetric {
-            receipt_id: id.to_string(),
-            field: "gen_tokens",
-            detail: "must be >= 1".to_string(),
-        });
-    }
-    if receipt.concurrency < 1 {
-        return Err(CalcError::InvalidReceiptMetric {
-            receipt_id: id.to_string(),
-            field: "concurrency",
-            detail: "must be >= 1".to_string(),
-        });
-    }
-
-    validate_positive_receipt_metric(id, "pp_tok_s", receipt.pp_tok_s)?;
-    validate_positive_receipt_metric(id, "tg_tok_s", receipt.tg_tok_s)?;
-    validate_opt_positive_receipt_metric(id, "ttft_ms", receipt.ttft_ms)?;
-    validate_opt_positive_receipt_metric(id, "ttvt_ms", receipt.ttvt_ms)?;
-    validate_opt_positive_receipt_metric(id, "startup_peak_mib", receipt.startup_peak_mib)?;
-    validate_opt_positive_receipt_metric(id, "serving_peak_mib", receipt.serving_peak_mib)?;
-
-    if let (Some(ttft), Some(ttvt)) = (receipt.ttft_ms, receipt.ttvt_ms)
-        && ttvt < ttft
-    {
-        return Err(CalcError::InvalidReceiptMetric {
-            receipt_id: id.to_string(),
-            field: "ttvt_ms",
-            detail: format!("ttvt_ms ({ttvt}) must be >= ttft_ms ({ttft})"),
-        });
-    }
-
-    Ok(())
-}
-
-/// Ensures one string provenance field on a calibration receipt is non-blank.
-///
-/// Accepts `receipt_id: &str`, `field: &'static str`, and `value: &str`.
-/// Returns `Ok(())` when `value.trim()` is non-empty, or [`CalcError::MissingReceiptField`].
-fn require_non_empty_receipt_field(
-    receipt_id: &str,
-    field: &'static str,
-    value: &str,
-) -> Result<(), CalcError> {
-    if value.trim().is_empty() {
-        return Err(CalcError::MissingReceiptField {
-            receipt_id: receipt_id.to_string(),
-            field,
-        });
-    }
-    Ok(())
-}
-
-/// Ensures one required numeric calibration metric is finite and strictly positive.
-///
-/// Accepts `receipt_id: &str`, `field: &'static str`, and `value: f64`.
-/// Returns `Ok(())` when `value.is_finite() && value > 0.0`, or [`CalcError::InvalidReceiptMetric`].
-fn validate_positive_receipt_metric(
-    receipt_id: &str,
-    field: &'static str,
-    value: f64,
-) -> Result<(), CalcError> {
-    if !value.is_finite() || value <= 0.0 {
-        return Err(CalcError::InvalidReceiptMetric {
-            receipt_id: receipt_id.to_string(),
-            field,
-            detail: "must be finite and > 0.0".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Ensures one optional numeric calibration metric is finite and strictly positive when present.
-///
-/// Accepts `receipt_id: &str`, `field: &'static str`, and `value: Option<f64>`.
-/// Returns `Ok(())` when absent or valid, or [`CalcError::InvalidReceiptMetric`].
-fn validate_opt_positive_receipt_metric(
-    receipt_id: &str,
-    field: &'static str,
-    value: Option<f64>,
-) -> Result<(), CalcError> {
-    if let Some(v) = value {
-        validate_positive_receipt_metric(receipt_id, field, v)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ArchitectureKind, CacheState, DecodeScope, ReceiptMetricDefinitions};
-
-    /// Constructs one valid synthetic [`CalibrationReceipt`] for invariant unit tests.
-    ///
-    /// Accepts `receipt_id: &str`. Returns a complete, schema-valid [`CalibrationReceipt`].
-    /// Cannot fail.
-    fn valid_sample_receipt(receipt_id: &str) -> CalibrationReceipt {
-        CalibrationReceipt {
-            receipt_id: receipt_id.to_string(),
-            source_ref: "bench/2026-12-09/run-001.json".to_string(),
-            run_id: "run-20261209-001".to_string(),
-            pp_run_id: None,
-            tg_run_id: None,
-            host_profile_id: "psychedervish".to_string(),
-            engine: "llamacpp".to_string(),
-            engine_version: "b5000".to_string(),
-            model_family: "qwen3".to_string(),
-            architecture_kind: ArchitectureKind::FullAttention,
-            quant: "Q4_K_M".to_string(),
-            effective_flags: vec!["--kv-unified".to_string(), "-ctk q8_0".to_string()],
-            prompt_tokens: 4096,
-            gen_tokens: 512,
-            concurrency: 1,
-            cache_state: CacheState::Cold,
-            metric_definitions: ReceiptMetricDefinitions {
-                decode_scope: DecodeScope::PerSequence,
-                ttft_definition: "prompt_eval_ms + first_token_decode_ms".to_string(),
-                ttvt_definition: Some("ttft_ms + thinking_eval_ms".to_string()),
-            },
-            pp_tok_s: 610.5,
-            tg_tok_s: 42.3,
-            ttft_ms: Some(6720.0),
-            ttvt_ms: Some(12500.0),
-            startup_peak_mib: Some(21500.0),
-            serving_peak_mib: Some(20900.0),
-        }
-    }
 
     #[test]
-    /// Verifies all embedded registries parse, validate, stay under 512 KiB, and expose expected presets.
+    /// Verifies both embedded registries parse, validate, stay under 512 KiB, and expose expected presets.
     ///
-    /// Accepts no arguments. Returns `()` after asserting profiles, quants, receipts, and size cap.
-    /// Panics if any embedded registry fails validation or exceeds size bounds.
+    /// Accepts no arguments. Returns `()` after asserting profiles, quants, and size cap.
+    /// Panics if either embedded registry fails validation or exceeds size bounds.
     fn embedded_registries_parse_validate_and_respect_size_budget() {
         assert!(
             embedded_registry_total_bytes() <= MAX_EMBEDDED_REGISTRY_BYTES,
@@ -716,132 +458,6 @@ mod tests {
                 spec.trade_off_note
             );
         }
-
-        let receipts =
-            load_embedded_calibration_receipts().expect("embedded calibration receipts valid");
-        assert_eq!(receipts.schema_version, REGISTRY_SCHEMA_VERSION);
-        assert!(
-            receipts.receipts.is_empty(),
-            "Milestone 1 embedded calibration_receipts.json must remain empty until VS0 promotion"
-        );
-    }
-
-    #[test]
-    /// Verifies `validate_receipt_registry` accepts valid single-run receipts and rejects violations.
-    ///
-    /// Accepts no arguments. Returns `()` after testing valid, duplicate, blank-run-id,
-    /// blank-source-ref, non-positive throughput, invalid concurrency, and inverted latency cases.
-    /// Panics if any invariant fails to trigger.
-    fn calibration_receipt_invariants_reject_malformed_and_duplicate_entries() {
-        let valid_registry = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![valid_sample_receipt("rcpt-001")],
-        };
-        assert!(validate_receipt_registry(&valid_registry).is_ok());
-
-        let bad_version = CalibrationReceiptRegistry {
-            schema_version: 2,
-            receipts: vec![],
-        };
-        assert!(matches!(
-            validate_receipt_registry(&bad_version),
-            Err(CalcError::UnsupportedSchemaVersion {
-                registry: "calibration_receipts",
-                expected: 1,
-                found: 2
-            })
-        ));
-
-        let dup_registry = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![
-                valid_sample_receipt("rcpt-dup"),
-                valid_sample_receipt("rcpt-dup"),
-            ],
-        };
-        assert!(matches!(
-            validate_receipt_registry(&dup_registry),
-            Err(CalcError::DuplicateReceiptId { .. })
-        ));
-
-        let mut missing_run = valid_sample_receipt("rcpt-no-run");
-        missing_run.run_id = "   ".to_string();
-        assert!(matches!(
-            validate_receipt_registry(&CalibrationReceiptRegistry {
-                schema_version: 1,
-                receipts: vec![missing_run],
-            }),
-            Err(CalcError::MissingReceiptField {
-                field: "run_id",
-                ..
-            })
-        ));
-
-        let mut missing_source = valid_sample_receipt("rcpt-no-src");
-        missing_source.source_ref.clear();
-        assert!(matches!(
-            validate_receipt_registry(&CalibrationReceiptRegistry {
-                schema_version: 1,
-                receipts: vec![missing_source],
-            }),
-            Err(CalcError::MissingReceiptField {
-                field: "source_ref",
-                ..
-            })
-        ));
-
-        let mut zero_tg = valid_sample_receipt("rcpt-zero-tg");
-        zero_tg.tg_tok_s = 0.0;
-        assert!(matches!(
-            validate_receipt_registry(&CalibrationReceiptRegistry {
-                schema_version: 1,
-                receipts: vec![zero_tg],
-            }),
-            Err(CalcError::InvalidReceiptMetric {
-                field: "tg_tok_s",
-                ..
-            })
-        ));
-
-        let mut nan_pp = valid_sample_receipt("rcpt-nan-pp");
-        nan_pp.pp_tok_s = f64::NAN;
-        assert!(matches!(
-            validate_receipt_registry(&CalibrationReceiptRegistry {
-                schema_version: 1,
-                receipts: vec![nan_pp],
-            }),
-            Err(CalcError::InvalidReceiptMetric {
-                field: "pp_tok_s",
-                ..
-            })
-        ));
-
-        let mut zero_concurrency = valid_sample_receipt("rcpt-zero-q");
-        zero_concurrency.concurrency = 0;
-        assert!(matches!(
-            validate_receipt_registry(&CalibrationReceiptRegistry {
-                schema_version: 1,
-                receipts: vec![zero_concurrency],
-            }),
-            Err(CalcError::InvalidReceiptMetric {
-                field: "concurrency",
-                ..
-            })
-        ));
-
-        let mut bad_ttvt = valid_sample_receipt("rcpt-bad-ttvt");
-        bad_ttvt.ttft_ms = Some(500.0);
-        bad_ttvt.ttvt_ms = Some(400.0);
-        assert!(matches!(
-            validate_receipt_registry(&CalibrationReceiptRegistry {
-                schema_version: 1,
-                receipts: vec![bad_ttvt],
-            }),
-            Err(CalcError::InvalidReceiptMetric {
-                field: "ttvt_ms",
-                ..
-            })
-        ));
     }
 
     #[test]
@@ -926,9 +542,16 @@ mod tests {
     /// Panics on mismatch.
     fn malformed_json_reports_registry_name() {
         assert!(matches!(
-            parse_calibration_receipts_json("{not valid json"),
+            parse_hardware_profiles_json("{not valid json"),
             Err(CalcError::InvalidRegistryJson {
-                registry: "calibration_receipts",
+                registry: "hardware_profiles",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_quant_catalog_json("{not valid json"),
+            Err(CalcError::InvalidRegistryJson {
+                registry: "quant_catalog",
                 ..
             })
         ));

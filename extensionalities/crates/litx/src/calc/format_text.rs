@@ -85,8 +85,8 @@ pub const JARGON_FIREWALL_DENYLIST: &[&str] = &[
 ///
 /// Accepts `report: &ProjectionReport` and `verbose: bool`. Returns a deterministic multi-line
 /// string whose default section strictly obeys [`MAX_DEFAULT_LINE_WIDTH`] (`<= 100` display
-/// columns) and the Jargon Firewall, appending structured per-pool and receipt details only when
-/// `verbose` is `true`. Cannot fail.
+/// columns) and the Jargon Firewall, appending structured per-pool and bottleneck-regime details
+/// only when `verbose` is `true`. Cannot fail.
 pub fn render_projection_text(report: &ProjectionReport, verbose: bool) -> String {
     let disambiguated_labels = build_disambiguated_row_labels(report);
     let mut lines = Vec::new();
@@ -1392,7 +1392,7 @@ fn is_disk_warning_text(text: &str) -> bool {
 /// Appends the structured engineering appendix emitted only when `--verbose` is active.
 ///
 /// Accepts `report: &ProjectionReport` and output `lines: &mut Vec<String>`. Emits per-pool
-/// startup/serving peaks, headroom, `alpha_gpu`, `EvidenceSource`, `receipt_ids`, regime bounds,
+/// startup/serving peaks, headroom, `alpha_gpu`, `EvidenceSource`, regime bounds,
 /// per-sequence vs. aggregate decode throughput, and `ttft_ms` vs. `ttvt_ms`. Cannot fail.
 fn append_verbose_appendix(report: &ProjectionReport, lines: &mut Vec<String>) {
     lines.push("Verbose engineering details:".to_string());
@@ -1576,22 +1576,13 @@ fn append_verbose_pool(pool: &PoolBudget, lines: &mut Vec<String>) {
     }
 }
 
-/// Appends evidence provenance, receipt IDs, regime bounds, decode scopes, and TTFT/TTVT latencies.
+/// Appends evidence provenance, regime bounds, decode scopes, and TTFT/TTVT latencies.
 ///
 /// Accepts `row: &ProjectionRow`, `report: &ProjectionReport`, and `lines: &mut Vec<String>`.
 /// Surfaces all internal [`SpeedForecast`] provenance and latency metrics in `--verbose` mode.
 /// Cannot fail.
 fn append_verbose_speed(row: &ProjectionRow, report: &ProjectionReport, lines: &mut Vec<String>) {
     let s = &row.speed;
-    let receipts = if s.receipt_ids.is_empty() {
-        "none".to_string()
-    } else {
-        s.receipt_ids
-            .iter()
-            .map(|id| sanitize_terminal_text(id))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let regimes = if s.regime_bounds_used.is_empty() {
         "none".to_string()
     } else {
@@ -1602,7 +1593,7 @@ fn append_verbose_speed(row: &ProjectionRow, report: &ProjectionReport, lines: &
             .join(", ")
     };
     lines.push(format!(
-        "  Evidence: evidence_source={}, receipt_ids=[{receipts}], regime_bounds=[{regimes}]",
+        "  Evidence: evidence_source={}, regime_bounds=[{regimes}]",
         evidence_source_label(s.evidence_source)
     ));
     if let Some(reason) = &s.unknown_reason {
@@ -1672,8 +1663,6 @@ fn append_verbose_speed(row: &ProjectionRow, report: &ProjectionReport, lines: &
 /// classification. Cannot fail.
 fn evidence_source_label(source: EvidenceSource) -> &'static str {
     match source {
-        EvidenceSource::MeasuredMatch => "MeasuredMatch",
-        EvidenceSource::Interpolated => "Interpolated",
         EvidenceSource::RegimeEstimated => "RegimeEstimated",
         EvidenceSource::CeilingOnly => "CeilingOnly",
         EvidenceSource::UnknownBandwidth => "UnknownBandwidth",
@@ -2515,8 +2504,7 @@ mod tests {
                     visible_tokens: None,
                     includes_thinking: false,
                 }),
-                EvidenceSource::Interpolated,
-                vec!["rcpt-001".to_string()],
+                EvidenceSource::RegimeEstimated,
             ),
             make_row(
                 "row:q8",
@@ -2535,8 +2523,7 @@ mod tests {
                 }),
                 Some(36.0),
                 None,
-                EvidenceSource::MeasuredMatch,
-                vec!["rcpt-002".to_string()],
+                EvidenceSource::CeilingOnly,
             ),
             make_row(
                 "row:fp16",
@@ -2556,7 +2543,6 @@ mod tests {
                 Some(12.0),
                 None,
                 EvidenceSource::RegimeEstimated,
-                Vec::new(),
             ),
             make_row(
                 "row:huge",
@@ -2573,7 +2559,6 @@ mod tests {
                 None,
                 None,
                 EvidenceSource::UnknownBandwidth,
-                Vec::new(),
             ),
         ];
 
@@ -2607,7 +2592,6 @@ mod tests {
         theoretical: Option<f64>,
         task_duration: Option<TaskDurationEstimate>,
         evidence_source: EvidenceSource,
-        receipt_ids: Vec<String>,
     ) -> ProjectionRow {
         let pool = PoolBudget {
             pool_id: "unified".to_string(),
@@ -2691,7 +2675,6 @@ mod tests {
                 task_duration,
                 task_duration_unavailable_reason: None,
                 evidence_source,
-                receipt_ids,
                 regime_bounds_used: vec!["sustained_kernel_eff".to_string()],
                 unknown_reason: None,
             },
@@ -2830,7 +2813,7 @@ mod tests {
     }
 
     #[test]
-    /// Verifies `--verbose` appendix exposes per-pool peaks, `alpha_gpu`, receipts, and `ttft_ms`/`ttvt_ms`.
+    /// Verifies `--verbose` appendix exposes per-pool peaks, `alpha_gpu`, evidence provenance, regime bounds, and `ttft_ms`/`ttvt_ms`.
     ///
     /// Accepts no arguments. Returns `()` after asserting all required engineering fields appear.
     /// Panics on mismatch.
@@ -2846,9 +2829,13 @@ mod tests {
         assert!(verbose_text.contains("headroom="));
         assert!(verbose_text.contains("alpha_gpu=1.000"));
         assert!(verbose_text.contains("alpha_gpu=0.500"));
-        assert!(verbose_text.contains("evidence_source=Interpolated"));
-        assert!(verbose_text.contains("receipt_ids=[rcpt-001]"));
-        assert!(verbose_text.contains("regime_bounds=[sustained_kernel_eff]"));
+        assert!(verbose_text.contains(
+            "  Evidence: evidence_source=RegimeEstimated, regime_bounds=[sustained_kernel_eff]"
+        ));
+        assert!(verbose_text.contains(
+            "  Evidence: evidence_source=CeilingOnly, regime_bounds=[sustained_kernel_eff]"
+        ));
+        assert!(!verbose_text.contains("receipt_ids="));
         assert!(verbose_text.contains("Decode (per-sequence):"));
         assert!(verbose_text.contains("Decode (aggregate, Q=2):"));
         assert!(verbose_text.contains("ttft_ms=1250.0 ms, ttvt_ms=11200.0 ms"));
@@ -3156,7 +3143,6 @@ mod tests {
             Some(120.0),
             None,
             EvidenceSource::RegimeEstimated,
-            Vec::new(),
         );
         alt_row.artifact_id = Some("file:Alternate-Q4_K_M.gguf".to_string());
         let mut custom_row = alt_row.clone();
@@ -3387,7 +3373,6 @@ mod tests {
             Some(120.0),
             None,
             EvidenceSource::RegimeEstimated,
-            Vec::new(),
         );
         double_space_row.artifact_id = Some("file:Model  Q4_K_M.gguf".to_string());
         let mut single_space_row = double_space_row.clone();
@@ -3648,7 +3633,6 @@ mod tests {
                     Some(120.0),
                     None,
                     EvidenceSource::RegimeEstimated,
-                    Vec::new(),
                 );
                 row_spaced.artifact_id = Some(format!("file:{name_spaced}"));
 
@@ -3761,7 +3745,6 @@ mod tests {
             Some(120.0),
             None,
             EvidenceSource::RegimeEstimated,
-            Vec::new(),
         );
         nested_row.artifact_id = Some("file:imatrix/Alternate-Q4_K_M.gguf".to_string());
         let mut root_row = nested_row.clone();

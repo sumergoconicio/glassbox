@@ -153,10 +153,9 @@ Pass `--offline`, `--host <PROFILE>`, and `--format json` so checks never touch 
 Automation flags and registries:
 
 - `--offline`: Disables all network access and skips Tokio runtime startup. Fails with exit 1 on remote Hugging Face targets.
-- `--format json`: Emits one deterministic `ProjectionReport` (`schema_version: 1`) JSON object to stdout (`--verbose` does not alter JSON output).
+- `--format json`: Emits one deterministic `ProjectionReport` (`schema_version: 1`) JSON object to stdout (`--verbose` does not alter JSON output). Update strict typed `v1` decoders before upgrading from initial Milestone 1 builds. See [Reports](reports.md#projectionreport-json-schema_version-1) for compatibility rules on strict `v1` readers.
 - `--host <HOST>`: Selects a reproducible declarative profile instead of probing the CI runner.
 - `--profile-file <PATH>`: Overrides embedded `hardware_profiles.json` with a custom `schema_version: 1` UTF-8 JSON file (max 4 MiB).
-- `--receipts-file <PATH>`: Overrides embedded `calibration_receipts.json` with custom single-run `schema_version: 1` receipts (max 4 MiB).
 
 ### Origin-restricted Hugging Face authentication
 

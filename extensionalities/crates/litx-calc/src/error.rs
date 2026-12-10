@@ -37,33 +37,6 @@ pub enum CalcError {
         message: String,
     },
 
-    /// Duplicate `receipt_id` detected inside a calibration receipt registry.
-    #[error("duplicate calibration receipt_id '{receipt_id}'")]
-    DuplicateReceiptId {
-        /// Duplicate receipt identifier.
-        receipt_id: String,
-    },
-
-    /// Required provenance field missing or blank in a calibration receipt.
-    #[error("calibration receipt '{receipt_id}' is missing required field '{field}'")]
-    MissingReceiptField {
-        /// Receipt identifier (or `<empty>` if the identifier itself is blank).
-        receipt_id: String,
-        /// Name of the missing required field.
-        field: &'static str,
-    },
-
-    /// Measured metric or workload field in a calibration receipt is non-finite or non-positive.
-    #[error("calibration receipt '{receipt_id}' has invalid '{field}': {detail}")]
-    InvalidReceiptMetric {
-        /// Receipt identifier.
-        receipt_id: String,
-        /// Field name failing validation.
-        field: &'static str,
-        /// Explanation of why the value is invalid.
-        detail: String,
-    },
-
     /// Requested declarative hardware profile identifier does not exist.
     #[error("unknown hardware profile '{profile_id}'")]
     UnknownHostProfile {

@@ -76,14 +76,20 @@ fn write_file(dir: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-/// Executes the built `glassbox` binary with `args` and an empty `PATH=""` environment.
+/// Executes the built `glassbox` binary with `args`, an empty `PATH=""`, and deterministic uncolored output.
 ///
 /// Accepts CLI argument slices `args: &[&str]`. Runs with `PATH=""` to prove zero inference
-/// engine binary probes occur. Returns the captured [`Output`]. Panics if process spawn fails.
+/// engine binary probes occur and sets `NO_COLOR=1` while removing `CLICOLOR_FORCE`, `CLICOLOR`,
+/// and `CARGO_TERM_COLOR` so captured `stdout`/`stderr` assertions stay ANSI-free under forced-color
+/// runners. Returns the captured [`Output`]. Panics if process spawn fails.
 fn run_glassbox_empty_path(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_glassbox"))
         .args(args)
         .env("PATH", "")
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CLICOLOR")
+        .env_remove("CARGO_TERM_COLOR")
         .output()
         .expect("glassbox binary executes")
 }
@@ -491,11 +497,13 @@ fn flags_compare_engines_overrides_reasoning_verbose_and_json_contract() {
 }
 
 #[test]
-/// Verifies `--profile-file` and `--receipts-file` trigger `MeasuredMatch` and `Interpolated` in JSON while hiding jargon in default text.
+/// Verifies `--profile-file` custom hardware profiles drive analytical forecasts cleanly without jargon leaks, and `--receipts-file` is rejected by Clap before file loading.
 ///
-/// Accepts no arguments. Returns `()` after testing custom profile and single-run receipts.
-/// Panics on mismatch.
-fn profile_file_and_receipts_file_trigger_path_a_without_jargon_leak() {
+/// Accepts no arguments. Returns `()` after testing custom `--profile-file` JSON, default text
+/// Jargon Firewall compliance, `--verbose` evidence formatting without `receipt_ids`, and Clap
+/// unknown-argument rejection of removed `--receipts-file` even with a formerly schema-valid
+/// receipts payload. Panics on mismatch.
+fn profile_file_custom_hardware_profile_jargon_firewall_and_receipts_flag_rejected() {
     let dir = scratch_dir("custom-registries");
     let gguf_path = write_file(
         &dir,
@@ -535,142 +543,14 @@ fn profile_file_and_receipts_file_trigger_path_a_without_jargon_leak() {
             ]
         }"#,
     );
-    let receipts_path = write_file(
-        &dir,
-        "custom_receipts.json",
-        br#"{
-            "schema_version": 1,
-            "receipts": [
-                {
-                    "receipt_id": "rec-lab-16k",
-                    "source_ref": "tests/synthetic-run-1",
-                    "run_id": "run-001",
-                    "host_profile_id": "lab-box",
-                    "engine": "llamacpp",
-                    "engine_version": "b5000",
-                    "model_family": "llama",
-                    "architecture_kind": "full_attention",
-                    "quant": "Q4_K_M",
-                    "effective_flags": ["--kv-unified", "--cache-type-k q8_0", "--cache-type-v q8_0"],
-                    "prompt_tokens": 16384,
-                    "gen_tokens": 512,
-                    "concurrency": 1,
-                    "cache_state": "cold",
-                    "metric_definitions": {
-                        "decode_scope": "per_sequence",
-                        "ttft_definition": "request_to_first_token",
-                        "ttvt_definition": null
-                    },
-                    "pp_tok_s": 420.0,
-                    "tg_tok_s": 42.0,
-                    "ttft_ms": 1200.0,
-                    "ttvt_ms": null,
-                    "startup_peak_mib": null,
-                    "serving_peak_mib": null
-                },
-                {
-                    "receipt_id": "rec-lab-64k",
-                    "source_ref": "tests/synthetic-run-2",
-                    "run_id": "run-002",
-                    "host_profile_id": "lab-box",
-                    "engine": "llamacpp",
-                    "engine_version": "b5000",
-                    "model_family": "llama",
-                    "architecture_kind": "full_attention",
-                    "quant": "Q4_K_M",
-                    "effective_flags": ["--kv-unified", "--cache-type-k q8_0", "--cache-type-v q8_0"],
-                    "prompt_tokens": 65536,
-                    "gen_tokens": 512,
-                    "concurrency": 1,
-                    "cache_state": "cold",
-                    "metric_definitions": {
-                        "decode_scope": "per_sequence",
-                        "ttft_definition": "request_to_first_token",
-                        "ttvt_definition": null
-                    },
-                    "pp_tok_s": 310.0,
-                    "tg_tok_s": 32.0,
-                    "ttft_ms": 3800.0,
-                    "ttvt_ms": null,
-                    "startup_peak_mib": null,
-                    "serving_peak_mib": null
-                }
-            ]
-        }"#,
-    );
 
-    // Exact match at 16k -> MeasuredMatch
-    let out_exact = run_glassbox_empty_path(&[
+    // Custom --profile-file resolves analytical RegimeEstimated forecast with zero receipt_ids field
+    let out_json = run_glassbox_empty_path(&[
         "calc",
         "modelfit",
         gguf_path.to_str().unwrap(),
         "--profile-file",
         profile_path.to_str().unwrap(),
-        "--receipts-file",
-        receipts_path.to_str().unwrap(),
-        "--host",
-        "lab-box",
-        "--ctx",
-        "16k",
-        "--format",
-        "json",
-    ]);
-    assert_eq!(
-        out_exact.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out_exact.stderr)
-    );
-    let exact_json: Value = serde_json::from_slice(&out_exact.stdout).unwrap();
-    assert_eq!(
-        exact_json["rows"][0]["speed"]["evidence_source"],
-        serde_json::json!("measured_match")
-    );
-    assert_eq!(
-        exact_json["rows"][0]["speed"]["receipt_ids"],
-        serde_json::json!(["rec-lab-16k"])
-    );
-
-    // Mismatched --kv-quant f16 against Q8-only receipts must NOT produce measured_match (b49f71fad344)
-    let out_kv_mismatch = run_glassbox_empty_path(&[
-        "calc",
-        "modelfit",
-        gguf_path.to_str().unwrap(),
-        "--profile-file",
-        profile_path.to_str().unwrap(),
-        "--receipts-file",
-        receipts_path.to_str().unwrap(),
-        "--host",
-        "lab-box",
-        "--ctx",
-        "16k",
-        "--kv-quant",
-        "f16",
-        "--format",
-        "json",
-    ]);
-    assert_eq!(
-        out_kv_mismatch.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out_kv_mismatch.stderr)
-    );
-    let mismatch_json: Value = serde_json::from_slice(&out_kv_mismatch.stdout).unwrap();
-    assert_ne!(
-        mismatch_json["rows"][0]["speed"]["evidence_source"],
-        serde_json::json!("measured_match"),
-        "Q8-only receipt must not match --kv-quant f16"
-    );
-
-    // Interior bracket at 32k -> Interpolated in JSON
-    let out_interp = run_glassbox_empty_path(&[
-        "calc",
-        "modelfit",
-        gguf_path.to_str().unwrap(),
-        "--profile-file",
-        profile_path.to_str().unwrap(),
-        "--receipts-file",
-        receipts_path.to_str().unwrap(),
         "--host",
         "lab-box",
         "--ctx",
@@ -678,26 +558,36 @@ fn profile_file_and_receipts_file_trigger_path_a_without_jargon_leak() {
         "--format",
         "json",
     ]);
-    assert_eq!(out_interp.status.code(), Some(0));
-    let interp_json: Value = serde_json::from_slice(&out_interp.stdout).unwrap();
     assert_eq!(
-        interp_json["rows"][0]["speed"]["evidence_source"],
-        serde_json::json!("interpolated")
+        out_json.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let parsed_json: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(
+        parsed_json["hardware"]["profile_id"],
+        serde_json::json!("lab-box")
     );
     assert_eq!(
-        interp_json["rows"][0]["speed"]["receipt_ids"],
-        serde_json::json!(["rec-lab-16k", "rec-lab-64k"])
+        parsed_json["rows"][0]["speed"]["evidence_source"],
+        serde_json::json!("regime_estimated")
+    );
+    assert!(
+        !parsed_json["rows"][0]["speed"]
+            .as_object()
+            .expect("speed object")
+            .contains_key("receipt_ids"),
+        "pure-analytical speed JSON must not contain receipt_ids"
     );
 
-    // Default text MUST keep Jargon Firewall intact (no MeasuredMatch/Interpolated/receipt_ids)
+    // Default text MUST keep Jargon Firewall intact
     let out_text = run_glassbox_empty_path(&[
         "calc",
         "modelfit",
         gguf_path.to_str().unwrap(),
         "--profile-file",
         profile_path.to_str().unwrap(),
-        "--receipts-file",
-        receipts_path.to_str().unwrap(),
         "--host",
         "lab-box",
         "--ctx",
@@ -706,6 +596,59 @@ fn profile_file_and_receipts_file_trigger_path_a_without_jargon_leak() {
     assert_eq!(out_text.status.code(), Some(0));
     let text = String::from_utf8(out_text.stdout).unwrap();
     assert_default_text_contract(&text, &[gguf_path.to_str().unwrap()]);
+
+    // Verbose text formats Evidence without receipt_ids
+    let out_verbose = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        gguf_path.to_str().unwrap(),
+        "--profile-file",
+        profile_path.to_str().unwrap(),
+        "--host",
+        "lab-box",
+        "--ctx",
+        "32k",
+        "--verbose",
+    ]);
+    assert_eq!(out_verbose.status.code(), Some(0));
+    let verbose_text = String::from_utf8(out_verbose.stdout).unwrap();
+    assert!(verbose_text.contains("  Evidence: evidence_source=RegimeEstimated, regime_bounds=["));
+    assert!(!verbose_text.contains("receipt_ids="));
+
+    // Removed --receipts-file flag MUST be rejected by Clap at CLI parsing (exit 1), even when
+    // given a formerly schema-valid receipts file alongside the passing --profile-file control.
+    let legacy_receipts_path = write_file(
+        &dir,
+        "legacy_receipts.json",
+        br#"{"schema_version": 1, "receipts": []}"#,
+    );
+    let out_removed_flag = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        gguf_path.to_str().unwrap(),
+        "--profile-file",
+        profile_path.to_str().unwrap(),
+        "--host",
+        "lab-box",
+        "--ctx",
+        "32k",
+        "--receipts-file",
+        legacy_receipts_path.to_str().unwrap(),
+    ]);
+    let removed_stderr = String::from_utf8_lossy(&out_removed_flag.stderr);
+    assert_eq!(
+        out_removed_flag.status.code(),
+        Some(1),
+        "removed --receipts-file flag must exit 1; stderr: {removed_stderr}"
+    );
+    assert!(
+        removed_stderr.contains("unexpected argument '--receipts-file'"),
+        "expected Clap unknown-argument diagnostic in stderr, got: {removed_stderr}"
+    );
+    assert!(
+        !removed_stderr.contains("Invalid --receipts-file registry"),
+        "removed --receipts-file flag must fail at Clap parsing, not registry loading: {removed_stderr}"
+    );
 }
 
 #[test]
@@ -881,12 +824,12 @@ fn exit_code_matrix_for_usage_errors_and_target_failures() {
     );
     let valid_str = valid_gguf.to_str().unwrap();
 
-    let corrupt_receipts = write_file(
-        &dir,
-        "corrupt_receipts.json",
-        br#"{"schema_version": 1, "receipts": [{"receipt_id": "bad"}]}"#,
-    );
     let corrupt_profiles = write_file(&dir, "corrupt_profiles.json", b"{not json");
+    let legacy_receipts = write_file(
+        &dir,
+        "legacy_receipts.json",
+        br#"{"schema_version": 1, "receipts": []}"#,
+    );
 
     let exit_1_cases: Vec<Vec<&str>> = vec![
         vec!["calc", "modelfit", "meta-llama/Llama-3.1-8B", "--offline"],
@@ -925,7 +868,7 @@ fn exit_code_matrix_for_usage_errors_and_target_failures() {
             "modelfit",
             valid_str,
             "--receipts-file",
-            corrupt_receipts.to_str().unwrap(),
+            legacy_receipts.to_str().unwrap(),
         ],
         vec![
             "calc",
@@ -938,13 +881,23 @@ fn exit_code_matrix_for_usage_errors_and_target_failures() {
 
     for case in exit_1_cases {
         let out = run_glassbox_empty_path(&case);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
             Some(1),
-            "expected exit 1 for {case:?}, got {:?}; stderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
+            "expected exit 1 for {case:?}, got {:?}; stderr: {stderr}",
+            out.status.code()
         );
+        if case.contains(&"--receipts-file") {
+            assert!(
+                stderr.contains("unexpected argument '--receipts-file'"),
+                "expected Clap unknown-argument diagnostic for {case:?}, got: {stderr}"
+            );
+            assert!(
+                !stderr.contains("Invalid --receipts-file registry"),
+                "removed --receipts-file flag must not reach registry validation: {stderr}"
+            );
+        }
     }
 
     // Exit 2: missing explicitly path-like local target (never routed to HF)
@@ -1582,177 +1535,6 @@ fn split_gguf_directory_shard_one_and_shard_two_are_invariant() {
 }
 
 #[test]
-/// Verifies Path A receipts fail closed on mismatched `--ubatch-size` or unknown flags while matching `--ubatch-size 512` (`632ed8f76e40`).
-///
-/// Accepts no arguments. Runs `glassbox calc modelfit` with three custom `--receipts-file`
-/// fixtures against a `lab-box` profile and default 512-token micro-batch workload, asserting
-/// `--ubatch-size 128` and unknown `--flash-attn off` fall back to `regime_estimated` with empty
-/// `receipt_ids`, whereas `--ubatch-size 512` produces `measured_match`. Panics on mismatch.
-fn path_a_receipts_fail_closed_on_mismatched_ubatch_and_unknown_flags() {
-    let dir = scratch_dir("path-a-fail-closed");
-    let gguf_path = write_file(
-        &dir,
-        "Llama-8B-Q4_K_M.gguf",
-        &build_synthetic_gguf("Llama-8B", 32, 4096, 15, false),
-    );
-    let profile_path = write_file(
-        &dir,
-        "lab_profile.json",
-        br#"{
-            "schema_version": 1,
-            "profiles": [
-                {
-                    "profile_id": "lab-box",
-                    "display_name": "Lab Box 64 GiB Unified",
-                    "memory_topology": {
-                        "kind": "unified",
-                        "total_bytes": 68719476736,
-                        "gpu_working_set_bytes": 53687091200,
-                        "sustained_bw_gb_s": 240.0,
-                        "peak_bw_gb_s": 280.0
-                    },
-                    "interconnect_bw_gb_s": null,
-                    "interconnect_latency_us": null,
-                    "nvme_read_gb_s": 5.0,
-                    "compute_ceilings": {
-                        "fp16_bf16_tflops": 20.0,
-                        "fp8_tflops": null,
-                        "fp4_tflops": null,
-                        "int8_dp4a_tflops": null
-                    },
-                    "supported_hw_quants": [],
-                    "free_disk_bytes": 536870912000,
-                    "probe_confidence": "declarative_preset",
-                    "notes": ["Custom test profile."]
-                }
-            ]
-        }"#,
-    );
-
-    let make_receipts = |id: &str, extra_flag: &str| -> String {
-        format!(
-            r#"{{
-                "schema_version": 1,
-                "receipts": [
-                    {{
-                        "receipt_id": "{id}",
-                        "source_ref": "tests/fail-closed",
-                        "run_id": "run-fc-1",
-                        "host_profile_id": "lab-box",
-                        "engine": "llamacpp",
-                        "engine_version": "b5000",
-                        "model_family": "llama",
-                        "architecture_kind": "full_attention",
-                        "quant": "Q4_K_M",
-                        "effective_flags": ["--kv-unified", "--cache-type-k q8_0", "--cache-type-v q8_0", "{extra_flag}"],
-                        "prompt_tokens": 16384,
-                        "gen_tokens": 512,
-                        "concurrency": 1,
-                        "cache_state": "cold",
-                        "metric_definitions": {{
-                            "decode_scope": "per_sequence",
-                            "ttft_definition": "request_to_first_token",
-                            "ttvt_definition": null
-                        }},
-                        "pp_tok_s": 420.0,
-                        "tg_tok_s": 42.0,
-                        "ttft_ms": 1200.0,
-                        "ttvt_ms": null,
-                        "startup_peak_mib": null,
-                        "serving_peak_mib": null
-                    }}
-                ]
-            }}"#
-        )
-    };
-
-    let ub128_path = write_file(
-        &dir,
-        "receipt_ub128.json",
-        make_receipts("rec-ub128", "--ubatch-size 128").as_bytes(),
-    );
-    let unknown_path = write_file(
-        &dir,
-        "receipt_unknown.json",
-        make_receipts("rec-flash", "--flash-attn off").as_bytes(),
-    );
-    let ub512_path = write_file(
-        &dir,
-        "receipt_ub512.json",
-        make_receipts("rec-ub512", "--ubatch-size 512").as_bytes(),
-    );
-
-    for (label, rpath) in [
-        ("ubatch-128", &ub128_path),
-        ("flash-attn-off", &unknown_path),
-    ] {
-        let out = run_glassbox_empty_path(&[
-            "calc",
-            "modelfit",
-            gguf_path.to_str().unwrap(),
-            "--profile-file",
-            profile_path.to_str().unwrap(),
-            "--receipts-file",
-            rpath.to_str().unwrap(),
-            "--host",
-            "lab-box",
-            "--ctx",
-            "16k",
-            "--format",
-            "json",
-        ]);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{label} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json_val: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-        assert_eq!(
-            json_val["rows"][0]["speed"]["evidence_source"],
-            serde_json::json!("regime_estimated"),
-            "{label} must fail closed to regime_estimated"
-        );
-        assert_eq!(
-            json_val["rows"][0]["speed"]["receipt_ids"],
-            serde_json::json!([]),
-            "{label} must not cite rejected receipt IDs"
-        );
-    }
-
-    let out_match = run_glassbox_empty_path(&[
-        "calc",
-        "modelfit",
-        gguf_path.to_str().unwrap(),
-        "--profile-file",
-        profile_path.to_str().unwrap(),
-        "--receipts-file",
-        ub512_path.to_str().unwrap(),
-        "--host",
-        "lab-box",
-        "--ctx",
-        "16k",
-        "--format",
-        "json",
-    ]);
-    assert_eq!(
-        out_match.status.code(),
-        Some(0),
-        "ub512 stderr: {}",
-        String::from_utf8_lossy(&out_match.stderr)
-    );
-    let match_json: Value = serde_json::from_slice(&out_match.stdout).expect("valid JSON");
-    assert_eq!(
-        match_json["rows"][0]["speed"]["evidence_source"],
-        serde_json::json!("measured_match")
-    );
-    assert_eq!(
-        match_json["rows"][0]["speed"]["receipt_ids"],
-        serde_json::json!(["rec-ub512"])
-    );
-}
-
-#[test]
 /// Verifies explicit `--task chat --ctx 12k` on a reasoning model honors `standard_chat` without reasoning warnings (`301b58fc0c19`).
 ///
 /// Accepts no arguments. Runs `glassbox calc modelfit` in both JSON and text modes on a synthetic
@@ -1893,209 +1675,6 @@ fn unnamed_gguf_preserves_exact_wire_labels_for_iq3_xxs_and_iq4_nl() {
             "default text must display exact wire label {expected_label}:\n{text}"
         );
     }
-}
-
-#[test]
-/// Verifies Path A interpolation rejects brackets differing in `gen_tokens` or `engine_version` while interpolating equal-cohort brackets (`1f35ec218f93`).
-///
-/// Accepts no arguments. Runs `glassbox calc modelfit --ctx 32k --format json` against three
-/// custom `--receipts-file` fixtures on a `lab-box` profile: (1) `gen_tokens` 512 vs 4096,
-/// (2) `engine_version` `b5000` vs `b5100`, and (3) an equal-cohort control bracket. Asserts
-/// both mismatched brackets return `regime_estimated` with `receipt_ids: []` while the
-/// equal-cohort control returns `interpolated` citing both receipt IDs. Panics on mismatch.
-fn interpolation_brackets_reject_mismatched_gen_tokens_and_engine_version() {
-    let dir = scratch_dir("cohort-interpolation");
-    let gguf_path = write_file(
-        &dir,
-        "Llama-8B-Q4_K_M.gguf",
-        &build_synthetic_gguf("Llama-8B", 32, 4096, 15, false),
-    );
-    let profile_path = write_file(
-        &dir,
-        "lab_profile.json",
-        br#"{
-            "schema_version": 1,
-            "profiles": [
-                {
-                    "profile_id": "lab-box",
-                    "display_name": "Lab Box 64 GiB Unified",
-                    "memory_topology": {
-                        "kind": "unified",
-                        "total_bytes": 68719476736,
-                        "gpu_working_set_bytes": 53687091200,
-                        "sustained_bw_gb_s": 240.0,
-                        "peak_bw_gb_s": 280.0
-                    },
-                    "interconnect_bw_gb_s": null,
-                    "interconnect_latency_us": null,
-                    "nvme_read_gb_s": 5.0,
-                    "compute_ceilings": {
-                        "fp16_bf16_tflops": 20.0,
-                        "fp8_tflops": null,
-                        "fp4_tflops": null,
-                        "int8_dp4a_tflops": null
-                    },
-                    "supported_hw_quants": [],
-                    "free_disk_bytes": 536870912000,
-                    "probe_confidence": "declarative_preset",
-                    "notes": ["Custom test profile."]
-                }
-            ]
-        }"#,
-    );
-
-    let make_bracket_json = |id_low: &str,
-                             id_high: &str,
-                             gen_high: u64,
-                             ver_high: &str|
-     -> String {
-        format!(
-            r#"{{
-                "schema_version": 1,
-                "receipts": [
-                    {{
-                        "receipt_id": "{id_low}",
-                        "source_ref": "tests/cohort-low",
-                        "run_id": "run-low",
-                        "host_profile_id": "lab-box",
-                        "engine": "llamacpp",
-                        "engine_version": "b5000",
-                        "model_family": "llama",
-                        "architecture_kind": "full_attention",
-                        "quant": "Q4_K_M",
-                        "effective_flags": ["--kv-unified", "--cache-type-k q8_0", "--cache-type-v q8_0"],
-                        "prompt_tokens": 16384,
-                        "gen_tokens": 512,
-                        "concurrency": 1,
-                        "cache_state": "cold",
-                        "metric_definitions": {{
-                            "decode_scope": "per_sequence",
-                            "ttft_definition": "request_to_first_token",
-                            "ttvt_definition": null
-                        }},
-                        "pp_tok_s": 420.0,
-                        "tg_tok_s": 42.0,
-                        "ttft_ms": 1200.0,
-                        "ttvt_ms": null,
-                        "startup_peak_mib": null,
-                        "serving_peak_mib": null
-                    }},
-                    {{
-                        "receipt_id": "{id_high}",
-                        "source_ref": "tests/cohort-high",
-                        "run_id": "run-high",
-                        "host_profile_id": "lab-box",
-                        "engine": "llamacpp",
-                        "engine_version": "{ver_high}",
-                        "model_family": "llama",
-                        "architecture_kind": "full_attention",
-                        "quant": "Q4_K_M",
-                        "effective_flags": ["--kv-unified", "--cache-type-k q8_0", "--cache-type-v q8_0"],
-                        "prompt_tokens": 65536,
-                        "gen_tokens": {gen_high},
-                        "concurrency": 1,
-                        "cache_state": "cold",
-                        "metric_definitions": {{
-                            "decode_scope": "per_sequence",
-                            "ttft_definition": "request_to_first_token",
-                            "ttvt_definition": null
-                        }},
-                        "pp_tok_s": 310.0,
-                        "tg_tok_s": 32.0,
-                        "ttft_ms": 3800.0,
-                        "ttvt_ms": null,
-                        "startup_peak_mib": null,
-                        "serving_peak_mib": null
-                    }}
-                ]
-            }}"#
-        )
-    };
-
-    let diff_gen_path = write_file(
-        &dir,
-        "bracket_diff_gen.json",
-        make_bracket_json("rec-gen-16k", "rec-gen-64k", 4096, "b5000").as_bytes(),
-    );
-    let diff_ver_path = write_file(
-        &dir,
-        "bracket_diff_ver.json",
-        make_bracket_json("rec-ver-16k", "rec-ver-64k", 512, "b5100").as_bytes(),
-    );
-    let equal_ctrl_path = write_file(
-        &dir,
-        "bracket_equal.json",
-        make_bracket_json("rec-ctrl-16k", "rec-ctrl-64k", 512, "b5000").as_bytes(),
-    );
-
-    for (label, rpath) in [
-        ("different-gen-tokens", &diff_gen_path),
-        ("different-engine-version", &diff_ver_path),
-    ] {
-        let out = run_glassbox_empty_path(&[
-            "calc",
-            "modelfit",
-            gguf_path.to_str().unwrap(),
-            "--profile-file",
-            profile_path.to_str().unwrap(),
-            "--receipts-file",
-            rpath.to_str().unwrap(),
-            "--host",
-            "lab-box",
-            "--ctx",
-            "32k",
-            "--format",
-            "json",
-        ]);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{label} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json_val: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-        assert_eq!(
-            json_val["rows"][0]["speed"]["evidence_source"],
-            serde_json::json!("regime_estimated"),
-            "{label} bracket must NOT interpolate across cohorts"
-        );
-        assert_eq!(
-            json_val["rows"][0]["speed"]["receipt_ids"],
-            serde_json::json!([]),
-            "{label} bracket must emit empty receipt_ids"
-        );
-    }
-
-    let out_ctrl = run_glassbox_empty_path(&[
-        "calc",
-        "modelfit",
-        gguf_path.to_str().unwrap(),
-        "--profile-file",
-        profile_path.to_str().unwrap(),
-        "--receipts-file",
-        equal_ctrl_path.to_str().unwrap(),
-        "--host",
-        "lab-box",
-        "--ctx",
-        "32k",
-        "--format",
-        "json",
-    ]);
-    assert_eq!(
-        out_ctrl.status.code(),
-        Some(0),
-        "control stderr: {}",
-        String::from_utf8_lossy(&out_ctrl.stderr)
-    );
-    let ctrl_json: Value = serde_json::from_slice(&out_ctrl.stdout).expect("valid JSON");
-    assert_eq!(
-        ctrl_json["rows"][0]["speed"]["evidence_source"],
-        serde_json::json!("interpolated")
-    );
-    assert_eq!(
-        ctrl_json["rows"][0]["speed"]["receipt_ids"],
-        serde_json::json!(["rec-ctrl-16k", "rec-ctrl-64k"])
-    );
 }
 
 #[test]
@@ -2418,228 +1997,6 @@ fn unrecognized_gguf_dtype_uses_shard_file_size_upper_bound() {
         "expected Does not fit in default text:\n{text}"
     );
     assert_default_text_contract(&text, &[target]);
-}
-
-#[test]
-/// Verifies CLI Path A receipt cohorts separate logical `--batch-size` and physical `--ubatch-size` across all three Wave 4 scenarios (`022a4a84f7e2`).
-///
-/// Accepts no arguments. Exercises three custom `--receipts-file` brackets through the CLI binary
-/// at `--ctx 32k --format json`:
-/// 1. `different-logical-batch` (`--batch-size 2048 --ubatch-size 512` vs `--batch-size 1024 --ubatch-size 512`) -> `regime_estimated`, `[]`.
-/// 2. `distinct-explicit-controls` (`--ubatch-size 512` vs `--batch-size 512`) -> `regime_estimated`, `[]`.
-/// 3. `same-controls` (`--batch-size 2048 --ubatch-size 512` on both) -> `interpolated`, `["low", "high"]`.
-///
-/// Returns `()` on pass. Panics on assertion mismatch.
-fn batch_controls_separate_logical_and_physical_in_cli_cohorts() {
-    let dir = scratch_dir("batch-controls-cohorts");
-    let gguf_path = write_file(
-        &dir,
-        "Llama-8B-Q4_K_M.gguf",
-        &build_synthetic_gguf("Llama-8B", 32, 4096, 15, false),
-    );
-    let profile_path = write_file(
-        &dir,
-        "lab_profile.json",
-        br#"{
-            "schema_version": 1,
-            "profiles": [
-                {
-                    "profile_id": "lab-box",
-                    "display_name": "Lab Box 64 GiB Unified",
-                    "memory_topology": {
-                        "kind": "unified",
-                        "total_bytes": 68719476736,
-                        "gpu_working_set_bytes": 53687091200,
-                        "sustained_bw_gb_s": 240.0,
-                        "peak_bw_gb_s": 280.0
-                    },
-                    "interconnect_bw_gb_s": null,
-                    "interconnect_latency_us": null,
-                    "nvme_read_gb_s": 5.0,
-                    "compute_ceilings": {
-                        "fp16_bf16_tflops": 20.0,
-                        "fp8_tflops": null,
-                        "fp4_tflops": null,
-                        "int8_dp4a_tflops": null
-                    },
-                    "supported_hw_quants": [],
-                    "free_disk_bytes": 536870912000,
-                    "probe_confidence": "declarative_preset",
-                    "notes": ["Custom test profile."]
-                }
-            ]
-        }"#,
-    );
-
-    let make_batch_bracket = |low_flags: &[&str], high_flags: &[&str]| -> String {
-        let format_flags = |extra: &[&str]| -> String {
-            let mut all = vec![
-                "--kv-unified".to_string(),
-                "--cache-type-k q8_0".to_string(),
-                "--cache-type-v q8_0".to_string(),
-            ];
-            all.extend(extra.iter().map(|s| (*s).to_string()));
-            serde_json::to_string(&all).expect("flags serialize")
-        };
-        let low_json = format_flags(low_flags);
-        let high_json = format_flags(high_flags);
-        format!(
-            r#"{{
-                "schema_version": 1,
-                "receipts": [
-                    {{
-                        "receipt_id": "low",
-                        "source_ref": "tests/batch-low",
-                        "run_id": "run-batch-low",
-                        "host_profile_id": "lab-box",
-                        "engine": "llamacpp",
-                        "engine_version": "b5000",
-                        "model_family": "llama",
-                        "architecture_kind": "full_attention",
-                        "quant": "Q4_K_M",
-                        "effective_flags": {low_json},
-                        "prompt_tokens": 16384,
-                        "gen_tokens": 512,
-                        "concurrency": 1,
-                        "cache_state": "cold",
-                        "metric_definitions": {{
-                            "decode_scope": "per_sequence",
-                            "ttft_definition": "request_to_first_token",
-                            "ttvt_definition": null
-                        }},
-                        "pp_tok_s": 420.0,
-                        "tg_tok_s": 42.0,
-                        "ttft_ms": 1200.0,
-                        "ttvt_ms": null,
-                        "startup_peak_mib": null,
-                        "serving_peak_mib": null
-                    }},
-                    {{
-                        "receipt_id": "high",
-                        "source_ref": "tests/batch-high",
-                        "run_id": "run-batch-high",
-                        "host_profile_id": "lab-box",
-                        "engine": "llamacpp",
-                        "engine_version": "b5000",
-                        "model_family": "llama",
-                        "architecture_kind": "full_attention",
-                        "quant": "Q4_K_M",
-                        "effective_flags": {high_json},
-                        "prompt_tokens": 65536,
-                        "gen_tokens": 512,
-                        "concurrency": 1,
-                        "cache_state": "cold",
-                        "metric_definitions": {{
-                            "decode_scope": "per_sequence",
-                            "ttft_definition": "request_to_first_token",
-                            "ttvt_definition": null
-                        }},
-                        "pp_tok_s": 310.0,
-                        "tg_tok_s": 32.0,
-                        "ttft_ms": 3800.0,
-                        "ttvt_ms": null,
-                        "startup_peak_mib": null,
-                        "serving_peak_mib": null
-                    }}
-                ]
-            }}"#
-        )
-    };
-
-    let diff_logical_path = write_file(
-        &dir,
-        "different_logical_batch.json",
-        make_batch_bracket(
-            &["--batch-size 2048", "--ubatch-size 512"],
-            &["--batch-size 1024", "--ubatch-size 512"],
-        )
-        .as_bytes(),
-    );
-    let distinct_explicit_path = write_file(
-        &dir,
-        "distinct_explicit_controls.json",
-        make_batch_bracket(&["--ubatch-size 512"], &["--batch-size 512"]).as_bytes(),
-    );
-    let same_controls_path = write_file(
-        &dir,
-        "same_controls.json",
-        make_batch_bracket(
-            &["--batch-size 2048", "--ubatch-size 512"],
-            &["--batch-size 2048", "--ubatch-size 512"],
-        )
-        .as_bytes(),
-    );
-
-    for (label, rpath) in [
-        ("different-logical-batch", &diff_logical_path),
-        ("distinct-explicit-controls", &distinct_explicit_path),
-    ] {
-        let out = run_glassbox_empty_path(&[
-            "calc",
-            "modelfit",
-            gguf_path.to_str().unwrap(),
-            "--profile-file",
-            profile_path.to_str().unwrap(),
-            "--receipts-file",
-            rpath.to_str().unwrap(),
-            "--host",
-            "lab-box",
-            "--ctx",
-            "32k",
-            "--format",
-            "json",
-        ]);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{label} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json_val: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-        assert_eq!(
-            json_val["rows"][0]["speed"]["evidence_source"],
-            serde_json::json!("regime_estimated"),
-            "{label} must fail closed to regime_estimated"
-        );
-        assert_eq!(
-            json_val["rows"][0]["speed"]["receipt_ids"],
-            serde_json::json!([]),
-            "{label} must emit empty receipt_ids"
-        );
-    }
-
-    let out_same = run_glassbox_empty_path(&[
-        "calc",
-        "modelfit",
-        gguf_path.to_str().unwrap(),
-        "--profile-file",
-        profile_path.to_str().unwrap(),
-        "--receipts-file",
-        same_controls_path.to_str().unwrap(),
-        "--host",
-        "lab-box",
-        "--ctx",
-        "32k",
-        "--format",
-        "json",
-    ]);
-    assert_eq!(
-        out_same.status.code(),
-        Some(0),
-        "same-controls stderr: {}",
-        String::from_utf8_lossy(&out_same.stderr)
-    );
-    let same_json: Value = serde_json::from_slice(&out_same.stdout).expect("valid JSON");
-    assert_eq!(
-        same_json["rows"][0]["speed"]["evidence_source"],
-        serde_json::json!("interpolated"),
-        "same-controls (--batch-size 2048 --ubatch-size 512) must interpolate"
-    );
-    assert_eq!(
-        same_json["rows"][0]["speed"]["receipt_ids"],
-        serde_json::json!(["low", "high"]),
-        "same-controls must cite [\"low\", \"high\"]"
-    );
 }
 
 #[test]

@@ -317,16 +317,15 @@ When empty or absent, `media` is omitted so non-media v3 JSON reports stay byte-
 ## Inference calculator reports (`calc modelfit`)
 
 `glassbox calc modelfit` emits either a 99-column text report (`--format text`, default) or a `ProjectionReport` JSON document (`--format json`).
-Milestone 1 ships an empty embedded `calibration_receipts.json` registry (`"receipts": []`).
-Speed bands therefore use hardware and regime-estimated bounds (`evidence_source: "regime_estimated"`) until Milestone 2 promotes verified empirical receipts.
-Pass `--receipts-file <PATH>` to evaluate custom single-run receipts locally.
+It computes pure analytical roofline ceilings (`Theoretical`) and bottleneck-regime ranges (`Estimated`) from model metadata and hardware profiles.
+It runs without empirical benchmark tables or local inference runtimes.
 
 ### Default text layout (99-column Jargon Firewall)
 
 Default text output stays within 99 display columns and hides internal allocator and evidence enums behind plain labels.
 It starts with a 3-field header:
 
-- `Model:`: Display name, source path or repo ID, parameter count, plain architecture phrase, and optional `reasoning`. MoE models also show active parameters.
+- `Model:`: Display name, source path or repo ID, parameter count, plain architecture phrase, and optional `reasoning`. MoE headers show active parameters separately only when `active_params` is positive and below `total_params`. Otherwise, `Model:` prints one `<total> params` count.
 - `Hardware:`: Host name, memory capacity summary, optional free disk space, and an override hint when GPU detection is partial.
 - `Setup:`: Plain runner label, effective context length, chat count, and reference task basis. Capped context shows `(model max)`.
 
@@ -335,8 +334,8 @@ A 6-column table follows the header:
 | Column | Width | Contents |
 | --- | ---: | --- |
 | `Version` | 24 | Quantization or artifact label. Marks the recommended row with `*` and adds engine tags with `--compare-engines`. |
-| `Download` | 8 | Exact file size for observed artifacts, or `~`-prefixed size estimate for projected quantizations. |
-| `Fit` | 24 | Plain Jargon Firewall verdict: `Fits (X.X GB free)`, `Tight fit (X.X GB free)`, `Slow (uses regular RAM)`, or `Does not fit`. |
+| `Download` | 8 | Rounded compact size without `~` for observed artifacts, or `~`-prefixed for projected quantizations. Read `rows[].download_bytes` in JSON for exact bytes. |
+| `Fit` | 24 | Plain verdict: `Fits (X.X GB free)`, `Tight fit (X.X GB free)`, `Slow (uses regular RAM)`, or `Does not fit`. |
 | `Chat Length` | 11 | Max single-chat context length, plus `Q×<ctx>` when `--chats > 1`. On `Does not fit`, shows the shorter viable context when weights fit, or `-` when fixed memory exceeds capacity. |
 | `Estimated` | 16 | Realistic per-sequence decode band (`low-high tok/s`) and task duration (`incl. thinking` for reasoning), `-` for `Does not fit`, or `Unknown`. |
 | `Theoretical` | 11 | Hardware roofline per-sequence decode ceiling (`~X tok/s`), `-` for `Does not fit`, or `Unknown` when bandwidth is unknown. |
@@ -354,7 +353,7 @@ Q4_0 (projected)         ~18 GB   Fits (14.1 GB free)      128K        6.8-9.2 t
                                                                        ~7-10 min
 Q4_K_M (projected) *     ~19 GB   Fits (12.8 GB free)      128K        6.4-8.7 tok/s    ~11 tok/s
                                                                        ~7-10 min
-Q8_0 (projected)         ~33 GB   Does not fit             26K         -                -
+Q8_0 (projected)         ~33 GB   Does not fit             25K         -                -
 
 Best fit: Q4_K_M (projected) (~19 GB)
 ```
@@ -363,7 +362,7 @@ On `Does not fit` rows, `Chat Length` prints the shorter viable context when wei
 It prints `-` only when fixed memory exceeds capacity (`max_single_request_ctx == 0`).
 The footer prints `Best fit: <label> (<size>)` when a clean fit exists, plus remote disk-space warnings when needed.
 When the recommended row (or every runnable row) omits `task_duration` with a plain reason, the footer adds a `Note:` line.
-Pass `--verbose` to append `Verbose engineering details:` with per-pool peaks, headroom, `gpu_layers`, `alpha_gpu`, `evidence_source`, `receipt_ids`, prefill speed, and `ttft_ms`/`ttvt_ms`.
+Pass `--verbose` to append `Verbose engineering details:` with pool peaks, headroom, `gpu_layers`, `alpha_gpu`, `evidence_source`, `regime_bounds`, prefill, and `ttft_ms`/`ttvt_ms`.
 
 ### `ProjectionReport` JSON (`schema_version: 1`)
 
@@ -376,7 +375,7 @@ Pass `--format json` to print one deterministic pretty-printed JSON object to st
     "display_name": "demo-model",
     "source_ref": "/models/demo-model",
     "architecture_family": "qwen2",
-    "total_params": 32763876352,
+    "total_params": 32763412480,
     "max_position_embeddings": 131072,
     "fit_completeness": "exact",
     "speed_completeness": "exact"
@@ -399,26 +398,25 @@ Pass `--format json` to print one deterministic pretty-printed JSON object to st
       "origin": "projected",
       "quant_id": "Q4_K_M",
       "artifact_id": null,
-      "download_bytes": 20776902656,
+      "download_bytes": 20776098939,
       "disk_fits": null,
       "placement": {
         "allocator": "llama_cpp_unified",
         "verdict": "fits",
         "binding_pool_id": "unified",
-        "headroom_bytes": 13786841088,
+        "headroom_bytes": 13787650375,
         "max_single_request_ctx": 131072,
         "guaranteed_ctx_at_concurrency": 131072
       },
       "speed": {
-        "theoretical_per_seq_tok_s": 10.8,
-        "estimated_per_seq_tok_s": {"low_tok_s": 6.4, "high_tok_s": 8.7},
+        "theoretical_per_seq_tok_s": 10.773692526754116,
+        "estimated_per_seq_tok_s": {"low_tok_s": 6.408965810787063, "high_tok_s": 8.697882171782444},
         "task_duration_unavailable_reason": null,
         "evidence_source": "regime_estimated",
-        "receipt_ids": [],
         "regime_bounds_used": ["gpu_sustained_kernel_eff_0.70_0.95"],
         "unknown_reason": null
       },
-      "trade_off_note": "...",
+      "trade_off_note": "Mixed 4-bit and 6-bit k-quant with embedded scales; roughly 30% of BF16 weight size.",
       "warnings": []
     }
   ],
@@ -448,11 +446,18 @@ Key `ProjectionReport` contract rules:
 - `rows[].placement` records `allocator`, `verdict` (`fits`, `tight_fit`, `ram_offload_slow`, `does_not_fit`), `tight_margin_bytes`, `binding_pool_id`, `headroom_bytes`, and per-pool budgets (`gpu_pools`, `unified_pool`, `host_ram`).
 - `rows[].placement` also records `gpu_layers_offloaded`, `total_layers`, `alpha_gpu`, `max_single_request_ctx`, `guaranteed_ctx_at_concurrency`, and `notes`.
 - Per-token and storage fields in `rows[].placement` include `kv_bytes_per_token_full`, `recurrent_state_per_seq_bytes`, `nvme_disk_footprint_bytes`, and `nvme_inference_fetch_bytes_per_step`.
-- `rows[].speed` includes `theoretical_per_seq_tok_s`, `theoretical_aggregate_tok_s`, `theoretical_prefill_tok_s`, `estimated_per_seq_tok_s`, `estimated_aggregate_tok_s`, `estimated_prefill_tok_s`, `ttft_ms`, `ttvt_ms`, `task_duration`, `task_duration_unavailable_reason`, `evidence_source`, `receipt_ids`, `regime_bounds_used`, and `unknown_reason`.
+- `rows[].speed` includes `theoretical_per_seq_tok_s`, `theoretical_aggregate_tok_s`, `theoretical_prefill_tok_s`, `estimated_per_seq_tok_s`, `estimated_aggregate_tok_s`, `estimated_prefill_tok_s`, `ttft_ms`, `ttvt_ms`, `task_duration`, `task_duration_unavailable_reason`, `evidence_source`, `regime_bounds_used`, and `unknown_reason`.
 - `rows[].speed.task_duration_unavailable_reason` is a nullable plain string explaining why `task_duration` is `null` on a fitting row. It reports when the reference task exceeds the model's supported chat length or the configured `--ctx` length. When hardware bandwidth is unknown, it still reports that context shortfall alongside unavailable speed. Explicit `--task chat` uses the standard chat task (8K in + 4K out) without reasoning warnings. Explicit `--task reasoning` selects the reasoning task (20K in + 25K out); omitting `--task` auto-detects reasoning from model metadata.
 - When host bandwidth is unknown, numeric speed fields serialize as `null` alongside a plain `unknown_reason` string.
-- `evidence_source` uses `measured_match`, `interpolated`, `regime_estimated`, `ceiling_only`, or `unknown_bandwidth`.
-- In Milestone 1 with embedded registries, populated speed estimates emit `evidence_source: "regime_estimated"` and `receipt_ids: []`.
+- `evidence_source` uses `regime_estimated`, `ceiling_only`, or `unknown_bandwidth`.
+- Populated speed forecasts emit `evidence_source: "regime_estimated"` with analytical bottleneck labels in `regime_bounds_used`.
+
+Strict `schema_version: 1` reader compatibility:
+
+- Pure-analytical `schema_version: 1` omits retired empirical calibration fields and measured evidence variants from `rows[].speed`.
+- Current typed `v1` readers accept current reports and earlier analytical `v1` reports.
+- Initial Milestone 1 typed readers reject current reports because `rows[].speed` omits the retired list field.
+- Current typed readers reject archived reports with retired measured evidence variants. Update strict typed decoders before upgrading.
 
 ## Migration from v2 and legacy shapes
 

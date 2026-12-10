@@ -13,14 +13,13 @@ use glassbox_calc::variants::{
     exact_gguf_file_type_label, is_gguf_shard_path, parse_gguf_shard_ordinal,
 };
 use glassbox_calc::{
-    AllocatorModel, ArtifactFormat, CalcError, CalibrationReceiptRegistry, ComputeCeilings,
-    GeometryCompleteness, GpuRank, HardwareProfile, HardwareProfileRegistry, KvQuantFormat,
-    MemoryTopology, ModelGeometry, NormalizeConfigRequest, ObservedArtifact, ProbeConfidence,
-    ProjectionReport, QuantCatalog, RawFileEntry, ReportRequest, TaskProfile, WorkloadSpec,
-    build_projection_report, group_file_tree, infer_quant_id_from_filename,
-    load_embedded_calibration_receipts, load_embedded_hardware_profiles,
+    AllocatorModel, ArtifactFormat, CalcError, ComputeCeilings, GeometryCompleteness, GpuRank,
+    HardwareProfile, HardwareProfileRegistry, KvQuantFormat, MemoryTopology, ModelGeometry,
+    NormalizeConfigRequest, ObservedArtifact, ProbeConfidence, ProjectionReport, QuantCatalog,
+    RawFileEntry, ReportRequest, TaskProfile, WorkloadSpec, build_projection_report,
+    group_file_tree, infer_quant_id_from_filename, load_embedded_hardware_profiles,
     load_embedded_quant_catalog, normalize_from_gguf, normalize_from_hf_config,
-    parse_calibration_receipts_json, parse_hardware_profiles_json,
+    parse_hardware_profiles_json,
 };
 use glassbox_inspect::models::{GgufScanCoverage, LocalPackageFacts, ModelFormatKind};
 use hf::{CalcIoError, HfClientConfig, HfMetadataBundle};
@@ -33,7 +32,7 @@ use std::time::Duration;
 
 /// One gibibyte in bytes (`1,073,741,824`).
 const GIB: u64 = 1024 * 1024 * 1024;
-/// Maximum file size permitted for user-supplied `--profile-file` or `--receipts-file` JSON (`4 MiB`).
+/// Maximum file size permitted for user-supplied `--profile-file` JSON (`4 MiB`).
 const MAX_REGISTRY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Top-level arguments for `glassbox calc`.
@@ -178,7 +177,7 @@ pub struct ModelfitArgs {
     /// Output format (`text` or `json`).
     #[arg(long, value_enum, default_value_t = CalcFormatArg::Text)]
     pub format: CalcFormatArg,
-    /// Append engineering pool math, receipt IDs, and latency breakdowns in text output.
+    /// Append engineering pool math, bottleneck regimes, and latency breakdowns in text output.
     #[arg(long, default_value_t = false)]
     pub verbose: bool,
     /// Forbid network access; fails with exit code 1 for remote Hugging Face targets.
@@ -187,9 +186,6 @@ pub struct ModelfitArgs {
     /// Optional path to a custom `hardware_profiles.json` registry override.
     #[arg(long)]
     pub profile_file: Option<PathBuf>,
-    /// Optional path to a custom `calibration_receipts.json` registry override.
-    #[arg(long)]
-    pub receipts_file: Option<PathBuf>,
 }
 
 /// Validated numeric and flag overrides derived from [`ModelfitArgs`].
@@ -203,11 +199,10 @@ struct ValidatedOptions {
     canonical_hf_repo: Option<String>,
 }
 
-/// Loaded calculator registries (quant catalog, hardware profiles, calibration receipts).
+/// Loaded calculator registries (quant catalog and hardware profiles).
 struct LoadedRegistries {
     quant_catalog: QuantCatalog,
     hardware_profiles: HardwareProfileRegistry,
-    receipts: CalibrationReceiptRegistry,
 }
 
 /// Executes a parsed `glassbox calc` subcommand, writes formatted output, and returns the exit code.
@@ -320,7 +315,6 @@ pub(crate) fn execute_modelfit(
         primary_allocator,
         compare_engines: args.compare_engines,
         catalog: &registries.quant_catalog,
-        receipts: &registries.receipts,
         is_local_source: validated.is_local,
     };
 
@@ -379,7 +373,7 @@ fn write_report(
 
 /// Loads embedded and user-overridden JSON registries offline with strict schema validation.
 ///
-/// Accepts `args: &ModelfitArgs`. Reads optional `--profile-file` and `--receipts-file` up to
+/// Accepts `args: &ModelfitArgs`. Reads optional `--profile-file` up to
 /// [`MAX_REGISTRY_FILE_BYTES`] (`4 MiB`) and validates every entry via `glassbox-calc`. Returns
 /// [`LoadedRegistries`] or `Err(CalcIoError)` with exit code `1` on I/O, size, or schema errors.
 fn load_registries(args: &ModelfitArgs) -> Result<LoadedRegistries, CalcIoError> {
@@ -408,28 +402,9 @@ fn load_registries(args: &ModelfitArgs) -> Result<LoadedRegistries, CalcIoError>
         })?,
     };
 
-    let receipts = match args.receipts_file.as_deref() {
-        Some(path) => {
-            let raw = read_bounded_utf8_file(path, "--receipts-file")?;
-            parse_calibration_receipts_json(&raw).map_err(|err| {
-                CalcIoError::usage(
-                    "invalid_receipts_file",
-                    format!("Invalid --receipts-file registry: {err}"),
-                )
-            })?
-        }
-        None => load_embedded_calibration_receipts().map_err(|err| {
-            CalcIoError::usage(
-                "invalid_calibration_receipts",
-                format!("Failed to load calibration receipts: {err}"),
-            )
-        })?,
-    };
-
     Ok(LoadedRegistries {
         quant_catalog,
         hardware_profiles,
-        receipts,
     })
 }
 
@@ -1580,10 +1555,7 @@ fn map_calc_error(err: CalcError) -> CalcIoError {
         | CalcError::InvalidHardwareProfile { .. }
         | CalcError::InvalidQuantSpec { .. }
         | CalcError::UnknownHostProfile { .. }
-        | CalcError::UnknownQuantSpec { .. }
-        | CalcError::DuplicateReceiptId { .. }
-        | CalcError::MissingReceiptField { .. }
-        | CalcError::InvalidReceiptMetric { .. } => {
+        | CalcError::UnknownQuantSpec { .. } => {
             CalcIoError::usage("calc_invalid_input", err.to_string())
         }
         CalcError::InsufficientGeometry { .. } | CalcError::ArithmeticOverflow { .. } => {
@@ -1826,7 +1798,6 @@ mod tests {
             verbose: false,
             offline: false,
             profile_file: None,
-            receipts_file: None,
         }
     }
 
@@ -4503,5 +4474,98 @@ mod tests {
         assert_eq!(geom.auxiliary_artifacts.len(), 1);
         assert_eq!(geom.auxiliary_artifacts[0].filename, "vision.safetensors");
         assert_eq!(geom.auxiliary_artifacts[0].bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    /// Verifies `--profile-file` bounded-file validation accepts valid custom profiles and rejects missing, oversized, non-UTF8, or malformed files.
+    ///
+    /// Accepts no arguments. Creates temporary `--profile-file` fixtures under `target/tests` and
+    /// asserts `load_registries` accepts valid declarative presets while failing closed with exit
+    /// code `1` on missing files, `> 4 MiB` payloads, invalid UTF-8 bytes, and malformed JSON.
+    /// Panics on assertion mismatch.
+    fn profile_file_bounded_validation_enforces_size_utf8_and_schema() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "calc-profile-file-bounds-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&tmp_dir).expect("create profile bounds dir");
+
+        let valid_profile = tmp_dir.join("valid_profiles.json");
+        std::fs::write(
+            &valid_profile,
+            br#"{
+                "schema_version": 1,
+                "profiles": [{
+                    "profile_id": "custom-box",
+                    "display_name": "Custom Box 64 GiB",
+                    "memory_topology": {
+                        "kind": "unified",
+                        "total_bytes": 68719476736,
+                        "gpu_working_set_bytes": 53687091200,
+                        "sustained_bw_gb_s": 240.0,
+                        "peak_bw_gb_s": 280.0
+                    },
+                    "interconnect_bw_gb_s": null,
+                    "interconnect_latency_us": null,
+                    "nvme_read_gb_s": 5.0,
+                    "compute_ceilings": {},
+                    "supported_hw_quants": [],
+                    "free_disk_bytes": 536870912000,
+                    "probe_confidence": "declarative_preset",
+                    "notes": []
+                }]
+            }"#,
+        )
+        .expect("write valid profile");
+
+        let mut args = base_args("org/model");
+        args.profile_file = Some(valid_profile);
+        let loaded = load_registries(&args).expect("valid --profile-file loads cleanly");
+        assert!(loaded.hardware_profiles.find("custom-box").is_some());
+
+        // Missing file -> exit 1
+        args.profile_file = Some(tmp_dir.join("missing.json"));
+        let missing_err = load_registries(&args).err().expect("missing file rejected");
+        assert_eq!(missing_err.code, "registry_file_unreadable");
+        assert_eq!(missing_err.exit_code, 1);
+
+        // Oversized (> 4 MiB) -> exit 1
+        let huge_profile = tmp_dir.join("huge_profiles.json");
+        std::fs::write(
+            &huge_profile,
+            vec![b' '; (MAX_REGISTRY_FILE_BYTES as usize) + 1],
+        )
+        .expect("write oversized profile");
+        args.profile_file = Some(huge_profile);
+        let huge_err = load_registries(&args)
+            .err()
+            .expect("oversized file rejected");
+        assert_eq!(huge_err.code, "registry_file_too_large");
+        assert_eq!(huge_err.exit_code, 1);
+
+        // Invalid UTF-8 -> exit 1
+        let bad_utf8 = tmp_dir.join("bad_utf8.json");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        args.profile_file = Some(bad_utf8);
+        let utf8_err = load_registries(&args).err().expect("invalid utf8 rejected");
+        assert_eq!(utf8_err.code, "registry_file_invalid_utf8");
+        assert_eq!(utf8_err.exit_code, 1);
+
+        // Invalid schema JSON -> exit 1
+        let bad_schema = tmp_dir.join("bad_schema.json");
+        std::fs::write(&bad_schema, br#"{"schema_version": 99, "profiles": []}"#)
+            .expect("write bad schema");
+        args.profile_file = Some(bad_schema);
+        let schema_err = load_registries(&args).err().expect("bad schema rejected");
+        assert_eq!(schema_err.code, "invalid_profile_file");
+        assert_eq!(schema_err.exit_code, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
