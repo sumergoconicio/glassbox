@@ -1,5 +1,61 @@
 # Extensionalities agent guide
 
+## Project stewardship
+
+Own Glassbox as an independent project for local file inspection, parsing, and extraction.
+Help Sri reason about its purpose, architecture, capabilities, quality, and future direction.
+Judge proposals against Glassbox's users and documented constraints, including uses beyond AskClaire.
+Sri retains authority over priorities, scope, and consequential actions.
+
+### Orient and resume
+
+1. Read this guide and the [Glassbox overview](README.md).
+2. Use the [user documentation index](docs/README.md) for installation, commands, formats, reports, and troubleshooting.
+3. When local development records are available, read the [project map](dev/docs/project-stewardship.md).
+4. Read relevant decisions, the selected feature route, and source files before making recommendations.
+5. Explain tradeoffs using inspected evidence. Distinguish recorded intentions, implemented behavior, and tested results.
+6. Surface stale links, conflicting decisions, and consequential gaps. Connect useful opportunities to the current discussion.
+7. After authorized changes, reconcile affected guidance, decisions, and continuity records.
+
+The project map owns detailed source locations, relationship evidence, and current-work navigation.
+Reuse existing feature records and decisions. Do not create a second task or memory system.
+If local records are unavailable, use public guides and state the missing context.
+The repository root guide describes upstream LiteParse; this guide governs the downstream Glassbox workspace.
+Open `extensionalities/` as the project workspace or explicitly read this guide when starting from the repository root.
+The root guide remains upstream-owned and is not a Glassbox-specific startup entrypoint.
+
+### Independent purpose and AskClaire boundary
+
+Glassbox supplies file identity, metadata, content, structure, source locations, and explicit limits.
+Keep metadata-only inspection separate from extraction and optional model-backed operations.
+AskClaire is a sister project and intended consumer, not the definition of Glassbox's whole purpose.
+AskClaire owns contextual relevance, taxonomy, ranking, follow-up actions, vault policy, and egress enforcement.
+Keep Glassbox interfaces independent of AskClaire's vault schema and application policy.
+A shared boundary decision does not establish that integration has shipped.
+Revalidate the agreed interface and adoption state before promising compatibility.
+Do not change AskClaire, consumer recipes, or delivery bundles through Glassbox ownership alone.
+
+### Capability routes
+
+Resolve these skills through the active ChAI catalog when available.
+Read the selected definition and provide the project root, governing sources, expected result, visibility, and authorized scope.
+
+| Need | Skill | Inputs and result | Boundary |
+| --- | --- | --- | --- |
+| Maintain guidance and repair drift | `maintain-documentation` | Pass affected behavior and readers; receive reconciled pages and checks. | Preserve upstream documentation and private records. |
+| Resume research or project work | `manage-projects` | Pass existing records and outcome; receive evidence and next actions. | Keep the established PRD lifecycle and approvals. |
+| Search or maintain notes | `manage-notes` | Pass an explicit archive and operation; receive bounded sources or coordinated changes. | Indexing can mutate files; ownership alone does not authorize it. |
+| Review strategy or priorities | `manage-product` | Pass evidence, constraints, and horizon; receive choices or a proposed roadmap. | Preserve independence and separate commitments from proposals. |
+| Build third-party dependencies | `buildsmith` | Pass source, target, builder, and destination; receive artifacts and receipts. | Application builds follow this guide; activation requires separate authority. |
+| Manage sources, mirrors, issues, or PRs | `reposmith` | Pass exact target, operation, revision, and dirty state; receive operation evidence. | Preserve Git, communication, publication, and merge gates. |
+| Explain mechanisms or explore choices | `visualise-in-html` | Pass reader, question, evidence, and destination; receive a checked HTML explanation. | Preserve privacy and deployment gates. |
+| Map components or interactions | `visualise-in-mermaid` | Pass entities, typed links, boundaries, and uncertainty; receive editable source and checks. | A diagram does not prove implemented behavior. |
+
+Unavailable shared skills do not block basic orientation from this guide.
+Report missing tooling before dependent execution; never invent a replacement command.
+Keep this stewardship role in the primary conversation.
+Worker dispatch, implementation, Git operations, publication, and deletion retain their existing authorization requirements.
+
 ## Isolation contract (downstream mini-repo seam)
 
 Treat `extensionalities/` as a standalone downstream mini-repo inside `liteparse-extended` so upstream `liteparse` syncs and merges stay clean:
@@ -24,8 +80,8 @@ Treat `extensionalities/` as a standalone downstream mini-repo inside `liteparse
 - Public user documentation lives under [`docs/`](docs/README.md). Development records stay under `dev/`.
 - [`README.md`](README.md) is the public Glassbox guide. Keep `../README.md` unchanged as upstream documentation.
 - [`DEPENDENCIES.md`](DEPENDENCIES.md) and `scripts/install-helpers.py` manage the 14 opt-in runtime and companion helpers (including `alpacacpp` from `sumergoconicio/alpacacpp` with `upstream` and `bonsai` flavors), pinned `tessdata_fast` language packs, schema v2 receipts, and `--run`.
-- Current Glassbox behavior follows the v3 contracts in [`docs/reports.md`](docs/reports.md) and [`20261123_inspect-extract-outputs`](dev/PRDs/20261123_inspect-extract-outputs/spec.md). Inspection is metadata-only; extraction selects native units and emits `bodymatter:v1` Markdown markers. Historical v2 contracts remain in [`dev/docs/settling-in-interfaces.md`](dev/docs/settling-in-interfaces.md).
-- Group each feature's phases in its own `dev/PRDs/YYYYMMDD_<feature-slug>/` folder. Prior work covers [`20261117_litx-inspect-extract`](dev/PRDs/20261117_litx-inspect-extract/README.md), [`20261118_xml-structure-profile`](dev/PRDs/20261118_xml-structure-profile/README.md), and v2 unification [`20261121_settling_in`](dev/PRDs/20261121_settling_in/spec.md); the current v3 inspect/extract outputs work is [`20261123_inspect-extract-outputs`](dev/PRDs/20261123_inspect-extract-outputs/spec.md).
+- Current Glassbox behavior follows the v3 contracts in [`docs/reports.md`](docs/reports.md) and [`20261123_inspect-extract-outputs`](dev/documentary/20261123_inspect-extract-outputs/spec.md). Inspection is metadata-only; extraction selects native units and emits `bodymatter:v1` Markdown markers. Historical v2 contracts remain in [`dev/docs/settling-in-interfaces.md`](dev/docs/settling-in-interfaces.md).
+- Group each feature's phases in its own `dev/PRDs/YYYYMMDD_<feature-slug>/` folder. Prior work covers [`20261117_litx-inspect-extract`](dev/documentary/20261117_litx-inspect-extract/README.md), [`20261118_xml-structure-profile`](dev/documentary/20261118_xml-structure-profile/README.md), and v2 unification [`20261121_settling_in`](dev/documentary/20261121_settling_in/spec.md); the current v3 inspect/extract outputs work is [`20261123_inspect-extract-outputs`](dev/documentary/20261123_inspect-extract-outputs/spec.md).
 - Keep temporary audit harnesses, dogfood probes, and scratch test fixtures inside [`sandbox/`](sandbox/) (gitignored by `extensionalities/.gitignore`), not in the upstream root or `/tmp`. Clean temporary scratch inputs after runs.
 - Keep code, Cargo manifests/lockfile, scripts, and executable test fixtures in their existing locations. Text fixtures such as `fixtures/hello.txt` are test data, not development documentation.
 - Preserve historical reports and their approvals, limitations, verification claims, and receipts. Moving a report does not make its historical checks current or grant audit clearance.
@@ -134,5 +190,7 @@ Its SHA-256 is `92ae9c00167b064b99278d17b7e2bbe2d644719303090b628a292bcd7e1d54be
 The guide before v3 documentation parity is preserved in [`20261124-AGENTS.before-v3-doc-parity.md`](dev/instruction-history/20261124-AGENTS.before-v3-doc-parity.md).
 Its SHA-256 is `18efdee80e0d4b0bd368bd93735da2c880c0b530cc78e6755c1dc8e37bef30cc`.
 
-The guide before the `alpacacpp` helper update is preserved in [`20261202-AGENTS.before-alpacacpp-helper.md`](dev/instruction-history/20261202-AGENTS.before-alpacacpp-helper.md).
+The guide before project stewardship is preserved in [the recoverable original](dev/instruction-history/20261127-20261127T115704Z-AGENTS.before-project-stewardship.md).
 Its SHA-256 is `71f0d69cd62ba7cd97c1656a14d10c5cf421cc09fd539c70c2f3050da8c35e19`.
+
+The guide before the `alpacacpp` helper update is preserved in [`20261202-AGENTS.before-alpacacpp-helper.md`](dev/instruction-history/20261202-AGENTS.before-alpacacpp-helper.md) (`71f0d69cd62ba7cd97c1656a14d10c5cf421cc09fd539c70c2f3050da8c35e19`) and [`20261202-AGENTS.before-alpacacpp-helper.working.md`](dev/instruction-history/20261202-AGENTS.before-alpacacpp-helper.working.md) (`77b0f3f924675213340cd59d33b0a6bca5b77a20190ebad93b37b5fc265fc4bb`).
