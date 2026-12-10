@@ -71,7 +71,7 @@ This feature is not fully verified yet.
 ## Platform coverage
 
 Local development tests Glassbox on Linux ARM64 (aarch64).
-The Glassbox CI workflow targets Linux x64, Linux ARM64, and macOS Apple Silicon (`macos-latest`).
+The Glassbox CI workflow targets Linux x64, Linux ARM64, and macOS Intel (`macos-15-intel`).
 GitHub Actions CI verifies Linux x64 and macOS.
 Linux and macOS support private artifact saving and directory inventory.
 Other platforms report these operations as unsupported and remain unverified.

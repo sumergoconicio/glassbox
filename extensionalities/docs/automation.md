@@ -187,7 +187,7 @@ Checks cover:
 - Workflow syntax and expressions using pinned `actionlint`.
 - Clippy with warnings denied, full downstream workspace tests, and Python automation and helper-installer tests.
 - Release builds and smoke checks: schema v3 inspection, extraction, batch requests, and offline OCR failure behavior.
-- Linux x64, Linux ARM64, and macOS Apple Silicon (`macos-latest`) on standard GitHub-hosted runners.
+- Linux x64, Linux ARM64, and macOS Intel (`macos-15-intel`) on standard GitHub-hosted runners.
 
 Upstream dependency changes also trigger downstream checks.
 Change detection skips heavy jobs for unrelated changes while keeping `Glassbox downstream gate` reporting cleanly.

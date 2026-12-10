@@ -489,7 +489,7 @@ class GateTests(unittest.TestCase):
         )
         raw_oses = matrix_line.split("[", 1)[1].rsplit("]", 1)[0]
         matrix_oses = [item.strip() for item in raw_oses.split(",") if item.strip()]
-        self.assertEqual(matrix_oses, ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest"])
+        self.assertEqual(matrix_oses, ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel"])
         self.assertNotIn("TESSDATA_PREFIX:", env_section)
 
         steps = steps_section.split("\n      - ")
