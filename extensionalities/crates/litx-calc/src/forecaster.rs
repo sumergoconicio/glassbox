@@ -1249,19 +1249,17 @@ fn parse_and_validate_receipt_effective_flags(
             if !assign_consistent_opt(&mut enable_speculative, false) {
                 return None;
             }
-        } else if let Some(val) = lower
-            .strip_prefix("--speculative=")
-            .or_else(|| lower.strip_prefix("speculative="))
-            .or_else(|| lower.strip_prefix("enable_speculative="))
-            .or_else(|| lower.strip_prefix("--enable-speculative="))
-        {
+        } else {
+            // Fail-closed: any unrecognized or unmodeled flag/token cannot establish receipt compatibility.
+            let val = lower
+                .strip_prefix("--speculative=")
+                .or_else(|| lower.strip_prefix("speculative="))
+                .or_else(|| lower.strip_prefix("enable_speculative="))
+                .or_else(|| lower.strip_prefix("--enable-speculative="))?;
             let parsed = parse_receipt_bool(val)?;
             if !assign_consistent_opt(&mut enable_speculative, parsed) {
                 return None;
             }
-        } else {
-            // Fail-closed: any unrecognized or unmodeled flag/token cannot establish receipt compatibility.
-            return None;
         }
 
         i += 1;
