@@ -4,14 +4,14 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH84ZF509VHFNJB9PZT"
-tags: ["automation", "directory", "inventories", "scripted", "dircompanioncache", "command", "scoped", "capped", "directories", "optional"]
+tags: ["automation", "directory", "inventories", "dircompanioncache", "command", "scoped", "directories", "error", "optional", "duplicated"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
 # Automation and directory inventories
 
-Glassbox supports two scripted flows: JSONL batch mode and directory inventory.
-Both stream ordered JSONL records to stdout and write diagnostics to stderr.
+Glassbox supports three scripted flows: JSONL batch mode, directory inventory, and offline `calc modelfit` checks.
+Batch mode and directory inventory stream ordered JSONL records to stdout and write diagnostics to stderr.
 Both accept `--jobs N`, `--output-dir DIR`, `--full-hash`, `--verbose`, and (for `inspect`) `--no-companions`.
 Unless `--no-companions` is set, both `inspect` flows share one command-scoped `DirCompanionCache` (capped at 64 directories) across workers.
 
@@ -135,6 +135,47 @@ A closed stdout exits 1 without panicking.
 
 Severity precedence is `64 > 1 > 2 > 0`.
 Records print to stdout; diagnostics print to stderr.
+
+## Offline and CI model-fit checks (`calc modelfit`)
+
+Run `glassbox calc modelfit` in CI or air-gapped scripts to gate model memory fit deterministically.
+Pass `--offline`, `--host <PROFILE>`, and `--format json` so checks never touch the network or depend on runner hardware:
+
+```sh
+"$GLASSBOX" calc modelfit /models/qwen2.5-32b \
+  --offline \
+  --host psychedervish \
+  --ctx 32k \
+  --chats 1 \
+  --format json > modelfit.json
+```
+
+Automation flags and registries:
+
+- `--offline`: Disables all network access and skips Tokio runtime startup. Fails with exit 1 on remote Hugging Face targets.
+- `--format json`: Emits one deterministic `ProjectionReport` (`schema_version: 1`) JSON object to stdout (`--verbose` does not alter JSON output).
+- `--host <HOST>`: Selects a reproducible declarative profile instead of probing the CI runner.
+- `--profile-file <PATH>`: Overrides embedded `hardware_profiles.json` with a custom `schema_version: 1` UTF-8 JSON file (max 4 MiB).
+- `--receipts-file <PATH>`: Overrides embedded `calibration_receipts.json` with custom single-run `schema_version: 1` receipts (max 4 MiB).
+
+### Origin-restricted Hugging Face authentication
+
+For online CI checks against gated Hugging Face repositories, set `HF_TOKEN` (fallback: `HUGGING_FACE_HUB_TOKEN`).
+Glassbox sends `Authorization: Bearer` only to `https://huggingface.co` on port 443.
+Cross-origin CDN redirects strip `Authorization`, `Cookie`, and `Referer` headers automatically.
+Requests allow only `huggingface.co`, `*.huggingface.co`, and `*.hf.co` over public IPs.
+Redirects stop after 3 hops, and metadata stays capped at 4 MiB.
+Never print or commit `HF_TOKEN` values in CI logs or artifacts.
+
+### Scripted exit-code handling (`calc modelfit`)
+
+`calc modelfit` uses a dedicated three-code contract instead of batch exit 64:
+
+| Exit code | Meaning | Automation action |
+| ---: | --- | --- |
+| 0 | Valid calculation finished (including `Does not fit` rows) | Parse `recommended_row_id` and `rows[].placement.verdict` from JSON to enforce fit policy. |
+| 1 | Invalid arguments, flag conflict, `--offline` remote target, or invalid registry file | Stop the job and fix the CLI flags or custom JSON registry reported on stderr. |
+| 2 | Missing, symlink-rejected, corrupt, gated, or unreachable target, or insufficient geometry | Verify local path, symlink policy, network access, or `HF_TOKEN`, then retry. |
 
 ## Continuous integration
 

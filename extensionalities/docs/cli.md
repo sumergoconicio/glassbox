@@ -3,11 +3,11 @@ schema: "chai.metadata/v2"
 id: "01M8A8KCH8J8GPJAW1JN0BTZ9S"
 type: "documentation"
 title: "CLI reference and parsing"
-tags: ["cli", "reference", "parsing", "args", "liteparse", "authoritative", "manage", "persistent", "complex", "routes"]
+tags: ["cli", "reference", "parsing", "args", "liteparse", "authoritative", "manage", "persistent", "estimate", "complex"]
 ---
 # CLI reference and parsing
 
-`glassbox` is one executable with five top-level commands.
+`glassbox` is one executable with six top-level commands.
 The runtime `--help` output of your build is the authoritative reference.
 
 ## Command surface
@@ -18,6 +18,7 @@ The runtime `--help` output of your build is the authoritative reference.
 | `glassbox inspect PATH` | Schema v3 metadata-only inspection (file or directory). |
 | `glassbox extract PATH` | Schema v3 content and media extraction with `bodymatter:v1` Markdown. |
 | `glassbox models SUBCOMMAND` | Manage persistent model endpoints and capability bindings (`models.json`). |
+| `glassbox calc SUBCOMMAND` | Estimate local LLM memory fit, context capacity, and inference speed (`modelfit`). |
 | `glassbox defaults` | Print the upstream library default configuration as JSON. |
 
 ## Upstream parsing: `parse`
@@ -169,6 +170,65 @@ Setting both `GLASSBOX_ASR_URL` and `GLASSBOX_ASR_MODEL_DIR` without `--asr-back
 | `GLASSBOX_FFMPEG_IO_TIMEOUT_SECS` | Idle-read timeout in seconds for piped FFmpeg audio streams. Default `30`, clamped to `1..=600`. |
 | `ORT_DYLIB_PATH` | Override the ONNX Runtime shared library path (`libonnxruntime.so` or `libonnxruntime.dylib`). |
 
+## Inference calculator: `calc modelfit`
+
+Run `glassbox calc modelfit <TARGET> [FLAGS]` to size local LLM memory fit, chat length, and speed before downloading weights.
+Glassbox needs no local inference runtime to run this check.
+
+```sh
+"$GLASSBOX" calc modelfit https://huggingface.co/Qwen/Qwen2.5-32B-Instruct
+"$GLASSBOX" calc modelfit /path/to/model --offline --host psychedervish --format json
+```
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<TARGET>` | Hugging Face URL (`https://huggingface.co/org/repo`), repo ID (`org/repo`), or local model file or directory. |
+| `--ctx <CTX>` | Target per-request context length. Accepts integers or binary suffixes (`8k`, `32k`, `128k`, `1m`). Default `32768`. |
+| `--chats <CHATS>` | Target simultaneous chats or concurrent sequences (`>= 1`). Alias: `--concurrency`. Default `1`. |
+| `--engine <ENGINE>` | Static allocator model: `llamacpp` (default, unified KV cache), `llamacpp-partitioned`, `vllm`, or `mlx`. |
+| `--compare-engines` | Append companion engine comparison rows (for example, `vllm` alongside `llamacpp`). |
+| `--kv-quant <KV_QUANT>` | Optional KV cache override: `f16`, `fp8`, `q8_0`, `q4_0`, or `mlx-4bit`. Defaults follow `--engine` and host support. |
+| `--host <HOST>` | Named host profile from the embedded or `--profile-file` registry (11 built-in profiles, such as `psychedervish` or `rtx-4090-24g`). |
+| `--vram <VRAM>` | Manual discrete GPU VRAM override (for example, `12G` or `24GiB`). |
+| `--ram <RAM>` | Manual host system RAM override (for example, `32G` or `64GiB`). |
+| `--unified <UNIFIED>` | Manual unified memory pool override (for example, `48G` or `128GiB`). |
+| `--task <TASK>` | Reference task profile: `chat` (8K in + 4K out, overrides reasoning auto-detection) or `reasoning` (20K in + 25K thinking and visible out). Auto-detects reasoning when omitted. |
+| `--no-mmap` | Model startup memory duplication when memory mapping is disabled. |
+| `--format <FORMAT>` | Output format: `text` (default, 99-column jargon-free table) or `json` (`ProjectionReport` schema v1 JSON). |
+| `--verbose` | Append engineering pool math, receipt IDs, and latency breakdowns in text output. JSON output stays unchanged. |
+| `--offline` | Forbid all network access. Rejects remote Hugging Face targets with exit 1. |
+| `--profile-file <PATH>` | Optional custom `hardware_profiles.json` registry override (UTF-8 JSON, max 4 MiB). |
+| `--receipts-file <PATH>` | Optional custom `calibration_receipts.json` registry override (UTF-8 JSON, max 4 MiB). |
+
+Default `--kv-quant` selection follows `--engine`:
+- `llamacpp` and `llamacpp-partitioned` default to `q8_0`.
+- `vllm` defaults to `fp8` on FP8-capable hosts, otherwise `f16`.
+- `mlx` defaults to `mlx-4bit`.
+
+Flag conflicts and validation rules:
+
+- `--host` conflicts with `--vram`, `--ram`, and `--unified`. Choose either `--host` or manual capacity flags.
+- `--unified` conflicts with `--vram` and `--ram`. Use `--unified` for shared memory, or `--vram` and `--ram` for discrete GPUs.
+- On a probed unified host, pass both `--vram` and `--ram` to model a discrete GPU, or pass `--unified`.
+- `--kv-quant` must match `--engine`. `llamacpp` and `llamacpp-partitioned` allow `f16`, `q8_0`, and `q4_0`. `vllm` allows `f16` and `fp8`; `mlx` allows `f16` and `mlx-4bit`.
+- `--ctx` and `--chats` require positive values (`>= 1`).
+- `--offline` rejects remote Hugging Face URLs and repo IDs before starting the network client. Pass a local path instead.
+- Remote fetches allow only HTTPS port 443 to public IP addresses on `huggingface.co`, `*.huggingface.co`, and `*.hf.co`. Each command shares a 4 MiB, 12-request, and 20-second aggregate metadata budget. Within that budget, Glassbox resolves root and nested `*.safetensors.index.json` files (up to 4 indexes). Glassbox withholds remote weight files that omit size metadata and blocks directories whose Safetensors index is incomplete, unsized, or unresolved.
+- Set `HF_TOKEN` (fallback `HUGGING_FACE_HUB_TOKEN`) to read gated repositories. Glassbox sends this token only to `huggingface.co` and strips it on CDN redirects.
+- Local paths reject symlinked directory components and disallowed symlinks, using the same Hugging Face snapshot leaf exception as `inspect`.
+- Targeting an explicit local GGUF file reads geometry from that GGUF header before any sibling `config.json`. For local split GGUF checkpoints, Glassbox reads bounded headers across all shards without reading weight payloads.
+
+### `calc modelfit` exit codes and recovery
+
+| Outcome | Exit code | Recovery action |
+| --- | ---: | --- |
+| Valid calculation (including `Does not fit` rows) | 0 | Read stdout table or JSON report; no retry needed. |
+| Invalid arguments, flag conflict, `--offline` remote target, or invalid registry file | 1 | Read stderr, remove conflicting flags or fix registry JSON, and re-run. |
+| Missing, symlink-rejected, corrupt, gated, or unreachable target, or insufficient geometry | 2 | Check local path or repo ID, set `HF_TOKEN` for gated repos, or point to `config.json` or a GGUF file. |
+
+See [Reports](reports.md#inference-calculator-reports-calc-modelfit) for text columns and schema v1 JSON fields.
+See [Automation](automation.md#offline-and-ci-model-fit-checks-calc-modelfit) for offline CI workflows and custom registries.
+
 ## Exit statuses
 
 | Outcome | Downstream exit |
@@ -181,6 +241,8 @@ Setting both `GLASSBOX_ASR_URL` and `GLASSBOX_ASR_MODEL_DIR` without `--asr-back
 Both `inspect` and `extract` map final status directly: `complete` exits 0, `partial` or `unsupported` exits 2, `failed` exits 1.
 Metadata readers or finalization can mark an `inspect` report `partial`.
 Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
+`glassbox calc modelfit` uses exit codes `0` (valid), `1` (invalid flags or registries), and `2` (target or geometry error).
+See [`calc modelfit` exit codes](#calc-modelfit-exit-codes-and-recovery).
 `glassbox parse` keeps upstream exit codes.
 Batch runs aggregate by severity: invalid requests (64) beat failures (1), which beat partial results (2), which beat complete (0).
 Reports print to stdout; diagnostics print to stderr or inside report JSON.

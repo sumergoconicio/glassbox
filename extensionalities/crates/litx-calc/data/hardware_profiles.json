@@ -1,0 +1,360 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "profile_id": "psychedervish",
+      "display_name": "Apple M4 Pro (48 GiB Unified)",
+      "memory_topology": {
+        "kind": "unified",
+        "total_bytes": 51539607552,
+        "gpu_working_set_bytes": 40200893890,
+        "sustained_bw_gb_s": 232.0,
+        "peak_bw_gb_s": 273.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 6.5,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 18.0,
+        "fp8_tflops": null,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": null
+      },
+      "supported_hw_quants": [],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "macOS Metal recommended GPU working set modeled at 37.44 GiB (78% of 48 GiB unified RAM)."
+      ]
+    },
+    {
+      "profile_id": "glytchbot-1",
+      "display_name": "NVIDIA DGX Spark GB10 (128 GiB Unified, 121 GiB Usable)",
+      "memory_topology": {
+        "kind": "unified",
+        "total_bytes": 137438953472,
+        "gpu_working_set_bytes": 129922760704,
+        "sustained_bw_gb_s": 230.0,
+        "peak_bw_gb_s": 273.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 6.0,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 125.0,
+        "fp8_tflops": 250.0,
+        "fp4_tflops": 500.0,
+        "int8_dp4a_tflops": 250.0
+      },
+      "supported_hw_quants": ["FP8", "NVFP4", "MXFP4"],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Single Grace-Blackwell GB10 UMA pool (128 GiB LPDDR5x total, 121 GiB usable working set)."
+      ]
+    },
+    {
+      "profile_id": "glytchbot-tp2",
+      "display_name": "Dual NVIDIA DGX Spark GB10 TP2 (2x 121 GiB Unified, RoCE)",
+      "memory_topology": {
+        "kind": "discrete",
+        "gpu_ranks": [
+          {
+            "rank_index": 0,
+            "name": "NVIDIA GB10 (Rank 0)",
+            "vram_total_bytes": 137438953472,
+            "vram_usable_bytes": 129922760704,
+            "sustained_bw_gb_s": 230.0,
+            "peak_bw_gb_s": 273.0
+          },
+          {
+            "rank_index": 1,
+            "name": "NVIDIA GB10 (Rank 1)",
+            "vram_total_bytes": 137438953472,
+            "vram_usable_bytes": 129922760704,
+            "sustained_bw_gb_s": 230.0,
+            "peak_bw_gb_s": 273.0
+          }
+        ],
+        "host_ram_total_bytes": 0,
+        "host_ram_usable_bytes": 0,
+        "host_ram_bw_gb_s": null,
+        "pcie_bw_gb_s": null
+      },
+      "interconnect_bw_gb_s": 14.81,
+      "interconnect_latency_us": 8.0,
+      "nvme_read_gb_s": 6.0,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 125.0,
+        "fp8_tflops": 250.0,
+        "fp4_tflops": 500.0,
+        "int8_dp4a_tflops": 250.0
+      },
+      "supported_hw_quants": ["FP8", "NVFP4", "MXFP4"],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Two unified-memory GB10 nodes linked via RoCE (14.81 GB/s); 546 GB/s aggregate peak and 460 GB/s aggregate sustained bandwidth.",
+        "Modeled as two 121 GiB ranks with 0 separate host RAM to avoid double-counting node UMA memory."
+      ]
+    },
+    {
+      "profile_id": "glytchflow",
+      "display_name": "NVIDIA GTX 1650 Max-Q (4 GiB VRAM + 16 GiB RAM)",
+      "memory_topology": {
+        "kind": "discrete",
+        "gpu_ranks": [
+          {
+            "rank_index": 0,
+            "name": "NVIDIA GeForce GTX 1650 with Max-Q Design",
+            "vram_total_bytes": 4294967296,
+            "vram_usable_bytes": 3865470566,
+            "sustained_bw_gb_s": 115.0,
+            "peak_bw_gb_s": 144.0
+          }
+        ],
+        "host_ram_total_bytes": 17179869184,
+        "host_ram_usable_bytes": 12884901888,
+        "host_ram_bw_gb_s": 38.0,
+        "pcie_bw_gb_s": 12.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 3.0,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 4.4,
+        "fp8_tflops": null,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": 8.8
+      },
+      "supported_hw_quants": [],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Turing discrete mobile GPU (4 GiB GDDR5/GDDR6) paired with 16 GiB system RAM."
+      ]
+    },
+    {
+      "profile_id": "mac-m3-16g",
+      "display_name": "Apple M3 (16 GiB Unified)",
+      "memory_topology": {
+        "kind": "unified",
+        "total_bytes": 17179869184,
+        "gpu_working_set_bytes": 12884901888,
+        "sustained_bw_gb_s": 82.0,
+        "peak_bw_gb_s": 100.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 3.0,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 7.0,
+        "fp8_tflops": null,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": null
+      },
+      "supported_hw_quants": [],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "macOS Metal recommended GPU working set modeled at 12 GiB (75% of 16 GiB unified RAM)."
+      ]
+    },
+    {
+      "profile_id": "mac-m4-24g",
+      "display_name": "Apple M4 (24 GiB Unified)",
+      "memory_topology": {
+        "kind": "unified",
+        "total_bytes": 25769803776,
+        "gpu_working_set_bytes": 19327352832,
+        "sustained_bw_gb_s": 100.0,
+        "peak_bw_gb_s": 120.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 3.5,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 8.5,
+        "fp8_tflops": null,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": null
+      },
+      "supported_hw_quants": [],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "macOS Metal recommended GPU working set modeled at 18 GiB (75% of 24 GiB unified RAM)."
+      ]
+    },
+    {
+      "profile_id": "mac-studio-m2-ultra-192g",
+      "display_name": "Apple Mac Studio M2 Ultra (192 GiB Unified)",
+      "memory_topology": {
+        "kind": "unified",
+        "total_bytes": 206158430208,
+        "gpu_working_set_bytes": 154618822656,
+        "sustained_bw_gb_s": 660.0,
+        "peak_bw_gb_s": 800.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 6.5,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 54.0,
+        "fp8_tflops": null,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": null
+      },
+      "supported_hw_quants": [],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "macOS Metal recommended GPU working set modeled at 144 GiB (75% of 192 GiB unified RAM)."
+      ]
+    },
+    {
+      "profile_id": "rtx-4060-8g",
+      "display_name": "NVIDIA RTX 4060 (8 GiB VRAM + 32 GiB RAM)",
+      "memory_topology": {
+        "kind": "discrete",
+        "gpu_ranks": [
+          {
+            "rank_index": 0,
+            "name": "NVIDIA GeForce RTX 4060",
+            "vram_total_bytes": 8589934592,
+            "vram_usable_bytes": 7730941132,
+            "sustained_bw_gb_s": 225.0,
+            "peak_bw_gb_s": 272.0
+          }
+        ],
+        "host_ram_total_bytes": 34359738368,
+        "host_ram_usable_bytes": 25769803776,
+        "host_ram_bw_gb_s": 50.0,
+        "pcie_bw_gb_s": 13.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 5.0,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 60.5,
+        "fp8_tflops": 121.0,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": 121.0
+      },
+      "supported_hw_quants": ["FP8"],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Ada Lovelace discrete GPU (8 GiB GDDR6) paired with 32 GiB host RAM."
+      ]
+    },
+    {
+      "profile_id": "rtx-3090-24g",
+      "display_name": "NVIDIA RTX 3090 (24 GiB VRAM + 64 GiB RAM)",
+      "memory_topology": {
+        "kind": "discrete",
+        "gpu_ranks": [
+          {
+            "rank_index": 0,
+            "name": "NVIDIA GeForce RTX 3090",
+            "vram_total_bytes": 25769803776,
+            "vram_usable_bytes": 23192823398,
+            "sustained_bw_gb_s": 780.0,
+            "peak_bw_gb_s": 936.0
+          }
+        ],
+        "host_ram_total_bytes": 68719476736,
+        "host_ram_usable_bytes": 51539607552,
+        "host_ram_bw_gb_s": 55.0,
+        "pcie_bw_gb_s": 24.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 5.5,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 142.0,
+        "fp8_tflops": null,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": 284.0
+      },
+      "supported_hw_quants": [],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Ampere discrete GPU (24 GiB GDDR6X) paired with 64 GiB host RAM."
+      ]
+    },
+    {
+      "profile_id": "rtx-4090-24g",
+      "display_name": "NVIDIA RTX 4090 (24 GiB VRAM + 64 GiB RAM)",
+      "memory_topology": {
+        "kind": "discrete",
+        "gpu_ranks": [
+          {
+            "rank_index": 0,
+            "name": "NVIDIA GeForce RTX 4090",
+            "vram_total_bytes": 25769803776,
+            "vram_usable_bytes": 23192823398,
+            "sustained_bw_gb_s": 840.0,
+            "peak_bw_gb_s": 1008.0
+          }
+        ],
+        "host_ram_total_bytes": 68719476736,
+        "host_ram_usable_bytes": 51539607552,
+        "host_ram_bw_gb_s": 65.0,
+        "pcie_bw_gb_s": 25.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 6.5,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 165.0,
+        "fp8_tflops": 330.0,
+        "fp4_tflops": null,
+        "int8_dp4a_tflops": 330.0
+      },
+      "supported_hw_quants": ["FP8"],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Ada Lovelace discrete GPU (24 GiB GDDR6X) paired with 64 GiB host RAM."
+      ]
+    },
+    {
+      "profile_id": "rtx-5090-32g",
+      "display_name": "NVIDIA RTX 5090 (32 GiB VRAM + 64 GiB RAM)",
+      "memory_topology": {
+        "kind": "discrete",
+        "gpu_ranks": [
+          {
+            "rank_index": 0,
+            "name": "NVIDIA GeForce RTX 5090",
+            "vram_total_bytes": 34359738368,
+            "vram_usable_bytes": 30923764531,
+            "sustained_bw_gb_s": 1480.0,
+            "peak_bw_gb_s": 1792.0
+          }
+        ],
+        "host_ram_total_bytes": 68719476736,
+        "host_ram_usable_bytes": 51539607552,
+        "host_ram_bw_gb_s": 80.0,
+        "pcie_bw_gb_s": 50.0
+      },
+      "interconnect_bw_gb_s": null,
+      "interconnect_latency_us": null,
+      "nvme_read_gb_s": 7.0,
+      "compute_ceilings": {
+        "fp16_bf16_tflops": 209.5,
+        "fp8_tflops": 419.0,
+        "fp4_tflops": 838.0,
+        "int8_dp4a_tflops": 419.0
+      },
+      "supported_hw_quants": ["FP8", "NVFP4", "MXFP4"],
+      "free_disk_bytes": null,
+      "probe_confidence": "declarative_preset",
+      "notes": [
+        "Blackwell discrete GPU (32 GiB GDDR7) with native FP8 and NVFP4 Tensor Cores."
+      ]
+    }
+  ]
+}

@@ -621,9 +621,10 @@ class ChangesTests(unittest.TestCase):
                 sys, "argv", ["ci.py", "format"]):
             ci.main()
         arguments = run.call_args.args[0]
-        self.assertEqual(list(arguments[-5:-1]), [
-            "-p", "glassbox-cli", "-p", "glassbox-inspect"])
+        self.assertEqual(list(arguments[-7:-1]), [
+            "-p", "glassbox-cli", "-p", "glassbox-inspect", "-p", "glassbox-calc"])
         self.assertNotIn("litx-inspect", arguments)
+        self.assertNotIn("litx-calc", arguments)
 
     def test_full_check_runs_automation_tests_rust_checks_and_smoke(self):
         """Verify the check command runs scoped automation, driver, and installer tests, Cargo checks, and smoke.
@@ -664,11 +665,12 @@ class ChangesTests(unittest.TestCase):
         smoke.assert_called_once_with()
 
     def test_smoke_distinguishes_metadata_inspection_from_canonical_extraction(self):
-        """Verify smoke requires schema v3 inspect reports, bodymatter Markdown, and extract reports.
+        """Verify smoke requires schema v3 inspect reports, bodymatter Markdown, extract, and offline calc modelfit.
 
-        Accepts no parameters and mocks only the release-binary subprocess boundary.
-        Returns unit after checking single-file, Markdown marker, batch, and offline-OCR invocations.
-        Raises AssertionError if smoke accepts a body field or skips the alias checks.
+        Accepts only self (ChangesTests) and mocks the release-binary subprocess boundary.
+        Returns None after checking single-file, Markdown marker, batch, offline-OCR, and offline
+        JSON/text calc modelfit invocations.
+        Raises AssertionError if smoke accepts a body field, skips alias checks, or bypasses calc smoke.
         """
         metadata_report = {
             "schema_version": 3, "kind": "inspect", "status": "complete",
@@ -692,6 +694,7 @@ class ChangesTests(unittest.TestCase):
             }]},
         }
         calls = []
+        calc_envs = []
 
         def output(arguments, **kwargs):
             calls.append(arguments)
@@ -702,24 +705,131 @@ class ChangesTests(unittest.TestCase):
             report = metadata_report if arguments[1] == "inspect" else extract_report
             return json.dumps(report).encode()
 
-        def missing_model(arguments, **kwargs):
+        def run_smoke_command(arguments, **kwargs):
             calls.append(arguments)
-            self.assertEqual(arguments[1], "extract")
-            report = {
-                "schema_version": 3, "kind": "extract",
-                "status": "partial", "completeness": "partial",
-                "metadata": {**metadata_report, "status": "partial",
-                             "diagnostics": [{"code": "pdf_ocr"}]},
-                "diagnostics": [{"code": "pdf_ocr"}],
-                "content": {"units": [{"text": "Native PDF evidence"}]},
-            }
-            return subprocess.CompletedProcess(arguments, 2, json.dumps(report).encode(), b"")
+            if arguments[1] == "extract":
+                report = {
+                    "schema_version": 3, "kind": "extract",
+                    "status": "partial", "completeness": "partial",
+                    "metadata": {**metadata_report, "status": "partial",
+                                 "diagnostics": [{"code": "pdf_ocr"}]},
+                    "diagnostics": [{"code": "pdf_ocr"}],
+                    "content": {"units": [{"text": "Native PDF evidence"}]},
+                }
+                return subprocess.CompletedProcess(arguments, 2, json.dumps(report).encode(), b"")
+            if arguments[1:3] == ["calc", "modelfit"]:
+                calc_envs.append(kwargs.get("env", {}))
+                gguf_path = Path(arguments[3])
+                self.assertTrue(gguf_path.is_file(), gguf_path)
+                self.assertTrue(gguf_path.read_bytes().startswith(b"GGUF"))
+                self.assertIn("--offline", arguments)
+                self.assertIn("--host", arguments)
+                self.assertIn("psychedervish", arguments)
+                if "--format" in arguments and "json" in arguments:
+                    calc_report = {
+                        "schema_version": 1,
+                        "hardware": {"profile_id": "psychedervish"},
+                        "rows": [{"quant": "Q4_K_M", "fit": "fits"}],
+                    }
+                    return subprocess.CompletedProcess(
+                        arguments, 0, json.dumps(calc_report).encode(), b""
+                    )
+                text_out = (
+                    b"Model: Smoke-Llama-8B\n"
+                    b"Hardware: psychedervish\n"
+                    b"Setup: llama.cpp unified\n"
+                )
+                return subprocess.CompletedProcess(arguments, 0, text_out, b"")
+            self.fail(f"unexpected subprocess.run command in smoke(): {arguments}")
 
         with patch.object(ci.subprocess, "check_output", side_effect=output), patch.object(
-                ci.subprocess, "run", side_effect=missing_model):
+                ci.subprocess, "run", side_effect=run_smoke_command):
             ci.smoke()
         self.assertEqual(sum("--batch" in call for call in calls), 2)
         self.assertEqual(sum(call[1] == "extract" for call in calls), 4)
+        calc_calls = [call for call in calls if call[1:3] == ["calc", "modelfit"]]
+        self.assertEqual(len(calc_calls), 2)
+        self.assertEqual(sum("--format" in call and "json" in call for call in calc_calls), 1)
+        self.assertEqual(sum("--format" not in call for call in calc_calls), 1)
+        self.assertEqual([env.get("PATH") for env in calc_envs], ["", ""])
+
+    def test_smoke_propagates_calc_modelfit_failures(self):
+        """Verify smoke fails closed when either JSON or text offline calc modelfit exits non-zero.
+
+        Accepts only self (ChangesTests) and mocks the release-binary subprocess boundary.
+        Returns None after asserting AssertionError propagates for both JSON and text failures
+        without leaking temporary ci-calc-* directories under TARGET.
+        Raises AssertionError if non-zero calc exit codes are ignored or temp directories leak.
+        """
+        metadata_report = {
+            "schema_version": 3, "kind": "inspect", "status": "complete",
+            "file": {"path": "hello.txt", "name": "hello.txt", "bytes": 42, "sha256": "a" * 64},
+            "format": {"type": "text", "extension": "txt"},
+            "description": {},
+            "structure": {"counts": {"lines": 1}},
+            "readiness": {
+                "extractable": "supported",
+                "encrypted": "none",
+                "text_layer": "present",
+                "ocr": "not_needed",
+            },
+        }
+        extract_report = {
+            "schema_version": 3, "kind": "extract", "status": "complete",
+            "completeness": "exact",
+            "metadata": metadata_report,
+            "content": {"units": [{
+                "text": (ci.ROOT / "extensionalities/fixtures/hello.txt").read_text()
+            }]},
+        }
+
+        def output(arguments, **kwargs):
+            if "--batch" in arguments:
+                return json.dumps({"id": "smoke", "report": metadata_report}).encode()
+            if "--format" in arguments and "markdown" in arguments:
+                return b'<!-- bodymatter:v1 <page number="1" origin="native"/> -->\n\nNative PDF evidence.\n'
+            report = metadata_report if arguments[1] == "inspect" else extract_report
+            return json.dumps(report).encode()
+
+        for failing_mode in ("json", "text"):
+            with self.subTest(failing_mode=failing_mode):
+                def run_with_calc_failure(arguments, **kwargs):
+                    if arguments[1] == "extract":
+                        report = {
+                            "schema_version": 3, "kind": "extract",
+                            "status": "partial", "completeness": "partial",
+                            "metadata": {**metadata_report, "status": "partial",
+                                         "diagnostics": [{"code": "pdf_ocr"}]},
+                            "diagnostics": [{"code": "pdf_ocr"}],
+                            "content": {"units": [{"text": "Native PDF evidence"}]},
+                        }
+                        return subprocess.CompletedProcess(
+                            arguments, 2, json.dumps(report).encode(), b""
+                        )
+                    self.assertEqual(arguments[1:3], ["calc", "modelfit"])
+                    is_json = "--format" in arguments and "json" in arguments
+                    if failing_mode == "json" and is_json:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, b"", b"simulated calc json failure"
+                        )
+                    if failing_mode == "text" and not is_json:
+                        return subprocess.CompletedProcess(
+                            arguments, 2, b"", b"simulated calc text failure"
+                        )
+                    calc_report = {
+                        "schema_version": 1,
+                        "hardware": {"profile_id": "psychedervish"},
+                        "rows": [{"quant": "Q4_K_M", "fit": "fits"}],
+                    }
+                    return subprocess.CompletedProcess(
+                        arguments, 0, json.dumps(calc_report).encode(), b""
+                    )
+
+                with patch.object(ci.subprocess, "check_output", side_effect=output), patch.object(
+                        ci.subprocess, "run", side_effect=run_with_calc_failure):
+                    with self.assertRaisesRegex(AssertionError, f"simulated calc {failing_mode} failure"):
+                        ci.smoke()
+                self.assertEqual(list(TARGET.glob("ci-calc-*")), [])
 
     def test_workflow_linter_is_pinned_scoped_and_cache_isolated(self):
         with patch.object(ci.subprocess, "run") as run:

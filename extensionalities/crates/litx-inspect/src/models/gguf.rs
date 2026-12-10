@@ -4,6 +4,10 @@
 
 use crate::detect::detect_gguf_version_and_endianness;
 use crate::models::companions::canonicalize_hf_repo_url;
+use crate::models::geometry::{
+    GgufDtypeStats, GgufGeometryFacts, GgufGeometryRead, GgufReadMode, GgufScanCoverage,
+    GgufTensorInventory, ModelReadError,
+};
 use crate::models::{
     ModelEmbeddedDescription, ModelFactSource, ModelFormatKind, ModelMetadata, ModelModalities,
     ModelParseResult, ModelReadCounters, ModelReaderError, ModelShard,
@@ -1147,7 +1151,7 @@ fn fixed_scalar_byte_size(value_type: u32) -> Option<u64> {
 /// Accepts `file_type`. Returns `Some((label, quantized))` for recognized llama.cpp
 /// `llama_ftype` IDs (through `42 = F8_E4M3`), or `None` for unrecognized, deprecated, or
 /// sentinel IDs (such as `1024 = LLAMA_FTYPE_GUESSED`). Performs no I/O and cannot fail.
-fn gguf_file_type_info(file_type: u32) -> Option<(&'static str, bool)> {
+pub(crate) fn gguf_file_type_info(file_type: u32) -> Option<(&'static str, bool)> {
     match file_type {
         0 => Some(("F32", false)),
         1 => Some(("F16", false)),
@@ -1529,6 +1533,1503 @@ fn finalize_gguf_metadata(
     };
 
     Ok((model, description))
+}
+
+/// Maximum distinct architecture prefixes buffered while scanning GGUF geometry KVs.
+const GGUF_MAX_ARCH_PREFIXES: usize = 16;
+/// Maximum per-layer array length retained for geometry pattern/head-count vectors.
+const GGUF_MAX_LAYER_ARRAY_LEN: u64 = 1_024;
+
+/// Internal control-flow error separating clean `Prefix` truncation from hard header errors.
+enum GeomScanErr {
+    Truncated,
+    Fatal(ModelReaderError),
+}
+
+impl From<ModelReaderError> for GeomScanErr {
+    /// Wraps a fatal [`ModelReaderError`] as [`GeomScanErr::Fatal`].
+    ///
+    /// Accepts `err`. Returns [`GeomScanErr::Fatal`]. Performs no I/O and cannot fail.
+    fn from(err: ModelReaderError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+/// Prefix-aware bounded cursor wrapper separating available `prefix_len` from true `object_len`.
+struct GeomCursor<R> {
+    cursor: BoundedSeekCursor<R>,
+    object_len: u64,
+    is_prefix: bool,
+    is_big_endian: bool,
+}
+
+impl<R> GeomCursor<R> {
+    /// Checks that `needed` bytes fit within `object_len` and `GGUF_MAX_READ_BYTES` before testing `prefix_len`.
+    ///
+    /// Accepts `&self` and byte count `needed`. Returns `Ok(())` when `needed` bytes are readable
+    /// inside the active cursor limit, `Err(GeomScanErr::Truncated)` when `is_prefix` and the field
+    /// is plausible within `object_len` and `GGUF_MAX_READ_BYTES` but crosses `prefix_len`, or
+    /// `Err(GeomScanErr::Fatal)` on overflow, impossible length (`> object_len`), or cap violation.
+    fn ensure_bytes(&self, needed: u64) -> Result<(), GeomScanErr> {
+        let end = self.cursor.position().checked_add(needed).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF header extends past end of file",
+            ))
+        })?;
+        if end > self.object_len {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF header extends past end of file",
+            )));
+        }
+        let next_bytes = self
+            .cursor
+            .bytes_examined()
+            .checked_add(needed)
+            .ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_cap_exceeded",
+                    format!("GGUF metadata byte cap ({GGUF_MAX_READ_BYTES} bytes) exceeded"),
+                ))
+            })?;
+        if next_bytes > GGUF_MAX_READ_BYTES {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_cap_exceeded",
+                format!("GGUF metadata byte cap ({GGUF_MAX_READ_BYTES} bytes) exceeded"),
+            )));
+        }
+        if needed > self.cursor.remaining_in_limit() {
+            if self.is_prefix {
+                return Err(GeomScanErr::Truncated);
+            }
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF header extends past end of file",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates that `len * min_elem_bytes` fits within `object_len` and `GGUF_MAX_READ_BYTES`.
+    ///
+    /// Accepts `&self`, array count `len`, and minimum wire bytes per element `min_elem_bytes`.
+    /// Returns `Ok(min_total)` when plausible inside `object_len` and remaining byte budget (even
+    /// if `min_total` exceeds `prefix_len`), or `Err(GeomScanErr::Fatal)` on overflow, impossible
+    /// length, or cap exhaustion. Performs no I/O.
+    fn validate_array_min_in_object(
+        &self,
+        len: u64,
+        min_elem_bytes: u64,
+    ) -> Result<u64, GeomScanErr> {
+        let min_total = len.checked_mul(min_elem_bytes).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF array length overflowed minimum byte calculation",
+            ))
+        })?;
+        let end = self
+            .cursor
+            .position()
+            .checked_add(min_total)
+            .ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF array minimum byte length exceeds remaining file size",
+                ))
+            })?;
+        if end > self.object_len {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF array minimum byte length exceeds remaining file size",
+            )));
+        }
+        let remaining_budget = GGUF_MAX_READ_BYTES.saturating_sub(self.cursor.bytes_examined());
+        if min_total > remaining_budget {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_cap_exceeded",
+                format!("GGUF metadata byte cap ({GGUF_MAX_READ_BYTES} bytes) exceeded"),
+            )));
+        }
+        Ok(min_total)
+    }
+}
+
+impl<R: Read + Seek> GeomCursor<R> {
+    /// Reads exactly `buf.len()` bytes with prefix-truncation awareness and zero read-ahead.
+    ///
+    /// Accepts `&mut self` and destination `buf`. Returns `Ok(())`, `Err(GeomScanErr::Truncated)`
+    /// in `Prefix` mode when crossing `prefix_len`, or `Err(GeomScanErr::Fatal)` on error.
+    fn read_exact_geom(&mut self, buf: &mut [u8]) -> Result<(), GeomScanErr> {
+        self.ensure_bytes(buf.len() as u64)?;
+        self.cursor
+            .read_exact(buf)
+            .map_err(|err| GeomScanErr::Fatal(map_io_error(err)))
+    }
+
+    /// Discards exactly `len` metadata bytes with prefix-truncation awareness and zero read-ahead.
+    ///
+    /// Accepts `&mut self` and byte length `len`. Returns `Ok(())`, `Err(GeomScanErr::Truncated)`,
+    /// or `Err(GeomScanErr::Fatal)`.
+    fn discard_exact_geom(&mut self, len: u64) -> Result<(), GeomScanErr> {
+        self.ensure_bytes(len)?;
+        self.cursor
+            .discard_metadata_exact(len)
+            .map_err(|err| GeomScanErr::Fatal(map_io_error(err)))
+    }
+
+    /// Reads one `u8` with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(u8)` or [`GeomScanErr`].
+    fn read_u8_geom(&mut self) -> Result<u8, GeomScanErr> {
+        self.ensure_bytes(1)?;
+        self.cursor
+            .read_u8()
+            .map_err(|err| GeomScanErr::Fatal(map_io_error(err)))
+    }
+
+    /// Reads one `u16` in stream endianness with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(u16)` or [`GeomScanErr`].
+    fn read_u16_geom(&mut self) -> Result<u16, GeomScanErr> {
+        let mut b = [0u8; 2];
+        self.read_exact_geom(&mut b)?;
+        Ok(if self.is_big_endian {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
+    }
+
+    /// Reads one `i16` in stream endianness with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(i16)` or [`GeomScanErr`].
+    fn read_i16_geom(&mut self) -> Result<i16, GeomScanErr> {
+        let mut b = [0u8; 2];
+        self.read_exact_geom(&mut b)?;
+        Ok(if self.is_big_endian {
+            i16::from_be_bytes(b)
+        } else {
+            i16::from_le_bytes(b)
+        })
+    }
+
+    /// Reads one `u32` in stream endianness with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(u32)` or [`GeomScanErr`].
+    fn read_u32_geom(&mut self) -> Result<u32, GeomScanErr> {
+        let mut b = [0u8; 4];
+        self.read_exact_geom(&mut b)?;
+        Ok(if self.is_big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    }
+
+    /// Reads one `u64` in stream endianness with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(u64)` or [`GeomScanErr`].
+    fn read_u64_geom(&mut self) -> Result<u64, GeomScanErr> {
+        let mut b = [0u8; 8];
+        self.read_exact_geom(&mut b)?;
+        Ok(decode_u64_endian(b, self.is_big_endian))
+    }
+
+    /// Reads one `f32` in stream endianness widened to `f64` with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(f64)` or [`GeomScanErr`].
+    fn read_f32_geom(&mut self) -> Result<f64, GeomScanErr> {
+        let mut b = [0u8; 4];
+        self.read_exact_geom(&mut b)?;
+        let val = if self.is_big_endian {
+            f32::from_be_bytes(b)
+        } else {
+            f32::from_le_bytes(b)
+        };
+        Ok(f64::from(val))
+    }
+
+    /// Reads one `f64` in stream endianness with prefix-truncation awareness.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(f64)` or [`GeomScanErr`].
+    fn read_f64_geom(&mut self) -> Result<f64, GeomScanErr> {
+        let mut b = [0u8; 8];
+        self.read_exact_geom(&mut b)?;
+        Ok(if self.is_big_endian {
+            f64::from_be_bytes(b)
+        } else {
+            f64::from_le_bytes(b)
+        })
+    }
+
+    /// Reads one GGUF boolean byte, rejecting bytes outside `{0, 1}`.
+    ///
+    /// Accepts `&mut self`. Returns `Ok(bool)` or [`GeomScanErr`].
+    fn read_bool_geom(&mut self) -> Result<bool, GeomScanErr> {
+        match self.read_u8_geom()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                format!("invalid GGUF bool byte {other}"),
+            ))),
+        }
+    }
+
+    /// Reads one GGUF integer scalar (`UINT8`..`INT64`) widened to `i128`.
+    ///
+    /// Accepts `&mut self` and integer `value_type`. Returns `Ok(i128)` or [`GeomScanErr`].
+    fn read_int_geom(&mut self, value_type: u32) -> Result<i128, GeomScanErr> {
+        match value_type {
+            GGUF_TYPE_UINT8 => Ok(i128::from(self.read_u8_geom()?)),
+            GGUF_TYPE_INT8 => Ok(i128::from(self.read_u8_geom()? as i8)),
+            GGUF_TYPE_UINT16 => Ok(i128::from(self.read_u16_geom()?)),
+            GGUF_TYPE_INT16 => Ok(i128::from(self.read_i16_geom()?)),
+            GGUF_TYPE_UINT32 => Ok(i128::from(self.read_u32_geom()?)),
+            GGUF_TYPE_INT32 => Ok(i128::from(self.read_u32_geom()? as i32)),
+            GGUF_TYPE_UINT64 => Ok(i128::from(self.read_u64_geom()?)),
+            GGUF_TYPE_INT64 => Ok(i128::from(self.read_u64_geom()? as i64)),
+            _ => Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                format!("expected GGUF integer value type, got {value_type}"),
+            ))),
+        }
+    }
+}
+
+/// Architecture-scoped geometry fields buffered per `<prefix>` for key-order independence.
+#[derive(Debug, Default)]
+struct ArchGeometryBucket {
+    block_count: Option<u64>,
+    embedding_length: Option<u64>,
+    context_length: Option<u64>,
+    feed_forward_length: Option<u64>,
+    expert_count: Option<u64>,
+    expert_used_count: Option<u64>,
+    expert_shared_count: Option<u64>,
+    expert_feed_forward_length: Option<u64>,
+    expert_shared_feed_forward_length: Option<u64>,
+    attention_head_count: Option<u64>,
+    attention_head_count_kv: Option<u64>,
+    attention_head_count_kv_per_layer: Option<Vec<u64>>,
+    attention_key_length: Option<u64>,
+    attention_value_length: Option<u64>,
+    attention_sliding_window: Option<u64>,
+    attention_sliding_window_pattern: Option<Vec<u64>>,
+    attention_kv_lora_rank: Option<u64>,
+    attention_key_length_mla: Option<u64>,
+    attention_value_length_mla: Option<u64>,
+    rope_dimension_count: Option<u64>,
+    rope_scaling_type: Option<String>,
+    rope_scaling_factor: Option<f64>,
+    rope_original_context_length: Option<u64>,
+    ssm_inner_size: Option<u64>,
+    ssm_state_size: Option<u64>,
+    ssm_conv_kernel: Option<u64>,
+    ssm_group_count: Option<u64>,
+    ssm_time_step_rank: Option<u64>,
+    ssm_layer_pattern: Option<Vec<u64>>,
+    full_attention_interval: Option<u64>,
+}
+
+/// Accumulated global and per-architecture geometry KV state collected while streaming GGUF KVs.
+#[derive(Debug, Default)]
+struct GeomKvState {
+    architecture: Option<String>,
+    name: Option<String>,
+    file_type: Option<u32>,
+    alignment: Option<u32>,
+    base_model_repo_url: Option<String>,
+    split_no: Option<u32>,
+    split_count: Option<u32>,
+    split_tensors_count: Option<u64>,
+    vocab_size: Option<u64>,
+    chat_template_has_thinking: bool,
+    arch_buckets: BTreeMap<String, ArchGeometryBucket>,
+}
+
+impl GeomKvState {
+    /// Returns a mutable reference to the bucket for `prefix` if already present or under cap.
+    ///
+    /// Accepts `&mut self` and raw architecture `prefix`. Normalizes `prefix` to lowercase and
+    /// caps distinct prefixes at [`GGUF_MAX_ARCH_PREFIXES`]. Returns `Option<&mut ArchGeometryBucket>`.
+    /// Performs no I/O and cannot fail.
+    fn bucket_mut(&mut self, prefix: &str) -> Option<&mut ArchGeometryBucket> {
+        let lower = prefix.to_ascii_lowercase();
+        if !self.arch_buckets.contains_key(&lower)
+            && self.arch_buckets.len() >= GGUF_MAX_ARCH_PREFIXES
+        {
+            return None;
+        }
+        Some(self.arch_buckets.entry(lower).or_default())
+    }
+
+    /// Finalizes collected KV facts into a [`GgufGeometryFacts`], matching `<arch>.*` keys after scan.
+    ///
+    /// Accepts `self` and GGUF format `version`. Selects the bucket matching `general.architecture`
+    /// (or the sole observed bucket when `general.architecture` was absent or truncated). Returns
+    /// [`GgufGeometryFacts`]. Performs no I/O and cannot fail.
+    fn into_facts(mut self, version: u32) -> GgufGeometryFacts {
+        let chosen_bucket = match &self.architecture {
+            Some(arch) => self.arch_buckets.remove(arch),
+            None if self.arch_buckets.len() == 1 => self.arch_buckets.into_values().next(),
+            None => None,
+        }
+        .unwrap_or_default();
+
+        GgufGeometryFacts {
+            version,
+            architecture: self.architecture,
+            name: self.name,
+            file_type: self.file_type,
+            alignment: self.alignment.unwrap_or(GGUF_DEFAULT_ALIGNMENT),
+            base_model_repo_url: self.base_model_repo_url,
+            split_no: self.split_no,
+            split_count: self.split_count,
+            split_tensors_count: self.split_tensors_count,
+            vocab_size: self.vocab_size,
+            chat_template_has_thinking: self.chat_template_has_thinking,
+            block_count: chosen_bucket.block_count,
+            embedding_length: chosen_bucket.embedding_length,
+            context_length: chosen_bucket.context_length,
+            feed_forward_length: chosen_bucket.feed_forward_length,
+            expert_count: chosen_bucket.expert_count,
+            expert_used_count: chosen_bucket.expert_used_count,
+            expert_shared_count: chosen_bucket.expert_shared_count,
+            expert_feed_forward_length: chosen_bucket.expert_feed_forward_length,
+            expert_shared_feed_forward_length: chosen_bucket.expert_shared_feed_forward_length,
+            attention_head_count: chosen_bucket.attention_head_count,
+            attention_head_count_kv: chosen_bucket.attention_head_count_kv,
+            attention_head_count_kv_per_layer: chosen_bucket.attention_head_count_kv_per_layer,
+            attention_key_length: chosen_bucket.attention_key_length,
+            attention_value_length: chosen_bucket.attention_value_length,
+            attention_sliding_window: chosen_bucket.attention_sliding_window,
+            attention_sliding_window_pattern: chosen_bucket.attention_sliding_window_pattern,
+            attention_kv_lora_rank: chosen_bucket.attention_kv_lora_rank,
+            attention_key_length_mla: chosen_bucket.attention_key_length_mla,
+            attention_value_length_mla: chosen_bucket.attention_value_length_mla,
+            rope_dimension_count: chosen_bucket.rope_dimension_count,
+            rope_scaling_type: chosen_bucket.rope_scaling_type,
+            rope_scaling_factor: chosen_bucket.rope_scaling_factor,
+            rope_original_context_length: chosen_bucket.rope_original_context_length,
+            ssm_inner_size: chosen_bucket.ssm_inner_size,
+            ssm_state_size: chosen_bucket.ssm_state_size,
+            ssm_conv_kernel: chosen_bucket.ssm_conv_kernel,
+            ssm_group_count: chosen_bucket.ssm_group_count,
+            ssm_time_step_rank: chosen_bucket.ssm_time_step_rank,
+            ssm_layer_pattern: chosen_bucket.ssm_layer_pattern,
+            full_attention_interval: chosen_bucket.full_attention_interval,
+        }
+    }
+}
+
+/// Parses GGUF v2/v3 geometry KV facts and optional tensor inventory in `FullFile` or `Prefix` mode.
+///
+/// Accepts any seekable `reader` positioned at offset `0` and [`GgufReadMode`]. Reuses
+/// [`BoundedSeekCursor`] (`64 MiB` byte cap, `4,096` seeks, `65,536` KVs, `262,144` tensors),
+/// stops strictly at `dir_end` with zero weight-payload reads, and cleanly reports
+/// [`GgufScanCoverage::TruncatedKv`] or [`GgufScanCoverage::TruncatedTensorDirectory`] in
+/// `Prefix` mode while rejecting corrupt magic, invalid types, impossible lengths (`> object_len`),
+/// invalid UTF-8, or cap violations with [`ModelReadError`].
+pub(crate) fn parse_gguf_geometry<R: Read + Seek>(
+    reader: R,
+    mode: GgufReadMode,
+) -> Result<GgufGeometryRead, ModelReadError> {
+    let (readable_len, object_len, is_prefix) = match mode {
+        GgufReadMode::FullFile { file_len } => (file_len, file_len, false),
+        GgufReadMode::Prefix {
+            prefix_len,
+            object_len,
+        } => {
+            if prefix_len > object_len {
+                return Err(ModelReadError::fatal(
+                    "model_header_malformed",
+                    "GGUF prefix_len exceeds object_len",
+                ));
+            }
+            (prefix_len, object_len, true)
+        }
+    };
+
+    let mut cursor =
+        BoundedSeekCursor::new(reader, readable_len, GGUF_MAX_READ_BYTES, GGUF_MAX_SEEKS);
+    if object_len < 8 || readable_len < 8 {
+        return Err(ModelReadError::fatal(
+            "model_header_malformed",
+            "GGUF header is shorter than 8-byte magic and version prefix",
+        ));
+    }
+    let mut header8 = [0u8; 8];
+    cursor
+        .read_exact(&mut header8)
+        .map_err(|err| ModelReadError::from(map_io_error(err)))?;
+    let (version, is_big_endian) =
+        detect_gguf_version_and_endianness(&header8).ok_or_else(|| {
+            ModelReadError::fatal(
+                "model_header_malformed",
+                "invalid GGUF magic header or unsupported GGUF version",
+            )
+        })?;
+
+    let mut stream = GeomCursor {
+        cursor,
+        object_len,
+        is_prefix,
+        is_big_endian,
+    };
+
+    let (tensor_count, kv_count) = match (stream.read_u64_geom(), stream.read_u64_geom()) {
+        (Ok(tc), Ok(kc)) => (tc, kc),
+        (Err(GeomScanErr::Truncated), _) | (_, Err(GeomScanErr::Truncated)) => {
+            return Ok(GgufGeometryRead {
+                facts: GeomKvState::default().into_facts(version),
+                coverage: GgufScanCoverage::TruncatedKv,
+                tensors: None,
+                dir_end_offset: None,
+            });
+        }
+        (Err(GeomScanErr::Fatal(err)), _) | (_, Err(GeomScanErr::Fatal(err))) => {
+            return Err(ModelReadError::from(err));
+        }
+    };
+
+    if tensor_count > GGUF_MAX_TENSOR_COUNT {
+        return Err(ModelReadError::fatal(
+            "model_header_cap_exceeded",
+            format!("GGUF tensor count ({tensor_count}) exceeds cap ({GGUF_MAX_TENSOR_COUNT})"),
+        ));
+    }
+    if kv_count > GGUF_MAX_KV_COUNT {
+        return Err(ModelReadError::fatal(
+            "model_header_cap_exceeded",
+            format!("GGUF metadata KV count ({kv_count}) exceeds cap ({GGUF_MAX_KV_COUNT})"),
+        ));
+    }
+
+    let mut kv_state = GeomKvState::default();
+    let mut key_buf = Vec::new();
+    for _ in 0..kv_count {
+        match scan_one_geom_kv(&mut stream, &mut key_buf, &mut kv_state) {
+            Ok(()) => {}
+            Err(GeomScanErr::Truncated) => {
+                return Ok(GgufGeometryRead {
+                    facts: kv_state.into_facts(version),
+                    coverage: GgufScanCoverage::TruncatedKv,
+                    tensors: None,
+                    dir_end_offset: None,
+                });
+            }
+            Err(GeomScanErr::Fatal(err)) => return Err(ModelReadError::from(err)),
+        }
+    }
+
+    // All KVs completed: validate split invariants across complete KV state.
+    resolve_split_shard(kv_state.split_no, kv_state.split_count).map_err(ModelReadError::from)?;
+
+    let facts = kv_state.into_facts(version);
+    let alignment = u64::from(facts.alignment);
+
+    match scan_geom_tensor_directory(&mut stream, tensor_count, alignment) {
+        Ok((inventory, dir_end)) => Ok(GgufGeometryRead {
+            facts,
+            coverage: GgufScanCoverage::Complete,
+            tensors: Some(inventory),
+            dir_end_offset: Some(dir_end),
+        }),
+        Err(GeomScanErr::Truncated) => Ok(GgufGeometryRead {
+            facts,
+            coverage: GgufScanCoverage::TruncatedTensorDirectory,
+            tensors: None,
+            dir_end_offset: None,
+        }),
+        Err(GeomScanErr::Fatal(err)) => Err(ModelReadError::from(err)),
+    }
+}
+
+/// Scans one GGUF KV entry into `state` with prefix-truncation awareness.
+///
+/// Accepts `stream`, reusable `key_buf`, and mutable `state`. Commits only complete, validated
+/// fields (preserving `vocab_size` once `tokenizer.ggml.tokens`'s length header is validated).
+/// Returns `Ok(())` or [`GeomScanErr`].
+fn scan_one_geom_kv<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    key_buf: &mut Vec<u8>,
+    state: &mut GeomKvState,
+) -> Result<(), GeomScanErr> {
+    let key_len = stream.read_u64_geom()?;
+    if key_len == 0 || key_len > GGUF_MAX_KEY_LEN {
+        return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            format!("GGUF KV key length ({key_len}) is outside 1..={GGUF_MAX_KEY_LEN}"),
+        )));
+    }
+    stream.ensure_bytes(key_len)?;
+    key_buf.resize(key_len as usize, 0);
+    stream.read_exact_geom(key_buf)?;
+    let key = std::str::from_utf8(key_buf).map_err(|_| {
+        GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            "GGUF KV key is not valid UTF-8",
+        ))
+    })?;
+    let value_type = stream.read_u32_geom()?;
+    read_geom_kv_value(stream, key, value_type, state)
+}
+
+/// Splits an architecture-scoped GGUF key `<arch>.<suffix>` while excluding global namespaces.
+///
+/// Accepts a GGUF `key`. Returns `Some((arch_prefix, suffix))` when `key` contains `.` and its
+/// leading prefix is non-empty and outside `{"general", "tokenizer", "split"}`. Performs no I/O.
+fn split_arch_key(key: &str) -> Option<(&str, &str)> {
+    let (prefix, suffix) = key.split_once('.')?;
+    if prefix.is_empty() || suffix.is_empty() || matches!(prefix, "general" | "tokenizer" | "split")
+    {
+        return None;
+    }
+    Some((prefix, suffix))
+}
+
+/// Decodes or discards one typed GGUF geometry KV value for `key`.
+///
+/// Accepts `stream`, validated UTF-8 `key`, GGUF `value_type`, and mutable `state`. Returns
+/// `Ok(())` on success or [`GeomScanErr`] on truncation, invalid type, malformed value, or cap hit.
+fn read_geom_kv_value<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    key: &str,
+    value_type: u32,
+    state: &mut GeomKvState,
+) -> Result<(), GeomScanErr> {
+    match value_type {
+        GGUF_TYPE_UINT8 | GGUF_TYPE_INT8 | GGUF_TYPE_UINT16 | GGUF_TYPE_INT16
+        | GGUF_TYPE_UINT32 | GGUF_TYPE_INT32 | GGUF_TYPE_UINT64 | GGUF_TYPE_INT64 => {
+            let signed_val = stream.read_int_geom(value_type)?;
+            record_geom_int_kv(key, signed_val, state)?;
+            Ok(())
+        }
+        GGUF_TYPE_FLOAT32 => {
+            let val = stream.read_f32_geom()?;
+            record_geom_float_kv(key, val, state);
+            Ok(())
+        }
+        GGUF_TYPE_FLOAT64 => {
+            let val = stream.read_f64_geom()?;
+            record_geom_float_kv(key, val, state);
+            Ok(())
+        }
+        GGUF_TYPE_BOOL => {
+            let _ = stream.read_bool_geom()?;
+            Ok(())
+        }
+        GGUF_TYPE_STRING => read_geom_string_kv(stream, key, state),
+        GGUF_TYPE_ARRAY => read_geom_array_kv(stream, key, state),
+        _ => Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            format!("unsupported GGUF metadata value type {value_type}"),
+        ))),
+    }
+}
+
+/// Records an integer KV into [`GeomKvState`] (global or architecture-scoped bucket).
+///
+/// Accepts `key`, decoded `value`, and mutable `state`. Validates alignment, split counters, and
+/// non-negative geometry dimensions. Returns `Ok(())` or [`ModelReaderError`] on invalid values.
+fn record_geom_int_kv(
+    key: &str,
+    value: i128,
+    state: &mut GeomKvState,
+) -> Result<(), ModelReaderError> {
+    match key {
+        "general.alignment" => {
+            let v = u32::try_from(value).map_err(|_| {
+                ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF general.alignment must be a positive u32 multiple of 8",
+                )
+            })?;
+            if v == 0 || !v.is_multiple_of(8) {
+                return Err(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF general.alignment must be a non-zero multiple of 8",
+                ));
+            }
+            state.alignment = Some(v);
+            return Ok(());
+        }
+        "general.file_type" => {
+            if let Ok(v) = u32::try_from(value) {
+                state.file_type = Some(v);
+            }
+            return Ok(());
+        }
+        "split.no" => {
+            let v = u32::try_from(value).map_err(|_| {
+                ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF split.no must be a non-negative u32",
+                )
+            })?;
+            if let Some(count) = state.split_count
+                && v >= count
+            {
+                return Err(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF split.no must be less than split.count",
+                ));
+            }
+            state.split_no = Some(v);
+            return Ok(());
+        }
+        "split.count" => {
+            let v = u32::try_from(value).map_err(|_| {
+                ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF split.count must be a non-negative u32",
+                )
+            })?;
+            if v == 0 {
+                return Err(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF split.count must be at least 1",
+                ));
+            }
+            if let Some(no) = state.split_no
+                && no >= v
+            {
+                return Err(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF split.no must be less than split.count",
+                ));
+            }
+            state.split_count = Some(v);
+            return Ok(());
+        }
+        "split.tensors.count" => {
+            let v = u64::try_from(value).map_err(|_| {
+                ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF split.tensors.count must be non-negative",
+                )
+            })?;
+            state.split_tensors_count = Some(v);
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let Some((prefix, suffix)) = split_arch_key(key) else {
+        return Ok(());
+    };
+    let is_known_int_suffix = matches!(
+        suffix,
+        "block_count"
+            | "embedding_length"
+            | "context_length"
+            | "feed_forward_length"
+            | "expert_count"
+            | "expert_used_count"
+            | "expert_shared_count"
+            | "expert_feed_forward_length"
+            | "expert_shared_feed_forward_length"
+            | "attention.head_count"
+            | "attention.head_count_kv"
+            | "attention.key_length"
+            | "attention.value_length"
+            | "attention.sliding_window"
+            | "attention.sliding_window_pattern"
+            | "attention.kv_lora_rank"
+            | "attention.key_length_mla"
+            | "attention.value_length_mla"
+            | "rope.dimension_count"
+            | "rope.scaling.original_context_length"
+            | "rope.scaling.factor"
+            | "ssm.inner_size"
+            | "ssm.state_size"
+            | "ssm.conv_kernel"
+            | "ssm.group_count"
+            | "ssm.time_step_rank"
+            | "full_attention_interval"
+            | "attention.full_attention_interval"
+    );
+    if !is_known_int_suffix {
+        return Ok(());
+    }
+    let v = u64::try_from(value).map_err(|_| {
+        ModelReaderError::fatal(
+            "model_header_malformed",
+            format!("GGUF geometry integer key '{key}' must be non-negative"),
+        )
+    })?;
+    let Some(bucket) = state.bucket_mut(prefix) else {
+        return Ok(());
+    };
+    match suffix {
+        "block_count" => bucket.block_count = Some(v),
+        "embedding_length" => bucket.embedding_length = Some(v),
+        "context_length" if v > 0 => bucket.context_length = Some(v),
+        "feed_forward_length" => bucket.feed_forward_length = Some(v),
+        "expert_count" => bucket.expert_count = Some(v),
+        "expert_used_count" => bucket.expert_used_count = Some(v),
+        "expert_shared_count" => bucket.expert_shared_count = Some(v),
+        "expert_feed_forward_length" => bucket.expert_feed_forward_length = Some(v),
+        "expert_shared_feed_forward_length" => bucket.expert_shared_feed_forward_length = Some(v),
+        "attention.head_count" => bucket.attention_head_count = Some(v),
+        "attention.head_count_kv" => bucket.attention_head_count_kv = Some(v),
+        "attention.key_length" => bucket.attention_key_length = Some(v),
+        "attention.value_length" => bucket.attention_value_length = Some(v),
+        "attention.sliding_window" => bucket.attention_sliding_window = Some(v),
+        "attention.sliding_window_pattern" if v > 0 && bucket.full_attention_interval.is_none() => {
+            bucket.full_attention_interval = Some(v);
+        }
+        "attention.kv_lora_rank" => bucket.attention_kv_lora_rank = Some(v),
+        "attention.key_length_mla" => bucket.attention_key_length_mla = Some(v),
+        "attention.value_length_mla" => bucket.attention_value_length_mla = Some(v),
+        "rope.dimension_count" => bucket.rope_dimension_count = Some(v),
+        "rope.scaling.original_context_length" => bucket.rope_original_context_length = Some(v),
+        "rope.scaling.factor" if v > 0 => bucket.rope_scaling_factor = Some(v as f64),
+        "ssm.inner_size" => bucket.ssm_inner_size = Some(v),
+        "ssm.state_size" => bucket.ssm_state_size = Some(v),
+        "ssm.conv_kernel" => bucket.ssm_conv_kernel = Some(v),
+        "ssm.group_count" => bucket.ssm_group_count = Some(v),
+        "ssm.time_step_rank" => bucket.ssm_time_step_rank = Some(v),
+        "full_attention_interval" | "attention.full_attention_interval" => {
+            bucket.full_attention_interval = Some(v);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Records an allowlisted floating-point geometry KV (`<arch>.rope.scaling.factor`).
+///
+/// Accepts `key`, decoded `value`, and mutable `state`. Retains finite positive scaling factors
+/// and ignores unrelated keys. Performs no I/O and cannot fail.
+fn record_geom_float_kv(key: &str, value: f64, state: &mut GeomKvState) {
+    if let Some((prefix, "rope.scaling.factor")) = split_arch_key(key)
+        && value.is_finite()
+        && value > 0.0
+        && let Some(bucket) = state.bucket_mut(prefix)
+    {
+        bucket.rope_scaling_factor = Some(value);
+    }
+}
+
+/// Handles one GGUF `STRING` KV in geometry scan mode, committing only complete strings.
+///
+/// Accepts `stream`, `key`, and mutable `state`. Validates full string availability before
+/// committing any field or chat-template thinking scan result. Returns `Ok(())` or [`GeomScanErr`].
+fn read_geom_string_kv<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    key: &str,
+    state: &mut GeomKvState,
+) -> Result<(), GeomScanErr> {
+    let str_len = stream.read_u64_geom()?;
+    // Ensure the full string fits in `object_len`, byte cap, and active prefix before committing.
+    stream.ensure_bytes(str_len)?;
+
+    if key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.") {
+        if scan_chat_template_for_thinking(stream, str_len)? {
+            state.chat_template_has_thinking = true;
+        }
+        return Ok(());
+    }
+
+    if key == "general.base_model.0.repo_url" {
+        if str_len > GGUF_MAX_BASE_MODEL_URL_BYTES as u64 {
+            stream.discard_exact_geom(str_len)?;
+            return Ok(());
+        }
+        let mut buf = [0u8; GGUF_MAX_BASE_MODEL_URL_BYTES];
+        let slice = &mut buf[..str_len as usize];
+        stream.read_exact_geom(slice)?;
+        let text = std::str::from_utf8(slice).map_err(|_| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF URL string value is not valid UTF-8",
+            ))
+        })?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            state.base_model_repo_url = Some(trimmed.to_owned());
+        }
+        return Ok(());
+    }
+
+    let retain_cap = match key {
+        "general.architecture" => Some(64usize),
+        "general.name" => Some(256usize),
+        _ => match split_arch_key(key) {
+            Some((_, "rope.scaling.type")) => Some(64usize),
+            _ => None,
+        },
+    };
+    let Some(cap) = retain_cap else {
+        return stream.discard_exact_geom(str_len);
+    };
+
+    let retained = read_bounded_utf8_string_geom(stream, str_len, cap)?;
+    let trimmed = retained.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    match key {
+        "general.architecture" => state.architecture = Some(trimmed.to_ascii_lowercase()),
+        "general.name" => state.name = Some(trimmed.to_owned()),
+        _ => {
+            if let Some((prefix, "rope.scaling.type")) = split_arch_key(key)
+                && let Some(bucket) = state.bucket_mut(prefix)
+            {
+                bucket.rope_scaling_type = Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads up to `min(str_len, max_retain, 512)` UTF-8 bytes in geometry scan mode, discarding any tail.
+///
+/// Accepts `stream`, `str_len`, and `max_retain`. Returns a valid UTF-8 `String` or [`GeomScanErr`].
+fn read_bounded_utf8_string_geom<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    str_len: u64,
+    max_retain: usize,
+) -> Result<String, GeomScanErr> {
+    let cap = max_retain.min(GGUF_RETAINED_STR_CAP);
+    let read_len = usize::try_from(str_len).unwrap_or(usize::MAX).min(cap);
+    let mut buf = [0u8; GGUF_RETAINED_STR_CAP];
+    let slice = &mut buf[..read_len];
+    stream.read_exact_geom(slice)?;
+
+    let tail = str_len - read_len as u64;
+    if tail > 0 {
+        stream.discard_exact_geom(tail)?;
+    }
+
+    match std::str::from_utf8(slice) {
+        Ok(s) => Ok(s.to_owned()),
+        Err(err) if tail > 0 && err.error_len().is_none() => {
+            let valid = std::str::from_utf8(&slice[..err.valid_up_to()]).map_err(|_| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF string value is not valid UTF-8",
+                ))
+            })?;
+            Ok(valid.to_owned())
+        }
+        Err(_) => Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            "GGUF string value is not valid UTF-8",
+        ))),
+    }
+}
+
+/// Scans a `tokenizer.chat_template` string on the stack for explicit reasoning/thinking markers.
+///
+/// Accepts `stream` (after verifying full `str_len` is available) and `str_len`. Inspects at most
+/// 64 KiB in 4 KiB stack chunks with a 32-byte overlap and discards any tail without heap retention.
+/// Returns `Ok(true)` when thinking markers occur, `Ok(false)` otherwise, or [`GeomScanErr`].
+fn scan_chat_template_for_thinking<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    str_len: u64,
+) -> Result<bool, GeomScanErr> {
+    const OVERLAP: usize = 32;
+    const CHUNK: usize = 4096;
+    const THINKING_NEEDLES: [&[u8]; 8] = [
+        b"<think>",
+        b"</think>",
+        b"<|thought|>",
+        b"<thought>",
+        b"enable_thinking",
+        b"reasoning_content",
+        b"<|channel|>analysis",
+        b"add_thinking",
+    ];
+
+    let to_scan = str_len.min(GGUF_MAX_CHAT_TEMPLATE_SCAN_BYTES);
+    let tail = str_len - to_scan;
+    let mut window = [0u8; OVERLAP + CHUNK];
+    let mut carry = 0usize;
+    let mut remaining = to_scan;
+    let mut found = false;
+
+    while remaining > 0 {
+        let take = usize::try_from(remaining).unwrap_or(CHUNK).min(CHUNK);
+        stream.read_exact_geom(&mut window[carry..carry + take])?;
+        let total = carry + take;
+        if !found {
+            let haystack = &window[..total];
+            if THINKING_NEEDLES
+                .iter()
+                .any(|needle| contains_subslice(haystack, needle))
+            {
+                found = true;
+            }
+        }
+        if total >= OVERLAP {
+            window.copy_within(total - OVERLAP..total, 0);
+            carry = OVERLAP;
+        } else {
+            carry = total;
+        }
+        remaining -= take as u64;
+    }
+
+    if tail > 0 {
+        stream.discard_exact_geom(tail)?;
+    }
+    Ok(found)
+}
+
+/// Handles a top-level GGUF `ARRAY` KV in geometry scan mode, preserving `vocab_size` before skip.
+///
+/// Accepts `stream`, `key`, and mutable `state`. Validates `elem_type` and minimum footprint against
+/// `object_len` and `GGUF_MAX_READ_BYTES` first; records `vocab_size` for `tokenizer.ggml.tokens`
+/// before skipping elements so `Prefix` truncation mid-vocab retains `vocab_size`; captures small
+/// per-layer geometry arrays atomically; and discards all other arrays cleanly. Returns `Ok(())` or
+/// [`GeomScanErr`].
+fn read_geom_array_kv<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    key: &str,
+    state: &mut GeomKvState,
+) -> Result<(), GeomScanErr> {
+    let elem_type = stream.read_u32_geom()?;
+    let len = stream.read_u64_geom()?;
+
+    if key == "tokenizer.ggml.tokens" && elem_type == GGUF_TYPE_STRING {
+        let _ = stream.validate_array_min_in_object(len, 8)?;
+        if len > 0 {
+            state.vocab_size = Some(len);
+        }
+        return discard_string_array_geom(stream, len);
+    }
+
+    if let Some((prefix, suffix)) = split_arch_key(key)
+        && len > 0
+        && len <= GGUF_MAX_LAYER_ARRAY_LEN
+    {
+        match suffix {
+            "attention.head_count_kv" if is_gguf_int_type(elem_type) => {
+                let vals = read_geom_u64_array(stream, elem_type, len, false)?;
+                if let Some(bucket) = state.bucket_mut(prefix) {
+                    bucket.attention_head_count_kv_per_layer = Some(vals);
+                }
+                return Ok(());
+            }
+            "attention.sliding_window_pattern"
+                if elem_type == GGUF_TYPE_BOOL || is_gguf_int_type(elem_type) =>
+            {
+                let vals = read_geom_u64_array(stream, elem_type, len, true)?;
+                if let Some(bucket) = state.bucket_mut(prefix) {
+                    bucket.attention_sliding_window_pattern = Some(vals);
+                }
+                return Ok(());
+            }
+            "ssm.layer_pattern" if elem_type == GGUF_TYPE_BOOL || is_gguf_int_type(elem_type) => {
+                let vals = read_geom_u64_array(stream, elem_type, len, true)?;
+                if let Some(bucket) = state.bucket_mut(prefix) {
+                    bucket.ssm_layer_pattern = Some(vals);
+                }
+                return Ok(());
+            }
+            "feed_forward_length" if is_gguf_int_type(elem_type) => {
+                let vals = read_geom_u64_array(stream, elem_type, len, false)?;
+                if let Some(max_val) = vals.into_iter().filter(|&v| v > 0).max()
+                    && let Some(bucket) = state.bucket_mut(prefix)
+                    && bucket.feed_forward_length.is_none()
+                {
+                    bucket.feed_forward_length = Some(max_val);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    discard_array_elements_geom(stream, elem_type, len, 0)
+}
+
+/// Reports whether a GGUF metadata type discriminant is a signed or unsigned integer scalar.
+///
+/// Accepts `value_type`. Returns `true` for `UINT8`..`INT32`, `UINT64`, and `INT64`. Performs no I/O.
+fn is_gguf_int_type(value_type: u32) -> bool {
+    matches!(
+        value_type,
+        GGUF_TYPE_UINT8
+            | GGUF_TYPE_INT8
+            | GGUF_TYPE_UINT16
+            | GGUF_TYPE_INT16
+            | GGUF_TYPE_UINT32
+            | GGUF_TYPE_INT32
+            | GGUF_TYPE_UINT64
+            | GGUF_TYPE_INT64
+    )
+}
+
+/// Reads an entire small integer/boolean GGUF array atomically into `Vec<u64>`.
+///
+/// Accepts `stream`, validated `elem_type`, `len` (`<= 1024`), and `allow_bool`. Checks that the
+/// full array fits inside `prefix_len` before reading so partial vectors are never committed.
+/// Returns `Ok(Vec<u64>)` or [`GeomScanErr`].
+fn read_geom_u64_array<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    elem_type: u32,
+    len: u64,
+    allow_bool: bool,
+) -> Result<Vec<u64>, GeomScanErr> {
+    let elem_size = fixed_scalar_byte_size(elem_type).ok_or_else(|| {
+        GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            format!("unsupported GGUF geometry array element type {elem_type}"),
+        ))
+    })?;
+    let total_bytes = len.checked_mul(elem_size).ok_or_else(|| {
+        GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            "GGUF geometry array byte length overflowed u64",
+        ))
+    })?;
+    stream.ensure_bytes(total_bytes)?;
+
+    let mut out = Vec::with_capacity(len as usize);
+    for _ in 0..len {
+        let val = if allow_bool && elem_type == GGUF_TYPE_BOOL {
+            u64::from(stream.read_bool_geom()?)
+        } else {
+            let signed = stream.read_int_geom(elem_type)?;
+            u64::try_from(signed).map_err(|_| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF geometry array element must be non-negative",
+                ))
+            })?
+        };
+        out.push(val);
+    }
+    Ok(out)
+}
+
+/// Prefix-aware zero-overshoot string-array discarder for geometry scanning.
+///
+/// Accepts `stream` and element count `len`. Validates minimum wire footprint (`len * 8`) against
+/// `object_len` and `GGUF_MAX_READ_BYTES` first, short-circuits cleanly to `Truncated` in `Prefix`
+/// mode when `min_total` exceeds `prefix_len`, and otherwise uses a provable-window 64 KiB buffer
+/// with zero overshoot. Returns `Ok(())` or [`GeomScanErr`].
+fn discard_string_array_geom<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    len: u64,
+) -> Result<(), GeomScanErr> {
+    if len == 0 {
+        return Ok(());
+    }
+    let min_total = stream.validate_array_min_in_object(len, 8)?;
+    if min_total > stream.cursor.remaining_in_limit() {
+        return if stream.is_prefix {
+            Err(GeomScanErr::Truncated)
+        } else {
+            Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF array minimum byte length exceeds remaining file size",
+            )))
+        };
+    }
+
+    let buf_cap = usize::try_from(len.saturating_mul(16))
+        .unwrap_or(GGUF_STRING_ARRAY_BUF_BYTES)
+        .clamp(8, GGUF_STRING_ARRAY_BUF_BYTES);
+    let mut buf = vec![0u8; buf_cap];
+    let mut buf_pos: usize = 0;
+    let mut buf_len: usize = 0;
+    let mut rem: u64 = len;
+
+    while rem > 0 {
+        let avail = buf_len - buf_pos;
+        if avail < 8 {
+            if avail > 0 && buf_pos > 0 {
+                buf.copy_within(buf_pos..buf_len, 0);
+            }
+            buf_pos = 0;
+            buf_len = avail;
+
+            let need_min = (8 - buf_len) as u64;
+            stream.ensure_bytes(need_min)?;
+
+            let provable_min = rem.saturating_mul(8).saturating_sub(buf_len as u64);
+            let rem_budget = GGUF_MAX_READ_BYTES.saturating_sub(stream.cursor.bytes_examined());
+            let rem_file = stream.cursor.remaining_in_limit();
+            let max_safe = provable_min.min(rem_budget).min(rem_file);
+            let to_read = if max_safe < need_min {
+                need_min as usize
+            } else {
+                (buf.len() - buf_len).min(usize::try_from(max_safe).unwrap_or(buf.len()))
+            };
+
+            stream
+                .cursor
+                .read_exact(&mut buf[buf_len..buf_len + to_read])
+                .map_err(|err| GeomScanErr::Fatal(map_io_error(err)))?;
+            buf_len += to_read;
+        }
+
+        let len_bytes: [u8; 8] = [
+            buf[buf_pos],
+            buf[buf_pos + 1],
+            buf[buf_pos + 2],
+            buf[buf_pos + 3],
+            buf[buf_pos + 4],
+            buf[buf_pos + 5],
+            buf[buf_pos + 6],
+            buf[buf_pos + 7],
+        ];
+        buf_pos += 8;
+        rem -= 1;
+
+        let str_len = decode_u64_endian(len_bytes, stream.is_big_endian);
+        let body_avail = (buf_len - buf_pos) as u64;
+        if str_len <= body_avail {
+            buf_pos += str_len as usize;
+        } else {
+            buf_pos = 0;
+            buf_len = 0;
+            let tail = str_len - body_avail;
+            stream.discard_exact_geom(tail)?;
+        }
+    }
+
+    debug_assert_eq!(buf_pos, buf_len);
+    Ok(())
+}
+
+/// Prefix-aware recursive discarder for arbitrary GGUF arrays up to nesting depth 8.
+///
+/// Accepts `stream`, element discriminant `elem_type`, count `len`, and nesting `depth`.
+/// Validates nesting depth, discriminant, object bounds, and byte budget before returning
+/// `Truncated` in `Prefix` mode. Returns `Ok(())` or [`GeomScanErr`].
+fn discard_array_elements_geom<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    elem_type: u32,
+    len: u64,
+    depth: usize,
+) -> Result<(), GeomScanErr> {
+    if depth >= GGUF_MAX_ARRAY_DEPTH {
+        return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            format!("GGUF array nesting exceeds maximum depth {GGUF_MAX_ARRAY_DEPTH}"),
+        )));
+    }
+    if let Some(elem_size) = fixed_scalar_byte_size(elem_type) {
+        let total = len.checked_mul(elem_size).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF primitive array byte size overflowed u64",
+            ))
+        })?;
+        return stream.discard_exact_geom(total);
+    }
+
+    match elem_type {
+        GGUF_TYPE_STRING => discard_string_array_geom(stream, len),
+        GGUF_TYPE_ARRAY => {
+            let min_total = stream.validate_array_min_in_object(len, 12)?;
+            if min_total > stream.cursor.remaining_in_limit() {
+                return if stream.is_prefix {
+                    Err(GeomScanErr::Truncated)
+                } else {
+                    Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                        "model_header_malformed",
+                        "GGUF array minimum byte length exceeds remaining file size",
+                    )))
+                };
+            }
+            for _ in 0..len {
+                let nested_type = stream.read_u32_geom()?;
+                let nested_len = stream.read_u64_geom()?;
+                discard_array_elements_geom(stream, nested_type, nested_len, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+            "model_header_malformed",
+            format!("unsupported GGUF array element type {elem_type}"),
+        ))),
+    }
+}
+
+/// Reports whether a GGUF tensor name belongs to a transformer/SSM layer block rather than embeddings/projectors.
+///
+/// Accepts a validated UTF-8 tensor `name`. Returns `true` for standard layer-block prefixes
+/// (`blk.*`, `layers.*`, `model.layers.*`, `enc.blk.*`, `dec.blk.*`), and `false` for non-block
+/// tensors (`token_embd.*`, `output.*`, `v.*`, `mm.*`, etc.). Performs no I/O and cannot fail.
+fn is_block_tensor_name(name: &str) -> bool {
+    name.starts_with("blk.")
+        || name.starts_with("layers.")
+        || name.starts_with("model.layers.")
+        || name.starts_with("enc.blk.")
+        || name.starts_with("dec.blk.")
+}
+
+/// Scans the entire GGUF tensor directory and computes exact unpadded byte totals without reading weights.
+///
+/// Accepts `stream`, validated `tensor_count`, and validated `alignment`. Validates contiguous
+/// aligned tensor layout and `tensor_data_start + max_unpadded_end <= object_len`, returning
+/// `(GgufTensorInventory, dir_end_offset)` strictly on full directory completion, or
+/// [`GeomScanErr::Truncated`] in `Prefix` mode / [`GeomScanErr::Fatal`] on corruption.
+fn scan_geom_tensor_directory<R: Read + Seek>(
+    stream: &mut GeomCursor<R>,
+    tensor_count: u64,
+    alignment: u64,
+) -> Result<(GgufTensorInventory, u64), GeomScanErr> {
+    let mut by_dtype: BTreeMap<String, GgufDtypeStats> = BTreeMap::new();
+    let mut total_elements: u64 = 0;
+    let mut total_unpadded: u64 = 0;
+    let mut block_unpadded: u64 = 0;
+    let mut non_block_unpadded: u64 = 0;
+    let mut largest_known: Option<u64> = None;
+    let mut has_unknown_dtype_extent = false;
+    let mut block_unknown = false;
+    let mut non_block_unknown = false;
+    let mut expected_offset: u64 = 0;
+    let mut max_unpadded_end: u64 = 0;
+    let mut weight_ranges_unverified = false;
+    let mut name_buf = [0u8; GGUF_MAX_TENSOR_NAME_LEN as usize];
+
+    for _ in 0..tensor_count {
+        let name_len = stream.read_u64_geom()?;
+        if name_len == 0 || name_len > GGUF_MAX_TENSOR_NAME_LEN {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                format!(
+                    "GGUF tensor name length ({name_len}) is outside 1..={GGUF_MAX_TENSOR_NAME_LEN}"
+                ),
+            )));
+        }
+        stream.ensure_bytes(name_len)?;
+        let name_slice = &mut name_buf[..name_len as usize];
+        stream.read_exact_geom(name_slice)?;
+        let tensor_name = std::str::from_utf8(name_slice).map_err(|_| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF tensor name is not valid UTF-8",
+            ))
+        })?;
+        let is_block = is_block_tensor_name(tensor_name);
+
+        let n_dims = stream.read_u32_geom()?;
+        if n_dims > GGUF_MAX_TENSOR_DIMS {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                format!("GGUF tensor n_dims ({n_dims}) exceeds cap ({GGUF_MAX_TENSOR_DIMS})"),
+            )));
+        }
+
+        let mut first_dim: u64 = 0;
+        let mut rest_elems: u64 = 1;
+        let mut tensor_elems: u64 = 1;
+        for dim_idx in 0..n_dims {
+            let dim = stream.read_u64_geom()?;
+            if dim_idx == 0 {
+                first_dim = dim;
+            } else {
+                rest_elems = rest_elems.checked_mul(dim).ok_or_else(|| {
+                    GeomScanErr::Fatal(ModelReaderError::fatal(
+                        "model_header_malformed",
+                        "GGUF tensor dimension product overflowed u64",
+                    ))
+                })?;
+            }
+            tensor_elems = tensor_elems.checked_mul(dim).ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF tensor dimension product overflowed u64",
+                ))
+            })?;
+        }
+        total_elements = total_elements.checked_add(tensor_elems).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF cumulative parameter count overflowed u64",
+            ))
+        })?;
+
+        let ggml_type = stream.read_u32_geom()?;
+        let type_info = ggml_type_info(ggml_type).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                format!("unsupported GGUF tensor ggml_type {ggml_type}"),
+            ))
+        })?;
+
+        let offset = stream.read_u64_geom()?;
+        if !offset.is_multiple_of(alignment) {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF tensor data offset is not aligned to general.alignment",
+            )));
+        }
+
+        let dtype_stats = by_dtype
+            .entry(type_info.label.into_owned())
+            .or_insert_with(|| GgufDtypeStats {
+                tensor_count: 0,
+                elements: 0,
+                unpadded_bytes: type_info.quant_size.map(|_| 0),
+            });
+        dtype_stats.tensor_count = dtype_stats.tensor_count.checked_add(1).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF dtype tensor count overflowed u64",
+            ))
+        })?;
+        dtype_stats.elements = dtype_stats
+            .elements
+            .checked_add(tensor_elems)
+            .ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF dtype element count overflowed u64",
+                ))
+            })?;
+
+        if let Some(quant_size) = type_info.quant_size {
+            if !weight_ranges_unverified {
+                if offset != expected_offset {
+                    return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                        "model_header_malformed",
+                        "GGUF tensor data offset does not match contiguous aligned layout",
+                    )));
+                }
+            } else if offset < expected_offset {
+                return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF tensor data offset overlaps earlier tensor range",
+                )));
+            }
+            let byte_extent = compute_gguf_tensor_byte_extent(
+                n_dims,
+                first_dim,
+                rest_elems,
+                tensor_elems,
+                quant_size,
+            )?;
+            let unpadded_end = offset.checked_add(byte_extent).ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF tensor offset plus byte extent overflowed u64",
+                ))
+            })?;
+            max_unpadded_end = max_unpadded_end.max(unpadded_end);
+            let padded_size = align_up_checked(byte_extent, alignment).ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF aligned tensor size overflowed u64",
+                ))
+            })?;
+            expected_offset = offset.checked_add(padded_size).ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF next expected tensor offset overflowed u64",
+                ))
+            })?;
+
+            if let Some(prev) = dtype_stats.unpadded_bytes {
+                dtype_stats.unpadded_bytes =
+                    Some(prev.checked_add(byte_extent).ok_or_else(|| {
+                        GeomScanErr::Fatal(ModelReaderError::fatal(
+                            "model_header_malformed",
+                            "GGUF dtype byte sum overflowed u64",
+                        ))
+                    })?);
+            }
+            total_unpadded = total_unpadded.checked_add(byte_extent).ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF total unpadded byte sum overflowed u64",
+                ))
+            })?;
+            if is_block {
+                block_unpadded = block_unpadded.checked_add(byte_extent).ok_or_else(|| {
+                    GeomScanErr::Fatal(ModelReaderError::fatal(
+                        "model_header_malformed",
+                        "GGUF block unpadded byte sum overflowed u64",
+                    ))
+                })?;
+            } else {
+                non_block_unpadded =
+                    non_block_unpadded.checked_add(byte_extent).ok_or_else(|| {
+                        GeomScanErr::Fatal(ModelReaderError::fatal(
+                            "model_header_malformed",
+                            "GGUF non-block unpadded byte sum overflowed u64",
+                        ))
+                    })?;
+            }
+            largest_known = Some(largest_known.map_or(byte_extent, |prev| prev.max(byte_extent)));
+        } else {
+            if !weight_ranges_unverified {
+                if offset != expected_offset {
+                    return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                        "model_header_malformed",
+                        "GGUF tensor data offset does not match contiguous aligned layout",
+                    )));
+                }
+            } else if offset < expected_offset {
+                return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF tensor data offset overlaps earlier tensor range",
+                )));
+            }
+            max_unpadded_end = max_unpadded_end.max(offset);
+            expected_offset = offset;
+            weight_ranges_unverified = true;
+            has_unknown_dtype_extent = true;
+            dtype_stats.unpadded_bytes = None;
+            if is_block {
+                block_unknown = true;
+            } else {
+                non_block_unknown = true;
+            }
+        }
+    }
+
+    let dir_end = stream.cursor.position();
+    if tensor_count > 0 {
+        let tensor_data_start = align_up_checked(dir_end, alignment).ok_or_else(|| {
+            GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF aligned tensor_data_start overflowed u64",
+            ))
+        })?;
+        let required_end = tensor_data_start
+            .checked_add(max_unpadded_end)
+            .ok_or_else(|| {
+                GeomScanErr::Fatal(ModelReaderError::fatal(
+                    "model_header_malformed",
+                    "GGUF weight section end offset overflowed u64",
+                ))
+            })?;
+        if required_end > stream.object_len {
+            return Err(GeomScanErr::Fatal(ModelReaderError::fatal(
+                "model_header_malformed",
+                "GGUF tensor weight section extends past end of file",
+            )));
+        }
+    }
+
+    Ok((
+        GgufTensorInventory {
+            total_tensors: tensor_count,
+            total_elements,
+            total_unpadded_bytes: (!has_unknown_dtype_extent).then_some(total_unpadded),
+            block_unpadded_bytes: (!block_unknown).then_some(block_unpadded),
+            non_block_unpadded_bytes: (!non_block_unknown).then_some(non_block_unpadded),
+            largest_tensor_bytes: if has_unknown_dtype_extent {
+                None
+            } else {
+                largest_known
+            },
+            by_dtype,
+            has_unknown_dtype_extent,
+        },
+        dir_end,
+    ))
 }
 
 #[cfg(test)]

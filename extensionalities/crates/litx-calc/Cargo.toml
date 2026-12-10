@@ -1,0 +1,15 @@
+[package]
+# Package: glassbox-calc pure-Rust local LLM inference fit and speed calculator.
+# File: Cargo.toml.
+# Responsibility: Declare zero-network, zero-async domain dependencies for glassbox-calc.
+name = "glassbox-calc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Pure-Rust local LLM inference memory fit and performance calculator"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

@@ -76,9 +76,9 @@
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "f4f262c0f8595194e42687f47e6e624a541c4c137eed151b925b3d73f68c5ad0",
-      "size": 1853,
-      "body_sha256": "aa867fee58f75d6fb42432087b674d152a7280fac60d6e6279f1fce9913069e7",
+      "sha256": "6147ca70d16498aef18fc3bc0d84cdd6703adb1f750578660794092a00725232",
+      "size": 2222,
+      "body_sha256": "4b6b8c16524e47b23c75d651c2c487779e904ed46fd040389021cf7e7a9f872f",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -107,7 +107,7 @@
               "anchor": "glassbox-user-documentation",
               "title": "Glassbox user documentation",
               "start_line": 8,
-              "end_line": 26,
+              "end_line": 27,
               "parent": null
             }
           ],
@@ -139,13 +139,13 @@
         "automation",
         "directory",
         "inventories",
-        "scripted",
         "dircompanioncache",
         "command",
         "scoped",
-        "capped",
         "directories",
-        "optional"
+        "error",
+        "optional",
+        "duplicated"
       ],
       "domains": [],
       "systems": [],
@@ -155,33 +155,33 @@
           "automation",
           "directory",
           "inventories",
-          "scripted",
           "dircompanioncache",
           "command",
           "scoped",
-          "capped",
           "directories",
-          "optional"
+          "error",
+          "optional",
+          "duplicated"
         ],
         "tags_source": "atlas",
         "generated_tags": [
           "automation",
           "directory",
           "inventories",
-          "scripted",
           "dircompanioncache",
           "command",
           "scoped",
-          "capped",
           "directories",
-          "optional"
+          "error",
+          "optional",
+          "duplicated"
         ]
       },
       "filename": "automation.md",
       "url": "./automation.md",
-      "sha256": "4cbbd4ef510e9eada5ed4576a1200aff8c6af6b4d4a4bd1a71fa9d14006435d3",
-      "size": 15058,
-      "body_sha256": "58f0b3e5de8ab3c2c075ea5f1e83fecfa9697a546e009579e25005a21ecbb717",
+      "sha256": "a6d42b9305ef59b2f9cfa7f36eb598c23a74401eb9530568c1e0f15c0fe815fd",
+      "size": 17518,
+      "body_sha256": "3b3b6f1814aa38af6045a689faafe9ad097466df7976d231ee589829bef76ccd",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -193,13 +193,13 @@
             "automation",
             "directory",
             "inventories",
-            "scripted",
             "dircompanioncache",
             "command",
             "scoped",
-            "capped",
             "directories",
-            "optional"
+            "error",
+            "optional",
+            "duplicated"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -210,7 +210,7 @@
               "anchor": "automation-and-directory-inventories",
               "title": "Automation and directory inventories",
               "start_line": 11,
-              "end_line": 286,
+              "end_line": 327,
               "parent": null
             },
             {
@@ -249,52 +249,73 @@
               "parent": "automation-and-directory-inventories"
             },
             {
+              "anchor": "offline-and-ci-model-fit-checks-calc-modelfit",
+              "title": "Offline and CI model-fit checks (calc modelfit)",
+              "start_line": 139,
+              "end_line": 179,
+              "parent": "automation-and-directory-inventories"
+            },
+            {
+              "anchor": "origin-restricted-hugging-face-authentication",
+              "title": "Origin-restricted Hugging Face authentication",
+              "start_line": 161,
+              "end_line": 169,
+              "parent": "offline-and-ci-model-fit-checks-calc-modelfit"
+            },
+            {
+              "anchor": "scripted-exit-code-handling-calc-modelfit",
+              "title": "Scripted exit-code handling (calc modelfit)",
+              "start_line": 170,
+              "end_line": 179,
+              "parent": "offline-and-ci-model-fit-checks-calc-modelfit"
+            },
+            {
               "anchor": "continuous-integration",
               "title": "Continuous integration",
-              "start_line": 139,
-              "end_line": 165,
+              "start_line": 180,
+              "end_line": 206,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "local-build-cleanup",
               "title": "Local build cleanup",
-              "start_line": 166,
-              "end_line": 180,
+              "start_line": 207,
+              "end_line": 221,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "branch-and-merge-policy",
               "title": "Branch and merge policy",
-              "start_line": 181,
-              "end_line": 194,
+              "start_line": 222,
+              "end_line": 235,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "weekly-upstream-synchronization",
               "title": "Weekly upstream synchronization",
-              "start_line": 195,
-              "end_line": 213,
+              "start_line": 236,
+              "end_line": 254,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "one-time-activation-checklist",
               "title": "One-time activation checklist",
-              "start_line": 214,
-              "end_line": 236,
+              "start_line": 255,
+              "end_line": 277,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "drive-glassbox-from-python",
               "title": "Drive Glassbox from Python",
-              "start_line": 237,
-              "end_line": 280,
+              "start_line": 278,
+              "end_line": 321,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 281,
-              "end_line": 286,
+              "start_line": 322,
+              "end_line": 327,
               "parent": "automation-and-directory-inventories"
             }
           ],
@@ -305,13 +326,13 @@
             "automation",
             "directory",
             "inventories",
-            "scripted",
             "dircompanioncache",
             "command",
             "scoped",
-            "capped",
             "directories",
-            "optional"
+            "error",
+            "optional",
+            "duplicated"
           ],
           "collection_root": ".."
         }
@@ -331,8 +352,8 @@
         "authoritative",
         "manage",
         "persistent",
-        "complex",
-        "routes"
+        "estimate",
+        "complex"
       ],
       "domains": [],
       "systems": [],
@@ -347,8 +368,8 @@
           "authoritative",
           "manage",
           "persistent",
-          "complex",
-          "routes"
+          "estimate",
+          "complex"
         ],
         "tags_source": "atlas",
         "generated_tags": [
@@ -360,15 +381,15 @@
           "authoritative",
           "manage",
           "persistent",
-          "complex",
-          "routes"
+          "estimate",
+          "complex"
         ]
       },
       "filename": "cli.md",
       "url": "./cli.md",
-      "sha256": "fdeb34de966d2d944eb703fa4d1bdfbaf09d7fa73298e33daac1da286a323b7f",
-      "size": 14909,
-      "body_sha256": "366cd76ba2709fff2496eb2c409dff01fcea4d0d8d83d66eddb4a1e734c5f49d",
+      "sha256": "380d3aea35ae6d4cec8b8411fce669bd04a0d4dbd1045649a7d0925088c7e65b",
+      "size": 20522,
+      "body_sha256": "16009252842c40404e55429ed0a084e371b61e5d9c959600026e2ad76569295b",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -385,8 +406,8 @@
             "authoritative",
             "manage",
             "persistent",
-            "complex",
-            "routes"
+            "estimate",
+            "complex"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -397,70 +418,84 @@
               "anchor": "cli-reference-and-parsing",
               "title": "CLI reference and parsing",
               "start_line": 8,
-              "end_line": 207,
+              "end_line": 269,
               "parent": null
             },
             {
               "anchor": "command-surface",
               "title": "Command surface",
               "start_line": 13,
-              "end_line": 22,
+              "end_line": 23,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "upstream-parsing-parse",
               "title": "Upstream parsing: parse",
-              "start_line": 23,
-              "end_line": 37,
+              "start_line": 24,
+              "end_line": 38,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "inspection-inspect",
               "title": "Inspection: inspect",
-              "start_line": 38,
-              "end_line": 77,
+              "start_line": 39,
+              "end_line": 78,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "extraction-extract",
               "title": "Extraction: extract",
-              "start_line": 78,
-              "end_line": 131,
+              "start_line": 79,
+              "end_line": 132,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "model-configuration-models",
               "title": "Model configuration: models",
-              "start_line": 132,
-              "end_line": 171,
+              "start_line": 133,
+              "end_line": 172,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "media-and-asr-environment-variables",
               "title": "Media and ASR environment variables",
-              "start_line": 152,
-              "end_line": 171,
+              "start_line": 153,
+              "end_line": 172,
               "parent": "model-configuration-models"
+            },
+            {
+              "anchor": "inference-calculator-calc-modelfit",
+              "title": "Inference calculator: calc modelfit",
+              "start_line": 173,
+              "end_line": 231,
+              "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "calc-modelfit-exit-codes-and-recovery",
+              "title": "calc modelfit exit codes and recovery",
+              "start_line": 221,
+              "end_line": 231,
+              "parent": "inference-calculator-calc-modelfit"
             },
             {
               "anchor": "exit-statuses",
               "title": "Exit statuses",
-              "start_line": 172,
-              "end_line": 188,
+              "start_line": 232,
+              "end_line": 250,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "command-and-file-collisions",
               "title": "Command and file collisions",
-              "start_line": 189,
-              "end_line": 193,
+              "start_line": 251,
+              "end_line": 255,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "migrations",
               "title": "Migrations",
-              "start_line": 194,
-              "end_line": 207,
+              "start_line": 256,
+              "end_line": 269,
               "parent": "cli-reference-and-parsing"
             }
           ],
@@ -476,8 +511,8 @@
             "authoritative",
             "manage",
             "persistent",
-            "complex",
-            "routes"
+            "estimate",
+            "complex"
           ],
           "collection_root": ".."
         }
@@ -1441,11 +1476,11 @@
         "programmatic",
         "separates",
         "downstream",
+        "separate",
         "liteparse",
         "upstream",
         "examples",
         "placeholders",
-        "row",
         "larger"
       ],
       "domains": [],
@@ -1457,11 +1492,11 @@
           "programmatic",
           "separates",
           "downstream",
+          "separate",
           "liteparse",
           "upstream",
           "examples",
           "placeholders",
-          "row",
           "larger"
         ],
         "tags_source": "atlas",
@@ -1470,19 +1505,19 @@
           "programmatic",
           "separates",
           "downstream",
+          "separate",
           "liteparse",
           "upstream",
           "examples",
           "placeholders",
-          "row",
           "larger"
         ]
       },
       "filename": "reports.md",
       "url": "./reports.md",
-      "sha256": "b0bbab637f5bebbb9cd5347d27ff85fd8f100fe4fc5d690a3430acbe3b6c5c49",
-      "size": 17557,
-      "body_sha256": "b574494c9eb8ebb8656114001ae91dcf3c2f815fc42d00fdbd3ec1bebee49a36",
+      "sha256": "f48480e26586be970d0a13ef5b7351f3039bae0befd45a79052ac83ba87d2bac",
+      "size": 27524,
+      "body_sha256": "a7233353f280c6e111eecda311a95ae6f69fe6bffb71fbf2a09ffca8b362529a",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1495,11 +1530,11 @@
             "programmatic",
             "separates",
             "downstream",
+            "separate",
             "liteparse",
             "upstream",
             "examples",
             "placeholders",
-            "row",
             "larger"
           ],
           "canonical_tags": [],
@@ -1511,70 +1546,91 @@
               "anchor": "reports-and-programmatic-use",
               "title": "Reports and programmatic use",
               "start_line": 11,
-              "end_line": 390,
+              "end_line": 531,
               "parent": null
             },
             {
               "anchor": "inspect-report-schema-v3",
               "title": "Inspect report (schema v3)",
-              "start_line": 21,
-              "end_line": 248,
+              "start_line": 22,
+              "end_line": 249,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "structured-shape-example-structureshape",
               "title": "Structured shape example (structure.shape)",
-              "start_line": 80,
-              "end_line": 161,
+              "start_line": 81,
+              "end_line": 162,
               "parent": "inspect-report-schema-v3"
             },
             {
               "anchor": "ai-model-example-structuremodel",
               "title": "AI model example (structure.model)",
-              "start_line": 162,
-              "end_line": 248,
+              "start_line": 163,
+              "end_line": 249,
               "parent": "inspect-report-schema-v3"
             },
             {
               "anchor": "extract-report-schema-v3",
               "title": "Extract report (schema v3)",
-              "start_line": 249,
-              "end_line": 315,
+              "start_line": 250,
+              "end_line": 316,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "media-extraction-receipts-media",
               "title": "Media extraction receipts (media)",
-              "start_line": 307,
-              "end_line": 315,
+              "start_line": 308,
+              "end_line": 316,
               "parent": "extract-report-schema-v3"
+            },
+            {
+              "anchor": "inference-calculator-reports-calc-modelfit",
+              "title": "Inference calculator reports (calc modelfit)",
+              "start_line": 317,
+              "end_line": 456,
+              "parent": "reports-and-programmatic-use"
+            },
+            {
+              "anchor": "default-text-layout-99-column-jargon-firewall",
+              "title": "Default text layout (99-column Jargon Firewall)",
+              "start_line": 324,
+              "end_line": 367,
+              "parent": "inference-calculator-reports-calc-modelfit"
+            },
+            {
+              "anchor": "projectionreport-json-schema_version-1",
+              "title": "ProjectionReport JSON (schema_version: 1)",
+              "start_line": 368,
+              "end_line": 456,
+              "parent": "inference-calculator-reports-calc-modelfit"
             },
             {
               "anchor": "migration-from-v2-and-legacy-shapes",
               "title": "Migration from v2 and legacy shapes",
-              "start_line": 316,
-              "end_line": 326,
+              "start_line": 457,
+              "end_line": 467,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "rust-api",
               "title": "Rust API",
-              "start_line": 327,
-              "end_line": 372,
+              "start_line": 468,
+              "end_line": 513,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "build-from-source",
               "title": "Build from source",
-              "start_line": 373,
-              "end_line": 385,
+              "start_line": 514,
+              "end_line": 526,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 386,
-              "end_line": 390,
+              "start_line": 527,
+              "end_line": 531,
               "parent": "reports-and-programmatic-use"
             }
           ],
@@ -1586,11 +1642,11 @@
             "programmatic",
             "separates",
             "downstream",
+            "separate",
             "liteparse",
             "upstream",
             "examples",
             "placeholders",
-            "row",
             "larger"
           ],
           "collection_root": ".."

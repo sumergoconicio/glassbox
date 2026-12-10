@@ -3,6 +3,7 @@
 > What's in the box?!
 
 Glassbox parses, inspects, and extracts documents locally.
+It also estimates local LLM memory fit, chat length, and speed before you download weights.
 It reports file identity and structure without cloud services.
 It builds on [LiteParse](https://github.com/run-llama/liteparse) and adds a local triage layer.
 
@@ -44,18 +45,37 @@ Read [Local build cleanup](docs/automation.md#local-build-cleanup) for disposabl
 
 ## Usage
 
-Glassbox handles three tasks:
+Glassbox handles four tasks:
 
 | Task | Command | Output |
 | --- | --- | --- |
 | Parse like upstream LiteParse | `glassbox parse FILE [ARGS]` | Full upstream behavior: commands, options, exit codes, and files. |
 | Triage a file without reading content | `glassbox inspect PATH` | Schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness. Inspects documents, datasets, Apache Arrow/Feather, and AI models (`GGUF`, `Safetensors`, `ONNX`) with zero body, row, weight, or OCR output. |
 | Extract document content | `glassbox extract PATH [--pages ...]` | Full document or selected units as `bodymatter:v1` Markdown, plain text, or v3 JSON. Local OCR runs only where needed. |
+| Estimate local LLM fit | `glassbox calc modelfit TARGET` | 6-column memory fit, chat length, and speed table (or schema v1 JSON) for Hugging Face or local models. Requires no local inference runtime. |
 
 Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
 Pass `--batch` to `inspect` or `extract` to read JSONL requests from stdin.
 Pass `--no-companions` to `glassbox inspect` to disable sibling companion reads for AI models.
 See the [CLI reference](docs/cli.md) for every flag and migration note.
+
+### Check local LLM fit before downloading
+
+Run `glassbox calc modelfit` on a Hugging Face URL, repo ID, or local model path.
+Glassbox reads only bounded metadata and needs no installed inference runtime.
+
+```sh
+"$GLASSBOX" calc modelfit https://huggingface.co/Qwen/Qwen2.5-32B-Instruct
+"$GLASSBOX" calc modelfit /path/to/local-model-dir --offline --host psychedervish
+```
+
+The command exits 0 for every valid calculation, including when no version fits.
+It prints a 3-field header and a 6-column table ready to paste into an AI agent.
+Columns cover `Version`, `Download`, `Fit`, `Chat Length`, `Estimated`, and `Theoretical`.
+Pass `--format json` for a schema v1 JSON report, or `--verbose` for per-pool memory details.
+If a gated repository fails with exit 2, set `HF_TOKEN` or pass a local path with `--offline`.
+If a command exits 1, fix the conflicting flag or invalid host profile reported on stderr.
+Read the [CLI reference](docs/cli.md#inference-calculator-calc-modelfit) and [Reports](docs/reports.md#inference-calculator-reports-calc-modelfit) for flags and schemas.
 
 These older README sections live in the user guides:
 
