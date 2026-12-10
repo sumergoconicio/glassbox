@@ -17,6 +17,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 mod batch;
+mod calc;
 mod inventory;
 mod media;
 mod models;
@@ -55,6 +56,8 @@ enum Commands {
     Extract(Box<ExtractArgs>),
     /// Manage persistent model endpoints and capability bindings (`models.json`).
     Models(ModelsArgs),
+    /// Estimate local LLM memory fit, context capacity, and inference speed.
+    Calc(calc::CalcArgs),
     /// Print the upstream library's default configuration as JSON.
     Defaults,
 }
@@ -601,6 +604,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .block_on(upstream::run());
     }
     reject_inspect_content_flags(&args);
+    let is_calc_route = args.get(1).is_some_and(|argument| argument == "calc");
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -609,7 +613,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             );
             let _ = error.print();
-            std::process::exit(if success { 0 } else { 64 });
+            let err_exit = if is_calc_route { 1 } else { 64 };
+            std::process::exit(if success { 0 } else { err_exit });
         }
     };
     match cli.command {
@@ -867,6 +872,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = run_models_command(args) {
                 eprintln!("error: {error}");
                 std::process::exit(i32::from(error.exit_code()));
+            }
+        }
+        Commands::Calc(args) => {
+            let code = calc::run_calc_command(args);
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Commands::Defaults => {

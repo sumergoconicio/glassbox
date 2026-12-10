@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "API Reference"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH9J3719VX2989Q1VKD"
-tags: ["reports", "programmatic", "separates", "downstream", "liteparse", "upstream", "examples", "placeholders", "row", "larger"]
+tags: ["reports", "programmatic", "separates", "downstream", "separate", "liteparse", "upstream", "examples", "placeholders", "larger"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -14,6 +14,7 @@ Downstream inspection and extraction emit schema version 3 JSON reports (`schema
 The `kind` field separates `"inspect"` from `"extract"`.
 Inspect, extract JSON (`metadata`), `--batch` JSONL (`report`), and directory inventory JSONL (`report`) all emit schema v3.
 There is no `--schema 2` flag.
+`glassbox calc modelfit --format json` emits a separate `ProjectionReport` schema version 1 document (`schema_version: 1`).
 `glassbox parse` keeps upstream LiteParse output formats unchanged.
 
 Strings containing `...` in the examples below are placeholders, not literal CLI output.
@@ -313,6 +314,146 @@ When empty or absent, `media` is omitted so non-media v3 JSON reports stay byte-
 - `media.asr`: `mode`, `backend`, `model`, `provider`, optional `protocol`, optional `language`, `duration_ms`, `sampled_ranges_ms`, `windows_attempted`, and `windows_succeeded`.
 - `media.audio_extract`: `path`, `format`, and `duration_ms`.
 
+## Inference calculator reports (`calc modelfit`)
+
+`glassbox calc modelfit` emits either a 99-column text report (`--format text`, default) or a `ProjectionReport` JSON document (`--format json`).
+Milestone 1 ships an empty embedded `calibration_receipts.json` registry (`"receipts": []`).
+Speed bands therefore use hardware and regime-estimated bounds (`evidence_source: "regime_estimated"`) until Milestone 2 promotes verified empirical receipts.
+Pass `--receipts-file <PATH>` to evaluate custom single-run receipts locally.
+
+### Default text layout (99-column Jargon Firewall)
+
+Default text output stays within 99 display columns and hides internal allocator and evidence enums behind plain labels.
+It starts with a 3-field header:
+
+- `Model:`: Display name, source path or repo ID, parameter count, plain architecture phrase, and optional `reasoning`. MoE models also show active parameters.
+- `Hardware:`: Host name, memory capacity summary, optional free disk space, and an override hint when GPU detection is partial.
+- `Setup:`: Plain runner label, effective context length, chat count, and reference task basis. Capped context shows `(model max)`.
+
+A 6-column table follows the header:
+
+| Column | Width | Contents |
+| --- | ---: | --- |
+| `Version` | 24 | Quantization or artifact label. Marks the recommended row with `*` and adds engine tags with `--compare-engines`. |
+| `Download` | 8 | Exact file size for observed artifacts, or `~`-prefixed size estimate for projected quantizations. |
+| `Fit` | 24 | Plain Jargon Firewall verdict: `Fits (X.X GB free)`, `Tight fit (X.X GB free)`, `Slow (uses regular RAM)`, or `Does not fit`. |
+| `Chat Length` | 11 | Max single-chat context length, plus `Q×<ctx>` when `--chats > 1`. On `Does not fit`, shows the shorter viable context when weights fit, or `-` when fixed memory exceeds capacity. |
+| `Estimated` | 16 | Realistic per-sequence decode band (`low-high tok/s`) and task duration (`incl. thinking` for reasoning), `-` for `Does not fit`, or `Unknown`. |
+| `Theoretical` | 11 | Hardware roofline per-sequence decode ceiling (`~X tok/s`), `-` for `Does not fit`, or `Unknown` when bandwidth is unknown. |
+
+Example text output from a local 32.8B dense model evaluated with `--offline --host psychedervish`:
+
+```text
+Model: demo-model (/models/demo-model) · 32.8B params · dense transformer
+Hardware: Apple M4 Pro (48 GB unified, 37.4 GB usable for AI)
+Setup: Standard local runner (shared cache), 32K context, 1 chat · Task: 8K in + 4K out
+
+Version                  Download Fit                      Chat Length Estimated        Theoretical
+------------------------ -------- ------------------------ ----------- ---------------- -----------
+Q4_0 (projected)         ~18 GB   Fits (14.1 GB free)      128K        6.8-9.2 tok/s    ~11 tok/s
+                                                                       ~7-10 min
+Q4_K_M (projected) *     ~19 GB   Fits (12.8 GB free)      128K        6.4-8.7 tok/s    ~11 tok/s
+                                                                       ~7-10 min
+Q8_0 (projected)         ~33 GB   Does not fit             26K         -                -
+
+Best fit: Q4_K_M (projected) (~19 GB)
+```
+
+On `Does not fit` rows, `Chat Length` prints the shorter viable context when weights fit (`max_single_request_ctx > 0`).
+It prints `-` only when fixed memory exceeds capacity (`max_single_request_ctx == 0`).
+The footer prints `Best fit: <label> (<size>)` when a clean fit exists, plus remote disk-space warnings when needed.
+When the recommended row (or every runnable row) omits `task_duration` with a plain reason, the footer adds a `Note:` line.
+Pass `--verbose` to append `Verbose engineering details:` with per-pool peaks, headroom, `gpu_layers`, `alpha_gpu`, `evidence_source`, `receipt_ids`, prefill speed, and `ttft_ms`/`ttvt_ms`.
+
+### `ProjectionReport` JSON (`schema_version: 1`)
+
+Pass `--format json` to print one deterministic pretty-printed JSON object to stdout (`--verbose` does not change JSON output):
+
+```json
+{
+  "schema_version": 1,
+  "model": {
+    "display_name": "demo-model",
+    "source_ref": "/models/demo-model",
+    "architecture_family": "qwen2",
+    "total_params": 32763876352,
+    "max_position_embeddings": 131072,
+    "fit_completeness": "exact",
+    "speed_completeness": "exact"
+  },
+  "hardware": {
+    "profile_id": "psychedervish",
+    "display_name": "Apple M4 Pro (48 GiB Unified)",
+    "probe_confidence": "declarative_preset"
+  },
+  "setup": {
+    "primary_allocator": "llama_cpp_unified",
+    "compare_engines": false,
+    "effective_ctx": 32768,
+    "ctx_capped_to_model_max": false
+  },
+  "rows": [
+    {
+      "row_id": "projected:q4_k_m",
+      "display_label": "Q4_K_M (projected)",
+      "origin": "projected",
+      "quant_id": "Q4_K_M",
+      "artifact_id": null,
+      "download_bytes": 20776902656,
+      "disk_fits": null,
+      "placement": {
+        "allocator": "llama_cpp_unified",
+        "verdict": "fits",
+        "binding_pool_id": "unified",
+        "headroom_bytes": 13786841088,
+        "max_single_request_ctx": 131072,
+        "guaranteed_ctx_at_concurrency": 131072
+      },
+      "speed": {
+        "theoretical_per_seq_tok_s": 10.8,
+        "estimated_per_seq_tok_s": {"low_tok_s": 6.4, "high_tok_s": 8.7},
+        "task_duration_unavailable_reason": null,
+        "evidence_source": "regime_estimated",
+        "receipt_ids": [],
+        "regime_bounds_used": ["gpu_sustained_kernel_eff_0.70_0.95"],
+        "unknown_reason": null
+      },
+      "trade_off_note": "...",
+      "warnings": []
+    }
+  ],
+  "recommended_row_id": "projected:q4_k_m",
+  "warnings": []
+}
+```
+
+The JSON excerpt above omits secondary nested fields for brevity; live output emits every field listed below.
+
+Top-level `ProjectionReport` fields:
+
+- `schema_version`: Always integer `1`.
+- `model`: Normalized `ModelGeometry` carrying identity, parameter counts, `hidden_size`, `vocab_size`, `vision_or_aux_bytes`, `layers`, and `max_position_embeddings`. It also carries completeness grades, `assumptions`, `observed_artifacts`, and `auxiliary_artifacts`.
+- `hardware`: Active `HardwareProfile` (`profile_id`, `display_name`, `memory_topology`, `interconnect_bw_gb_s`, `interconnect_latency_us`, `nvme_read_gb_s`, `compute_ceilings`, `supported_hw_quants`, `free_disk_bytes`, `probe_confidence`, `notes`).
+- `setup`: Resolved `SetupSummary` (`primary_allocator`, `compare_engines`, `workload`, `effective_ctx`, `ctx_capped_to_model_max`).
+- `rows`: Ordered `ProjectionRow` array carrying `row_id`, `display_label`, `origin` (`observed` or `projected`), `quant_id`, `artifact_id`, `download_bytes`, `disk_fits`, `placement`, `speed`, `trade_off_note`, and `warnings`.
+- `recommended_row_id`: Recommended `row_id` string, or `null` when no candidate fits cleanly.
+- `warnings`: Array of report-level factual warning strings.
+
+Key `ProjectionReport` contract rules:
+
+- Byte and token counts serialize as exact integers.
+- `model.observed_artifacts[].largest_tensor_bytes` holds the largest tensor size in bytes observed from GGUF headers for startup scratch sizing, or `null` when unavailable.
+- `model.observed_artifacts[].uninspected_max_shard_bytes` holds the byte size of the largest uninspected shard file when GGUF header inspection is partial, or `null` otherwise. When set, startup scratch uses `max(largest_tensor_bytes, uninspected_max_shard_bytes)` as a provable upper bound. If `largest_tensor_is_lower_bound` is `true` without a shard size, startup scratch falls back to `resident_weight_bytes`.
+- `model.observed_artifacts[].largest_tensor_is_lower_bound` is `true` when Glassbox inspects only part of a GGUF checkpoint, such as a remote split or header-capped package. Startup scratch then uses the provable upper bound from `uninspected_max_shard_bytes`, or falls back to `resident_weight_bytes`. It is `false` for complete local or remote GGUF inspections and for Safetensors artifacts.
+- `rows[].placement` records `allocator`, `verdict` (`fits`, `tight_fit`, `ram_offload_slow`, `does_not_fit`), `tight_margin_bytes`, `binding_pool_id`, `headroom_bytes`, and per-pool budgets (`gpu_pools`, `unified_pool`, `host_ram`).
+- `rows[].placement` also records `gpu_layers_offloaded`, `total_layers`, `alpha_gpu`, `max_single_request_ctx`, `guaranteed_ctx_at_concurrency`, and `notes`.
+- Per-token and storage fields in `rows[].placement` include `kv_bytes_per_token_full`, `recurrent_state_per_seq_bytes`, `nvme_disk_footprint_bytes`, and `nvme_inference_fetch_bytes_per_step`.
+- `rows[].speed` includes `theoretical_per_seq_tok_s`, `theoretical_aggregate_tok_s`, `theoretical_prefill_tok_s`, `estimated_per_seq_tok_s`, `estimated_aggregate_tok_s`, `estimated_prefill_tok_s`, `ttft_ms`, `ttvt_ms`, `task_duration`, `task_duration_unavailable_reason`, `evidence_source`, `receipt_ids`, `regime_bounds_used`, and `unknown_reason`.
+- `rows[].speed.task_duration_unavailable_reason` is a nullable plain string explaining why `task_duration` is `null` on a fitting row. It reports when the reference task exceeds the model's supported chat length or the configured `--ctx` length. When hardware bandwidth is unknown, it still reports that context shortfall alongside unavailable speed. Explicit `--task chat` uses the standard chat task (8K in + 4K out) without reasoning warnings. Explicit `--task reasoning` selects the reasoning task (20K in + 25K out); omitting `--task` auto-detects reasoning from model metadata.
+- When host bandwidth is unknown, numeric speed fields serialize as `null` alongside a plain `unknown_reason` string.
+- `evidence_source` uses `measured_match`, `interpolated`, `regime_estimated`, `ceiling_only`, or `unknown_bandwidth`.
+- In Milestone 1 with embedded registries, populated speed estimates emit `evidence_source: "regime_estimated"` and `receipt_ids: []`.
+
 ## Migration from v2 and legacy shapes
 
 Schema v3 replaces v2 across all inspect, extract, batch, and directory inventory JSON outputs:
@@ -331,7 +472,8 @@ The `glassbox-inspect` crate exposes inspection, extraction, v3 projections, has
 `MetadataReport` and `ExtractReport` use the legacy wrapper layout.
 Serializing either struct directly emits `LEGACY_REPORT_SCHEMA_VERSION` (`schema_version: 2`).
 Project them with `.to_v3(verbose)`, `inspect_to_v3`, or `extract_to_v3` to obtain `InspectReportV3` or `ExtractReportV3`.
-Those v3 types and all CLI commands emit `REPORT_SCHEMA_VERSION` (`schema_version: 3`), the canonical wire layout.
+Those v3 types and the `inspect` and `extract` commands emit `REPORT_SCHEMA_VERSION` (`schema_version: 3`).
+`calc modelfit` emits `ProjectionReport` (`schema_version: 1`).
 
 This example expects `document.txt` to contain at least ten UTF-8 lines:
 

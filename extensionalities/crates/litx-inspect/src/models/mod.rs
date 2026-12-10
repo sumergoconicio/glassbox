@@ -3,11 +3,17 @@
 //! Responsibility: Define canonical AI model metadata types, provenance enums, reader result contracts, and the bounded inspection entry seam for GGUF, Safetensors, ONNX, and local companion enrichment.
 
 pub(crate) mod companions;
+pub(crate) mod geometry;
 pub(crate) mod gguf;
 pub(crate) mod onnx;
 pub(crate) mod safetensors;
 
 pub use companions::{DIR_COMPANION_CACHE_MAX_DIRS, DirCompanionCache};
+pub use geometry::{
+    GgufDtypeStats, GgufGeometryFacts, GgufGeometryRead, GgufReadMode, GgufScanCoverage,
+    GgufTensorInventory, LocalAuxMemberFact, LocalMemberFact, LocalModelFacts, LocalPackageFacts,
+    ModelReadError, read_gguf_geometry, read_local_model_metadata,
+};
 
 use crate::hashing::CompanionFileStat;
 use crate::reports::{Diagnostic, InspectOptions};
@@ -506,7 +512,7 @@ pub(crate) fn inspect_model_from_reader<R: Read + Seek>(
 /// ties deterministically by lexicographical key order) and normalizes common storage labels
 /// (`F8_E4M3` -> `FP8_E4M3`, `F8_E5M2` -> `FP8_E5M2`, `I8` -> `INT8`, `U8` -> `UINT8`).
 /// Returns `None` when `dtypes` is empty. Performs no I/O and cannot fail.
-fn dominant_precision_from_dtypes(dtypes: &BTreeMap<String, u64>) -> Option<String> {
+pub(crate) fn dominant_precision_from_dtypes(dtypes: &BTreeMap<String, u64>) -> Option<String> {
     let mut best: Option<(&str, u64)> = None;
     for (dtype, &count) in dtypes {
         if count == 0 {

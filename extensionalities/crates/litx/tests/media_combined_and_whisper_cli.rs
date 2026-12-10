@@ -1349,7 +1349,7 @@ fn combined_batch_mode_runs_imagegrid_asr_and_extract_audio() {
 ///
 /// Accepts no arguments. Marked `#[ignore]` so CI without the 41 MB local
 /// model bundle stays fast; run explicitly on hosts carrying
-/// `extensionalities/sandbox/spikes/active/whisper-onnx/{models,fixtures/jfk.wav}`
+/// `extensionalities/sandbox/spikes/archived/whisper-onnx/{models,fixtures/jfk.wav}`
 /// and a discoverable ONNX Runtime library (`ORT_DYLIB_PATH` or LiteParse cache).
 /// Clears OpenAI and proxy env vars, runs `glassbox extract <jfk.wav> --asr full
 /// --asr-backend whisper-onnx --asr-model-dir <models> --output-dir <out> --format markdown`,
@@ -1361,7 +1361,7 @@ fn combined_batch_mode_runs_imagegrid_asr_and_extract_audio() {
 #[test]
 fn live_whisper_onnx_jfk() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let spike_root = manifest_dir.join("../../sandbox/spikes/active/whisper-onnx");
+    let spike_root = manifest_dir.join("../../sandbox/spikes/archived/whisper-onnx");
     let models_dir = spike_root.join("models");
     let jfk_wav = spike_root.join("fixtures/jfk.wav");
     assert!(

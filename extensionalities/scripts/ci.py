@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -69,6 +70,12 @@ def run(*args):
 
 
 def workflows():
+    """Lint all downstream Glassbox GitHub Actions workflows with pinned actionlint.
+
+    Accepts no parameters and isolates Go module and build caches under extensionalities/target/workflow-lint.
+    Returns None after actionlint validates glassbox-ci.yml, glassbox-macos-ci.yml, and glassbox-upstream-sync.yml.
+    Raises subprocess.CalledProcessError, subprocess.TimeoutExpired, or FileNotFoundError if Go or actionlint fails.
+    """
     # Pin actionlint; isolate Go's module/build caches from application sources.
     cache = ROOT / "extensionalities/target/workflow-lint"
     env = {
@@ -79,22 +86,94 @@ def workflows():
         ["go", "run", "github.com/rhysd/actionlint/cmd/actionlint@v1.7.12",
          "-shellcheck=", "-pyflakes=",
          ".github/workflows/glassbox-ci.yml",
+         ".github/workflows/glassbox-macos-ci.yml",
          ".github/workflows/glassbox-upstream-sync.yml"],
         cwd=ROOT, env=env, check=True, timeout=240,
     )
 
 
-def smoke():
-    """Exercise release inspect/extract behavior, bodymatter markers, batching, and offline OCR.
+def _build_smoke_gguf():
+    """Build a minimal valid little-endian GGUF v3 binary for offline calculator smoke checks.
 
-    Accepts no parameters and resolves release binaries through CARGO_TARGET_DIR.
-    Returns unit after asserting schema v3 inspection, canonical native-unit extraction,
-    and bodymatter:v1 Markdown markers.
+    Accepts no parameters.
+    Returns bytes containing valid GGUF v3 architectural metadata and one tiny aligned tensor.
+    Raises struct.error only if fixed binary packing constants are invalid.
+    """
+    parts = [b"GGUF", struct.pack("<IQQ", 3, 1, 8)]
+
+    def add_str(key, value):
+        kb, vb = key.encode("utf-8"), value.encode("utf-8")
+        parts.append(struct.pack("<Q", len(kb)) + kb + struct.pack("<IQ", 8, len(vb)) + vb)
+
+    def add_u32(key, value):
+        kb = key.encode("utf-8")
+        parts.append(struct.pack("<Q", len(kb)) + kb + struct.pack("<II", 4, value))
+
+    add_str("general.architecture", "llama")
+    add_str("general.name", "Smoke-Llama-8B")
+    add_u32("general.file_type", 15)
+    add_u32("llama.block_count", 32)
+    add_u32("llama.embedding_length", 4096)
+    add_u32("llama.context_length", 131072)
+    add_u32("llama.attention.head_count", 32)
+    add_u32("llama.attention.head_count_kv", 8)
+
+    tname = b"w"
+    # Tensor header: n_dims(u32=1), ne0(u64=16), dtype(u32=0 F32), offset(u64=0).
+    parts.append(struct.pack("<Q", len(tname)) + tname + struct.pack("<IQIQ", 1, 16, 0, 0))
+    body = b"".join(parts)
+    pad = (32 - (len(body) % 32)) % 32
+    return body + (b"\x00" * (pad + 64))
+
+
+def _smoke_calc(executable, target):
+    """Verify offline `glassbox calc modelfit` JSON v1 and <=100-column text smoke behavior.
+
+    Accepts executable (Path to release glassbox binary) and target (Path to Cargo target dir).
+    Returns None after asserting exit 0, schema_version 1, non-empty rows, and <=100-col text
+    with empty PATH and zero network calls.
+    Raises subprocess errors or AssertionError on contract or exit failures.
+    """
+    env = {**os.environ, "PATH": ""}
+    with tempfile.TemporaryDirectory(prefix="ci-calc-", dir=target) as directory:
+        gguf_path = Path(directory) / "smoke-Q4_K_M.gguf"
+        gguf_path.write_bytes(_build_smoke_gguf())
+
+        json_proc = subprocess.run(
+            [str(executable), "calc", "modelfit", str(gguf_path),
+             "--host", "psychedervish", "--format", "json", "--offline"],
+            cwd=ROOT, env=env, timeout=30, capture_output=True, check=False,
+        )
+        assert json_proc.returncode == 0, json_proc.stderr.decode(errors="replace")
+        calc_report = json.loads(json_proc.stdout)
+        assert calc_report["schema_version"] == 1, calc_report
+        assert calc_report["hardware"]["profile_id"] == "psychedervish", calc_report
+        assert len(calc_report["rows"]) >= 1, calc_report
+
+        text_proc = subprocess.run(
+            [str(executable), "calc", "modelfit", str(gguf_path),
+             "--host", "psychedervish", "--offline"],
+            cwd=ROOT, env=env, timeout=30, capture_output=True, check=False,
+        )
+        assert text_proc.returncode == 0, text_proc.stderr.decode(errors="replace")
+        text_out = text_proc.stdout.decode("utf-8")
+        assert "Model: " in text_out and "Hardware: " in text_out and "Setup: " in text_out
+        for line in text_out.splitlines():
+            assert len(line) <= 100, f"calc text line exceeded 100 cols ({len(line)}): {line}"
+
+
+def smoke():
+    """Exercise release inspect/extract behavior, bodymatter markers, batching, offline OCR, and calc modelfit.
+
+    Accepts no parameters and resolves release binaries and symlinked target directories through CARGO_TARGET_DIR.
+    Returns None after asserting schema v3 inspection, canonical native-unit extraction,
+    bodymatter:v1 Markdown markers, offline OCR, and offline calc modelfit JSON/text checks.
     Raises subprocess errors or AssertionError for contract, alias, or exit failures.
     """
     target = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "extensionalities/target"))
     if not target.is_absolute():
         target = ROOT / target
+    target = target.resolve()
     fixture = ROOT / "extensionalities/fixtures/hello.txt"
     pdf_fixture = ROOT / "extensionalities/fixtures/native.pdf"
     reports = []
@@ -164,7 +243,8 @@ def smoke():
         assert any(item["code"] == "pdf_ocr"
                    for item in report["diagnostics"])
         assert "Native PDF evidence" in report["content"]["units"][0]["text"]
-    print("PASS: metadata inspection, canonical extraction, bodymatter markers, batching, and offline OCR")
+    _smoke_calc(target / "release/glassbox", target)
+    print("PASS: metadata inspection, canonical extraction, bodymatter markers, batching, offline OCR, and offline calc modelfit")
 
 
 def main():
@@ -195,7 +275,7 @@ def main():
     elif args.command == "format":
         # --all also follows local path dependencies; name only our packages.
         run("cargo", "fmt", "--manifest-path", MANIFEST,
-            "-p", "glassbox-cli", "-p", "glassbox-inspect", "--check")
+            "-p", "glassbox-cli", "-p", "glassbox-inspect", "-p", "glassbox-calc", "--check")
     elif args.command == "workflows":
         workflows()
     elif args.command == "check":

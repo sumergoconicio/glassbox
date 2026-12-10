@@ -473,12 +473,13 @@ class GateTests(unittest.TestCase):
             self.assertEqual(accepted, values in valid, values)
 
     def test_real_workflow_checks_matrix_covers_linux_and_macos_with_caches_and_tessdata(self):
-        """Verify glassbox-ci.yml checks matrix covers Linux and macOS with PDFium caches and OCR setup.
+        """Verify blocking Linux CI matrix and non-blocking manual macOS workflow caches and OCR setup.
 
         Accepts only self (GateTests).
-        Returns None after asserting matrix OS legs, PDFium cache paths, and OS-specific
-        TESSDATA_PREFIX/Homebrew configuration inside the checks job.
-        Raises AssertionError or OSError if the workflow file cannot be read or any contract regresses.
+        Returns None after asserting Linux x64/ARM64 matrix legs, PDFium cache paths, and OCR setup
+        in glassbox-ci.yml, plus workflow_dispatch-only macos-latest execution, Homebrew OCR setup,
+        and macOS PDFium cache paths in glassbox-macos-ci.yml.
+        Raises AssertionError or OSError if either workflow file cannot be read or any contract regresses.
         """
         source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
         checks_section = source.split("\n  checks:\n", 1)[1].split("\n  gate:\n", 1)[0]
@@ -489,25 +490,43 @@ class GateTests(unittest.TestCase):
         )
         raw_oses = matrix_line.split("[", 1)[1].rsplit("]", 1)[0]
         matrix_oses = [item.strip() for item in raw_oses.split(",") if item.strip()]
-        self.assertEqual(matrix_oses, ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest"])
+        self.assertEqual(matrix_oses, ["ubuntu-24.04", "ubuntu-24.04-arm"])
         self.assertNotIn("TESSDATA_PREFIX:", env_section)
 
         steps = steps_section.split("\n      - ")
         linux_step = next(step for step in steps if "if: runner.os == 'Linux'" in step)
-        macos_step = next(step for step in steps if "if: runner.os == 'macOS'" in step)
         cache_step = next(step for step in steps if "actions/cache@" in step)
 
         self.assertIn(
             'echo "TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata" >> "$GITHUB_ENV"',
             linux_step,
         )
-        self.assertIn("brew install tesseract leptonica", macos_step)
+        self.assertIn("~/.cache/pdfium-rs", cache_step)
+        self.assertNotIn("~/Library/Caches/pdfium-rs", cache_step)
+        self.assertNotIn("runner.os == 'macOS'", steps_section)
+
+        macos_source = (ci.ROOT / ".github/workflows/glassbox-macos-ci.yml").read_text(encoding="utf-8")
+        trigger_section = macos_source.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertIn("workflow_dispatch:", trigger_section)
+        self.assertNotIn("pull_request:", trigger_section)
+        self.assertNotIn("push:", trigger_section)
+
+        macos_checks = macos_source.split("\n  checks:\n", 1)[1]
+        macos_env, macos_steps_section = macos_checks.split("\n    steps:\n", 1)
+        self.assertIn("runs-on: macos-latest", macos_env)
+        self.assertNotIn("TESSDATA_PREFIX:", macos_env)
+
+        macos_steps = macos_steps_section.split("\n      - ")
+        macos_install_step = next(
+            step for step in macos_steps if "brew install tesseract leptonica" in step
+        )
+        macos_cache_step = next(step for step in macos_steps if "actions/cache@" in step)
+
         self.assertIn(
             'echo "TESSDATA_PREFIX=$(brew --prefix)/share/tessdata" >> "$GITHUB_ENV"',
-            macos_step,
+            macos_install_step,
         )
-        self.assertIn("~/.cache/pdfium-rs", cache_step)
-        self.assertIn("~/Library/Caches/pdfium-rs", cache_step)
+        self.assertIn("~/Library/Caches/pdfium-rs", macos_cache_step)
 
     def test_requires_actual_named_gate_and_every_check_successful(self):
         self.assertFalse(sync.all_green([]))
@@ -621,9 +640,10 @@ class ChangesTests(unittest.TestCase):
                 sys, "argv", ["ci.py", "format"]):
             ci.main()
         arguments = run.call_args.args[0]
-        self.assertEqual(list(arguments[-5:-1]), [
-            "-p", "glassbox-cli", "-p", "glassbox-inspect"])
+        self.assertEqual(list(arguments[-7:-1]), [
+            "-p", "glassbox-cli", "-p", "glassbox-inspect", "-p", "glassbox-calc"])
         self.assertNotIn("litx-inspect", arguments)
+        self.assertNotIn("litx-calc", arguments)
 
     def test_full_check_runs_automation_tests_rust_checks_and_smoke(self):
         """Verify the check command runs scoped automation, driver, and installer tests, Cargo checks, and smoke.
@@ -664,11 +684,12 @@ class ChangesTests(unittest.TestCase):
         smoke.assert_called_once_with()
 
     def test_smoke_distinguishes_metadata_inspection_from_canonical_extraction(self):
-        """Verify smoke requires schema v3 inspect reports, bodymatter Markdown, and extract reports.
+        """Verify smoke requires schema v3 inspect reports, bodymatter Markdown, extract, and offline calc modelfit.
 
-        Accepts no parameters and mocks only the release-binary subprocess boundary.
-        Returns unit after checking single-file, Markdown marker, batch, and offline-OCR invocations.
-        Raises AssertionError if smoke accepts a body field or skips the alias checks.
+        Accepts only self (ChangesTests) and mocks the release-binary subprocess boundary.
+        Returns None after checking single-file, Markdown marker, batch, offline-OCR, and offline
+        JSON/text calc modelfit invocations.
+        Raises AssertionError if smoke accepts a body field, skips alias checks, or bypasses calc smoke.
         """
         metadata_report = {
             "schema_version": 3, "kind": "inspect", "status": "complete",
@@ -692,6 +713,7 @@ class ChangesTests(unittest.TestCase):
             }]},
         }
         calls = []
+        calc_envs = []
 
         def output(arguments, **kwargs):
             calls.append(arguments)
@@ -702,32 +724,147 @@ class ChangesTests(unittest.TestCase):
             report = metadata_report if arguments[1] == "inspect" else extract_report
             return json.dumps(report).encode()
 
-        def missing_model(arguments, **kwargs):
+        def run_smoke_command(arguments, **kwargs):
             calls.append(arguments)
-            self.assertEqual(arguments[1], "extract")
-            report = {
-                "schema_version": 3, "kind": "extract",
-                "status": "partial", "completeness": "partial",
-                "metadata": {**metadata_report, "status": "partial",
-                             "diagnostics": [{"code": "pdf_ocr"}]},
-                "diagnostics": [{"code": "pdf_ocr"}],
-                "content": {"units": [{"text": "Native PDF evidence"}]},
-            }
-            return subprocess.CompletedProcess(arguments, 2, json.dumps(report).encode(), b"")
+            if arguments[1] == "extract":
+                report = {
+                    "schema_version": 3, "kind": "extract",
+                    "status": "partial", "completeness": "partial",
+                    "metadata": {**metadata_report, "status": "partial",
+                                 "diagnostics": [{"code": "pdf_ocr"}]},
+                    "diagnostics": [{"code": "pdf_ocr"}],
+                    "content": {"units": [{"text": "Native PDF evidence"}]},
+                }
+                return subprocess.CompletedProcess(arguments, 2, json.dumps(report).encode(), b"")
+            if arguments[1:3] == ["calc", "modelfit"]:
+                calc_envs.append(kwargs.get("env", {}))
+                gguf_path = Path(arguments[3])
+                self.assertTrue(gguf_path.is_file(), gguf_path)
+                self.assertTrue(gguf_path.read_bytes().startswith(b"GGUF"))
+                self.assertIn("--offline", arguments)
+                self.assertIn("--host", arguments)
+                self.assertIn("psychedervish", arguments)
+                if "--format" in arguments and "json" in arguments:
+                    calc_report = {
+                        "schema_version": 1,
+                        "hardware": {"profile_id": "psychedervish"},
+                        "rows": [{"quant": "Q4_K_M", "fit": "fits"}],
+                    }
+                    return subprocess.CompletedProcess(
+                        arguments, 0, json.dumps(calc_report).encode(), b""
+                    )
+                text_out = (
+                    b"Model: Smoke-Llama-8B\n"
+                    b"Hardware: psychedervish\n"
+                    b"Setup: llama.cpp unified\n"
+                )
+                return subprocess.CompletedProcess(arguments, 0, text_out, b"")
+            self.fail(f"unexpected subprocess.run command in smoke(): {arguments}")
 
         with patch.object(ci.subprocess, "check_output", side_effect=output), patch.object(
-                ci.subprocess, "run", side_effect=missing_model):
+                ci.subprocess, "run", side_effect=run_smoke_command):
             ci.smoke()
         self.assertEqual(sum("--batch" in call for call in calls), 2)
         self.assertEqual(sum(call[1] == "extract" for call in calls), 4)
+        calc_calls = [call for call in calls if call[1:3] == ["calc", "modelfit"]]
+        self.assertEqual(len(calc_calls), 2)
+        self.assertEqual(sum("--format" in call and "json" in call for call in calc_calls), 1)
+        self.assertEqual(sum("--format" not in call for call in calc_calls), 1)
+        self.assertEqual([env.get("PATH") for env in calc_envs], ["", ""])
+
+    def test_smoke_propagates_calc_modelfit_failures(self):
+        """Verify smoke fails closed when either JSON or text offline calc modelfit exits non-zero.
+
+        Accepts only self (ChangesTests) and mocks the release-binary subprocess boundary.
+        Returns None after asserting AssertionError propagates for both JSON and text failures
+        without leaking temporary ci-calc-* directories under TARGET.
+        Raises AssertionError if non-zero calc exit codes are ignored or temp directories leak.
+        """
+        metadata_report = {
+            "schema_version": 3, "kind": "inspect", "status": "complete",
+            "file": {"path": "hello.txt", "name": "hello.txt", "bytes": 42, "sha256": "a" * 64},
+            "format": {"type": "text", "extension": "txt"},
+            "description": {},
+            "structure": {"counts": {"lines": 1}},
+            "readiness": {
+                "extractable": "supported",
+                "encrypted": "none",
+                "text_layer": "present",
+                "ocr": "not_needed",
+            },
+        }
+        extract_report = {
+            "schema_version": 3, "kind": "extract", "status": "complete",
+            "completeness": "exact",
+            "metadata": metadata_report,
+            "content": {"units": [{
+                "text": (ci.ROOT / "extensionalities/fixtures/hello.txt").read_text()
+            }]},
+        }
+
+        def output(arguments, **kwargs):
+            if "--batch" in arguments:
+                return json.dumps({"id": "smoke", "report": metadata_report}).encode()
+            if "--format" in arguments and "markdown" in arguments:
+                return b'<!-- bodymatter:v1 <page number="1" origin="native"/> -->\n\nNative PDF evidence.\n'
+            report = metadata_report if arguments[1] == "inspect" else extract_report
+            return json.dumps(report).encode()
+
+        for failing_mode in ("json", "text"):
+            with self.subTest(failing_mode=failing_mode):
+                def run_with_calc_failure(arguments, **kwargs):
+                    if arguments[1] == "extract":
+                        report = {
+                            "schema_version": 3, "kind": "extract",
+                            "status": "partial", "completeness": "partial",
+                            "metadata": {**metadata_report, "status": "partial",
+                                         "diagnostics": [{"code": "pdf_ocr"}]},
+                            "diagnostics": [{"code": "pdf_ocr"}],
+                            "content": {"units": [{"text": "Native PDF evidence"}]},
+                        }
+                        return subprocess.CompletedProcess(
+                            arguments, 2, json.dumps(report).encode(), b""
+                        )
+                    self.assertEqual(arguments[1:3], ["calc", "modelfit"])
+                    is_json = "--format" in arguments and "json" in arguments
+                    if failing_mode == "json" and is_json:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, b"", b"simulated calc json failure"
+                        )
+                    if failing_mode == "text" and not is_json:
+                        return subprocess.CompletedProcess(
+                            arguments, 2, b"", b"simulated calc text failure"
+                        )
+                    calc_report = {
+                        "schema_version": 1,
+                        "hardware": {"profile_id": "psychedervish"},
+                        "rows": [{"quant": "Q4_K_M", "fit": "fits"}],
+                    }
+                    return subprocess.CompletedProcess(
+                        arguments, 0, json.dumps(calc_report).encode(), b""
+                    )
+
+                with patch.object(ci.subprocess, "check_output", side_effect=output), patch.object(
+                        ci.subprocess, "run", side_effect=run_with_calc_failure):
+                    with self.assertRaisesRegex(AssertionError, f"simulated calc {failing_mode} failure"):
+                        ci.smoke()
+                self.assertEqual(list(TARGET.glob("ci-calc-*")), [])
 
     def test_workflow_linter_is_pinned_scoped_and_cache_isolated(self):
+        """Verify ci.workflows runs pinned actionlint across all three Glassbox workflows with isolated Go caches.
+
+        Accepts only self (ChangesTests) and mocks ci.subprocess.run.
+        Returns None after asserting actionlint version pinning, exact workflow paths, check=True,
+        and Go cache paths isolated under TARGET.
+        Raises AssertionError if pinning, workflow scope, or cache isolation regresses.
+        """
         with patch.object(ci.subprocess, "run") as run:
             ci.workflows()
         args = run.call_args.args[0]
         self.assertIn("github.com/rhysd/actionlint/cmd/actionlint@v1.7.12", args)
-        self.assertEqual(args[-2:], [
+        self.assertEqual(args[-3:], [
             ".github/workflows/glassbox-ci.yml",
+            ".github/workflows/glassbox-macos-ci.yml",
             ".github/workflows/glassbox-upstream-sync.yml",
         ])
         self.assertTrue(run.call_args.kwargs["check"])

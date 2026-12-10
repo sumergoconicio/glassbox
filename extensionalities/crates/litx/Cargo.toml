@@ -28,6 +28,7 @@ magika = ["glassbox-inspect/magika"]
 ffmpeg-link = ["glassbox-inspect/ffmpeg-link"]
 
 [dependencies]
+glassbox-calc = { path = "../litx-calc" }
 glassbox-inspect = { path = "../litx-inspect" }
 liteparse = { path = "../../../crates/liteparse", features = ["tesseract"] }
 base64 = "0.22"
