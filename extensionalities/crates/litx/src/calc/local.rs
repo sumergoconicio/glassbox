@@ -287,15 +287,10 @@ pub fn local_facts_to_observed_artifacts(
             .iter()
             .fold(0_u64, |acc, m| acc.saturating_add(m.bytes));
         let shard_count = u32::try_from(filenames.len()).unwrap_or(u32::MAX);
-        let config_for_quant = if format == ArtifactFormat::Safetensors {
-            facts.config_json.as_deref()
-        } else {
-            None
-        };
         let (quant_id, display_label) = resolve_local_quant_and_label(
+            pkg.format,
             &filenames,
-            &facts.logical_path,
-            config_for_quant,
+            facts.config_json.as_deref(),
             pkg.quant_hint.as_deref(),
             &pkg.dtypes,
             pkg_idx,
@@ -395,15 +390,21 @@ pub fn local_facts_to_observed_artifacts(
 
 /// Resolves the canonical `quant_id` and clean user-facing `display_label` for a local package.
 ///
-/// Accepts `filenames`, `logical_path`, optional `config_json`, optional header `quant_hint`,
-/// observed `dtypes`, and fallback `pkg_idx`. Prefers explicit delimiter-bounded quantization
-/// tokens (`UD-Q4_K_XL`, `MXFP4_MOE`, `PQ2_0`, `NVFP4`, etc.) from filenames, `config.json`
-/// `quantization_config`, or directory name before header-derived `quant_hint`, and never forces
-/// `F32` when `quant_hint` is `None` or only reflects norm/scale tensors alongside quantized
-/// dtypes. Returns `(Option<String>, String)`. Performs no I/O and cannot fail.
+/// Accepts `format: ModelFormatKind`, `filenames`, optional `config_json`, optional header
+/// `quant_hint`, observed `dtypes`, and fallback `pkg_idx`. Never allows parent directory names
+/// to override verified artifact precision:
+/// - For [`ModelFormatKind::Gguf`]: checks explicit delimiter-bounded filename quant tokens first,
+///   then verified header/tensor `quant_hint` (filtering out norm-skewed `F32`), and never consults
+///   sibling `config.json` or parent directory names.
+/// - For [`ModelFormatKind::Safetensors`]: checks explicit filename quant tokens first, then
+///   target-owned `config.json` `quantization_config`, then verified merged header `quant_hint`
+///   (filtering out norm-skewed `F32`), and never lets parent directory names override header
+///   precision.
+///
+/// Returns `(Option<String>, String)`. Performs no I/O and cannot fail.
 fn resolve_local_quant_and_label(
+    format: ModelFormatKind,
     filenames: &[String],
-    logical_path: &Path,
     config_json: Option<&[u8]>,
     quant_hint: Option<&str>,
     dtypes: &std::collections::BTreeMap<String, u64>,
@@ -416,12 +417,8 @@ fn resolve_local_quant_and_label(
         return (Some(canonical.to_string()), display.to_string());
     }
 
-    if let Some((display, canonical)) = config_json.and_then(extract_quant_from_config_json) {
-        return (Some(canonical.to_string()), display.to_string());
-    }
-
-    if let Some(dir_name) = logical_path.file_name().and_then(|s| s.to_str())
-        && let Some((display, canonical)) = extract_quant_token_pair(dir_name)
+    if format == ModelFormatKind::Safetensors
+        && let Some((display, canonical)) = config_json.and_then(extract_quant_from_config_json)
     {
         return (Some(canonical.to_string()), display.to_string());
     }
@@ -1122,5 +1119,101 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("unrecognized tensor encoding"))
         );
+    }
+
+    /// Verifies parent directory names never override verified GGUF or Safetensors header precision (`V-IC-05`).
+    ///
+    /// Accepts no arguments. Exercises both directory mode (`gguf-parent-Q8_0`) and explicit-file
+    /// mode (`gguf-parent-Q8_0/model.gguf`) for an `F16` GGUF beside an FP8 `config.json`, a
+    /// Safetensors directory named `st-parent-Q8_0` with verified `BF16` header precision, and
+    /// auxiliary preservation when an indexed Safetensors package carries partitioned sidecars.
+    /// Panics on assertion mismatch.
+    #[test]
+    fn parent_directory_name_never_overrides_verified_artifact_precision_and_keeps_auxiliaries() {
+        let mut f16_dtypes = BTreeMap::new();
+        f16_dtypes.insert("F16".to_string(), 64);
+        let fp8_cfg = Some(br#"{"quantization_config":{"quant_method":"fp8"}}"#.to_vec());
+
+        let dir_gguf = LocalModelFacts {
+            logical_path: PathBuf::from("/models/gguf-parent-Q8_0"),
+            is_directory: true,
+            config_json: fp8_cfg.clone(),
+            tokenizer_config_json: None,
+            readme_frontmatter: None,
+            packages: vec![LocalPackageFacts {
+                format: ModelFormatKind::Gguf,
+                members: vec![LocalMemberFact {
+                    filename: "model.gguf".to_string(),
+                    bytes: 4_000_000_000,
+                }],
+                complete: true,
+                completeness_note: None,
+                quant_hint: Some("F16".to_string()),
+                dtypes: f16_dtypes.clone(),
+                parameter_count: None,
+                gguf_geometry: None,
+                auxiliaries: Vec::new(),
+            }],
+        };
+        let mut file_gguf = dir_gguf.clone();
+        file_gguf.logical_path = PathBuf::from("/models/gguf-parent-Q8_0/model.gguf");
+        file_gguf.is_directory = false;
+
+        let (dir_obs, _, _) = local_facts_to_observed_artifacts(&dir_gguf);
+        let (file_obs, _, _) = local_facts_to_observed_artifacts(&file_gguf);
+        assert_eq!(dir_obs.len(), 1);
+        assert_eq!(file_obs.len(), 1);
+        assert_eq!(dir_obs[0].quant_id.as_deref(), Some("F16"));
+        assert_eq!(dir_obs[0].display_label, "F16");
+        assert_eq!(dir_obs[0].quant_id, file_obs[0].quant_id);
+        assert_eq!(dir_obs[0].display_label, file_obs[0].display_label);
+
+        let mut bf16_dtypes = BTreeMap::new();
+        bf16_dtypes.insert("BF16".to_string(), 128);
+        let st_dir = LocalModelFacts {
+            logical_path: PathBuf::from("/models/st-parent-Q8_0"),
+            is_directory: true,
+            config_json: Some(br#"{"model_type":"llama"}"#.to_vec()),
+            tokenizer_config_json: None,
+            readme_frontmatter: None,
+            packages: vec![LocalPackageFacts {
+                format: ModelFormatKind::Safetensors,
+                members: vec![LocalMemberFact {
+                    filename: "model.safetensors".to_string(),
+                    bytes: 8_000_000_000,
+                }],
+                complete: true,
+                completeness_note: None,
+                quant_hint: Some("BF16".to_string()),
+                dtypes: bf16_dtypes,
+                parameter_count: None,
+                gguf_geometry: None,
+                auxiliaries: vec![
+                    LocalAuxMemberFact {
+                        filename: "vision.safetensors".to_string(),
+                        kind: "vision_tower".to_string(),
+                        bytes: 500_000_000,
+                    },
+                    LocalAuxMemberFact {
+                        filename: "mmproj.safetensors".to_string(),
+                        kind: "mmproj".to_string(),
+                        bytes: 300_000_000,
+                    },
+                ],
+            }],
+        };
+
+        let (st_obs, st_aux, _) = local_facts_to_observed_artifacts(&st_dir);
+        assert_eq!(st_obs.len(), 1);
+        assert_eq!(st_obs[0].quant_id.as_deref(), Some("BF16"));
+        assert_eq!(st_obs[0].display_label, "BF16");
+        assert_eq!(st_aux.len(), 2);
+        assert_eq!(st_aux[0].filename, "mmproj.safetensors");
+        assert_eq!(st_aux[1].filename, "vision.safetensors");
+        assert!(st_obs.iter().all(|o| {
+            !o.filenames
+                .iter()
+                .any(|f| f.contains("vision") || f.contains("mmproj"))
+        }));
     }
 }

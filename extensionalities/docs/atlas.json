@@ -387,9 +387,9 @@
       },
       "filename": "cli.md",
       "url": "./cli.md",
-      "sha256": "380d3aea35ae6d4cec8b8411fce669bd04a0d4dbd1045649a7d0925088c7e65b",
-      "size": 20522,
-      "body_sha256": "16009252842c40404e55429ed0a084e371b61e5d9c959600026e2ad76569295b",
+      "sha256": "52a1d278c024e928e2fc158b63dcc29f341aad292b2807cbefbcdfeb2ec31d39",
+      "size": 20675,
+      "body_sha256": "093553c75ad7ac17cb55b4f897ef481742fccd2672bb8c02b74e2e8aa20201c9",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1515,9 +1515,9 @@
       },
       "filename": "reports.md",
       "url": "./reports.md",
-      "sha256": "f48480e26586be970d0a13ef5b7351f3039bae0befd45a79052ac83ba87d2bac",
-      "size": 27524,
-      "body_sha256": "a7233353f280c6e111eecda311a95ae6f69fe6bffb71fbf2a09ffca8b362529a",
+      "sha256": "d8dd54f0bd3684794b82deb7f3bb28b0caf58a386d305795a15fce382feb7372",
+      "size": 27581,
+      "body_sha256": "bd5e1e7599d42e9ecb952fdb8cb295d0c5408c645424804693a82ffd6cec59e3",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1546,7 +1546,7 @@
               "anchor": "reports-and-programmatic-use",
               "title": "Reports and programmatic use",
               "start_line": 11,
-              "end_line": 531,
+              "end_line": 532,
               "parent": null
             },
             {
@@ -1616,21 +1616,21 @@
               "anchor": "rust-api",
               "title": "Rust API",
               "start_line": 468,
-              "end_line": 513,
+              "end_line": 514,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "build-from-source",
               "title": "Build from source",
-              "start_line": 514,
-              "end_line": 526,
+              "start_line": 515,
+              "end_line": 527,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 527,
-              "end_line": 531,
+              "start_line": 528,
+              "end_line": 532,
               "parent": "reports-and-programmatic-use"
             }
           ],

@@ -261,9 +261,9 @@ Pass `./screenshot`, an absolute path, or `glassbox parse FILE` when a filename 
 | `inspect` body previews | Removed. Inspection is metadata-only. Use `glassbox extract`. |
 | `extract --max-pages N` | Deprecated; maps to `--pages N` with a warning. |
 | `extract --packet` | Deprecated; read v3 `content.units`. |
-| Schema v1 or v2 JSON reports | Replaced by schema v3 across all reports. No `--schema 2` flag exists. See [Reports](reports.md). |
+| Schema v1 or v2 `inspect` and `extract` reports | Schema v3 replaces v1 and v2 for `inspect` and `extract`. No `--schema 2` flag exists. `calc modelfit` emits `ProjectionReport` (schema v1). See [Reports](reports.md). |
 | `litx` executable name | Retained as a compatibility alias binary for `glassbox`. Prefer `glassbox` in new commands and scripts. |
 
 See [Automation](automation.md) for batch and directory rules.
-See [Reports](reports.md) for schema v3 JSON contracts.
+See [Reports](reports.md) for JSON contracts: schema v3 for `inspect` and `extract`, and schema v1 for `calc modelfit`.
 See [OCR and troubleshooting](ocr-and-troubleshooting.md) for OCR models, media helpers, and common errors.

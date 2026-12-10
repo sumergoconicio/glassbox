@@ -83,6 +83,8 @@ pub enum AttentionKind {
         /// Storage byte width per recurrent state element.
         state_dtype_bytes: u32,
     },
+    /// Feed-forward-only block (`-` dense MLP or `E` MoE) with zero KV cache and zero recurrent state.
+    None,
 }
 
 /// Per-layer feed-forward network structure.
@@ -272,6 +274,19 @@ impl ModelGeometry {
             .layers
             .iter()
             .filter(|layer| matches!(layer.attention, AttentionKind::Recurrent { .. }))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Counts cache-free, state-free feed-forward-only layers.
+    ///
+    /// Accepts `&self`. Returns the number of [`AttentionKind::None`] layers as `u32`.
+    /// Cannot fail.
+    pub fn feed_forward_only_layers(&self) -> u32 {
+        let count = self
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer.attention, AttentionKind::None))
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
     }
@@ -1032,6 +1047,12 @@ pub struct CalibrationReceipt {
     pub source_ref: String,
     /// Single individual benchmark run identifier; mixed runs are structurally prohibited.
     pub run_id: String,
+    /// Optional per-metric prefill run identifier; when present, must equal `run_id` (`ADR-003`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_run_id: Option<String>,
+    /// Optional per-metric decode run identifier; when present, must equal `run_id` (`ADR-003`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tg_run_id: Option<String>,
     /// Declarative host profile ID on which the run executed.
     pub host_profile_id: String,
     /// Inference engine identifier (`"llamacpp"`, `"vllm"`, `"mlx"`, etc.).

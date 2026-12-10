@@ -4,10 +4,11 @@
 
 use glassbox_calc::{
     AllocatorModel, ArchitectureKind, EvidenceSource, HardwareProfile, MemoryTopology,
-    ModelGeometry, PlacementPlan, PoolBudget, PoolKind, ProbeConfidence, ProjectionReport,
-    ProjectionRow, RowOrigin, SpeedForecast, SpeedRange, TaskDurationEstimate, TaskProfile,
-    Verdict,
+    ModelGeometry, ObservedArtifact, PlacementPlan, PoolBudget, PoolKind, ProbeConfidence,
+    ProjectionReport, ProjectionRow, RowOrigin, SpeedForecast, SpeedRange, TaskDurationEstimate,
+    TaskProfile, Verdict,
 };
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 /// Maximum permitted display width for any line in default (`--format text`) output.
@@ -87,11 +88,12 @@ pub const JARGON_FIREWALL_DENYLIST: &[&str] = &[
 /// columns) and the Jargon Firewall, appending structured per-pool and receipt details only when
 /// `verbose` is `true`. Cannot fail.
 pub fn render_projection_text(report: &ProjectionReport, verbose: bool) -> String {
+    let disambiguated_labels = build_disambiguated_row_labels(report);
     let mut lines = Vec::new();
     append_context_header(report, &mut lines);
     lines.push(String::new());
-    append_projection_table(report, &mut lines);
-    append_default_footer(report, &mut lines);
+    append_projection_table(report, &disambiguated_labels, &mut lines);
+    append_default_footer(report, &disambiguated_labels, &mut lines);
 
     if verbose {
         lines.push(String::new());
@@ -99,6 +101,210 @@ pub fn render_projection_text(report: &ProjectionReport, verbose: bool) -> Strin
     }
 
     lines.join("\n")
+}
+
+/// Splits a trailing engine bracket tag (such as `" [vllm]"` or `" [MLX]"`) from a sanitized row label.
+///
+/// Accepts sanitized `label: &str` and `allocator: AllocatorModel`. Matches ASCII case-insensitively
+/// against `" [<engine_id>]"` or `" <compact_engine_tag>"` at the end of `label` when a non-empty
+/// core precedes it. Returns `(label_core, Option<trailing_tag>)`. Performs no I/O and cannot fail.
+fn split_trailing_engine_tag(label: &str, allocator: AllocatorModel) -> (&str, Option<&str>) {
+    let id_tag = format!(" [{}]", allocator.engine_id());
+    let compact_tag = format!(" {}", compact_engine_tag(allocator));
+    for candidate in [id_tag.as_str(), compact_tag.as_str()] {
+        if label.len() > candidate.len() {
+            let split_idx = label.len() - candidate.len();
+            if label.is_char_boundary(split_idx)
+                && label[split_idx..].eq_ignore_ascii_case(candidate)
+            {
+                let core = label[..split_idx].trim_end();
+                if !core.is_empty() {
+                    return (core, Some(&label[split_idx..]));
+                }
+            }
+        }
+    }
+    (label, None)
+}
+
+/// Builds disambiguated display labels for observed rows whose base `display_label` collides across distinct artifacts.
+///
+/// Accepts `report: &ProjectionReport`. Detects collisions only when two or more **distinct**
+/// `artifact_id`s among `RowOrigin::Observed` rows share the same case-insensitive base display
+/// label (so evaluating one artifact across multiple engines with `--compare-engines` never
+/// triggers unnecessary disambiguation). For each colliding artifact, resolves its primary
+/// filename via [`sanitize_terminal_identifier`] (preserving repeated ASCII spaces so names like
+/// `"Model  Q4_K_M.gguf"` and `"Model Q4_K_M.gguf"` never collapse onto each other), always
+/// retains the full relative path so nested artifacts (such as `imatrix/Alternate-Q4_K_M.gguf`)
+/// never lose their directory prefix, and applies a post-selection collision safety check on
+/// `trim_end()` so two distinct artifacts in a group never render identically. Returns a map from
+/// `row.row_id` to its disambiguated display label. Performs no I/O and cannot fail.
+fn build_disambiguated_row_labels(report: &ProjectionReport) -> HashMap<&str, String> {
+    let mut distinct_artifacts_by_label: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    for row in &report.rows {
+        if row.origin != RowOrigin::Observed {
+            continue;
+        }
+        let Some(artifact_id) = row.artifact_id.as_deref() else {
+            continue;
+        };
+        let sanitized = sanitize_terminal_text(&row.display_label);
+        let (core, _) = split_trailing_engine_tag(&sanitized, row.placement.allocator);
+        distinct_artifacts_by_label
+            .entry(core.to_ascii_lowercase())
+            .or_default()
+            .insert(artifact_id);
+    }
+
+    let observed_by_id: HashMap<&str, &ObservedArtifact> = report
+        .model
+        .observed_artifacts
+        .iter()
+        .map(|artifact| (artifact.artifact_id.as_str(), artifact))
+        .collect();
+
+    struct CollisionCandidate<'a> {
+        artifact_id: &'a str,
+        raw_path: &'a str,
+        chosen: String,
+    }
+
+    let mut chosen_ident_by_group: HashMap<(String, &str), String> = HashMap::new();
+    for (label_key, artifact_ids) in &distinct_artifacts_by_label {
+        if artifact_ids.len() < 2 {
+            continue;
+        }
+
+        let mut candidates: Vec<CollisionCandidate<'_>> = Vec::with_capacity(artifact_ids.len());
+        for &artifact_id in artifact_ids {
+            let stripped_id = artifact_id
+                .strip_prefix("file:")
+                .or_else(|| artifact_id.strip_prefix("local:"))
+                .unwrap_or(artifact_id);
+            let raw_path = observed_by_id
+                .get(artifact_id)
+                .and_then(|obs| obs.filenames.first())
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(stripped_id);
+            let sanitized_raw = sanitize_terminal_identifier(raw_path);
+            let full_path = if sanitized_raw.is_empty() {
+                sanitize_terminal_identifier(stripped_id)
+            } else {
+                sanitized_raw
+            };
+            // Always preserve `full_path` (nested paths retain directory segments; root files
+            // already satisfy `full_path == basename`).
+            candidates.push(CollisionCandidate {
+                artifact_id,
+                raw_path,
+                chosen: full_path,
+            });
+        }
+
+        // Post-selection collision safety check: distinct artifacts must never share `trim_end()`.
+        // Stage 1: if any `trim_end()` collision remains (for example trailing-space-only or
+        // stripped control-character differences), fall back to quoted escaped `raw_path`.
+        let mut trimmed_counts: HashMap<String, usize> = HashMap::new();
+        for candidate in &candidates {
+            *trimmed_counts
+                .entry(candidate.chosen.trim_end().to_string())
+                .or_insert(0) += 1;
+        }
+        if trimmed_counts.values().any(|&count| count > 1) {
+            for candidate in &mut candidates {
+                if trimmed_counts
+                    .get(candidate.chosen.trim_end())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
+                    candidate.chosen = format_escaped_terminal_identifier(candidate.raw_path);
+                }
+            }
+        }
+
+        // Stage 2: if two distinct `artifact_id`s still collide (identical raw filenames),
+        // disambiguate deterministically with quoted escaped `artifact_id`.
+        trimmed_counts.clear();
+        for candidate in &candidates {
+            *trimmed_counts
+                .entry(candidate.chosen.trim_end().to_string())
+                .or_insert(0) += 1;
+        }
+        if trimmed_counts.values().any(|&count| count > 1) {
+            for candidate in &mut candidates {
+                if trimmed_counts
+                    .get(candidate.chosen.trim_end())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
+                    candidate.chosen = format_escaped_terminal_identifier(candidate.artifact_id);
+                }
+            }
+        }
+
+        for candidate in candidates {
+            chosen_ident_by_group
+                .insert((label_key.clone(), candidate.artifact_id), candidate.chosen);
+        }
+    }
+
+    let mut disambiguated = HashMap::new();
+    if chosen_ident_by_group.is_empty() {
+        return disambiguated;
+    }
+
+    for row in &report.rows {
+        if row.origin != RowOrigin::Observed {
+            continue;
+        }
+        let Some(artifact_id) = row.artifact_id.as_deref() else {
+            continue;
+        };
+        let sanitized = sanitize_terminal_text(&row.display_label);
+        let (core, trailing_tag) = split_trailing_engine_tag(&sanitized, row.placement.allocator);
+        let label_key = core.to_ascii_lowercase();
+        let Some(ident) = chosen_ident_by_group.get(&(label_key, artifact_id)) else {
+            continue;
+        };
+        if ident.is_empty() {
+            continue;
+        }
+
+        let disambiguated_core = if core.is_empty()
+            || ident
+                .to_ascii_lowercase()
+                .contains(&core.to_ascii_lowercase())
+        {
+            ident.clone()
+        } else {
+            format!("{core} ({ident})")
+        };
+        let full_label = match trailing_tag {
+            Some(tag) => format!("{disambiguated_core}{tag}"),
+            None => disambiguated_core,
+        };
+        disambiguated.insert(row.row_id.as_str(), full_label);
+    }
+
+    disambiguated
+}
+
+/// Resolves the sanitized user-facing display label for `row`, applying any collision disambiguation.
+///
+/// Accepts `row: &ProjectionRow` and `disambiguated_labels: &HashMap<&str, String>`. Returns the
+/// disambiguated label when `row.row_id` participates in an observed label collision, or the
+/// sanitized `row.display_label` otherwise. Performs no I/O and cannot fail.
+fn display_label_for_row(
+    row: &ProjectionRow,
+    disambiguated_labels: &HashMap<&str, String>,
+) -> String {
+    disambiguated_labels
+        .get(row.row_id.as_str())
+        .cloned()
+        .unwrap_or_else(|| sanitize_terminal_text(&row.display_label))
 }
 
 /// Scans default text output for Jargon Firewall violations after stripping allowed user strings.
@@ -128,25 +334,33 @@ pub fn find_jargon_firewall_violations(
 
 /// Appends the 3-field neutral Context Header (`Model:`, `Hardware:`, `Setup:`) wrapped to `<= 99` cols.
 ///
-/// Accepts `report: &ProjectionReport` and output `lines: &mut Vec<String>`. Pushes wrapped header
-/// lines onto `lines`. Cannot fail.
+/// Accepts `report: &ProjectionReport` and output `lines: &mut Vec<String>`. Uses space-preserving
+/// [`wrap_prefixed_identifier_line`] for `Model:` so local paths with repeated spaces never lose
+/// characters across wraps, and [`wrap_prefixed_line`] for `Hardware:` and `Setup:`. Cannot fail.
 fn append_context_header(report: &ProjectionReport, lines: &mut Vec<String>) {
     let model_line = format_model_header(&report.model);
     let hardware_line = format_hardware_header(&report.hardware);
     let setup_line = format_setup_header(report);
 
-    for raw in [model_line, hardware_line, setup_line] {
+    lines.extend(wrap_prefixed_identifier_line(
+        &model_line,
+        TABLE_WIDTH,
+        CONTINUATION_INDENT,
+    ));
+    for raw in [hardware_line, setup_line] {
         lines.extend(wrap_prefixed_line(&raw, TABLE_WIDTH, CONTINUATION_INDENT));
     }
 }
 
 /// Formats the `Model:` context header line in plain, factual language.
 ///
-/// Accepts `model: &ModelGeometry`. Returns a sanitized single logical line naming the model,
-/// source reference, parameter summary, and plain architecture description. Cannot fail.
+/// Accepts `model: &ModelGeometry`. Sanitizes `display_name` with [`sanitize_terminal_text`] and
+/// `source_ref` with [`sanitize_terminal_identifier`] so exact repeated ASCII spaces in local
+/// paths are preserved. Returns a single logical line naming the model, source reference,
+/// parameter summary, and plain architecture description. Cannot fail.
 fn format_model_header(model: &ModelGeometry) -> String {
     let name = sanitize_terminal_text(&model.display_name);
-    let source = sanitize_terminal_text(&model.source_ref);
+    let source = sanitize_terminal_identifier(&model.source_ref);
     let identity = if name.is_empty() {
         source
     } else if source.is_empty() || name == source {
@@ -452,9 +666,14 @@ fn compact_engine_tag(allocator: AllocatorModel) -> &'static str {
 
 /// Appends the fixed 99-column 6-column projection table header, divider, and all rows.
 ///
-/// Accepts `report: &ProjectionReport` and output `lines: &mut Vec<String>`. Pushes formatted
-/// table rows guaranteed to fit within `TABLE_WIDTH` (`99`) display columns. Cannot fail.
-fn append_projection_table(report: &ProjectionReport, lines: &mut Vec<String>) {
+/// Accepts `report: &ProjectionReport`, `disambiguated_labels: &HashMap<&str, String>`, and output
+/// `lines: &mut Vec<String>`. Pushes formatted table rows guaranteed to fit within `TABLE_WIDTH`
+/// (`99`) display columns. Cannot fail.
+fn append_projection_table(
+    report: &ProjectionReport,
+    disambiguated_labels: &HashMap<&str, String>,
+    lines: &mut Vec<String>,
+) {
     let header_cells: [Vec<String>; 6] =
         std::array::from_fn(|idx| vec![COLUMN_HEADERS[idx].to_string()]);
     emit_table_row(&header_cells, lines);
@@ -477,7 +696,13 @@ fn append_projection_table(report: &ProjectionReport, lines: &mut Vec<String>) {
             .recommended_row_id
             .as_deref()
             .is_some_and(|rec_id| rec_id == row.row_id);
-        let cells = build_row_cells(row, report, is_recommended, show_engine_tags);
+        let cells = build_row_cells(
+            row,
+            report,
+            disambiguated_labels,
+            is_recommended,
+            show_engine_tags,
+        );
         emit_table_row(&cells, lines);
     }
 }
@@ -497,16 +722,17 @@ fn has_multiple_allocators(rows: &[ProjectionRow]) -> bool {
 
 /// Formats one [`ProjectionRow`] into wrapped display lines across all 6 fixed columns.
 ///
-/// Accepts `row: &ProjectionRow`, `report: &ProjectionReport`, `is_recommended: bool`, and
-/// `show_engine_tags: bool`. Returns an array of 6 column line vectors, each respecting its
-/// corresponding [`COLUMN_WIDTHS`] ceiling. Cannot fail.
+/// Accepts `row: &ProjectionRow`, `report: &ProjectionReport`, `disambiguated_labels`,
+/// `is_recommended: bool`, and `show_engine_tags: bool`. Returns an array of 6 column line vectors,
+/// each respecting its corresponding [`COLUMN_WIDTHS`] ceiling. Cannot fail.
 fn build_row_cells(
     row: &ProjectionRow,
     report: &ProjectionReport,
+    disambiguated_labels: &HashMap<&str, String>,
     is_recommended: bool,
     show_engine_tags: bool,
 ) -> [Vec<String>; 6] {
-    let version = format_version_cell(row, is_recommended, show_engine_tags);
+    let version = format_version_cell(row, disambiguated_labels, is_recommended, show_engine_tags);
     let download = vec![format_download_cell(row.download_bytes, row.origin)];
     let fit = wrap_cell_text(&format_fit_cell(&row.placement), COLUMN_WIDTHS[2]);
     let chat_len = format_chat_length_cell(&row.placement, report.setup.workload.concurrency);
@@ -536,22 +762,58 @@ fn has_engine_bracket_tag(label: &str, allocator: AllocatorModel) -> bool {
 
 /// Formats the `Version` column (`24` cols), marking recommended rows and engine comparison tags.
 ///
-/// Accepts `row: &ProjectionRow`, `is_recommended: bool`, and `show_engine_tags: bool`. Returns
-/// wrapped display lines of width `<= 24` without duplicating engine bracket tags already present
-/// in `row.display_label`. Cannot fail.
+/// Accepts `row: &ProjectionRow`, `disambiguated_labels: &HashMap<&str, String>`,
+/// `is_recommended: bool`, and `show_engine_tags: bool`. Uses lossless [`wrap_identifier_chunks`]
+/// for observed or disambiguated rows so wrapped filenames never drop spaces or break immediately
+/// around `' '` (keeping `" *"` attached to the final identifier chunk and keeping trailing
+/// `[engine]` tags intact on their own final line when wrapping is required). Returns wrapped
+/// display lines of width `<= 24`. Cannot fail.
 fn format_version_cell(
     row: &ProjectionRow,
+    disambiguated_labels: &HashMap<&str, String>,
     is_recommended: bool,
     show_engine_tags: bool,
 ) -> Vec<String> {
-    let base = sanitize_terminal_text(&row.display_label);
+    let base = display_label_for_row(row, disambiguated_labels);
     let already_tagged = has_engine_bracket_tag(&base, row.placement.allocator);
-    let label = if is_recommended {
-        format!("{base} *")
+    let use_identifier_wrap =
+        row.origin == RowOrigin::Observed || disambiguated_labels.contains_key(row.row_id.as_str());
+
+    let mut lines = if use_identifier_wrap {
+        let single_line = if is_recommended {
+            format!("{base} *")
+        } else {
+            base.clone()
+        };
+        if display_width(&single_line) <= COLUMN_WIDTHS[0] {
+            vec![single_line]
+        } else if let (core, Some(trailing_tag)) =
+            split_trailing_engine_tag(&base, row.placement.allocator)
+        {
+            let core_label = if is_recommended {
+                format!("{core} *")
+            } else {
+                core.to_string()
+            };
+            let mut wrapped =
+                wrap_identifier_chunks(&core_label, COLUMN_WIDTHS[0], COLUMN_WIDTHS[0]);
+            let trimmed_tag = trailing_tag.trim();
+            if !trimmed_tag.is_empty() {
+                wrapped.extend(wrap_cell_text(trimmed_tag, COLUMN_WIDTHS[0]));
+            }
+            wrapped
+        } else {
+            wrap_identifier_chunks(&single_line, COLUMN_WIDTHS[0], COLUMN_WIDTHS[0])
+        }
     } else {
-        base
+        let label = if is_recommended {
+            format!("{base} *")
+        } else {
+            base
+        };
+        wrap_cell_text(&label, COLUMN_WIDTHS[0])
     };
-    let mut lines = wrap_cell_text(&label, COLUMN_WIDTHS[0]);
+
     if show_engine_tags && !already_tagged {
         lines.extend(wrap_cell_text(
             compact_engine_tag(row.placement.allocator),
@@ -819,21 +1081,27 @@ fn emit_table_row(cells: &[Vec<String>; 6], lines: &mut Vec<String>) {
 
 /// Appends the factual recommendation footer, task-duration caveat, download-disk warning, and clean report warnings.
 ///
-/// Accepts `report: &ProjectionReport` and output `lines: &mut Vec<String>`. Emits at most one
-/// `Best fit:` line, one jargon-clean task-duration-unavailable note when `task_duration` is
-/// omitted, one remote download-disk warning line (omitted for already-local weights), and any
-/// jargon-clean non-duplicate report warnings wrapped to `<= 99` cols. Cannot fail.
-fn append_default_footer(report: &ProjectionReport, lines: &mut Vec<String>) {
+/// Accepts `report: &ProjectionReport`, `disambiguated_labels: &HashMap<&str, String>`, and output
+/// `lines: &mut Vec<String>`. Emits at most one `Best fit:` line (matching the table's
+/// disambiguated artifact label when observed labels collide), one jargon-clean
+/// task-duration-unavailable note when `task_duration` is omitted, one remote download-disk warning
+/// line (omitted for already-local weights), and any jargon-clean non-duplicate report warnings
+/// wrapped to `<= 99` cols. Cannot fail.
+fn append_default_footer(
+    report: &ProjectionReport,
+    disambiguated_labels: &HashMap<&str, String>,
+    lines: &mut Vec<String>,
+) {
     let mut footer = Vec::new();
     let task_duration_note = build_task_duration_unavailable_note(report);
 
     if let Some(rec_id) = report.recommended_row_id.as_deref()
         && let Some(row) = report.rows.iter().find(|row| row.row_id == rec_id)
     {
-        let label = sanitize_terminal_text(&row.display_label);
+        let label = display_label_for_row(row, disambiguated_labels);
         let download = format_download_cell(row.download_bytes, row.origin);
         let best_fit = format!("Best fit: {label} ({download})");
-        footer.extend(wrap_prefixed_line(
+        footer.extend(wrap_prefixed_identifier_line(
             &best_fit,
             TABLE_WIDTH,
             CONTINUATION_INDENT,
@@ -844,7 +1112,7 @@ fn append_default_footer(report: &ProjectionReport, lines: &mut Vec<String>) {
         footer.extend(wrap_prefixed_line(note, TABLE_WIDTH, CONTINUATION_INDENT));
     }
 
-    let disk_warning = build_disk_shortfall_warning(report);
+    let disk_warning = build_disk_shortfall_warning(report, disambiguated_labels);
     if let Some(warning) = &disk_warning {
         footer.extend(wrap_prefixed_line(
             warning,
@@ -958,29 +1226,61 @@ fn matches_emitted_task_note(warning: &str, emitted_reason: &str, emitted_note: 
         || norm_warn.eq_ignore_ascii_case(normalize(emitted_note))
 }
 
+/// Computes the engine-independent download deduplication key for a [`ProjectionRow`].
+///
+/// Accepts `row: &ProjectionRow`. Keys observed artifacts by `artifact_id` (falling back to
+/// `quant_id` when absent) and projected rows by `quant_id` so `--compare-engines` companion rows
+/// sharing one underlying download are counted exactly once. Returns `(is_observed, artifact_id,
+/// quant_id_fallback)`. Performs no I/O and cannot fail.
+fn row_download_dedup_key(row: &ProjectionRow) -> (bool, Option<&str>, &str) {
+    let artifact_id = row.artifact_id.as_deref();
+    (
+        row.origin == RowOrigin::Observed,
+        artifact_id,
+        if artifact_id.is_some() {
+            ""
+        } else {
+            row.quant_id.as_str()
+        },
+    )
+}
+
 /// Builds a concise plain-English download-disk warning when remote downloads exceed free storage.
 ///
-/// Accepts `report: &ProjectionReport`. Omits rows whose weights are already local (`download_bytes == 0`
-/// or observed artifacts under a local filesystem `source_ref`). Returns `Some(warning)` when one or
-/// more remote rows exceed free disk space, otherwise `None`. Cannot fail.
-fn build_disk_shortfall_warning(report: &ProjectionReport) -> Option<String> {
+/// Accepts `report: &ProjectionReport` and `disambiguated_labels: &HashMap<&str, String>`.
+/// Deduplicates distinct downloadable items across `--compare-engines` rows so one failing file or
+/// projected tier evaluated under multiple engines is counted once, and omits rows whose weights
+/// are already local (`download_bytes == 0`, `disk_fits == Some(true)`, or observed artifacts
+/// under a local filesystem `source_ref` with `disk_fits == None`). Returns `Some(warning)` when
+/// one or more distinct remote downloads exceed free disk space, otherwise `None`. Cannot fail.
+fn build_disk_shortfall_warning(
+    report: &ProjectionReport,
+    disambiguated_labels: &HashMap<&str, String>,
+) -> Option<String> {
     let is_local_source = is_local_source_ref(&report.model.source_ref);
-    let shortfalls: Vec<&ProjectionRow> = report
-        .rows
-        .iter()
-        .filter(|row| {
-            row_has_remote_disk_shortfall(row, is_local_source, report.hardware.free_disk_bytes)
-        })
-        .collect();
+    let mut seen_total = BTreeSet::new();
+    let mut seen_shortfalls = BTreeSet::new();
+    let mut unique_shortfalls: Vec<&ProjectionRow> = Vec::new();
 
-    if shortfalls.is_empty() {
+    for row in &report.rows {
+        let key = row_download_dedup_key(row);
+        seen_total.insert(key);
+        if row_has_remote_disk_shortfall(row, is_local_source, report.hardware.free_disk_bytes)
+            && seen_shortfalls.insert(key)
+        {
+            unique_shortfalls.push(row);
+        }
+    }
+
+    if unique_shortfalls.is_empty() {
         return None;
     }
 
+    let unique_total = seen_total.len();
     let free_str = report.hardware.free_disk_bytes.map(format_bytes_plain);
-    if shortfalls.len() == 1 {
-        let row = shortfalls[0];
-        let label = sanitize_terminal_text(&row.display_label);
+    if unique_shortfalls.len() == 1 {
+        let row = unique_shortfalls[0];
+        let label = display_label_for_row(row, disambiguated_labels);
         let size = format_download_cell(row.download_bytes, row.origin);
         return Some(match free_str {
             Some(free) => format!(
@@ -990,14 +1290,14 @@ fn build_disk_shortfall_warning(report: &ProjectionReport) -> Option<String> {
         });
     }
 
-    if shortfalls.len() == report.rows.len() {
+    if unique_shortfalls.len() == unique_total {
         return Some(match free_str {
             Some(free) => format!("Warning: All listed downloads exceed {free} free disk space."),
             None => "Warning: All listed downloads exceed available free disk space.".to_string(),
         });
     }
 
-    let smallest = shortfalls
+    let smallest = unique_shortfalls
         .iter()
         .map(|row| row.download_bytes)
         .min()
@@ -1006,11 +1306,11 @@ fn build_disk_shortfall_warning(report: &ProjectionReport) -> Option<String> {
     Some(match free_str {
         Some(free) => format!(
             "Warning: {} larger downloads ({smallest_str}+) exceed {free} free disk space.",
-            shortfalls.len()
+            unique_shortfalls.len()
         ),
         None => format!(
             "Warning: {} larger downloads ({smallest_str}+) exceed available free disk space.",
-            shortfalls.len()
+            unique_shortfalls.len()
         ),
     })
 }
@@ -1018,8 +1318,10 @@ fn build_disk_shortfall_warning(report: &ProjectionReport) -> Option<String> {
 /// Reports whether a single [`ProjectionRow`] represents a remote download exceeding free disk space.
 ///
 /// Accepts `row: &ProjectionRow`, `is_local_source: bool`, and `free_disk_bytes: Option<u64>`.
-/// Returns `false` when `row.download_bytes == 0` or when observed weights already live locally.
-/// Cannot fail.
+/// Returns `false` when `row.download_bytes == 0`. Honors authoritative `row.disk_fits` first
+/// (`Some(false) => true`, `Some(true) => false`) so remote repositories whose normalized
+/// `source_ref` ends with `.gguf` or `.safetensors` never lose their shortfall warning, and falls
+/// back to `is_local_source` + `free_disk_bytes` only when `row.disk_fits` is `None`. Cannot fail.
 fn row_has_remote_disk_shortfall(
     row: &ProjectionRow,
     is_local_source: bool,
@@ -1028,21 +1330,25 @@ fn row_has_remote_disk_shortfall(
     if row.download_bytes == 0 {
         return false;
     }
-    if row.origin == RowOrigin::Observed && is_local_source {
-        return false;
-    }
     match row.disk_fits {
         Some(false) => true,
         Some(true) => false,
-        None => free_disk_bytes.is_some_and(|free| row.download_bytes > free),
+        None => {
+            if row.origin == RowOrigin::Observed && is_local_source {
+                false
+            } else {
+                free_disk_bytes.is_some_and(|free| row.download_bytes > free)
+            }
+        }
     }
 }
 
 /// Classifies whether `source_ref` points to a local filesystem path rather than a remote HF repo.
 ///
 /// Accepts `source_ref: &str`. Returns `false` for `http://`, `https://`, `hf://`, and canonical
-/// two-segment `org/repo` identifiers; returns `true` for local absolute/relative paths and direct
-/// `.gguf`/`.safetensors` filenames. Cannot fail.
+/// two-segment `org/repo` identifiers (including remote repos whose repo name ends with `.gguf` or
+/// `.safetensors`); returns `true` for local absolute/relative paths, Windows drive paths,
+/// multi-segment paths, and bare single-segment filenames. Cannot fail.
 fn is_local_source_ref(source_ref: &str) -> bool {
     let trimmed = source_ref.trim();
     if trimmed.is_empty() {
@@ -1059,8 +1365,6 @@ fn is_local_source_ref(source_ref: &str) -> bool {
         || trimmed.starts_with("~/")
         || trimmed == "~"
         || trimmed.contains('\\')
-        || lower.ends_with(".gguf")
-        || lower.ends_with(".safetensors")
     {
         return true;
     }
@@ -1092,14 +1396,21 @@ fn is_disk_warning_text(text: &str) -> bool {
 /// per-sequence vs. aggregate decode throughput, and `ttft_ms` vs. `ttvt_ms`. Cannot fail.
 fn append_verbose_appendix(report: &ProjectionReport, lines: &mut Vec<String>) {
     lines.push("Verbose engineering details:".to_string());
+    let ffn_only_layers = report.model.feed_forward_only_layers();
+    let ffn_only_clause = if ffn_only_layers > 0 {
+        format!(", ffn_only={ffn_only_layers}")
+    } else {
+        String::new()
+    };
     lines.push(format!(
-        "  Model geometry: family={}, layers={} (full={}, sliding={}, mla={}, recurrent={}), fit_completeness={:?}, speed_completeness={:?}",
+        "  Model geometry: family={}, layers={} (full={}, sliding={}, mla={}, recurrent={}{}), fit_completeness={:?}, speed_completeness={:?}",
         sanitize_terminal_text(&report.model.architecture_family),
         report.model.num_layers(),
         report.model.full_attention_layers(),
         report.model.sliding_window_layers(),
         report.model.mla_layers(),
         report.model.recurrent_ssm_layers(),
+        ffn_only_clause,
         report.model.fit_completeness,
         report.model.speed_completeness,
     ));
@@ -1438,36 +1749,112 @@ fn format_bytes_plain(bytes: u64) -> String {
     }
 }
 
-/// Formats a token count into a compact label (`32K`, `128K`, `1M`, `512`).
+/// Formats a token count into a compact binary-floored label (`32K`, `128K`, `1M`, `512`).
 ///
-/// Accepts `tokens: u64`. Returns a compact string suitable for headers and the `11`-column
-/// `Chat Length` cell. Cannot fail.
+/// Accepts `tokens: u64`. Uses strict binary floor units (`1K = 1,024`, `1M = 1,048,576`) so the
+/// rendered context limit never rounds up above the exact supported token count (matching CLI
+/// `--ctx 32k` = `32,768` binary tokens). Returns a compact string suitable for headers and the
+/// `11`-column `Chat Length` cell. Cannot fail.
 fn format_tokens_short(tokens: u64) -> String {
+    const KIB_TOKENS: u64 = 1_024;
+    const MIB_TOKENS: u64 = 1_048_576;
+
     if tokens == 0 {
         return "0".to_string();
     }
-    if tokens >= 1_048_576 {
-        if tokens.is_multiple_of(1_048_576) {
-            return format!("{}M", tokens / 1_048_576);
+    if tokens >= MIB_TOKENS {
+        if tokens.is_multiple_of(MIB_TOKENS) || tokens >= 10 * MIB_TOKENS {
+            return format!("{}M", tokens / MIB_TOKENS);
         }
-        if tokens.is_multiple_of(1_000_000) {
-            return format!("{}M", tokens / 1_000_000);
-        }
-        return format_compact_decimal((tokens as f64) / 1_048_576.0, "M");
+        let tenths = (u128::from(tokens) * 10) / u128::from(MIB_TOKENS);
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return if frac == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}.{frac}M")
+        };
     }
-    if tokens >= 1_024 {
-        if tokens.is_multiple_of(1_024) {
-            return format!("{}K", tokens / 1_024);
+    if tokens >= 10 * KIB_TOKENS {
+        return format!("{}K", tokens / KIB_TOKENS);
+    }
+    if tokens >= KIB_TOKENS {
+        if tokens.is_multiple_of(KIB_TOKENS) {
+            return format!("{}K", tokens / KIB_TOKENS);
         }
-        if tokens.is_multiple_of(1_000) {
-            return format!("{}K", tokens / 1_000);
-        }
-        if tokens >= 10_240 {
-            return format!("{}K", ((tokens as f64) / 1_024.0).round() as u64);
-        }
-        return format_compact_decimal((tokens as f64) / 1_024.0, "K");
+        let tenths = (u128::from(tokens) * 10) / u128::from(KIB_TOKENS);
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return if frac == 0 {
+            format!("{whole}K")
+        } else {
+            format!("{whole}.{frac}K")
+        };
     }
     tokens.to_string()
+}
+
+/// Strips ANSI CSI/OSC escape sequences, C0/C1 control characters, DEL, and bidi overrides while preserving ASCII spaces.
+///
+/// Accepts `input: &str`. Removes `\x1b` and `\u{009b}` escape sequences plus all characters
+/// matching [`is_disallowed_control_or_bidi`], and converts `\n`, `\r`, and `\t` to single ASCII
+/// spaces without collapsing adjacent `' '` runs or trimming leading/trailing `' '` spaces.
+/// Returns a terminal-safe identifier string that preserves exact space-based filename identity.
+/// Cannot fail.
+fn sanitize_terminal_identifier(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            skip_escape_sequence(&mut chars);
+            continue;
+        }
+        if ch == '\u{009b}' {
+            skip_csi_body(&mut chars);
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+            continue;
+        }
+        if is_disallowed_control_or_bidi(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+
+    out
+}
+
+/// Renders an unambiguous quoted terminal-safe identifier when sanitized filenames still collide on `trim_end()`.
+///
+/// Accepts `raw: &str`. Wraps the identifier in double quotes and escapes backslashes, double
+/// quotes, `\n`, `\r`, `\t`, and every character matching [`is_disallowed_control_or_bidi`] into
+/// visible ASCII escapes while keeping spaces intact so trailing-space or control-character
+/// differences remain visibly distinct and safe for terminal output. Cannot fail.
+fn format_escaped_terminal_identifier(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        if ch == '\\' {
+            out.push_str("\\\\");
+        } else if ch == '"' {
+            out.push_str("\\\"");
+        } else if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else if is_disallowed_control_or_bidi(ch) {
+            let _ = write!(out, "\\u{{{:x}}}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Strips ANSI CSI/OSC escape sequences, C0/C1 control characters, DEL, and bidi overrides.
@@ -1617,6 +2004,88 @@ fn char_display_width(ch: char) -> usize {
     1
 }
 
+/// Wraps an identifier-bearing header or footer line to `max_width` without dropping any characters.
+///
+/// Accepts `line: &str`, `max_width: usize`, and `indent: &str`. Delegates to
+/// [`wrap_identifier_chunks`] so spaces inside local paths or filenames are never dropped or
+/// split onto trimmed line edges, prefixing continuation lines with `indent`. Guarantees every
+/// returned line satisfies `display_width(line) <= max_width`. Cannot fail.
+fn wrap_prefixed_identifier_line(line: &str, max_width: usize, indent: &str) -> Vec<String> {
+    let indent_width = display_width(indent);
+    let cont_width = max_width.saturating_sub(indent_width).max(1);
+    let chunks = wrap_identifier_chunks(line, max_width.max(1), cont_width);
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            if idx == 0 {
+                chunk
+            } else {
+                format!("{indent}{chunk}")
+            }
+        })
+        .collect()
+}
+
+/// Splits an identifier or filesystem path into display-width-bounded chunks without dropping characters.
+///
+/// Accepts `text: &str`, `first_width: usize`, and `next_width: usize`. Never drops any character
+/// or space, and steps the split point backward off ASCII spaces (`' '`) whenever an earlier
+/// interior boundary exists so no chunk begins or ends with a space adjacent to the wrap boundary
+/// (preserving reversible space identity under column trimming). Falls back to `fit_end` when
+/// stepping back reaches `0` to guarantee forward progress. Returns at least one chunk. Cannot fail.
+fn wrap_identifier_chunks(text: &str, first_width: usize, next_width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut rem = text;
+
+    while !rem.is_empty() {
+        let limit = if chunks.is_empty() {
+            first_width.max(1)
+        } else {
+            next_width.max(1)
+        };
+        if display_width(rem) <= limit {
+            chunks.push(rem.to_string());
+            break;
+        }
+
+        let mut acc_width = 0_usize;
+        let mut fit_end = 0_usize;
+        for (idx, ch) in rem.char_indices() {
+            let ch_width = char_display_width(ch);
+            if acc_width + ch_width > limit {
+                break;
+            }
+            acc_width += ch_width;
+            fit_end = idx + ch.len_utf8();
+        }
+        if fit_end == 0 {
+            fit_end = rem.chars().next().map(char::len_utf8).unwrap_or(rem.len());
+        }
+
+        let mut split_at = fit_end;
+        while split_at > 0 && (rem[..split_at].ends_with(' ') || rem[split_at..].starts_with(' ')) {
+            if let Some((prev_idx, _)) = rem[..split_at].char_indices().next_back() {
+                split_at = prev_idx;
+            } else {
+                split_at = 0;
+            }
+        }
+        if split_at == 0 {
+            split_at = fit_end;
+        }
+
+        chunks.push(rem[..split_at].to_string());
+        rem = &rem[split_at..];
+    }
+
+    chunks
+}
+
 /// Wraps a header or footer line to `max_width`, prefixing continuation lines with `indent`.
 ///
 /// Accepts `line: &str`, `max_width: usize`, and `indent: &str`. Guarantees every returned line
@@ -1650,7 +2119,8 @@ fn wrap_cell_text(text: &str, width: usize) -> Vec<String> {
 /// Splits `text` into display-width-bounded chunks using `first_width` and `next_width`.
 ///
 /// Accepts `text: &str`, `first_width: usize`, and `next_width: usize`. Preserves all non-space
-/// characters reversibly and guarantees every chunk fits within its column budget. Cannot fail.
+/// characters and any remaining adjacent spaces after a single wrap-break space reversibly, and
+/// guarantees every chunk fits within its column budget. Cannot fail.
 fn wrap_text_chunks(text: &str, first_width: usize, next_width: usize) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
@@ -1674,7 +2144,7 @@ fn wrap_text_chunks(text: &str, first_width: usize, next_width: usize) -> Vec<St
         chunks.push(rem[..split_at].to_string());
         rem = &rem[split_at..];
         if skip_space {
-            rem = rem.trim_start_matches(' ');
+            rem = rem.strip_prefix(' ').unwrap_or(rem);
         }
     }
 
@@ -1732,14 +2202,21 @@ fn find_wrap_split(text: &str, limit: usize) -> (usize, bool) {
 
 /// Strips all allowed user-supplied strings (including wrapped continuations) from `text`.
 ///
-/// Accepts `text: &str` and `allowed_user_strings: &[&str]`. Replaces matched spans with ASCII
-/// spaces so adjacent tokens never merge across removed identifiers. Cannot fail.
+/// Accepts `text: &str` and `allowed_user_strings: &[&str]`. Includes both collapsed
+/// [`sanitize_terminal_text`] and space-preserving [`sanitize_terminal_identifier`] forms so
+/// filenames with repeated spaces are stripped cleanly without merging adjacent tokens. Cannot fail.
 fn strip_allowed_user_strings(text: &str, allowed_user_strings: &[&str]) -> String {
-    let mut allowed: Vec<String> = allowed_user_strings
-        .iter()
-        .map(|s| sanitize_terminal_text(s))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut allowed: Vec<String> = Vec::with_capacity(allowed_user_strings.len() * 2);
+    for &s in allowed_user_strings {
+        let collapsed = sanitize_terminal_text(s);
+        if !collapsed.is_empty() {
+            allowed.push(collapsed);
+        }
+        let ident = sanitize_terminal_identifier(s);
+        if !ident.trim().is_empty() {
+            allowed.push(ident);
+        }
+    }
     allowed.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     allowed.dedup();
 
@@ -1854,39 +2331,48 @@ fn blank_across_continuation_wraps(haystack: &str, needle: &str) -> String {
 
 /// Blanks occurrences of a long `Version` cell string wrapped across consecutive column-0 lines.
 ///
-/// Accepts `haystack: &str` and `needle: &str`. Matches wrapped `COLUMN_WIDTHS[0]` chunks starting
-/// at column 0 of consecutive lines and blanks only those exact column-0 prefixes. Cannot fail.
+/// Accepts `haystack: &str` and `needle: &str`. Matches wrapped `COLUMN_WIDTHS[0]` chunks from
+/// both [`wrap_identifier_chunks`] (with and without recommended `" *"`) and [`wrap_cell_text`]
+/// starting at column 0 of consecutive lines and blanks only those exact column-0 prefixes.
+/// Cannot fail.
 fn blank_wrapped_version_column(haystack: &str, needle: &str) -> String {
-    let chunks = wrap_cell_text(needle, COLUMN_WIDTHS[0]);
-    if chunks.len() <= 1 {
+    let mut chunk_variants = vec![
+        wrap_identifier_chunks(needle, COLUMN_WIDTHS[0], COLUMN_WIDTHS[0]),
+        wrap_identifier_chunks(&format!("{needle} *"), COLUMN_WIDTHS[0], COLUMN_WIDTHS[0]),
+        wrap_cell_text(needle, COLUMN_WIDTHS[0]),
+    ];
+    chunk_variants.retain(|chunks| chunks.len() > 1);
+    if chunk_variants.is_empty() {
         return haystack.to_string();
     }
 
     let mut lines: Vec<String> = haystack.split('\n').map(str::to_string).collect();
-    let c_len = chunks.len();
-    if c_len > lines.len() {
-        return haystack.to_string();
-    }
+    for chunks in chunk_variants {
+        let c_len = chunks.len();
+        if c_len > lines.len() {
+            continue;
+        }
 
-    let mut start = 0;
-    while start + c_len <= lines.len() {
-        let all_match = (0..c_len).all(|offset| {
-            let line_prefix = &lines[start + offset];
-            let chunk = &chunks[offset];
-            line_prefix.len() >= chunk.len()
-                && line_prefix.is_char_boundary(chunk.len())
-                && line_prefix[..chunk.len()].eq_ignore_ascii_case(chunk)
-        });
-        if all_match {
-            for offset in 0..c_len {
-                let chunk_len = chunks[offset].len();
-                let rest = lines[start + offset][chunk_len..].to_string();
-                let spaces = " ".repeat(chunks[offset].chars().count());
-                lines[start + offset] = format!("{spaces}{rest}");
+        let mut start = 0;
+        while start + c_len <= lines.len() {
+            let all_match = (0..c_len).all(|offset| {
+                let line_prefix = &lines[start + offset];
+                let chunk = &chunks[offset];
+                line_prefix.len() >= chunk.len()
+                    && line_prefix.is_char_boundary(chunk.len())
+                    && line_prefix[..chunk.len()].eq_ignore_ascii_case(chunk)
+            });
+            if all_match {
+                for offset in 0..c_len {
+                    let chunk_len = chunks[offset].len();
+                    let rest = lines[start + offset][chunk_len..].to_string();
+                    let spaces = " ".repeat(chunks[offset].chars().count());
+                    lines[start + offset] = format!("{spaces}{rest}");
+                }
+                start += c_len;
+            } else {
+                start += 1;
             }
-            start += c_len;
-        } else {
-            start += 1;
         }
     }
 
@@ -2282,7 +2768,7 @@ mod tests {
         report.rows[0].origin = RowOrigin::Observed;
         report.rows[0].display_label =
             "qwen3-32b-reasoning-dp4a-Q4_K_M-00001-of-00004.gguf".to_string();
-        report.rows[0].disk_fits = Some(false);
+        report.rows[0].disk_fits = None;
         report.rows[0].speed.task_duration = Some(TaskDurationEstimate {
             minutes_low: 18.0,
             minutes_high: 22.0,
@@ -2603,6 +3089,805 @@ mod tests {
         assert!(
             !oom_text.contains("Note:"),
             "all-DoesNotFit report must not emit task-duration note:\n{oom_text}"
+        );
+    }
+
+    #[test]
+    /// Verifies colliding observed `display_label`s disambiguate both table and `Best fit:` footer (`75e8cb708984`).
+    ///
+    /// Accepts no arguments. Reproduces Wave 6's `hf-gguf-ambiguous` fixture
+    /// (`Alternate-Q4_K_M.gguf` and `Custom-Q4_K_M.gguf` at `307_712` bytes each), subdirectory
+    /// basename collisions, sharded path collisions, and `--compare-engines` on a single observed
+    /// artifact. Asserts exact download identity in table and footer, `<= 99` column widths, zero
+    /// Jargon Firewall violations, and no unnecessary disambiguation for single-artifact
+    /// multi-engine comparison. Panics on mismatch.
+    fn colliding_observed_display_labels_disambiguate_table_and_best_fit() {
+        use glassbox_calc::ArtifactFormat;
+
+        let make_obs = |id: &str, filenames: Vec<&str>, bytes: u64, label: &str| ObservedArtifact {
+            artifact_id: id.to_string(),
+            display_label: label.to_string(),
+            filenames: filenames.into_iter().map(str::to_string).collect(),
+            quant_id: Some(label.to_string()),
+            exact_bytes: bytes,
+            format: ArtifactFormat::Gguf,
+            is_sharded: false,
+            shard_count: 1,
+            membership_source: "single_file".to_string(),
+            tensor_payload_bytes: None,
+            largest_tensor_bytes: Some(64),
+            largest_tensor_is_lower_bound: false,
+            uninspected_max_shard_bytes: None,
+        };
+
+        // 1. Wave 6 `hf-gguf-ambiguous` fixture: two distinct Q4_K_M GGUF files at 307_712 bytes.
+        let mut report = sample_multi_verdict_report();
+        report.model.display_name = "Synthetic-Llama-8B".to_string();
+        report.model.source_ref = "community/Custom-GGUF".to_string();
+        report.model.observed_artifacts = vec![
+            make_obs(
+                "file:Alternate-Q4_K_M.gguf",
+                vec!["Alternate-Q4_K_M.gguf"],
+                307_712,
+                "Q4_K_M",
+            ),
+            make_obs(
+                "file:Custom-Q4_K_M.gguf",
+                vec!["Custom-Q4_K_M.gguf"],
+                307_712,
+                "Q4_K_M",
+            ),
+        ];
+        let mut alt_row = make_row(
+            "file:Alternate-Q4_K_M.gguf",
+            "Q4_K_M",
+            RowOrigin::Observed,
+            "Q4_K_M",
+            307_712,
+            None,
+            Verdict::Fits,
+            (34.3 * GIB) as i64,
+            131_072,
+            131_072,
+            Some(SpeedRange {
+                low_tok_s: 71.0,
+                high_tok_s: 97.0,
+            }),
+            Some(120.0),
+            None,
+            EvidenceSource::RegimeEstimated,
+            Vec::new(),
+        );
+        alt_row.artifact_id = Some("file:Alternate-Q4_K_M.gguf".to_string());
+        let mut custom_row = alt_row.clone();
+        custom_row.row_id = "file:Custom-Q4_K_M.gguf".to_string();
+        custom_row.artifact_id = Some("file:Custom-Q4_K_M.gguf".to_string());
+        report.rows = vec![alt_row, custom_row];
+        report.recommended_row_id = Some("file:Alternate-Q4_K_M.gguf".to_string());
+
+        let text = render_projection_text(&report, false);
+        for line in text.lines() {
+            assert!(
+                display_width(line) <= TABLE_WIDTH,
+                "line exceeded {TABLE_WIDTH} cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        let violations = find_jargon_firewall_violations(&text, &[]);
+        assert!(
+            violations.is_empty(),
+            "jargon violations found: {violations:?}\n{text}"
+        );
+        assert!(
+            text.contains("Alternate-Q4_K_M.gguf *"),
+            "recommended row must show exact disambiguated filename:\n{text}"
+        );
+        assert!(
+            text.contains("Custom-Q4_K_M.gguf"),
+            "competing observed row must show exact disambiguated filename:\n{text}"
+        );
+        assert!(
+            text.contains("Best fit: Alternate-Q4_K_M.gguf (301 KB)"),
+            "Best fit footer must explicitly identify Alternate-Q4_K_M.gguf:\n{text}"
+        );
+
+        // 2. Subdirectory basename collision (both named `model.gguf`, label `Q4_K_M`) falls back
+        //    to full relative path and formats `{label} ({path})` when filename lacks label.
+        let mut subdir_report = report.clone();
+        subdir_report.model.observed_artifacts = vec![
+            make_obs(
+                "file:v1/model.gguf",
+                vec!["v1/model.gguf"],
+                307_712,
+                "Q4_K_M",
+            ),
+            make_obs(
+                "file:v2/model.gguf",
+                vec!["v2/model.gguf"],
+                307_712,
+                "Q4_K_M",
+            ),
+        ];
+        subdir_report.rows[0].row_id = "file:v1/model.gguf".to_string();
+        subdir_report.rows[0].artifact_id = Some("file:v1/model.gguf".to_string());
+        subdir_report.rows[1].row_id = "file:v2/model.gguf".to_string();
+        subdir_report.rows[1].artifact_id = Some("file:v2/model.gguf".to_string());
+        subdir_report.recommended_row_id = Some("file:v1/model.gguf".to_string());
+
+        let subdir_text = render_projection_text(&subdir_report, false);
+        for line in subdir_text.lines() {
+            assert!(
+                display_width(line) <= TABLE_WIDTH,
+                "subdir collision line exceeded {TABLE_WIDTH} cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        assert!(
+            find_jargon_firewall_violations(&subdir_text, &[]).is_empty(),
+            "jargon violations in subdir collision:\n{subdir_text}"
+        );
+        assert!(
+            subdir_text.contains("Q4_K_M (v1/model.gguf)"),
+            "expected full relative path for v1/model.gguf:\n{subdir_text}"
+        );
+        assert!(
+            subdir_text.contains("Q4_K_M (v2/model.gguf)"),
+            "expected full relative path for v2/model.gguf:\n{subdir_text}"
+        );
+        assert!(
+            subdir_text.contains("Best fit: Q4_K_M (v1/model.gguf) (301 KB)"),
+            "Best fit footer must match subdir-disambiguated label:\n{subdir_text}"
+        );
+
+        // 3. Sharded colliding packages wrap cleanly within 24-col Version cell and 99-col grid.
+        let mut sharded_report = report.clone();
+        let shard_a = "dir_a/Model-Q4_K_M-00001-of-00002.gguf";
+        let shard_b = "dir_b/Model-Q4_K_M-00001-of-00002.gguf";
+        let mut obs_a = make_obs("file:shard_a", vec![shard_a], 307_712, "Q4_K_M");
+        obs_a.is_sharded = true;
+        obs_a.shard_count = 2;
+        let mut obs_b = make_obs("file:shard_b", vec![shard_b], 307_712, "Q4_K_M");
+        obs_b.is_sharded = true;
+        obs_b.shard_count = 2;
+        sharded_report.model.observed_artifacts = vec![obs_a, obs_b];
+        sharded_report.rows[0].row_id = "file:shard_a".to_string();
+        sharded_report.rows[0].artifact_id = Some("file:shard_a".to_string());
+        sharded_report.rows[1].row_id = "file:shard_b".to_string();
+        sharded_report.rows[1].artifact_id = Some("file:shard_b".to_string());
+        sharded_report.recommended_row_id = Some("file:shard_a".to_string());
+
+        let sharded_text = render_projection_text(&sharded_report, false);
+        for line in sharded_text.lines() {
+            assert!(
+                display_width(line) <= TABLE_WIDTH,
+                "sharded collision line exceeded {TABLE_WIDTH} cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        assert!(
+            sharded_text.contains(&format!("Best fit: {shard_a} (301 KB)")),
+            "Best fit footer must identify sharded full path:\n{sharded_text}"
+        );
+
+        // 4. `--compare-engines` on a SINGLE observed artifact must NOT trigger disambiguation.
+        let mut cmp_report = report.clone();
+        cmp_report.setup.compare_engines = true;
+        cmp_report.model.observed_artifacts = vec![make_obs(
+            "file:Only-Q4_K_M.gguf",
+            vec!["Only-Q4_K_M.gguf"],
+            307_712,
+            "Q4_K_M",
+        )];
+        cmp_report.rows[0].row_id = "file:Only-Q4_K_M.gguf".to_string();
+        cmp_report.rows[0].artifact_id = Some("file:Only-Q4_K_M.gguf".to_string());
+        cmp_report.rows[0].display_label = "Q4_K_M".to_string();
+        cmp_report.rows[0].placement.allocator = AllocatorModel::LlamaCppUnified;
+        cmp_report.rows[1].row_id = "file:Only-Q4_K_M.gguf:vllm".to_string();
+        cmp_report.rows[1].artifact_id = Some("file:Only-Q4_K_M.gguf".to_string());
+        cmp_report.rows[1].display_label = "Q4_K_M [vllm]".to_string();
+        cmp_report.rows[1].placement.allocator = AllocatorModel::VllmPaged;
+        cmp_report.recommended_row_id = Some("file:Only-Q4_K_M.gguf".to_string());
+
+        let cmp_text = render_projection_text(&cmp_report, false);
+        for line in cmp_text.lines() {
+            assert!(
+                display_width(line) <= TABLE_WIDTH,
+                "compare-engines line exceeded {TABLE_WIDTH} cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        assert!(
+            !cmp_text.contains("Only-Q4_K_M.gguf"),
+            "--compare-engines on a single observed artifact must not unnecessarily trigger filename disambiguation:\n{cmp_text}"
+        );
+        assert!(
+            cmp_text.contains("Best fit: Q4_K_M (301 KB)"),
+            "single-artifact Best fit footer must remain clean:\n{cmp_text}"
+        );
+    }
+
+    #[test]
+    /// Verifies space-differing remote GGUFs, subdir basename collisions, `--compare-engines`, and post-selection `trim_end()` collisions preserve exact download identity (`fa58dece109d`).
+    ///
+    /// Accepts no arguments. Exercises:
+    /// 1. Two equal-size remote GGUFs differing only by adjacent spaces (`"Model  Q4_K_M.gguf"` vs `"Model Q4_K_M.gguf"`).
+    /// 2. Equal basenames in distinct subdirectories (`"a/Model-Q4_K_M.gguf"` vs `"b/Model-Q4_K_M.gguf"`).
+    /// 3. `--compare-engines` on both a single observed artifact and space-colliding artifacts.
+    /// 4. Post-selection `trim_end()` collision fallback on trailing-space and control-char differences, plus `wrap_text_chunks` multi-space preservation.
+    ///
+    /// Asserts exact filenames in both table and `Best fit:` footer, max line width `<= 99`, and
+    /// zero Jargon Firewall violations. Panics on mismatch.
+    fn space_filename_identity_subdir_collision_and_compare_engines_stay_unambiguous() {
+        use glassbox_calc::ArtifactFormat;
+
+        let make_obs = |id: &str, filename: &str, bytes: u64, label: &str| ObservedArtifact {
+            artifact_id: id.to_string(),
+            display_label: label.to_string(),
+            filenames: vec![filename.to_string()],
+            quant_id: Some(label.to_string()),
+            exact_bytes: bytes,
+            format: ArtifactFormat::Gguf,
+            is_sharded: false,
+            shard_count: 1,
+            membership_source: "single_file".to_string(),
+            tensor_payload_bytes: None,
+            largest_tensor_bytes: Some(64),
+            largest_tensor_is_lower_bound: false,
+            uninspected_max_shard_bytes: None,
+        };
+
+        let assert_layout_and_firewall = |text: &str, allowed: &[&str], ctx: &str| {
+            for line in text.lines() {
+                assert!(
+                    display_width(line) <= TABLE_WIDTH,
+                    "{ctx}: line exceeded {TABLE_WIDTH} cols ({}): {line}",
+                    display_width(line)
+                );
+            }
+            let violations = find_jargon_firewall_violations(text, allowed);
+            assert!(
+                violations.is_empty(),
+                "{ctx}: jargon violations {violations:?}:\n{text}"
+            );
+        };
+
+        // 1. Two equal-size remote GGUFs differing only by adjacent ASCII spaces.
+        let mut base_report = sample_multi_verdict_report();
+        base_report.model.display_name = "Space-GGUF".to_string();
+        base_report.model.source_ref = "community/Space-GGUF".to_string();
+        base_report.model.observed_artifacts = vec![
+            make_obs(
+                "file:Model  Q4_K_M.gguf",
+                "Model  Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+            make_obs(
+                "file:Model Q4_K_M.gguf",
+                "Model Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+        ];
+        let mut double_space_row = make_row(
+            "file:Model  Q4_K_M.gguf",
+            "Q4_K_M",
+            RowOrigin::Observed,
+            "Q4_K_M",
+            307_712,
+            None,
+            Verdict::Fits,
+            (34.3 * GIB) as i64,
+            131_072,
+            131_072,
+            Some(SpeedRange {
+                low_tok_s: 71.0,
+                high_tok_s: 97.0,
+            }),
+            Some(120.0),
+            None,
+            EvidenceSource::RegimeEstimated,
+            Vec::new(),
+        );
+        double_space_row.artifact_id = Some("file:Model  Q4_K_M.gguf".to_string());
+        let mut single_space_row = double_space_row.clone();
+        single_space_row.row_id = "file:Model Q4_K_M.gguf".to_string();
+        single_space_row.artifact_id = Some("file:Model Q4_K_M.gguf".to_string());
+        base_report.rows = vec![double_space_row.clone(), single_space_row.clone()];
+        base_report.recommended_row_id = Some("file:Model  Q4_K_M.gguf".to_string());
+
+        let space_text = render_projection_text(&base_report, false);
+        assert_layout_and_firewall(
+            &space_text,
+            &["Model  Q4_K_M.gguf", "Model Q4_K_M.gguf"],
+            "remote-space-filename-identity",
+        );
+        assert!(
+            space_text.contains("Model  Q4_K_M.gguf *"),
+            "table row must preserve exact double-space filename with recommendation marker:\n{space_text}"
+        );
+        assert!(
+            space_text.contains("Model Q4_K_M.gguf  "),
+            "competing table row must preserve exact single-space filename:\n{space_text}"
+        );
+        assert!(
+            space_text.contains("Best fit: Model  Q4_K_M.gguf (301 KB)"),
+            "Best fit footer must print exact double-space filename, not the single-space sibling:\n{space_text}"
+        );
+        assert!(
+            !space_text.contains("Best fit: Model Q4_K_M.gguf (301 KB)"),
+            "Best fit footer must NOT collapse to the competing single-space filename:\n{space_text}"
+        );
+
+        // Verify `wrap_text_chunks` preserves remaining adjacent spaces when breaking on a space run.
+        let wrapped = wrap_text_chunks("Alpha  Beta", 6, 6);
+        assert_eq!(
+            wrapped,
+            vec!["Alpha".to_string(), " Beta".to_string()],
+            "wrapping at a multi-space run must consume only one break space"
+        );
+        assert_eq!(wrapped.join(" "), "Alpha  Beta");
+
+        // 2. Equal basenames in distinct subdirectories (`a/Model-Q4_K_M.gguf` vs `b/Model-Q4_K_M.gguf`).
+        let mut dir_report = base_report.clone();
+        dir_report.model.observed_artifacts = vec![
+            make_obs(
+                "file:a/Model-Q4_K_M.gguf",
+                "a/Model-Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+            make_obs(
+                "file:b/Model-Q4_K_M.gguf",
+                "b/Model-Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+        ];
+        dir_report.rows[0].row_id = "file:a/Model-Q4_K_M.gguf".to_string();
+        dir_report.rows[0].artifact_id = Some("file:a/Model-Q4_K_M.gguf".to_string());
+        dir_report.rows[1].row_id = "file:b/Model-Q4_K_M.gguf".to_string();
+        dir_report.rows[1].artifact_id = Some("file:b/Model-Q4_K_M.gguf".to_string());
+        dir_report.recommended_row_id = Some("file:a/Model-Q4_K_M.gguf".to_string());
+
+        let dir_text = render_projection_text(&dir_report, false);
+        assert_layout_and_firewall(
+            &dir_text,
+            &["a/Model-Q4_K_M.gguf", "b/Model-Q4_K_M.gguf"],
+            "distinct-subdirs-equal-basename",
+        );
+        assert!(
+            dir_text.contains("a/Model-Q4_K_M.gguf *"),
+            "table must show full relative path for a/Model-Q4_K_M.gguf:\n{dir_text}"
+        );
+        assert!(
+            dir_text.contains("b/Model-Q4_K_M.gguf"),
+            "table must show full relative path for b/Model-Q4_K_M.gguf:\n{dir_text}"
+        );
+        assert!(
+            dir_text.contains("Best fit: a/Model-Q4_K_M.gguf (301 KB)"),
+            "Best fit footer must print exact relative path:\n{dir_text}"
+        );
+
+        // 3a. `--compare-engines` on a single observed artifact keeps concise label.
+        let mut single_cmp = base_report.clone();
+        single_cmp.setup.compare_engines = true;
+        single_cmp.model.observed_artifacts = vec![make_obs(
+            "file:Model  Q4_K_M.gguf",
+            "Model  Q4_K_M.gguf",
+            307_712,
+            "Q4_K_M",
+        )];
+        let mut single_cmp_vllm = double_space_row.clone();
+        single_cmp_vllm.row_id = "file:Model  Q4_K_M.gguf:vllm".to_string();
+        single_cmp_vllm.display_label = "Q4_K_M [vllm]".to_string();
+        single_cmp_vllm.placement.allocator = AllocatorModel::VllmPaged;
+        single_cmp.rows = vec![double_space_row.clone(), single_cmp_vllm];
+        single_cmp.recommended_row_id = Some("file:Model  Q4_K_M.gguf".to_string());
+
+        let single_cmp_text = render_projection_text(&single_cmp, false);
+        assert_layout_and_firewall(
+            &single_cmp_text,
+            &["Model  Q4_K_M.gguf"],
+            "compare-engines-single-artifact",
+        );
+        assert!(
+            !single_cmp_text.contains("Model  Q4_K_M.gguf"),
+            "single-artifact --compare-engines must not force filename disambiguation:\n{single_cmp_text}"
+        );
+        assert!(single_cmp_text.contains("Best fit: Q4_K_M (301 KB)"));
+
+        // 3b. `--compare-engines` on space-colliding artifacts disambiguates both engines cleanly.
+        let mut multi_cmp = base_report.clone();
+        multi_cmp.setup.compare_engines = true;
+        let mut double_vllm = double_space_row.clone();
+        double_vllm.row_id = "file:Model  Q4_K_M.gguf:vllm".to_string();
+        double_vllm.display_label = "Q4_K_M [vllm]".to_string();
+        double_vllm.placement.allocator = AllocatorModel::VllmPaged;
+        let mut single_vllm = single_space_row.clone();
+        single_vllm.row_id = "file:Model Q4_K_M.gguf:vllm".to_string();
+        single_vllm.display_label = "Q4_K_M [vllm]".to_string();
+        single_vllm.placement.allocator = AllocatorModel::VllmPaged;
+        multi_cmp.rows = vec![double_space_row, double_vllm, single_space_row, single_vllm];
+        multi_cmp.recommended_row_id = Some("file:Model  Q4_K_M.gguf".to_string());
+
+        let multi_cmp_text = render_projection_text(&multi_cmp, false);
+        assert_layout_and_firewall(
+            &multi_cmp_text,
+            &["Model  Q4_K_M.gguf", "Model Q4_K_M.gguf"],
+            "compare-engines-space-colliding",
+        );
+        assert!(
+            multi_cmp_text.contains("Best fit: Model  Q4_K_M.gguf (301 KB)"),
+            "compare-engines Best fit must preserve double-space identity:\n{multi_cmp_text}"
+        );
+        assert!(
+            multi_cmp_text.contains("Model  Q4_K_M.gguf")
+                && multi_cmp_text.contains("Model Q4_K_M.gguf")
+                && multi_cmp_text.contains("[vllm]")
+                && !multi_cmp_text.contains("[vLLM]"),
+            "compare-engines colliding rows must keep exact space identity without duplicate [vLLM] tag:\n{multi_cmp_text}"
+        );
+
+        // 4. Post-selection collision safety check on trailing-space-only and stripped-control-char files.
+        let mut trailing_report = base_report.clone();
+        trailing_report.model.observed_artifacts = vec![
+            make_obs(
+                "file:Model-Q4_K_M.gguf ",
+                "Model-Q4_K_M.gguf ",
+                307_712,
+                "Q4_K_M",
+            ),
+            make_obs(
+                "file:\x07Model-Q4_K_M.gguf",
+                "\x07Model-Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+        ];
+        trailing_report.rows[0].row_id = "file:Model-Q4_K_M.gguf ".to_string();
+        trailing_report.rows[0].artifact_id = Some("file:Model-Q4_K_M.gguf ".to_string());
+        trailing_report.rows[1].row_id = "file:\x07Model-Q4_K_M.gguf".to_string();
+        trailing_report.rows[1].artifact_id = Some("file:\x07Model-Q4_K_M.gguf".to_string());
+        trailing_report.recommended_row_id = Some("file:Model-Q4_K_M.gguf ".to_string());
+
+        let trailing_labels = build_disambiguated_row_labels(&trailing_report);
+        let lbl_a = trailing_labels
+            .get("file:Model-Q4_K_M.gguf ")
+            .expect("trailing-space label");
+        let lbl_b = trailing_labels
+            .get("file:\x07Model-Q4_K_M.gguf")
+            .expect("control-char label");
+        assert_ne!(
+            lbl_a.trim_end(),
+            lbl_b.trim_end(),
+            "distinct artifacts must never collapse to identical trim_end() labels: {lbl_a:?} vs {lbl_b:?}"
+        );
+        let trailing_text = render_projection_text(&trailing_report, false);
+        assert!(!trailing_text.contains('\x07'));
+        assert_layout_and_firewall(&trailing_text, &[], "post-selection-collision-fallback");
+    }
+
+    #[test]
+    /// Verifies Wave 9-R2 report accuracy: lossless wrapped filenames, nested path retention, double-space local headers, binary-floored context limits, remote `.gguf` disk warnings, and `--compare-engines` shortfall deduplication (`V-IC-02`, `V-IC-10`).
+    ///
+    /// Accepts no arguments. Exercises:
+    /// 1. Wrapped colliding filenames (`Model A*94- F16.gguf` vs `Model A*94-F16.gguf`, `A*142`, and exact 24-col boundary `A*89`/`A*88`) both plain and `--compare-engines`, verifying distinct trimmed 24-col visible chunks and lossless `Best fit:` footers.
+    /// 2. Nested `imatrix/Alternate-Q4_K_M.gguf` vs root `Custom-Q4_K_M.gguf` keeping `imatrix/` in table and footer.
+    /// 3. `local  source/model.gguf` preserving double spaces in the `Model:` header even across 99-col wraps.
+    /// 4. Strict binary-floor `format_tokens_short` (`32000 -> "31K"`, `32767 -> "31K"`, `32768 -> "32K"`).
+    /// 5. Remote `community/Custom-GGUF.gguf` with `disk_fits: Some(false)` emitting disk warning, and `--compare-engines` deduplicating shortfall counts (`2` instead of `4`).
+    ///
+    /// Panics on assertion mismatch.
+    fn wave9_r2_report_accuracy_wrapping_paths_tokens_and_disk_warnings() {
+        use glassbox_calc::ArtifactFormat;
+
+        let make_obs = |id: &str, filename: &str, bytes: u64, label: &str| ObservedArtifact {
+            artifact_id: id.to_string(),
+            display_label: label.to_string(),
+            filenames: vec![filename.to_string()],
+            quant_id: Some(label.to_string()),
+            exact_bytes: bytes,
+            format: ArtifactFormat::Gguf,
+            is_sharded: false,
+            shard_count: 1,
+            membership_source: "single_file".to_string(),
+            tensor_payload_bytes: None,
+            largest_tensor_bytes: Some(64),
+            largest_tensor_is_lower_bound: false,
+            uninspected_max_shard_bytes: None,
+        };
+
+        // Helper matching cli-domain-matrix.py's visible 24-col chunk extraction.
+        let extract_visible_chunks = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| {
+                    let prefix: String = line.chars().take(COLUMN_WIDTHS[0]).collect();
+                    let trimmed = prefix.trim();
+                    trimmed.strip_suffix(" *").unwrap_or(trimmed).to_string()
+                })
+                .collect()
+        };
+
+        // 1. Dash-boundary and over-120 wrapped colliding filenames (plain and --compare-engines).
+        for repeat_a in [88_usize, 89, 94, 142] {
+            let name_spaced = format!("Model {}- F16.gguf", "A".repeat(repeat_a));
+            let name_compact = format!("Model {}-F16.gguf", "A".repeat(repeat_a));
+
+            for compare_engines in [false, true] {
+                let mut report = sample_multi_verdict_report();
+                report.model.display_name = "Wrap-Collision".to_string();
+                report.model.source_ref = "community/Wrap-Collision".to_string();
+                report.setup.compare_engines = compare_engines;
+                report.model.observed_artifacts = vec![
+                    make_obs(&format!("file:{name_spaced}"), &name_spaced, 307_712, "F16"),
+                    make_obs(
+                        &format!("file:{name_compact}"),
+                        &name_compact,
+                        307_712,
+                        "F16",
+                    ),
+                ];
+
+                let mut row_spaced = make_row(
+                    &format!("file:{name_spaced}"),
+                    "F16",
+                    RowOrigin::Observed,
+                    "F16",
+                    307_712,
+                    Some(true),
+                    Verdict::Fits,
+                    (34.3 * GIB) as i64,
+                    131_072,
+                    131_072,
+                    Some(SpeedRange {
+                        low_tok_s: 71.0,
+                        high_tok_s: 97.0,
+                    }),
+                    Some(120.0),
+                    None,
+                    EvidenceSource::RegimeEstimated,
+                    Vec::new(),
+                );
+                row_spaced.artifact_id = Some(format!("file:{name_spaced}"));
+
+                let mut row_compact = row_spaced.clone();
+                row_compact.row_id = format!("file:{name_compact}");
+                row_compact.artifact_id = Some(format!("file:{name_compact}"));
+
+                if compare_engines {
+                    let mut row_spaced_vllm = row_spaced.clone();
+                    row_spaced_vllm.row_id = format!("file:{name_spaced}:vllm");
+                    row_spaced_vllm.display_label = "F16 [vllm]".to_string();
+                    row_spaced_vllm.placement.allocator = AllocatorModel::VllmPaged;
+
+                    let mut row_compact_vllm = row_compact.clone();
+                    row_compact_vllm.row_id = format!("file:{name_compact}:vllm");
+                    row_compact_vllm.display_label = "F16 [vllm]".to_string();
+                    row_compact_vllm.placement.allocator = AllocatorModel::VllmPaged;
+
+                    report.rows = vec![row_spaced, row_spaced_vllm, row_compact, row_compact_vllm];
+                } else {
+                    report.rows = vec![row_spaced, row_compact];
+                }
+                report.recommended_row_id = Some(format!("file:{name_spaced}"));
+
+                let disambig = build_disambiguated_row_labels(&report);
+                let show_tags = compare_engines;
+                let primary_spaced_lines =
+                    format_version_cell(&report.rows[0], &disambig, true, show_tags);
+                let primary_compact_idx = if compare_engines { 2 } else { 1 };
+                let primary_compact_lines = format_version_cell(
+                    &report.rows[primary_compact_idx],
+                    &disambig,
+                    false,
+                    show_tags,
+                );
+                assert_ne!(
+                    extract_visible_chunks(&primary_spaced_lines),
+                    extract_visible_chunks(&primary_compact_lines),
+                    "repeat={repeat_a}, cmp={compare_engines}: colliding primary rows must produce distinct 24-col chunks"
+                );
+                if compare_engines {
+                    let vllm_spaced_lines =
+                        format_version_cell(&report.rows[1], &disambig, false, show_tags);
+                    let vllm_compact_lines =
+                        format_version_cell(&report.rows[3], &disambig, false, show_tags);
+                    assert_ne!(
+                        extract_visible_chunks(&vllm_spaced_lines),
+                        extract_visible_chunks(&vllm_compact_lines),
+                        "repeat={repeat_a}: colliding vllm rows must produce distinct 24-col chunks"
+                    );
+                    assert!(
+                        vllm_spaced_lines.iter().any(|l| l == "[vllm]"),
+                        "vllm tag must remain intact on its own line: {vllm_spaced_lines:?}"
+                    );
+                }
+
+                let text = render_projection_text(&report, false);
+                for line in text.lines() {
+                    assert!(
+                        display_width(line) <= TABLE_WIDTH,
+                        "repeat={repeat_a}, cmp={compare_engines}: line exceeded {TABLE_WIDTH} cols ({}): {line}",
+                        display_width(line)
+                    );
+                }
+                let unwrapped_footer = text.replace("\n  ", "");
+                assert!(
+                    unwrapped_footer.contains(&format!("Best fit: {name_spaced} (301 KB)")),
+                    "repeat={repeat_a}, cmp={compare_engines}: Best fit footer lost exact spaced filename:\n{text}"
+                );
+                let violations = find_jargon_firewall_violations(
+                    &text,
+                    &[name_spaced.as_str(), name_compact.as_str()],
+                );
+                assert!(violations.is_empty(), "jargon violations: {violations:?}");
+            }
+        }
+
+        // 2. Nested `imatrix/Alternate-Q4_K_M.gguf` retains directory prefix even when basename is unique.
+        let mut nested_report = sample_multi_verdict_report();
+        nested_report.model.source_ref = "community/Nested-GGUF".to_string();
+        nested_report.model.observed_artifacts = vec![
+            make_obs(
+                "file:imatrix/Alternate-Q4_K_M.gguf",
+                "imatrix/Alternate-Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+            make_obs(
+                "file:Custom-Q4_K_M.gguf",
+                "Custom-Q4_K_M.gguf",
+                307_712,
+                "Q4_K_M",
+            ),
+        ];
+        let mut nested_row = make_row(
+            "file:imatrix/Alternate-Q4_K_M.gguf",
+            "Q4_K_M",
+            RowOrigin::Observed,
+            "Q4_K_M",
+            307_712,
+            Some(true),
+            Verdict::Fits,
+            (34.3 * GIB) as i64,
+            131_072,
+            131_072,
+            Some(SpeedRange {
+                low_tok_s: 71.0,
+                high_tok_s: 97.0,
+            }),
+            Some(120.0),
+            None,
+            EvidenceSource::RegimeEstimated,
+            Vec::new(),
+        );
+        nested_row.artifact_id = Some("file:imatrix/Alternate-Q4_K_M.gguf".to_string());
+        let mut root_row = nested_row.clone();
+        root_row.row_id = "file:Custom-Q4_K_M.gguf".to_string();
+        root_row.artifact_id = Some("file:Custom-Q4_K_M.gguf".to_string());
+        nested_report.rows = vec![nested_row, root_row];
+        nested_report.recommended_row_id = Some("file:imatrix/Alternate-Q4_K_M.gguf".to_string());
+
+        let nested_text = render_projection_text(&nested_report, false);
+        assert!(
+            nested_text.contains("Best fit: imatrix/Alternate-Q4_K_M.gguf (301 KB)"),
+            "nested download must retain imatrix/ directory prefix in footer:\n{nested_text}"
+        );
+        assert!(
+            nested_text.contains("imatrix/"),
+            "nested download must retain imatrix/ directory prefix in table:\n{nested_text}"
+        );
+
+        // 3. `local  source/model.gguf` preserves its double space in `Model:` header (unwrapped and wrapped).
+        let mut space_hdr_report = sample_multi_verdict_report();
+        space_hdr_report.model.display_name = "Local-Model".to_string();
+        space_hdr_report.model.source_ref = "local  source/model.gguf".to_string();
+        let space_hdr_text = render_projection_text(&space_hdr_report, false);
+        assert!(
+            space_hdr_text.contains("local  source/model.gguf"),
+            "Model: header must preserve double space in local source_ref:\n{space_hdr_text}"
+        );
+
+        let long_spaced_source =
+            format!("/media/models/{}/local  source/model.gguf", "x".repeat(80));
+        space_hdr_report.model.source_ref = long_spaced_source.clone();
+        let wrapped_hdr_text = render_projection_text(&space_hdr_report, false);
+        for line in wrapped_hdr_text.lines() {
+            assert!(
+                display_width(line) <= TABLE_WIDTH,
+                "wrapped Model: header exceeded {TABLE_WIDTH} cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        assert!(
+            wrapped_hdr_text
+                .replace("\n  ", "")
+                .contains(&long_spaced_source),
+            "wrapped Model: header must preserve exact double space losslessly:\n{wrapped_hdr_text}"
+        );
+
+        // 4. `format_tokens_short` uses strict binary floor and never rounds up above exact tokens.
+        assert_eq!(format_tokens_short(0), "0");
+        assert_eq!(format_tokens_short(512), "512");
+        assert_eq!(format_tokens_short(1_024), "1K");
+        assert_eq!(format_tokens_short(1_535), "1.4K");
+        assert_eq!(format_tokens_short(1_536), "1.5K");
+        assert_eq!(format_tokens_short(10_239), "9.9K");
+        assert_eq!(format_tokens_short(10_240), "10K");
+        assert_eq!(format_tokens_short(32_000), "31K");
+        assert_eq!(format_tokens_short(32_767), "31K");
+        assert_eq!(format_tokens_short(32_768), "32K");
+        assert_eq!(format_tokens_short(131_072), "128K");
+        assert_eq!(format_tokens_short(1_048_575), "1023K");
+        assert_eq!(format_tokens_short(1_048_576), "1M");
+        assert_eq!(format_tokens_short(2_000_000), "1.9M");
+
+        // 5. Remote `.gguf` repo (`community/Custom-GGUF.gguf`) with `disk_fits: Some(false)` emits warning.
+        assert!(!is_local_source_ref("community/Custom-GGUF.gguf"));
+        assert!(!is_local_source_ref("community/Custom-ST.safetensors"));
+        assert!(is_local_source_ref("Custom-GGUF.gguf"));
+        assert!(is_local_source_ref("./community/Custom-GGUF.gguf"));
+
+        let mut remote_gguf_repo = sample_multi_verdict_report();
+        remote_gguf_repo.model.source_ref = "community/Custom-GGUF.gguf".to_string();
+        remote_gguf_repo.hardware.free_disk_bytes = Some(10 * 1024 * 1024 * 1024);
+        remote_gguf_repo.rows.truncate(1);
+        remote_gguf_repo.rows[0].origin = RowOrigin::Observed;
+        remote_gguf_repo.rows[0].display_label = "Q4_K_M".to_string();
+        remote_gguf_repo.rows[0].artifact_id = Some("file:Custom-Q4_K_M.gguf".to_string());
+        remote_gguf_repo.rows[0].disk_fits = Some(false);
+        let remote_warn_text = render_projection_text(&remote_gguf_repo, false);
+        assert!(
+            remote_warn_text.contains(
+                "Warning: Q4_K_M needs 21.0 GB to download, which exceeds 10 GB free disk space."
+            ),
+            "remote .gguf repo with disk_fits=Some(false) must emit disk shortfall warning:\n{remote_warn_text}"
+        );
+
+        // 6. `--compare-engines` deduplicates shortfall counts (2 failing downloads across 2 engines -> "2 larger downloads", not "4").
+        let mut cmp_disk = sample_multi_verdict_report();
+        cmp_disk.setup.compare_engines = true;
+        cmp_disk.hardware.free_disk_bytes = Some(25 * 1024 * 1024 * 1024);
+        let small_fit = cmp_disk.rows[0].clone(); // 21 GB -> fits
+        let mut small_fit_vllm = small_fit.clone();
+        small_fit_vllm.row_id = "row:q4:vllm".to_string();
+        small_fit_vllm.display_label = "Q4_K_M (projected) [vllm]".to_string();
+        small_fit_vllm.placement.allocator = AllocatorModel::VllmPaged;
+
+        let mut med_fail = cmp_disk.rows[1].clone(); // 36 GB -> exceeds 25 GB
+        med_fail.disk_fits = Some(false);
+        let mut med_fail_vllm = med_fail.clone();
+        med_fail_vllm.row_id = "row:q8:vllm".to_string();
+        med_fail_vllm.display_label = "Q8_0 (projected) [vllm]".to_string();
+        med_fail_vllm.placement.allocator = AllocatorModel::VllmPaged;
+
+        let mut big_fail = cmp_disk.rows[2].clone(); // 65 GB -> exceeds 25 GB
+        big_fail.artifact_id = Some("file:model-BF16.gguf".to_string());
+        big_fail.disk_fits = Some(false);
+        let mut big_fail_vllm = big_fail.clone();
+        big_fail_vllm.row_id = "row:fp16:vllm".to_string();
+        big_fail_vllm.display_label = "BF16 [vllm]".to_string();
+        big_fail_vllm.placement.allocator = AllocatorModel::VllmPaged;
+
+        cmp_disk.rows = vec![
+            small_fit,
+            small_fit_vllm,
+            med_fail,
+            med_fail_vllm,
+            big_fail,
+            big_fail_vllm,
+        ];
+        let cmp_disk_text = render_projection_text(&cmp_disk, false);
+        assert!(
+            cmp_disk_text
+                .contains("Warning: 2 larger downloads (36 GB+) exceed 25 GB free disk space."),
+            "--compare-engines must deduplicate failing download count to 2 (not 4):\n{cmp_disk_text}"
+        );
+        assert!(
+            !cmp_disk_text.contains("4 larger downloads"),
+            "must never double-count companion engine rows:\n{cmp_disk_text}"
         );
     }
 }

@@ -472,7 +472,8 @@ The `glassbox-inspect` crate exposes inspection, extraction, v3 projections, has
 `MetadataReport` and `ExtractReport` use the legacy wrapper layout.
 Serializing either struct directly emits `LEGACY_REPORT_SCHEMA_VERSION` (`schema_version: 2`).
 Project them with `.to_v3(verbose)`, `inspect_to_v3`, or `extract_to_v3` to obtain `InspectReportV3` or `ExtractReportV3`.
-Those v3 types and all CLI commands emit `REPORT_SCHEMA_VERSION` (`schema_version: 3`), the canonical wire layout.
+Those v3 types and the `inspect` and `extract` commands emit `REPORT_SCHEMA_VERSION` (`schema_version: 3`).
+`calc modelfit` emits `ProjectionReport` (`schema_version: 1`).
 
 This example expects `document.txt` to contain at least ten UTF-8 lines:
 

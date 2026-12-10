@@ -9,7 +9,9 @@ pub(crate) mod local;
 pub(crate) mod probe;
 
 use clap::{Args, Subcommand, ValueEnum};
-use glassbox_calc::variants::{exact_gguf_file_type_label, is_gguf_shard_path};
+use glassbox_calc::variants::{
+    exact_gguf_file_type_label, is_gguf_shard_path, parse_gguf_shard_ordinal,
+};
 use glassbox_calc::{
     AllocatorModel, ArtifactFormat, CalcError, CalibrationReceiptRegistry, ComputeCeilings,
     GeometryCompleteness, GpuRank, HardwareProfile, HardwareProfileRegistry, KvQuantFormat,
@@ -20,7 +22,7 @@ use glassbox_calc::{
     load_embedded_quant_catalog, normalize_from_gguf, normalize_from_hf_config,
     parse_calibration_receipts_json, parse_hardware_profiles_json,
 };
-use glassbox_inspect::models::{GgufScanCoverage, LocalPackageFacts};
+use glassbox_inspect::models::{GgufScanCoverage, LocalPackageFacts, ModelFormatKind};
 use hf::{CalcIoError, HfClientConfig, HfMetadataBundle};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -782,33 +784,99 @@ fn apply_manual_discrete_overrides(
     }
 }
 
+/// Selects the highest-priority local GGUF package for architectural geometry extraction.
+///
+/// Accepts `packages: &[LocalPackageFacts]`. Prevents incomplete or over-cap GGUF packages from
+/// shadowing complete, dimension-bearing local GGUF packages by checking four deterministic tiers:
+/// 1. Complete package with GGUF geometry declaring both `block_count` and `embedding_length`.
+/// 2. Complete package with any GGUF geometry.
+/// 3. Any package with GGUF geometry declaring both `block_count` and `embedding_length`.
+/// 4. Any package with GGUF geometry.
+///
+/// Returns `Some(&LocalPackageFacts)` for the first matching package in priority order, or `None`
+/// if no package carries GGUF geometry. Performs no I/O and cannot fail.
+fn select_primary_local_gguf_package(packages: &[LocalPackageFacts]) -> Option<&LocalPackageFacts> {
+    let has_core_dims = |pkg: &&LocalPackageFacts| {
+        pkg.gguf_geometry
+            .as_ref()
+            .is_some_and(|g| g.facts.block_count.is_some() && g.facts.embedding_length.is_some())
+    };
+    packages
+        .iter()
+        .find(|pkg| pkg.complete && has_core_dims(pkg))
+        .or_else(|| {
+            packages
+                .iter()
+                .find(|pkg| pkg.complete && pkg.gguf_geometry.is_some())
+        })
+        .or_else(|| packages.iter().find(has_core_dims))
+        .or_else(|| packages.iter().find(|pkg| pkg.gguf_geometry.is_some()))
+}
+
 /// Inspects a local model file or directory offline and builds normalized [`ModelGeometry`].
 ///
 /// Accepts `path: &Path`. Opens local headers strictly offline without reading tensor payloads or
-/// initializing Tokio. When an explicit GGUF file (or extensionless Ollama GGUF blob) is targeted,
-/// always normalizes geometry from that GGUF header so a sibling `config.json` can never override
-/// its architecture or context length; prefers `config.json` for directories and Safetensors
-/// targets. Returns `(ModelGeometry, warnings)` on success, or `Err(CalcIoError)` with exit code
-/// `2` when the path is missing, rejected for symlink safety, corrupt, or lacks sufficient
-/// architectural dimensions.
+/// initializing Tokio. Enriches each observed local GGUF artifact strictly from its own header
+/// `file_type` so one GGUF never leaks quantization hints onto sibling Safetensors or other GGUF
+/// files. Always normalizes geometry from the verified GGUF header when an explicit GGUF file (or
+/// extensionless Ollama GGUF blob) is targeted OR when a directory contains complete GGUF
+/// package(s) without complete Safetensors packages, so a stale, conflicting, or malformed
+/// sibling `config.json` can never detach directory geometry from its GGUF artifact. When
+/// `config.json` is tried (for Safetensors or mixed GGUF+Safetensors directories) and fails to
+/// parse or normalize, falls back cleanly to verified local GGUF geometry with a factual warning
+/// whenever available. Returns `(ModelGeometry, warnings)` on success, or `Err(CalcIoError)` with
+/// exit code `2` when the path is missing, rejected for symlink safety, corrupt, or lacks
+/// sufficient architectural dimensions.
 fn resolve_local_geometry(path: &Path) -> Result<(ModelGeometry, Vec<String>), CalcIoError> {
     let bundle = local::load_local_target(path)
         .map_err(|msg| CalcIoError::target("local_target_error", msg))?;
 
-    let (mut observed, auxiliaries, warnings) =
+    let (mut observed, auxiliaries, mut warnings) =
         local::local_facts_to_observed_artifacts(&bundle.facts);
     let source_ref = bundle.logical_path.display().to_string();
 
-    let first_gguf_pkg = bundle
-        .facts
-        .packages
-        .iter()
-        .find(|pkg| pkg.gguf_geometry.is_some());
+    let first_gguf_pkg = select_primary_local_gguf_package(&bundle.facts.packages);
     let first_gguf = first_gguf_pkg.and_then(|pkg| pkg.gguf_geometry.as_ref());
     let first_gguf_complete_inv =
         first_gguf_pkg.is_some_and(LocalPackageFacts::has_complete_gguf_tensor_inventory);
+    let has_complete_gguf = bundle.facts.packages.iter().any(|pkg| {
+        pkg.format == ModelFormatKind::Gguf && pkg.complete && pkg.gguf_geometry.is_some()
+    });
+    let has_complete_safetensors = bundle.facts.packages.iter().any(|pkg| {
+        pkg.format == ModelFormatKind::Safetensors && pkg.complete && !pkg.members.is_empty()
+    });
 
-    enrich_observed_quant_hints(&mut observed, first_gguf.and_then(|g| g.facts.file_type));
+    let per_artifact_gguf_file_types: HashMap<String, u32> = bundle
+        .facts
+        .packages
+        .iter()
+        .filter(|pkg| {
+            pkg.format == ModelFormatKind::Gguf && pkg.complete && !pkg.members.is_empty()
+        })
+        .filter_map(|pkg| {
+            let file_type = pkg.gguf_geometry.as_ref()?.facts.file_type?;
+            let artifact_id = if pkg.members.len() == 1 {
+                format!("local:{}", pkg.members[0].filename)
+            } else {
+                format!(
+                    "local:{}:{}shards",
+                    pkg.members[0].filename,
+                    pkg.members.len()
+                )
+            };
+            Some((artifact_id, file_type))
+        })
+        .collect();
+    for artifact in &mut observed {
+        let own_file_type = (artifact.format == ArtifactFormat::Gguf)
+            .then(|| {
+                per_artifact_gguf_file_types
+                    .get(&artifact.artifact_id)
+                    .copied()
+            })
+            .flatten();
+        enrich_observed_quant_hints(std::slice::from_mut(artifact), own_file_type);
+    }
 
     let display_name = first_gguf
         .and_then(|g| g.facts.name.as_deref())
@@ -818,22 +886,48 @@ fn resolve_local_geometry(path: &Path) -> Result<(ModelGeometry, Vec<String>), C
         .or_else(|| derive_local_display_name(&bundle.logical_path, bundle.facts.is_directory))
         .unwrap_or_else(|| source_ref.clone());
 
-    let geometry = if !bundle.facts.is_directory
-        && let Some(gguf_read) = first_gguf
-    {
+    let prefer_gguf_geometry = (!bundle.facts.is_directory && first_gguf.is_some())
+        || (has_complete_gguf && !has_complete_safetensors && first_gguf.is_some());
+
+    let geometry = if prefer_gguf_geometry && let Some(gguf_read) = first_gguf {
         let raw_gguf = local::gguf_read_to_raw_input(gguf_read, first_gguf_complete_inv);
         normalize_from_gguf(&source_ref, &display_name, &raw_gguf, observed, auxiliaries)
             .map_err(map_calc_error)?
     } else if let Some(config_bytes) = bundle.facts.config_json.as_deref() {
-        normalize_from_hf_config(NormalizeConfigRequest {
+        let fallback_payload = first_gguf.map(|_| (observed.clone(), auxiliaries.clone()));
+        match normalize_from_hf_config(NormalizeConfigRequest {
             source_ref: &source_ref,
             display_name: &display_name,
             config_json: config_bytes,
             tokenizer_config_json: bundle.facts.tokenizer_config_json.as_deref(),
+            config_is_target_owned: true,
             observed_artifacts: observed,
             auxiliary_artifacts: auxiliaries,
-        })
-        .map_err(map_calc_error)?
+        }) {
+            Ok(geom) => geom,
+            Err(err) => {
+                if let (Some(gguf_read), Some((fallback_obs, fallback_aux))) =
+                    (first_gguf, fallback_payload)
+                {
+                    let raw_gguf =
+                        local::gguf_read_to_raw_input(gguf_read, first_gguf_complete_inv);
+                    warnings.push(
+                        "Local config.json could not be parsed for model geometry; fell back to local GGUF header metadata."
+                            .to_string(),
+                    );
+                    normalize_from_gguf(
+                        &source_ref,
+                        &display_name,
+                        &raw_gguf,
+                        fallback_obs,
+                        fallback_aux,
+                    )
+                    .map_err(map_calc_error)?
+                } else {
+                    return Err(map_calc_error(err));
+                }
+            }
+        }
     } else if let Some(gguf_read) = first_gguf {
         let raw_gguf = local::gguf_read_to_raw_input(gguf_read, first_gguf_complete_inv);
         normalize_from_gguf(&source_ref, &display_name, &raw_gguf, observed, auxiliaries)
@@ -1013,9 +1107,11 @@ fn compute_uninspected_shard_bound(
 /// shard membership (withholding every `.safetensors` fragment in any directory with a missing,
 /// zero-sized, incomplete, or unresolved index before grouping), omits unsized remote weight files
 /// with factual warnings, groups remaining primary vs. auxiliary repository files via
-/// `glassbox_calc::group_file_tree`, wires exact or provable uninspected-shard startup scratch
-/// bounds onto every observed GGUF artifact, normalizes architecture geometry from `config.json`
-/// (primary or 1-hop `base_model`) or bounded GGUF prefix metadata, and returns
+/// `glassbox_calc::group_file_tree`, withholds any observed GGUF package whose header `split.count`
+/// or `split.no` proves missing or mismatched shard members, wires exact or provable
+/// uninspected-shard startup scratch bounds onto remaining observed GGUF artifacts, enriches the
+/// inspected GGUF strictly with its own header `file_type`, normalizes architecture geometry from
+/// `config.json` (primary or 1-hop `base_model`) or bounded GGUF prefix metadata, and returns
 /// `(ModelGeometry, warnings)`. Returns `Err(CalcIoError)` with exit code `2` when neither source
 /// provides sufficient geometry.
 fn normalize_hf_bundle(
@@ -1173,23 +1269,35 @@ fn normalize_hf_bundle(
     let mut grouped = group_file_tree(&raw_files, None);
     warnings.extend(grouped.warnings);
 
+    let mut seen_aux: BTreeSet<String> = grouped
+        .auxiliaries
+        .iter()
+        .map(|aux| aux.filename.clone())
+        .collect();
     let multiple_groups = complete_explicit_groups.len() > 1;
     for (index_path, parent_dir, members) in &complete_explicit_groups {
         let explicit = group_file_tree(&[], Some(members.as_slice()));
-        let has_filename_quant = members
-            .iter()
-            .any(|entry| infer_quant_id_from_filename(&entry.filename).is_some());
-        let dir_quant = (!has_filename_quant && !parent_dir.is_empty())
-            .then(|| infer_quant_id_from_filename(parent_dir))
-            .flatten();
+        warnings.extend(explicit.warnings);
+        for aux in explicit.auxiliaries {
+            if seen_aux.insert(aux.filename.clone()) {
+                grouped.auxiliaries.push(aux);
+            }
+        }
 
         for mut artifact in explicit.observed {
             if !parent_dir.is_empty() || multiple_groups {
                 artifact.artifact_id = format!("safetensors:{index_path}");
             }
-            if let Some(ref quant) = dir_quant {
+            let has_filename_quant = artifact
+                .filenames
+                .iter()
+                .any(|name| infer_quant_id_from_filename(name).is_some());
+            if !has_filename_quant
+                && !parent_dir.is_empty()
+                && let Some(quant) = infer_quant_id_from_filename(parent_dir)
+            {
                 artifact.quant_id = Some(quant.clone());
-                artifact.display_label = quant.clone();
+                artifact.display_label = quant;
             }
             grouped.observed.push(artifact);
         }
@@ -1200,6 +1308,9 @@ fn normalize_hf_bundle(
             .cmp(&b.exact_bytes)
             .then_with(|| a.artifact_id.cmp(&b.artifact_id))
     });
+    grouped
+        .auxiliaries
+        .sort_by(|a, b| a.filename.cmp(&b.filename));
 
     let matching_idx = if bundle.gguf_prefix.is_some() {
         if let Some(ref rep_path) = bundle.gguf_prefix_path {
@@ -1229,6 +1340,44 @@ fn normalize_hf_bundle(
         || matching_idx.is_some_and(|idx| {
             grouped.observed[idx].is_sharded || grouped.observed[idx].shard_count > 1
         });
+
+    let mut matching_idx = matching_idx;
+    if let Some(idx) = matching_idx
+        && let Some(ref gguf_read) = bundle.gguf_prefix
+    {
+        let found = grouped.observed[idx].shard_count;
+        let expected_no = bundle
+            .gguf_prefix_path
+            .as_deref()
+            .and_then(parse_gguf_shard_ordinal)
+            .map_or(0_u64, |(shard_idx, _)| u64::from(shard_idx - 1));
+        let split_warning = if let Some(expected) = gguf_read.facts.split_count
+            && expected != found
+        {
+            if found < expected {
+                Some(format!(
+                    "Observed GGUF header declares {expected} shards, but only {found} shard(s) were matched in the repository; withheld incomplete package."
+                ))
+            } else {
+                Some(format!(
+                    "Observed GGUF header declares {expected} shard(s), but {found} shard(s) were matched in the repository; withheld mismatched package."
+                ))
+            }
+        } else if let Some(actual_no) = gguf_read.facts.split_no
+            && (u64::from(actual_no) != expected_no || u64::from(actual_no) >= u64::from(found))
+        {
+            Some(format!(
+                "Observed GGUF header declares split shard index {actual_no} (expected {expected_no} for {found} matched shard(s)); withheld mismatched package."
+            ))
+        } else {
+            None
+        };
+        if let Some(warning) = split_warning {
+            grouped.observed.remove(idx);
+            matching_idx = None;
+            warnings.push(warning);
+        }
+    }
 
     let verified_prefix_max = bundle
         .gguf_prefix
@@ -1304,11 +1453,11 @@ fn normalize_hf_bundle(
         }
     }
 
-    if grouped.observed.len() == 1 {
-        enrich_observed_quant_hints(
-            &mut grouped.observed,
-            bundle.gguf_prefix.as_ref().and_then(|g| g.facts.file_type),
-        );
+    for (idx, artifact) in grouped.observed.iter_mut().enumerate() {
+        let own_file_type = (matching_idx == Some(idx))
+            .then(|| bundle.gguf_prefix.as_ref().and_then(|g| g.facts.file_type))
+            .flatten();
+        enrich_observed_quant_hints(std::slice::from_mut(artifact), own_file_type);
     }
 
     let display_name = bundle
@@ -1324,6 +1473,7 @@ fn normalize_hf_bundle(
             display_name: &display_name,
             config_json: config_bytes,
             tokenizer_config_json: bundle.tokenizer_config_json.as_deref(),
+            config_is_target_owned: !bundle.config_from_base_model,
             observed_artifacts: grouped.observed,
             auxiliary_artifacts: grouped.auxiliaries,
         })
@@ -1929,13 +2079,15 @@ mod tests {
         (origin, captured, shutdown_tx)
     }
 
-    /// Standard Llama-3-8B style `config.json` fixture bytes for loopback tests.
+    /// Standard Llama-3-8B style BF16 `config.json` fixture bytes for loopback tests.
     ///
-    /// Accepts no arguments. Returns UTF-8 JSON bytes. Cannot fail.
+    /// Accepts no arguments. Returns UTF-8 JSON bytes declaring `"torch_dtype": "bfloat16"`.
+    /// Cannot fail.
     fn sample_llama_config_json() -> Vec<u8> {
         br#"{
             "architectures": ["LlamaForCausalLM"],
             "model_type": "llama",
+            "torch_dtype": "bfloat16",
             "num_hidden_layers": 32,
             "hidden_size": 4096,
             "intermediate_size": 14336,
@@ -3411,6 +3563,7 @@ mod tests {
                 bytes: file_size,
             }],
             config_json: None,
+            config_from_base_model: false,
             tokenizer_config_json: None,
             readme_frontmatter: None,
             gguf_prefix: Some(unknown_prefix.clone()),
@@ -3454,6 +3607,7 @@ mod tests {
                 },
             ],
             config_json: None,
+            config_from_base_model: false,
             tokenizer_config_json: None,
             readme_frontmatter: None,
             gguf_prefix: Some(split_prefix),
@@ -3549,6 +3703,7 @@ mod tests {
                 },
             ],
             config_json: None,
+            config_from_base_model: false,
             tokenizer_config_json: None,
             readme_frontmatter: None,
             gguf_prefix: Some(shard_one_prefix),
@@ -3592,5 +3747,761 @@ mod tests {
             "expected whole-model Llama-8B analytical parameter count (~8B), got {}",
             geometry.total_params
         );
+    }
+
+    #[test]
+    /// Loopback test: non-canonically named remote GGUF declaring missing split shards is withheld (`4557a1a95b89`).
+    ///
+    /// Accepts no arguments. Reproduces Wave 6's `hf-gguf-missing-shard` fixture (a single 2 GiB
+    /// `custom-2g.gguf` whose GGUF header declares `split.count = 2` and `split.no = 0`), plus a
+    /// `split.count = None, split.no = Some(1)` bundle check. Asserts zero `Observed` rows appear
+    /// in `report.rows`, `recommended_row_id` never recommends the withheld file, analytical
+    /// projected tiers remain available, and a factual jargon-free warning reports the missing
+    /// shard count. Panics on assertion mismatch.
+    fn loopback_remote_gguf_declaring_missing_split_shards_is_withheld() {
+        use glassbox_inspect::models::{GgufGeometryFacts, GgufGeometryRead};
+        use hf::HfRepoFile;
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        hdr.extend_from_slice(&10u64.to_le_bytes()); // 10 KVs
+
+        let push_str = |out: &mut Vec<u8>, k: &str, v: &str| {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        };
+        let push_u32 = |out: &mut Vec<u8>, k: &str, v: u32| {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        };
+
+        push_str(&mut hdr, "general.architecture", "llama");
+        push_str(&mut hdr, "general.name", "Remote-Split-8B");
+        push_u32(&mut hdr, "general.file_type", 15); // Q4_K_M
+        push_u32(&mut hdr, "split.no", 0);
+        push_u32(&mut hdr, "split.count", 2);
+        push_u32(&mut hdr, "llama.block_count", 32);
+        push_u32(&mut hdr, "llama.embedding_length", 4096);
+        push_u32(&mut hdr, "llama.context_length", 131_072);
+        push_u32(&mut hdr, "llama.attention.head_count", 32);
+        push_u32(&mut hdr, "llama.attention.head_count_kv", 8);
+
+        let tname = b"blk.0.attn_q.weight";
+        hdr.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(tname);
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&16u64.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // F32
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        let pad = (32 - (hdr.len() % 32)) % 32;
+        hdr.resize(hdr.len() + pad, 0);
+
+        let file_len: u64 = 2 * GIB;
+        let prefix_bytes = Arc::new(hdr);
+        let prefix_bg = Arc::clone(&prefix_bytes);
+
+        let (origin, _, shutdown) = spawn_loopback_server(move |req| {
+            if req.path == "/api/models/community/Split-GGUF" {
+                MockResponse::ok(
+                    format!(
+                        r#"{{
+                            "sha": "revsplitmiss",
+                            "siblings": [
+                                {{"rfilename": "custom-2g.gguf", "lfs": {{"size": {file_len}}}}}
+                            ]
+                        }}"#
+                    )
+                    .into_bytes(),
+                )
+            } else if req.path == "/community/Split-GGUF/resolve/revsplitmiss/custom-2g.gguf" {
+                let end = prefix_bg.len() as u64 - 1;
+                MockResponse {
+                    status_line: "HTTP/1.1 206 Partial Content".to_string(),
+                    headers: vec![(
+                        "Content-Range".to_string(),
+                        format!("bytes 0-{end}/{file_len}"),
+                    )],
+                    body: prefix_bg.as_ref().clone(),
+                    send_content_length: true,
+                }
+            } else {
+                MockResponse::not_found()
+            }
+        });
+
+        let cfg = HfClientConfig {
+            origin_override: Some(origin),
+            allow_loopback_for_tests: true,
+            ..HfClientConfig::default()
+        };
+        let args = base_args("community/Split-GGUF");
+        let report = execute_modelfit(&args, &cfg, None)
+            .expect("missing-shard remote GGUF still normalizes analytically");
+        let _ = shutdown.send(());
+
+        assert!(
+            report.model.observed_artifacts.is_empty(),
+            "incomplete split GGUF must be withheld from observed_artifacts: {:?}",
+            report.model.observed_artifacts
+        );
+        assert!(
+            report.rows.iter().all(|r| r.origin != RowOrigin::Observed),
+            "incomplete split GGUF must produce zero Observed rows: {:?}",
+            report.rows
+        );
+        assert!(
+            report
+                .recommended_row_id
+                .as_deref()
+                .is_none_or(|id| !id.contains("custom-2g.gguf")),
+            "withheld custom-2g.gguf must never be recommended: {:?}",
+            report.recommended_row_id
+        );
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|r| r.origin == RowOrigin::Projected && r.quant_id == "Q4_K_M"),
+            "analytical projected tiers must still render cleanly"
+        );
+        assert!(
+            report.warnings.iter().any(|w| {
+                w.contains("declares 2 shards")
+                    && w.contains("1 shard(s)")
+                    && w.contains("withheld incomplete package")
+            }),
+            "expected factual missing-shard warning, got: {:?}",
+            report.warnings
+        );
+
+        let text = format_text::render_projection_text(&report, false);
+        assert!(
+            format_text::find_jargon_firewall_violations(&text, &[]).is_empty(),
+            "default text must remain jargon-free:\n{text}"
+        );
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= 99,
+                "default text line exceeded 99 cols: {line}"
+            );
+        }
+
+        // Also verify `split.count = None` with `split.no = Some(1)` withholds a lone shard.
+        let orphan_split_bundle = HfMetadataBundle {
+            repo_id: "community/Orphan-Split-No".to_string(),
+            revision: Some("revorphan".to_string()),
+            files: vec![HfRepoFile {
+                path: "orphan-part.gguf".to_string(),
+                bytes: 2 * GIB,
+            }],
+            config_json: None,
+            config_from_base_model: false,
+            tokenizer_config_json: None,
+            readme_frontmatter: None,
+            gguf_prefix: Some(GgufGeometryRead {
+                facts: GgufGeometryFacts {
+                    architecture: Some("llama".to_string()),
+                    name: Some("Orphan-Split".to_string()),
+                    file_type: Some(15),
+                    split_no: Some(1),
+                    split_count: None,
+                    block_count: Some(32),
+                    embedding_length: Some(4096),
+                    context_length: Some(131_072),
+                    attention_head_count: Some(32),
+                    attention_head_count_kv: Some(8),
+                    ..GgufGeometryFacts::default()
+                },
+                coverage: GgufScanCoverage::Complete,
+                tensors: None,
+                dir_end_offset: Some(512),
+            }),
+            gguf_prefix_path: Some("orphan-part.gguf".to_string()),
+            safetensors_index_groups: Vec::new(),
+            unresolved_safetensors_indexes: Vec::new(),
+            bytes_fetched: 512,
+            warnings: Vec::new(),
+        };
+        let (orphan_geom, orphan_warnings) =
+            normalize_hf_bundle(orphan_split_bundle).expect("orphan split normalizes analytically");
+        assert!(orphan_geom.observed_artifacts.is_empty());
+        assert!(
+            orphan_warnings
+                .iter()
+                .any(|w| w.contains("split shard index 1") && w.contains("withheld")),
+            "expected split.no warning, got: {orphan_warnings:?}"
+        );
+    }
+
+    #[test]
+    /// Verifies a local GGUF's `file_type` never smears onto sibling Safetensors or other GGUF artifacts (`d89029120493`).
+    ///
+    /// Accepts no arguments. Creates two temporary local directories pairing a `Q4_K_M` GGUF
+    /// (`file_type = 15`) with an unnamed `model.safetensors` and an unannotated `mystery.gguf`
+    /// (once with generic `config.json` and once with `quant_method: "fp8"`). Asserts neither
+    /// `model.safetensors` nor `mystery.gguf` inherits `Q4_K_M`, while `alpha-Q4_K_M.gguf` retains
+    /// `Q4_K_M` and the FP8 Safetensors artifact resolves `FP8`. Panics on assertion mismatch.
+    fn local_gguf_file_type_never_leaks_onto_sibling_safetensors_or_other_gguf() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let build_gguf_bytes =
+            |name: &str, file_type: Option<u32>, include_tensor: bool| -> Vec<u8> {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"GGUF");
+                buf.extend_from_slice(&3u32.to_le_bytes());
+                let tensor_count: u64 = if include_tensor { 1 } else { 0 };
+                buf.extend_from_slice(&tensor_count.to_le_bytes());
+                let kv_count: u64 = if file_type.is_some() { 8 } else { 7 };
+                buf.extend_from_slice(&kv_count.to_le_bytes());
+
+                let push_str = |out: &mut Vec<u8>, k: &str, v: &str| {
+                    out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                    out.extend_from_slice(k.as_bytes());
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    out.extend_from_slice(v.as_bytes());
+                };
+                let push_u32 = |out: &mut Vec<u8>, k: &str, v: u32| {
+                    out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                    out.extend_from_slice(k.as_bytes());
+                    out.extend_from_slice(&4u32.to_le_bytes());
+                    out.extend_from_slice(&v.to_le_bytes());
+                };
+
+                push_str(&mut buf, "general.architecture", "llama");
+                push_str(&mut buf, "general.name", name);
+                if let Some(ft) = file_type {
+                    push_u32(&mut buf, "general.file_type", ft);
+                }
+                push_u32(&mut buf, "llama.block_count", 32);
+                push_u32(&mut buf, "llama.embedding_length", 4096);
+                push_u32(&mut buf, "llama.context_length", 131_072);
+                push_u32(&mut buf, "llama.attention.head_count", 32);
+                push_u32(&mut buf, "llama.attention.head_count_kv", 8);
+
+                if include_tensor {
+                    let tname = b"w";
+                    buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(tname);
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(&16u64.to_le_bytes());
+                    buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+                    buf.extend_from_slice(&0u64.to_le_bytes());
+                    let pad = (32 - (buf.len() % 32)) % 32;
+                    buf.resize(buf.len() + pad + 64, 0);
+                } else {
+                    let pad = (32 - (buf.len() % 32)) % 32;
+                    buf.resize(buf.len() + pad, 0);
+                }
+                buf
+            };
+
+        // Empty-header valid Safetensors file so local_facts_to_observed_artifacts leaves quant_id None
+        // unless config.json specifies quantization_config.
+        let mut empty_st = Vec::new();
+        let st_hdr = b"{}";
+        empty_st.extend_from_slice(&(st_hdr.len() as u64).to_le_bytes());
+        empty_st.extend_from_slice(st_hdr);
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "calc-local-quant-prov-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+
+        // Case 1: Generic config.json (no torch_dtype/quantization_config) + Q4_K_M GGUF + unannotated mystery.gguf + unnamed model.safetensors.
+        let dir_generic = base_tmp.join("generic");
+        std::fs::create_dir_all(&dir_generic).expect("create generic test dir");
+        std::fs::write(
+            dir_generic.join("config.json"),
+            br#"{
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 32,
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 128256,
+                "max_position_embeddings": 131072
+            }"#,
+        )
+        .expect("write config.json");
+        std::fs::write(
+            dir_generic.join("alpha-Q4_K_M.gguf"),
+            build_gguf_bytes("Alpha-Q4", Some(15), true),
+        )
+        .expect("write alpha GGUF");
+        std::fs::write(
+            dir_generic.join("mystery.gguf"),
+            build_gguf_bytes("Mystery-GGUF", None, false),
+        )
+        .expect("write mystery GGUF");
+        std::fs::write(dir_generic.join("model.safetensors"), &empty_st)
+            .expect("write model.safetensors");
+
+        let (geom_generic, _) =
+            resolve_local_geometry(&dir_generic).expect("generic mixed dir resolves");
+        let st_generic = geom_generic
+            .observed_artifacts
+            .iter()
+            .find(|a| a.format == ArtifactFormat::Safetensors)
+            .expect("Safetensors artifact present");
+        assert_ne!(
+            st_generic.quant_id.as_deref(),
+            Some("Q4_K_M"),
+            "GGUF file_type must NEVER leak onto sibling Safetensors artifact: {st_generic:?}"
+        );
+        assert_eq!(st_generic.quant_id, None);
+
+        let mystery_obs = geom_generic
+            .observed_artifacts
+            .iter()
+            .find(|a| a.filenames.iter().any(|f| f == "mystery.gguf"))
+            .expect("mystery.gguf artifact present");
+        assert_eq!(
+            mystery_obs.quant_id, None,
+            "first GGUF file_type must NEVER leak onto sibling GGUF without file_type: {mystery_obs:?}"
+        );
+
+        let alpha_obs = geom_generic
+            .observed_artifacts
+            .iter()
+            .find(|a| a.filenames.iter().any(|f| f == "alpha-Q4_K_M.gguf"))
+            .expect("alpha-Q4_K_M.gguf artifact present");
+        assert_eq!(alpha_obs.quant_id.as_deref(), Some("Q4_K_M"));
+
+        // Case 2: FP8 config.json + Q4_K_M GGUF + unnamed model.safetensors.
+        let dir_fp8 = base_tmp.join("fp8");
+        std::fs::create_dir_all(&dir_fp8).expect("create fp8 test dir");
+        std::fs::write(
+            dir_fp8.join("config.json"),
+            br#"{
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 32,
+                "hidden_size": 4096,
+                "intermediate_size": 14336,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "vocab_size": 128256,
+                "max_position_embeddings": 131072,
+                "quantization_config": {"quant_method": "fp8"}
+            }"#,
+        )
+        .expect("write fp8 config.json");
+        std::fs::write(
+            dir_fp8.join("alpha-Q4_K_M.gguf"),
+            build_gguf_bytes("Alpha-Q4", Some(15), true),
+        )
+        .expect("write alpha GGUF");
+        std::fs::write(dir_fp8.join("model.safetensors"), &empty_st)
+            .expect("write model.safetensors");
+
+        let (geom_fp8, _) = resolve_local_geometry(&dir_fp8).expect("fp8 mixed dir resolves");
+        let st_fp8 = geom_fp8
+            .observed_artifacts
+            .iter()
+            .find(|a| a.format == ArtifactFormat::Safetensors)
+            .expect("Safetensors artifact present in fp8 dir");
+        assert_eq!(
+            st_fp8.quant_id.as_deref(),
+            Some("FP8"),
+            "FP8 Safetensors artifact must preserve FP8 and never inherit GGUF Q4_K_M: {st_fp8:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    /// Verifies contradictory remote GGUF header `split.no` and `split.count` withhold the observed 2-file group (`35c2c42c112b`).
+    ///
+    /// Accepts no arguments. Exercises a remote 2-file canonical split GGUF group
+    /// (`model-Q4_K_M-00001-of-00002.gguf`, `model-Q4_K_M-00002-of-00002.gguf`) under four header
+    /// variants:
+    /// 1. `split.no = Some(1), split.count = Some(2)` (wrong shard index for shard 1) -> withheld.
+    /// 2. `split.no = Some(0), split.count = Some(1)` (contradicts 2-file group) -> withheld.
+    /// 3. `split.no = Some(0), split.count = Some(0)` (invalid zero count) -> withheld.
+    /// 4. `split.no = Some(0), split.count = Some(2)` (consistent) -> retained.
+    ///
+    /// Asserts withholding, factual warnings, and analytical geometry preservation. Panics on mismatch.
+    fn remote_gguf_contradictory_header_split_membership_is_withheld() {
+        use glassbox_inspect::models::{GgufGeometryFacts, GgufGeometryRead};
+        use hf::HfRepoFile;
+
+        let make_bundle = |split_no: Option<u32>, split_count: Option<u32>| HfMetadataBundle {
+            repo_id: "community/Contradictory-Split".to_string(),
+            revision: Some("revcontradict".to_string()),
+            files: vec![
+                HfRepoFile {
+                    path: "model-Q4_K_M-00001-of-00002.gguf".to_string(),
+                    bytes: 2 * GIB,
+                },
+                HfRepoFile {
+                    path: "model-Q4_K_M-00002-of-00002.gguf".to_string(),
+                    bytes: 2 * GIB,
+                },
+            ],
+            config_json: None,
+            config_from_base_model: false,
+            tokenizer_config_json: None,
+            readme_frontmatter: None,
+            gguf_prefix: Some(GgufGeometryRead {
+                facts: GgufGeometryFacts {
+                    architecture: Some("llama".to_string()),
+                    name: Some("Contradictory-8B".to_string()),
+                    file_type: Some(15),
+                    split_no,
+                    split_count,
+                    block_count: Some(32),
+                    embedding_length: Some(4096),
+                    context_length: Some(131_072),
+                    attention_head_count: Some(32),
+                    attention_head_count_kv: Some(8),
+                    ..GgufGeometryFacts::default()
+                },
+                coverage: GgufScanCoverage::Complete,
+                tensors: None,
+                dir_end_offset: Some(512),
+            }),
+            gguf_prefix_path: Some("model-Q4_K_M-00001-of-00002.gguf".to_string()),
+            safetensors_index_groups: Vec::new(),
+            unresolved_safetensors_indexes: Vec::new(),
+            bytes_fetched: 512,
+            warnings: Vec::new(),
+        };
+
+        // 1. Shard 1 declares `split.no = 1` instead of `0` -> withheld.
+        let (bad_no_geom, bad_no_warnings) = normalize_hf_bundle(make_bundle(Some(1), Some(2)))
+            .expect("bad split.no bundle still normalizes analytically");
+        assert!(
+            bad_no_geom.observed_artifacts.is_empty(),
+            "2-file group whose shard 1 declares split.no = 1 must be withheld: {:?}",
+            bad_no_geom.observed_artifacts
+        );
+        assert!(
+            bad_no_warnings
+                .iter()
+                .any(|w| w.contains("split shard index 1") && w.contains("withheld")),
+            "expected factual split.no warning, got: {bad_no_warnings:?}"
+        );
+
+        // 2. Shard 1 declares `split.count = 1` on a 2-file group -> withheld.
+        let (bad_count_geom, bad_count_warnings) =
+            normalize_hf_bundle(make_bundle(Some(0), Some(1)))
+                .expect("bad split.count = 1 bundle still normalizes analytically");
+        assert!(
+            bad_count_geom.observed_artifacts.is_empty(),
+            "2-file group whose shard 1 declares split.count = 1 must be withheld: {:?}",
+            bad_count_geom.observed_artifacts
+        );
+        assert!(
+            bad_count_warnings
+                .iter()
+                .any(|w| w.contains("declares 1 shard") && w.contains("withheld")),
+            "expected factual split.count = 1 warning, got: {bad_count_warnings:?}"
+        );
+
+        // 3. Shard 1 declares `split.count = 0` -> withheld.
+        let (zero_count_geom, zero_count_warnings) =
+            normalize_hf_bundle(make_bundle(Some(0), Some(0)))
+                .expect("bad split.count = 0 bundle still normalizes analytically");
+        assert!(
+            zero_count_geom.observed_artifacts.is_empty(),
+            "2-file group whose shard 1 declares split.count = 0 must be withheld: {:?}",
+            zero_count_geom.observed_artifacts
+        );
+        assert!(
+            zero_count_warnings
+                .iter()
+                .any(|w| w.contains("declares 0 shard") && w.contains("withheld")),
+            "expected factual split.count = 0 warning, got: {zero_count_warnings:?}"
+        );
+
+        // 4. Consistent `split.no = 0, split.count = 2` -> retained.
+        let (ok_geom, ok_warnings) = normalize_hf_bundle(make_bundle(Some(0), Some(2)))
+            .expect("consistent split group normalizes");
+        assert_eq!(ok_geom.observed_artifacts.len(), 1);
+        assert_eq!(ok_geom.observed_artifacts[0].shard_count, 2);
+        assert!(
+            ok_warnings.iter().all(|w| !w.contains("withheld")),
+            "consistent split group must not emit withholding warnings: {ok_warnings:?}"
+        );
+    }
+
+    #[test]
+    /// Verifies remote Safetensors artifacts never inherit FP8 quantization from a borrowed 1-hop `base_model` `config.json` (`641d8a31608f`).
+    ///
+    /// Accepts no arguments. Exercises both `normalize_hf_bundle` directly (`config_from_base_model`
+    /// `true` vs `false`) and an end-to-end loopback `execute_modelfit` fetch where the target repo
+    /// omits `config.json` and borrows an FP8 `base_model` `config.json`. Asserts observed
+    /// `model.safetensors` keeps `quant_id == None` when config is borrowed and resolves
+    /// `Some("FP8")` only when target-owned. Panics on assertion mismatch.
+    fn remote_safetensors_with_borrowed_base_model_fp8_config_does_not_inherit_fp8() {
+        use hf::HfRepoFile;
+
+        let fp8_config = br#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 32,
+            "hidden_size": 4096,
+            "intermediate_size": 14336,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "vocab_size": 128256,
+            "max_position_embeddings": 131072,
+            "quantization_config": {"quant_method": "fp8"}
+        }"#;
+
+        let make_st_bundle = |config_from_base_model: bool| HfMetadataBundle {
+            repo_id: "community/Target-ST".to_string(),
+            revision: Some("revst1".to_string()),
+            files: vec![HfRepoFile {
+                path: "model.safetensors".to_string(),
+                bytes: 16 * GIB,
+            }],
+            config_json: Some(fp8_config.to_vec()),
+            config_from_base_model,
+            tokenizer_config_json: None,
+            readme_frontmatter: None,
+            gguf_prefix: None,
+            gguf_prefix_path: None,
+            safetensors_index_groups: Vec::new(),
+            unresolved_safetensors_indexes: Vec::new(),
+            bytes_fetched: 256,
+            warnings: Vec::new(),
+        };
+
+        let (borrowed_geom, _) =
+            normalize_hf_bundle(make_st_bundle(true)).expect("borrowed config normalizes");
+        assert_eq!(borrowed_geom.observed_artifacts.len(), 1);
+        assert_eq!(
+            borrowed_geom.observed_artifacts[0].quant_id, None,
+            "borrowed base_model FP8 config.json must NEVER label target Safetensors as FP8: {:?}",
+            borrowed_geom.observed_artifacts[0]
+        );
+
+        let (owned_geom, _) =
+            normalize_hf_bundle(make_st_bundle(false)).expect("target-owned config normalizes");
+        assert_eq!(owned_geom.observed_artifacts.len(), 1);
+        assert_eq!(
+            owned_geom.observed_artifacts[0].quant_id.as_deref(),
+            Some("FP8"),
+            "target-owned FP8 config.json must label target Safetensors as FP8: {:?}",
+            owned_geom.observed_artifacts[0]
+        );
+
+        // End-to-end loopback test verifying fetch_hf_metadata -> normalize_hf_bundle provenance wiring.
+        let fp8_body = Arc::new(fp8_config.to_vec());
+        let fp8_bg = Arc::clone(&fp8_body);
+        let (origin, _, shutdown) = spawn_loopback_server(move |req| {
+            if req.path == "/api/models/community/Borrowed-ST" {
+                MockResponse::ok(
+                    br#"{
+                        "sha": "revborrowed",
+                        "cardData": {"base_model": "org/Base-FP8"},
+                        "siblings": [
+                            {"rfilename": "model.safetensors", "lfs": {"size": 17179869184}}
+                        ]
+                    }"#
+                    .to_vec(),
+                )
+            } else if req.path == "/org/Base-FP8/resolve/main/config.json" {
+                MockResponse::ok(fp8_bg.as_ref().clone())
+            } else {
+                MockResponse::not_found()
+            }
+        });
+
+        let cfg = HfClientConfig {
+            origin_override: Some(origin),
+            allow_loopback_for_tests: true,
+            ..HfClientConfig::default()
+        };
+        let args = base_args("community/Borrowed-ST");
+        let report = execute_modelfit(&args, &cfg, None).expect("loopback borrowed ST succeeds");
+        let _ = shutdown.send(());
+
+        assert_eq!(report.model.observed_artifacts.len(), 1);
+        assert_eq!(
+            report.model.observed_artifacts[0].quant_id, None,
+            "end-to-end borrowed base_model FP8 config must keep target Safetensors quant_id = None: {:?}",
+            report.model.observed_artifacts[0]
+        );
+    }
+
+    #[test]
+    /// Verifies a local GGUF directory normalizes from its GGUF header despite conflicting or malformed sibling `config.json`, and mixed dirs fall back cleanly (`V-IC-05`).
+    ///
+    /// Accepts no arguments. Creates temporary directories containing `model.gguf` (32 layers,
+    /// hidden 4096, ctx 131072) alongside (1) a conflicting 80-layer `config.json`, (2) a
+    /// malformed `{bad json` `config.json`, and (3) a mixed GGUF+Safetensors directory with a
+    /// malformed `config.json`. Asserts directory geometry matches direct `model.gguf` 100% in
+    /// cases 1 and 2, and case 3 falls back to GGUF geometry with a factual warning instead of
+    /// exiting with error. Panics on assertion mismatch.
+    fn local_gguf_directory_geometry_stays_attached_to_gguf_despite_conflicting_or_malformed_config()
+     {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests")
+            .join(format!(
+                "calc-local-gguf-geom-own-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+
+        let gguf_bytes = build_synthetic_gguf_bytes(0);
+
+        // 1. Conflicting config.json (80 layers, 8192 hidden, 8192 ctx) beside model.gguf (32 layers, 4096 hidden, 131072 ctx).
+        let dir_conflict = base_tmp.join("conflict");
+        std::fs::create_dir_all(&dir_conflict).expect("create conflict dir");
+        std::fs::write(
+            dir_conflict.join("config.json"),
+            br#"{
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_hidden_layers": 80,
+                "hidden_size": 8192,
+                "intermediate_size": 28672,
+                "num_attention_heads": 64,
+                "num_key_value_heads": 8,
+                "vocab_size": 128256,
+                "max_position_embeddings": 8192
+            }"#,
+        )
+        .expect("write conflicting config.json");
+        let gguf_conflict = dir_conflict.join("model.gguf");
+        std::fs::write(&gguf_conflict, &gguf_bytes).expect("write conflict model.gguf");
+
+        let (dir_geom, _) =
+            resolve_local_geometry(&dir_conflict).expect("conflict GGUF dir resolves");
+        let (file_geom, _) =
+            resolve_local_geometry(&gguf_conflict).expect("conflict GGUF file resolves");
+        assert_eq!(dir_geom.num_layers(), 32);
+        assert_eq!(dir_geom.num_layers(), file_geom.num_layers());
+        assert_eq!(dir_geom.hidden_size, file_geom.hidden_size);
+        assert_eq!(
+            dir_geom.max_position_embeddings,
+            file_geom.max_position_embeddings
+        );
+        assert_eq!(dir_geom.total_params, file_geom.total_params);
+
+        // 2. Malformed config.json beside model.gguf in GGUF-only dir.
+        let dir_malformed = base_tmp.join("malformed");
+        std::fs::create_dir_all(&dir_malformed).expect("create malformed dir");
+        std::fs::write(dir_malformed.join("config.json"), b"{not valid json")
+            .expect("write malformed config.json");
+        let gguf_malformed = dir_malformed.join("model.gguf");
+        std::fs::write(&gguf_malformed, &gguf_bytes).expect("write malformed model.gguf");
+
+        let (mal_dir_geom, _) =
+            resolve_local_geometry(&dir_malformed).expect("malformed config GGUF dir resolves");
+        let (mal_file_geom, _) =
+            resolve_local_geometry(&gguf_malformed).expect("malformed config GGUF file resolves");
+        assert_eq!(mal_dir_geom.num_layers(), 32);
+        assert_eq!(mal_dir_geom.num_layers(), mal_file_geom.num_layers());
+        assert_eq!(mal_dir_geom.hidden_size, mal_file_geom.hidden_size);
+
+        // 3. Mixed GGUF + Safetensors dir with malformed config.json falls back cleanly to GGUF with warning.
+        let dir_mixed = base_tmp.join("mixed-malformed");
+        std::fs::create_dir_all(&dir_mixed).expect("create mixed dir");
+        std::fs::write(dir_mixed.join("config.json"), b"{broken json")
+            .expect("write broken config.json");
+        std::fs::write(dir_mixed.join("model.gguf"), &gguf_bytes).expect("write mixed model.gguf");
+        let mut st_bytes = Vec::new();
+        let hdr = br#"{"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#;
+        st_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(hdr);
+        st_bytes.resize(st_bytes.len() + 8, 0);
+        std::fs::write(dir_mixed.join("model.safetensors"), &st_bytes)
+            .expect("write mixed model.safetensors");
+
+        let (mixed_geom, mixed_warnings) =
+            resolve_local_geometry(&dir_mixed).expect("mixed malformed dir falls back to GGUF");
+        assert_eq!(mixed_geom.num_layers(), 32);
+        assert!(
+            mixed_warnings
+                .iter()
+                .any(|w| w.contains("config.json") && w.contains("GGUF")),
+            "expected factual GGUF fallback warning, got: {mixed_warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    /// Verifies remote indexed Safetensors bundles partition `vision.safetensors` into `auxiliary_artifacts` (`V-IC-03`).
+    ///
+    /// Accepts no arguments. Constructs an `HfMetadataBundle` with an explicit
+    /// `model.safetensors.index.json` group containing `model.safetensors` and
+    /// `vision.safetensors`. Asserts `vision.safetensors` appears in `model.auxiliary_artifacts`
+    /// and is excluded from `model.observed_artifacts` (whose `exact_bytes` reflects only
+    /// `model.safetensors`). Panics on assertion mismatch.
+    fn remote_indexed_safetensors_partitions_vision_auxiliary_out_of_observed() {
+        use hf::{HfRepoFile, HfSafetensorsIndexGroup};
+
+        let bundle = HfMetadataBundle {
+            repo_id: "community/audit-indexed-aux".to_string(),
+            revision: Some("revaux1".to_string()),
+            files: vec![
+                HfRepoFile {
+                    path: "config.json".to_string(),
+                    bytes: 512,
+                },
+                HfRepoFile {
+                    path: "model.safetensors.index.json".to_string(),
+                    bytes: 256,
+                },
+                HfRepoFile {
+                    path: "model.safetensors".to_string(),
+                    bytes: 16 * GIB,
+                },
+                HfRepoFile {
+                    path: "vision.safetensors".to_string(),
+                    bytes: 512 * 1024 * 1024,
+                },
+            ],
+            config_json: Some(sample_llama_config_json()),
+            config_from_base_model: false,
+            tokenizer_config_json: None,
+            readme_frontmatter: None,
+            gguf_prefix: None,
+            gguf_prefix_path: None,
+            safetensors_index_groups: vec![HfSafetensorsIndexGroup {
+                index_path: "model.safetensors.index.json".to_string(),
+                parent_dir: String::new(),
+                declared_shards: vec![
+                    "model.safetensors".to_string(),
+                    "vision.safetensors".to_string(),
+                ],
+            }],
+            unresolved_safetensors_indexes: Vec::new(),
+            bytes_fetched: 768,
+            warnings: Vec::new(),
+        };
+
+        let (geom, _warnings) =
+            normalize_hf_bundle(bundle).expect("indexed aux bundle normalizes cleanly");
+        assert_eq!(geom.observed_artifacts.len(), 1);
+        assert_eq!(
+            geom.observed_artifacts[0].filenames,
+            vec!["model.safetensors".to_string()]
+        );
+        assert_eq!(geom.observed_artifacts[0].exact_bytes, 16 * GIB);
+        assert_eq!(geom.auxiliary_artifacts.len(), 1);
+        assert_eq!(geom.auxiliary_artifacts[0].filename, "vision.safetensors");
+        assert_eq!(geom.auxiliary_artifacts[0].bytes, 512 * 1024 * 1024);
     }
 }

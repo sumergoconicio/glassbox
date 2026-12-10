@@ -2641,3 +2641,753 @@ fn batch_controls_separate_logical_and_physical_in_cli_cohorts() {
         "same-controls must cite [\"low\", \"high\"]"
     );
 }
+
+#[test]
+/// Verifies a corrupt local `model.safetensors.index.json` withholds sibling Safetensors fragments (`421cf88dfc43`).
+///
+/// Accepts no arguments. Creates a local model directory containing `config.json`, invalid
+/// `model.safetensors.index.json`, and a 104-byte `fragment.safetensors`. Runs
+/// `glassbox calc modelfit` in JSON and default text modes, asserting zero `Observed` Safetensors
+/// rows, `Best fit:` never recommends `104 B`, warnings report the index failure, and default text
+/// obeys the 100-column Jargon Firewall contract. Panics on assertion mismatch.
+fn local_invalid_safetensors_index_withholds_singleton_fragments() {
+    let dir = scratch_dir("invalid-st-index");
+    write_file(
+        &dir,
+        "config.json",
+        br#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "vocab_size": 1000,
+            "max_position_embeddings": 2048
+        }"#,
+    );
+    write_file(&dir, "model.safetensors.index.json", b"{not valid json");
+    let frag = build_safetensors(
+        r#"{"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#,
+        8,
+    );
+    // Keep exact ~104-byte footprint matching Wave 6's `local-invalid-index` fixture.
+    let frag_len = frag.len();
+    write_file(&dir, "fragment.safetensors", &frag);
+
+    let target = dir.to_str().unwrap();
+    let out_json = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        target,
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_json.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let json_val: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON");
+    let rows = json_val["rows"].as_array().expect("rows array present");
+    assert!(
+        rows.iter()
+            .all(|r| r["origin"] != serde_json::json!("observed")),
+        "corrupt safetensors index must withhold sibling fragment from Observed rows: {rows:?}"
+    );
+    assert!(
+        json_val["model"]["observed_artifacts"]
+            .as_array()
+            .expect("observed_artifacts array")
+            .is_empty(),
+        "observed_artifacts must be empty when safetensors index fails"
+    );
+    assert!(
+        json_val["recommended_row_id"]
+            .as_str()
+            .is_none_or(|id| !id.contains("fragment.safetensors")),
+        "recommended_row_id must never select withheld fragment"
+    );
+    let warnings = json_val["warnings"]
+        .as_array()
+        .expect("warnings array present");
+    assert!(
+        warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("model.safetensors.index.json"))
+        }),
+        "warnings must report model.safetensors.index.json failure: {warnings:?}"
+    );
+
+    let out_text = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        target,
+        "--host",
+        "psychedervish",
+        "--offline",
+    ]);
+    assert_eq!(out_text.status.code(), Some(0));
+    let text = String::from_utf8(out_text.stdout).expect("utf8 stdout");
+    assert_default_text_contract(&text, &[target]);
+    assert!(
+        !text.contains(&format!("({frag_len} B)")),
+        "Best fit must NOT recommend the withheld {frag_len}-byte fragment:\n{text}"
+    );
+    assert!(
+        !text.contains("Best fit: BF16 ("),
+        "Best fit must NOT recommend BF16 singleton fragment:\n{text}"
+    );
+}
+
+#[test]
+/// Verifies a lone over-cap Safetensors shard (`00001-of-00513`) never scores as an observed singleton (`3209bcc3dc41`).
+///
+/// Accepts no arguments. Creates a local directory containing `config.json` and a lone
+/// `model-00001-of-00513.safetensors` file, then invokes `glassbox calc modelfit` against BOTH
+/// the directory target and the explicit file target. Asserts zero `Observed` Safetensors rows in
+/// JSON, a warning noting the 512-shard cap, and compliant default text for both entrypoints.
+/// Panics on assertion mismatch.
+fn local_over_cap_safetensors_shard_never_scores_as_singleton() {
+    let dir = scratch_dir("over-cap-st-shard");
+    write_file(
+        &dir,
+        "config.json",
+        br#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "vocab_size": 1000,
+            "max_position_embeddings": 2048
+        }"#,
+    );
+    let shard_bytes = build_safetensors(
+        r#"{"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#,
+        8,
+    );
+    let shard_path = write_file(&dir, "model-00001-of-00513.safetensors", &shard_bytes);
+
+    for (label, target) in [
+        ("directory", dir.to_str().unwrap()),
+        ("explicit-file", shard_path.to_str().unwrap()),
+    ] {
+        let out_json = run_glassbox_empty_path(&[
+            "calc",
+            "modelfit",
+            target,
+            "--host",
+            "psychedervish",
+            "--offline",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(
+            out_json.status.code(),
+            Some(0),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out_json.stderr)
+        );
+        let json_val: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON");
+        let rows = json_val["rows"].as_array().expect("rows array present");
+        assert!(
+            rows.iter()
+                .all(|r| r["origin"] != serde_json::json!("observed")),
+            "{label}: over-cap 00001-of-00513 shard must NEVER produce an Observed row: {rows:?}"
+        );
+        assert!(
+            json_val["model"]["observed_artifacts"]
+                .as_array()
+                .expect("observed_artifacts array")
+                .is_empty(),
+            "{label}: observed_artifacts must be empty for over-cap shard"
+        );
+        let warnings = json_val["warnings"]
+            .as_array()
+            .expect("warnings array present");
+        assert!(
+            warnings.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("512") && s.contains("513"))
+            }),
+            "{label}: warnings must note the 512-shard cap for 513 declared shards: {warnings:?}"
+        );
+
+        let out_text = run_glassbox_empty_path(&[
+            "calc",
+            "modelfit",
+            target,
+            "--host",
+            "psychedervish",
+            "--offline",
+        ]);
+        assert_eq!(out_text.status.code(), Some(0));
+        let text = String::from_utf8(out_text.stdout).expect("utf8 stdout");
+        assert_default_text_contract(&text, &[target]);
+        assert!(
+            !text.contains("Best fit: BF16 ("),
+            "{label}: Best fit must NOT recommend over-cap shard singleton:\n{text}"
+        );
+    }
+}
+
+/// Builds a synthetic valid GGUF v3 shard header missing `block_count` and declaring an over-cap `split.count`.
+///
+/// Accepts `name: &str` and `split_count: u32`. Returns valid GGUF v3 bytes that parse cleanly in
+/// `glassbox-inspect` while omitting `llama.block_count` so tests can verify incomplete/over-cap
+/// GGUFs never shadow complete sibling GGUFs. Cannot fail.
+fn build_incomplete_overcap_gguf_missing_block_count(name: &str, split_count: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // v3
+    buf.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+    buf.extend_from_slice(&5u64.to_le_bytes()); // 5 KVs (intentionally missing block_count)
+
+    let push_str = |out: &mut Vec<u8>, key: &str, val: &str| {
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        out.extend_from_slice(val.as_bytes());
+    };
+    let push_u32 = |out: &mut Vec<u8>, key: &str, val: u32| {
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    };
+
+    push_str(&mut buf, "general.architecture", "llama");
+    push_str(&mut buf, "general.name", name);
+    push_u32(&mut buf, "general.file_type", 15);
+    push_u32(&mut buf, "split.no", 0);
+    push_u32(&mut buf, "split.count", split_count);
+
+    let pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + pad, 0);
+    buf
+}
+
+#[test]
+/// Verifies an incomplete over-cap GGUF missing `block_count` never shadows a complete sibling `a.gguf` (`aa735c8b6581`).
+///
+/// Accepts no arguments. Creates a local directory containing a lexicographically earlier
+/// incomplete over-cap GGUF (`00-overcap-00001-of-00513.gguf`, missing `block_count`) alongside a
+/// complete valid `a.gguf`. Runs `glassbox calc modelfit` on both the directory and direct
+/// `a.gguf`, asserting exit code `0`, identical recommendation (`a.gguf`) and geometry, and
+/// compliant default text. Panics on assertion mismatch.
+fn local_incomplete_overcap_gguf_never_shadows_complete_sibling_gguf() {
+    let dir = scratch_dir("incomplete-gguf-shadow");
+    write_file(
+        &dir,
+        "00-overcap-00001-of-00513.gguf",
+        &build_incomplete_overcap_gguf_missing_block_count("Overcap-Incomplete", 513),
+    );
+    let complete_gguf = write_file(
+        &dir,
+        "a.gguf",
+        &build_synthetic_gguf("Complete-Llama-8B", 32, 4096, 15, false),
+    );
+
+    let out_dir_json = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        dir.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_dir_json.status.code(),
+        Some(0),
+        "directory target must exit 0 instead of failing on incomplete GGUF; stderr: {}",
+        String::from_utf8_lossy(&out_dir_json.stderr)
+    );
+    let dir_json: Value = serde_json::from_slice(&out_dir_json.stdout).expect("valid dir JSON");
+
+    let out_direct_json = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        complete_gguf.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_direct_json.status.code(),
+        Some(0),
+        "direct a.gguf stderr: {}",
+        String::from_utf8_lossy(&out_direct_json.stderr)
+    );
+    let direct_json: Value =
+        serde_json::from_slice(&out_direct_json.stdout).expect("valid direct JSON");
+
+    assert_eq!(
+        dir_json["recommended_row_id"], direct_json["recommended_row_id"],
+        "directory target must recommend a.gguf identically to direct a.gguf"
+    );
+    assert!(
+        dir_json["recommended_row_id"]
+            .as_str()
+            .is_some_and(|id| id.contains("a.gguf")),
+        "expected recommended_row_id to reference a.gguf, got: {:?}",
+        dir_json["recommended_row_id"]
+    );
+    assert_eq!(
+        dir_json["model"]["observed_artifacts"], direct_json["model"]["observed_artifacts"],
+        "directory target must observe only complete a.gguf matching direct a.gguf"
+    );
+    assert_eq!(
+        dir_json["model"]["layers"].as_array().unwrap().len(),
+        direct_json["model"]["layers"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        dir_json["rows"][0]["placement"]["verdict"],
+        direct_json["rows"][0]["placement"]["verdict"]
+    );
+
+    let out_dir_text = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        dir.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+    ]);
+    assert_eq!(out_dir_text.status.code(), Some(0));
+    let dir_text = String::from_utf8(out_dir_text.stdout).expect("utf8 stdout");
+    assert_default_text_contract(&dir_text, &[dir.to_str().unwrap()]);
+}
+
+#[test]
+/// Verifies a valid incomplete `model.safetensors.index.json` withholds unclaimed `fragment.safetensors` for BOTH directory and explicit file targets.
+///
+/// Accepts no arguments. Creates a local directory containing `config.json`, a valid incomplete
+/// `model.safetensors.index.json` naming 2 shards (only shard 1 present, shard 2 missing), and an
+/// unclaimed `fragment.safetensors`. Runs `glassbox calc modelfit` on BOTH the directory target
+/// and the explicit `fragment.safetensors` path, asserting `observed_artifacts == []`, zero
+/// `Observed` rows, non-empty `Projected` rows, exit code `0`, and compliant default text.
+/// Panics on assertion mismatch.
+fn local_incomplete_safetensors_index_withholds_unclaimed_fragment_for_dir_and_file() {
+    let dir = scratch_dir("incomplete-st-index-unclaimed");
+    write_file(
+        &dir,
+        "config.json",
+        br#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "vocab_size": 1000,
+            "max_position_embeddings": 2048
+        }"#,
+    );
+    write_file(
+        &dir,
+        "model.safetensors.index.json",
+        br#"{
+            "metadata": {"total_size": 256},
+            "weight_map": {
+                "model.layers.0.weight": "model-00001-of-00002.safetensors",
+                "model.layers.1.weight": "model-00002-of-00002.safetensors"
+            }
+        }"#,
+    );
+    let shard = build_safetensors(
+        r#"{"w":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#,
+        8,
+    );
+    // Shard 1 is present, shard 2 is missing, plus an unclaimed sibling fragment.safetensors.
+    write_file(&dir, "model-00001-of-00002.safetensors", &shard);
+    let fragment_path = write_file(&dir, "fragment.safetensors", &shard);
+
+    for (label, target) in [
+        ("directory", dir.to_str().unwrap()),
+        ("explicit-fragment", fragment_path.to_str().unwrap()),
+    ] {
+        let out_json = run_glassbox_empty_path(&[
+            "calc",
+            "modelfit",
+            target,
+            "--host",
+            "psychedervish",
+            "--offline",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(
+            out_json.status.code(),
+            Some(0),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out_json.stderr)
+        );
+        let json_val: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON");
+        assert!(
+            json_val["model"]["observed_artifacts"]
+                .as_array()
+                .expect("observed_artifacts array")
+                .is_empty(),
+            "{label}: observed_artifacts must be empty beside valid incomplete sibling index: {:?}",
+            json_val["model"]["observed_artifacts"]
+        );
+        let rows = json_val["rows"].as_array().expect("rows array present");
+        assert!(
+            !rows.is_empty(),
+            "{label}: projected rows must still be emitted"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r["origin"] == serde_json::json!("projected")),
+            "{label}: every row must be projected when sibling index is incomplete: {rows:?}"
+        );
+        assert!(
+            json_val["recommended_row_id"]
+                .as_str()
+                .is_none_or(|id| !id.contains("fragment.safetensors")),
+            "{label}: recommended_row_id must never select withheld fragment.safetensors"
+        );
+
+        let out_text = run_glassbox_empty_path(&[
+            "calc",
+            "modelfit",
+            target,
+            "--host",
+            "psychedervish",
+            "--offline",
+        ]);
+        assert_eq!(out_text.status.code(), Some(0));
+        let text = String::from_utf8(out_text.stdout).expect("utf8 stdout");
+        assert_default_text_contract(&text, &[target]);
+    }
+}
+
+#[test]
+/// Verifies Wave 9-R2 local directory ownership & membership parity end-to-end (`V-IC-03`, `V-IC-05`).
+///
+/// Accepts no arguments. Exercises four local fixture layouts through the compiled `glassbox` CLI
+/// with `PATH=""`:
+/// 1. GGUF directory beside conflicting and malformed `config.json` agrees 100% with direct `model.gguf`.
+/// 2. Corrupt peer `z.gguf` beside valid `a.gguf` succeeds cleanly, observes `a.gguf`, and warns on `z.gguf`.
+/// 3. `gguf-parent-Q8_0/model.gguf` (`file_type = 1` / `F16`) preserves `F16` in both directory and explicit-file modes.
+/// 4. `mixed-index-vision` and `mixed-index-mmproj` partition `vision.safetensors` / `mmproj.safetensors` into `auxiliary_artifacts` and out of `observed_artifacts`.
+///
+/// Panics on assertion mismatch.
+fn wave9_r2_local_gguf_ownership_corrupt_peer_parent_quant_and_mixed_index_auxiliaries() {
+    let dir = scratch_dir("wave9-r2-local-parity");
+
+    // 1a. GGUF directory beside conflicting config.json (80 layers vs GGUF 32 layers).
+    let conflict_dir = dir.join("gguf-conflict-config");
+    write_file(
+        &conflict_dir,
+        "config.json",
+        br#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 80,
+            "hidden_size": 8192,
+            "intermediate_size": 28672,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8,
+            "vocab_size": 128256,
+            "max_position_embeddings": 8192
+        }"#,
+    );
+    let conflict_gguf = write_file(
+        &conflict_dir,
+        "model.gguf",
+        &build_synthetic_gguf("Local-GGUF-8B", 32, 4096, 15, false),
+    );
+
+    let out_conflict_dir = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        conflict_dir.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_conflict_dir.status.code(),
+        Some(0),
+        "conflict dir stderr: {}",
+        String::from_utf8_lossy(&out_conflict_dir.stderr)
+    );
+    let conflict_dir_json: Value =
+        serde_json::from_slice(&out_conflict_dir.stdout).expect("valid conflict dir JSON");
+
+    let out_conflict_file = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        conflict_gguf.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out_conflict_file.status.code(), Some(0));
+    let conflict_file_json: Value =
+        serde_json::from_slice(&out_conflict_file.stdout).expect("valid conflict file JSON");
+
+    assert_eq!(
+        conflict_dir_json["model"]["layers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(
+        conflict_dir_json["model"]["layers"],
+        conflict_file_json["model"]["layers"]
+    );
+    assert_eq!(
+        conflict_dir_json["model"]["max_position_embeddings"],
+        conflict_file_json["model"]["max_position_embeddings"]
+    );
+    assert_eq!(
+        conflict_dir_json["model"]["observed_artifacts"],
+        conflict_file_json["model"]["observed_artifacts"]
+    );
+
+    // 1b. GGUF directory beside malformed config.json succeeds cleanly.
+    let malformed_dir = dir.join("gguf-malformed-config");
+    write_file(&malformed_dir, "config.json", b"{not valid json");
+    let malformed_gguf = write_file(
+        &malformed_dir,
+        "model.gguf",
+        &build_synthetic_gguf("Local-GGUF-8B", 32, 4096, 15, false),
+    );
+    let out_mal_dir = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        malformed_dir.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_mal_dir.status.code(),
+        Some(0),
+        "malformed config dir stderr: {}",
+        String::from_utf8_lossy(&out_mal_dir.stderr)
+    );
+    let mal_dir_json: Value =
+        serde_json::from_slice(&out_mal_dir.stdout).expect("valid malformed dir JSON");
+    assert_eq!(
+        mal_dir_json["model"]["layers"].as_array().unwrap().len(),
+        32
+    );
+    assert_eq!(
+        mal_dir_json["model"]["observed_artifacts"],
+        conflict_file_json["model"]["observed_artifacts"]
+    );
+    let out_mal_file = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        malformed_gguf.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out_mal_file.status.code(), Some(0));
+
+    // 2. Corrupt peer z.gguf beside valid a.gguf.
+    let corrupt_peer_dir = dir.join("corrupt-peer-gguf");
+    write_file(
+        &corrupt_peer_dir,
+        "a.gguf",
+        &build_synthetic_gguf("Valid-Peer-8B", 32, 4096, 15, false),
+    );
+    write_file(&corrupt_peer_dir, "z.gguf", b"GGUF\x03\x00\x00\x00corrupt");
+
+    let out_peer = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        corrupt_peer_dir.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_peer.status.code(),
+        Some(0),
+        "corrupt peer dir must exit 0 using valid a.gguf; stderr: {}",
+        String::from_utf8_lossy(&out_peer.stderr)
+    );
+    let peer_json: Value = serde_json::from_slice(&out_peer.stdout).expect("valid peer JSON");
+    let peer_obs = peer_json["model"]["observed_artifacts"]
+        .as_array()
+        .expect("observed_artifacts array");
+    assert_eq!(peer_obs.len(), 1);
+    assert_eq!(peer_obs[0]["filenames"], serde_json::json!(["a.gguf"]));
+    assert!(
+        peer_json["recommended_row_id"]
+            .as_str()
+            .is_some_and(|id| id.contains("a.gguf")),
+        "expected a.gguf recommendation, got: {:?}",
+        peer_json["recommended_row_id"]
+    );
+
+    // 3. gguf-parent-Q8_0/model.gguf with verified F16 header (`file_type = 1`).
+    let parent_q8_dir = dir.join("gguf-parent-Q8_0");
+    let parent_q8_file = write_file(
+        &parent_q8_dir,
+        "model.gguf",
+        &build_synthetic_gguf("Header-F16-Model", 32, 4096, 1, false),
+    );
+    let out_pq_dir = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        parent_q8_dir.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        out_pq_dir.status.code(),
+        Some(0),
+        "gguf-parent-Q8_0 dir stderr: {}",
+        String::from_utf8_lossy(&out_pq_dir.stderr)
+    );
+    let pq_dir_json: Value =
+        serde_json::from_slice(&out_pq_dir.stdout).expect("valid parent-Q8 dir JSON");
+
+    let out_pq_file = run_glassbox_empty_path(&[
+        "calc",
+        "modelfit",
+        parent_q8_file.to_str().unwrap(),
+        "--host",
+        "psychedervish",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out_pq_file.status.code(), Some(0));
+    let pq_file_json: Value =
+        serde_json::from_slice(&out_pq_file.stdout).expect("valid parent-Q8 file JSON");
+
+    assert_eq!(
+        pq_dir_json["model"]["observed_artifacts"][0]["quant_id"],
+        serde_json::json!("F16"),
+        "parent dir name gguf-parent-Q8_0 must NEVER override verified F16 GGUF header"
+    );
+    assert_eq!(
+        pq_dir_json["model"]["observed_artifacts"][0]["quant_id"],
+        pq_file_json["model"]["observed_artifacts"][0]["quant_id"]
+    );
+    assert_eq!(
+        pq_dir_json["rows"][0]["quant_id"],
+        pq_file_json["rows"][0]["quant_id"]
+    );
+
+    // 4. mixed-index-vision and mixed-index-mmproj partition auxiliary sidecars out of observed_artifacts.
+    let llama_cfg = br#"{
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "hidden_size": 1024,
+        "intermediate_size": 2048,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 1,
+        "vocab_size": 1000,
+        "max_position_embeddings": 2048
+    }"#;
+    let primary_st = build_safetensors(
+        r#"{"model.layers.0.weight":{"dtype":"BF16","shape":[4,4],"data_offsets":[0,32]}}"#,
+        32,
+    );
+    let aux_st = build_safetensors(
+        r#"{"vision.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#,
+        8,
+    );
+
+    for (case_name, aux_filename) in [
+        ("mixed-index-vision", "vision.safetensors"),
+        ("mixed-index-mmproj", "mmproj.safetensors"),
+    ] {
+        let case_dir = dir.join(case_name);
+        write_file(&case_dir, "config.json", llama_cfg);
+        write_file(
+            &case_dir,
+            "model.safetensors.index.json",
+            format!(
+                r#"{{
+                    "metadata": {{"total_size": 40}},
+                    "weight_map": {{
+                        "model.layers.0.weight": "model.safetensors",
+                        "vision.weight": "{aux_filename}"
+                    }}
+                }}"#
+            )
+            .as_bytes(),
+        );
+        write_file(&case_dir, "model.safetensors", &primary_st);
+        write_file(&case_dir, aux_filename, &aux_st);
+
+        let out_aux = run_glassbox_empty_path(&[
+            "calc",
+            "modelfit",
+            case_dir.to_str().unwrap(),
+            "--host",
+            "psychedervish",
+            "--offline",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(
+            out_aux.status.code(),
+            Some(0),
+            "{case_name} stderr: {}",
+            String::from_utf8_lossy(&out_aux.stderr)
+        );
+        let aux_json: Value = serde_json::from_slice(&out_aux.stdout).expect("valid aux JSON");
+        let obs = aux_json["model"]["observed_artifacts"]
+            .as_array()
+            .expect("observed_artifacts array");
+        assert_eq!(
+            obs.len(),
+            1,
+            "{case_name}: expected 1 primary observed artifact"
+        );
+        assert_eq!(
+            obs[0]["filenames"],
+            serde_json::json!(["model.safetensors"]),
+            "{case_name}: auxiliary sidecar must NOT appear in observed_artifacts"
+        );
+        assert_eq!(
+            obs[0]["exact_bytes"],
+            serde_json::json!(primary_st.len() as u64),
+            "{case_name}: observed exact_bytes must exclude auxiliary sidecar"
+        );
+        let aux = aux_json["model"]["auxiliary_artifacts"]
+            .as_array()
+            .expect("auxiliary_artifacts array");
+        assert_eq!(aux.len(), 1, "{case_name}: expected 1 auxiliary artifact");
+        assert_eq!(aux[0]["filename"], serde_json::json!(aux_filename));
+    }
+}

@@ -213,6 +213,8 @@ pub struct HfMetadataBundle {
     pub files: Vec<HfRepoFile>,
     /// Raw `config.json` bytes from the target repo or its 1-hop `base_model`, when available.
     pub config_json: Option<Vec<u8>>,
+    /// True only when `config_json` was fetched from a 1-hop `base_model` repository rather than the target repository itself.
+    pub config_from_base_model: bool,
     /// Raw `tokenizer_config.json` bytes when present and within remaining budget.
     pub tokenizer_config_json: Option<Vec<u8>>,
     /// Extracted YAML frontmatter from `README.md` (`<= 64 KiB`), when fetched.
@@ -683,6 +685,7 @@ pub async fn fetch_hf_metadata(
         FetchOutcome::NotFound => None,
     };
 
+    let mut config_from_base_model = false;
     let mut readme_frontmatter = None;
     let mut gguf_prefix = None;
     let mut gguf_prefix_path = None;
@@ -777,6 +780,7 @@ pub async fn fetch_hf_metadata(
             {
                 Ok(FetchOutcome::Body { bytes, .. }) => {
                     config_json = Some(bytes);
+                    config_from_base_model = true;
                 }
                 Ok(FetchOutcome::NotFound) => {
                     warnings.push(
@@ -956,6 +960,7 @@ pub async fn fetch_hf_metadata(
         revision,
         files,
         config_json,
+        config_from_base_model,
         tokenizer_config_json,
         readme_frontmatter,
         gguf_prefix,
@@ -3049,6 +3054,106 @@ mod tests {
             assert_eq!(ok_resp.status(), StatusCode::OK);
             let _ = server.await;
             assert_eq!(hits.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    /// Loopback test: verifies `config_from_base_model` is `true` strictly on 1-hop `base_model` fallback and `false` for target-owned `config.json`.
+    ///
+    /// Accepts no arguments. Exercises both a target repository owning its own `config.json` and
+    /// a target repository missing `config.json` that borrows `base_model`'s `config.json` via
+    /// `cardData.base_model`. Asserts exact `config_from_base_model` flags. Panics on mismatch.
+    #[test]
+    fn loopback_config_from_base_model_tracks_provenance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            let (shut_tx, mut shut_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shut_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            tokio::spawn(async move {
+                                let mut raw = [0u8; 4096];
+                                let Ok(n) = stream.read(&mut raw).await else { return };
+                                if n == 0 {
+                                    return;
+                                }
+                                let text = String::from_utf8_lossy(&raw[..n]);
+                                let path = text
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("/");
+                                let cfg_body = br#"{"model_type":"llama","num_hidden_layers":32,"hidden_size":4096,"num_attention_heads":32,"num_key_value_heads":8,"max_position_embeddings":8192,"quantization_config":{"quant_method":"fp8"}}"#;
+                                let (status, body): (&str, &[u8]) = match path {
+                                    "/api/models/org/target-owned" => (
+                                        "HTTP/1.1 200 OK",
+                                        br#"{"sha":"rev1","siblings":[{"rfilename":"config.json","size":180},{"rfilename":"model.safetensors","lfs":{"size":4000000000}}]}"#,
+                                    ),
+                                    "/org/target-owned/resolve/rev1/config.json" => {
+                                        ("HTTP/1.1 200 OK", cfg_body)
+                                    }
+                                    "/api/models/org/target-borrowed" => (
+                                        "HTTP/1.1 200 OK",
+                                        br#"{"sha":"rev2","cardData":{"base_model":"org/base-fp8"},"siblings":[{"rfilename":"model.safetensors","lfs":{"size":4000000000}}]}"#,
+                                    ),
+                                    "/org/base-fp8/resolve/main/config.json" => {
+                                        ("HTTP/1.1 200 OK", cfg_body)
+                                    }
+                                    _ => ("HTTP/1.1 404 Not Found", b""),
+                                };
+                                let resp = format!(
+                                    "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.write_all(body).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            let cfg = HfClientConfig {
+                origin_override: Some(format!("http://127.0.0.1:{port}")),
+                allow_loopback_for_tests: true,
+                ..HfClientConfig::default()
+            };
+
+            let owned = fetch_hf_metadata("org/target-owned", &cfg)
+                .await
+                .expect("target-owned metadata fetch succeeds");
+            assert!(owned.config_json.is_some());
+            assert!(
+                !owned.config_from_base_model,
+                "target repo config.json must set config_from_base_model = false"
+            );
+
+            let borrowed = fetch_hf_metadata("org/target-borrowed", &cfg)
+                .await
+                .expect("borrowed base_model metadata fetch succeeds");
+            assert!(borrowed.config_json.is_some());
+            assert!(
+                borrowed.config_from_base_model,
+                "1-hop base_model config.json must set config_from_base_model = true"
+            );
+
+            let _ = shut_tx.send(());
+            let _ = server.await;
         });
     }
 }

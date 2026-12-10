@@ -26,13 +26,13 @@ const PCI_VENDOR_AMD: u16 = 0x1002;
 #[cfg(target_os = "linux")]
 /// Maximum PCI or DRM device entries inspected during a Linux sysfs scan.
 const MAX_SYSFS_DEVICES: usize = 256;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Maximum wall-clock time permitted for an optional read-only `nvidia-smi` query.
 const NVIDIA_SMI_TIMEOUT_MS: u64 = 1500;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Polling interval while waiting for a bounded `nvidia-smi` subprocess.
 const NVIDIA_SMI_POLL_MS: u64 = 25;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Maximum bytes read from `nvidia-smi` stdout to bound memory use.
 const NVIDIA_SMI_MAX_STDOUT_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
@@ -693,35 +693,89 @@ fn build_discrete_gpu_ranks(snapshot: &ProbeSnapshot) -> Vec<GpuRank> {
     ranks
 }
 
+/// Computes the order-independent intersection of hardware quantization capabilities across discrete GPU ranks.
+///
+/// Accepts `gpu_ranks: &[GpuRank]`. Resolves each rank via [`lookup_discrete_gpu_spec`] and
+/// intersects their `hw_quants` sets in deterministic lexicographical order. Returns an empty
+/// `Vec` whenever `gpu_ranks` is empty or any rank fails to match a known catalog specification so
+/// unsupported low-precision modes (`FP8`, `NVFP4`) are never advertised on heterogeneous hosts.
+/// Performs no I/O and cannot fail.
+fn intersect_discrete_gpu_hw_quants(gpu_ranks: &[GpuRank]) -> Vec<String> {
+    let mut intersection: Option<BTreeSet<&'static str>> = None;
+    for rank in gpu_ranks {
+        let Some(spec) = lookup_discrete_gpu_spec(&rank.name) else {
+            return Vec::new();
+        };
+        let rank_quants: BTreeSet<&'static str> = spec.hw_quants.iter().copied().collect();
+        intersection = Some(match intersection {
+            None => rank_quants,
+            Some(current) => current.intersection(&rank_quants).copied().collect(),
+        });
+    }
+    intersection
+        .map(|set| set.into_iter().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Computes conservative, order-independent [`ComputeCeilings`] across all discrete GPU ranks.
+///
+/// Accepts `gpu_ranks: &[GpuRank]`. Takes the per-precision minimum across all ranks when every
+/// rank matches a known catalog entry and supports that precision, yielding `None` for any
+/// precision unsupported by at least one rank (or [`ComputeCeilings::default`] if `gpu_ranks` is
+/// empty or any rank is unknown). Performs no I/O and cannot fail.
+fn intersect_discrete_gpu_compute_ceilings(gpu_ranks: &[GpuRank]) -> ComputeCeilings {
+    if gpu_ranks.is_empty() {
+        return ComputeCeilings::default();
+    }
+    let mut specs = Vec::with_capacity(gpu_ranks.len());
+    for rank in gpu_ranks {
+        let Some(spec) = lookup_discrete_gpu_spec(&rank.name) else {
+            return ComputeCeilings::default();
+        };
+        specs.push(spec);
+    }
+
+    /// Computes the minimum finite precision ceiling across `specs`, or `None` if any rank omits it.
+    ///
+    /// Accepts `specs: &[&DiscreteGpuSpec]` and field extractor `get`. Returns `Some(min_tflops)`
+    /// when every spec supplies `Some(val)`, otherwise `None`. Cannot fail.
+    fn min_common_tflops(
+        specs: &[&DiscreteGpuSpec],
+        get: fn(&DiscreteGpuSpec) -> Option<f64>,
+    ) -> Option<f64> {
+        let mut min_val: Option<f64> = None;
+        for spec in specs {
+            let val = get(spec)?;
+            min_val = Some(min_val.map_or(val, |cur| cur.min(val)));
+        }
+        min_val
+    }
+
+    ComputeCeilings {
+        fp16_bf16_tflops: min_common_tflops(&specs, |s| s.fp16_tflops),
+        fp8_tflops: min_common_tflops(&specs, |s| s.fp8_tflops),
+        fp4_tflops: min_common_tflops(&specs, |s| s.fp4_tflops),
+        int8_dp4a_tflops: min_common_tflops(&specs, |s| s.int8_tflops),
+    }
+}
+
 /// Builds a discrete-GPU [`HardwareProfile`] from deduplicated GPU ranks and system RAM.
 ///
-/// Accepts `snapshot`, `effective_ram_bytes`, and non-empty `gpu_ranks`. Populates hardware quant
-/// capabilities and compute ceilings when all ranks match known specifications, or marks
-/// [`ProbeConfidence::Partial`] with override guidance when any rank's bandwidth is unknown.
-/// Performs no I/O and cannot fail.
+/// Accepts `snapshot`, `effective_ram_bytes`, and non-empty `gpu_ranks`. Intersects hardware quant
+/// capabilities and compute ceilings conservatively across all ranks independent of PCI
+/// enumeration order, or marks [`ProbeConfidence::Partial`] with override guidance when any rank's
+/// bandwidth is unknown. Performs no I/O and cannot fail.
 fn classify_discrete_host(
     snapshot: &ProbeSnapshot,
     effective_ram_bytes: u64,
     gpu_ranks: Vec<GpuRank>,
 ) -> HardwareProfile {
-    let first_spec = gpu_ranks
-        .first()
-        .and_then(|rank| lookup_discrete_gpu_spec(&rank.name));
     let all_bw_known = gpu_ranks
         .iter()
         .all(|rank| rank.peak_bw_gb_s.is_some() || rank.sustained_bw_gb_s.is_some());
 
-    let compute_ceilings =
-        first_spec.map_or_else(ComputeCeilings::default, |spec| ComputeCeilings {
-            fp16_bf16_tflops: spec.fp16_tflops,
-            fp8_tflops: spec.fp8_tflops,
-            fp4_tflops: spec.fp4_tflops,
-            int8_dp4a_tflops: spec.int8_tflops,
-        });
-
-    let supported_hw_quants: Vec<String> = first_spec
-        .map(|spec| spec.hw_quants.iter().map(|s| (*s).to_string()).collect())
-        .unwrap_or_default();
+    let compute_ceilings = intersect_discrete_gpu_compute_ceilings(&gpu_ranks);
+    let supported_hw_quants = intersect_discrete_gpu_hw_quants(&gpu_ranks);
 
     let display_name = if gpu_ranks.len() == 1 {
         let rank = &gpu_ranks[0];
@@ -901,9 +955,10 @@ fn parse_leading_u64(text: &str) -> Option<u64> {
 /// Collects a read-only [`ProbeSnapshot`] from the live host operating system.
 ///
 /// Accepts optional `disk_probe_path` for free-disk queries. Uses only read-only OS interfaces
-/// (`/proc/meminfo`, `/sys`, `sysctlbyname`, `statvfs`, and an optional 1.5 s-bounded
-/// `nvidia-smi` fallback on non-UMA Linux hosts). Never searches `PATH` for inference engines.
-/// Cannot fail; missing or restricted telemetry fields are left as `None`/empty.
+/// (`/proc/meminfo`, `/sys`, `sysctlbyname`, `statvfs`, Win32 `GlobalMemoryStatusEx` /
+/// `GetDiskFreeSpaceExW`, and an optional 1.5 s-bounded `nvidia-smi` query on non-UMA Linux and
+/// Windows hosts). Never searches `PATH` for inference engines. Cannot fail; missing or restricted
+/// telemetry fields are left as `None`/empty.
 fn collect_local_snapshot(disk_probe_path: Option<&Path>) -> ProbeSnapshot {
     let mut snapshot = ProbeSnapshot {
         os: std::env::consts::OS.to_string(),
@@ -918,29 +973,44 @@ fn collect_local_snapshot(disk_probe_path: Option<&Path>) -> ProbeSnapshot {
     #[cfg(target_os = "macos")]
     collect_macos_telemetry(&mut snapshot);
 
+    #[cfg(target_os = "windows")]
+    collect_windows_telemetry(&mut snapshot);
+
     snapshot
 }
 
-/// Probes free disk space in bytes for `disk_probe_path` (or current working directory if `None`).
+/// Resolves the target directory whose filesystem free space should be queried.
 ///
-/// Accepts optional `disk_probe_path`. On Unix hosts, resolves an existing directory path and
-/// calls `libc::statvfs`, computing `f_bavail * f_frsize` in `u128`. Returns `Some(free_bytes)` on
-/// success or `None` when unavailable or on non-Unix platforms.
-#[cfg(unix)]
-fn probe_free_disk_bytes(disk_probe_path: Option<&Path>) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let candidate = match disk_probe_path {
+/// Accepts optional `disk_probe_path: Option<&Path>`. Returns `path` directly when it is an
+/// existing directory, its existing non-empty parent directory when `path` is a file or
+/// non-directory target, or the current working directory (falling back to `"."`) when no
+/// existing directory can be derived. Performs only metadata checks and cannot fail.
+#[cfg(any(unix, target_os = "windows", test))]
+fn resolve_disk_probe_dir(disk_probe_path: Option<&Path>) -> std::path::PathBuf {
+    match disk_probe_path {
         Some(path) if path.is_dir() => path.to_path_buf(),
         Some(path) => path
             .parent()
             .filter(|p| !p.as_os_str().is_empty() && p.exists())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| Path::new(".").to_path_buf()),
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf())
+            }),
         None => std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
-    };
+    }
+}
 
+/// Probes free disk space in bytes for `disk_probe_path` (or current working directory if `None`).
+///
+/// Accepts optional `disk_probe_path`. On Unix hosts, resolves an existing directory path via
+/// [`resolve_disk_probe_dir`] and calls `libc::statvfs`, computing `f_bavail * f_frsize` in
+/// `u128`. Returns `Some(free_bytes)` on success or `None` when unavailable.
+#[cfg(unix)]
+fn probe_free_disk_bytes(disk_probe_path: Option<&Path>) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let candidate = resolve_disk_probe_dir(disk_probe_path);
     let c_path = CString::new(candidate.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
@@ -956,12 +1026,113 @@ fn probe_free_disk_bytes(disk_probe_path: Option<&Path>) -> Option<u64> {
     u64::try_from(free_bytes).ok()
 }
 
-/// Fallback free-disk probe for non-Unix platforms without POSIX `statvfs`.
+/// Probes free disk space in bytes on Windows using `kernel32::GetDiskFreeSpaceExW`.
+///
+/// Accepts optional `disk_probe_path`. Resolves an existing directory path via
+/// [`resolve_disk_probe_dir`], encodes it as a NUL-terminated UTF-16 string, and queries
+/// `GetDiskFreeSpaceExW` for `free_bytes_available_to_caller`. Returns `Some(free_bytes)` on
+/// success or `None` when the path contains interior NULs or the Win32 call fails.
+#[cfg(target_os = "windows")]
+fn probe_free_disk_bytes(disk_probe_path: Option<&Path>) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let candidate = resolve_disk_probe_dir(disk_probe_path);
+    let mut wide: Vec<u16> = candidate.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+
+    let mut free_bytes_available_to_caller: u64 = 0;
+    let mut total_number_of_bytes: u64 = 0;
+    let mut total_number_of_free_bytes: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available_to_caller,
+            &mut total_number_of_bytes,
+            &mut total_number_of_free_bytes,
+        )
+    };
+    if ok != 0 {
+        Some(free_bytes_available_to_caller)
+    } else {
+        None
+    }
+}
+
+/// Fallback free-disk probe for platforms without POSIX `statvfs` or Win32 `GetDiskFreeSpaceExW`.
 ///
 /// Accepts optional `disk_probe_path`. Returns `None`. Performs no I/O and cannot fail.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "windows")))]
 fn probe_free_disk_bytes(_disk_probe_path: Option<&Path>) -> Option<u64> {
     None
+}
+
+/// Win32 `MEMORYSTATUSEX` ABI layout consumed by `kernel32::GlobalMemoryStatusEx`.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+/// Converts a populated Win32 [`MemoryStatusEx`] structure into `(total_ram_bytes, available_ram_bytes)`.
+///
+/// Accepts `status: &MemoryStatusEx`. Returns `(0, None)` when `ull_total_phys == 0`, or
+/// `(ull_total_phys, Some(min(ull_avail_phys, ull_total_phys)))` when `ull_avail_phys > 0`
+/// (and `(ull_total_phys, None)` when `ull_avail_phys == 0`). Performs no I/O and cannot fail.
+#[cfg(any(target_os = "windows", test))]
+fn windows_memory_status_to_ram_bytes(status: &MemoryStatusEx) -> (u64, Option<u64>) {
+    if status.ull_total_phys == 0 {
+        return (0, None);
+    }
+    let avail =
+        (status.ull_avail_phys > 0).then(|| status.ull_avail_phys.min(status.ull_total_phys));
+    (status.ull_total_phys, avail)
+}
+
+/// Populates Windows physical RAM via `GlobalMemoryStatusEx` and discrete NVIDIA GPUs via bounded `nvidia-smi`.
+///
+/// Accepts mutable `snapshot`. Queries physical memory using `kernel32::GlobalMemoryStatusEx`
+/// and runs the 1.5 s-bounded `nvidia-smi` CSV query so Windows workstations acquire RAM, free
+/// disk, and NVIDIA GPU telemetry natively without new external crates. Never panics or propagates
+/// probe errors.
+#[cfg(target_os = "windows")]
+fn collect_windows_telemetry(snapshot: &mut ProbeSnapshot) {
+    let mut status = MemoryStatusEx {
+        dw_length: u32::try_from(std::mem::size_of::<MemoryStatusEx>()).unwrap_or(64),
+        ..MemoryStatusEx::default()
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 {
+        let (total, avail) = windows_memory_status_to_ram_bytes(&status);
+        snapshot.total_ram_bytes = total;
+        snapshot.available_ram_bytes = avail;
+    }
+
+    snapshot.nvidia_smi_gpus = probe_nvidia_smi_bounded();
 }
 
 /// Reads a bounded UTF-8 text file (up to `max_bytes`) for read-only Linux procfs/sysfs queries.
@@ -1602,13 +1773,123 @@ fn run_bounded_stdout_command(
     }
 }
 
+/// Executes a Windows subprocess while draining bounded stdout under one shared wall-clock deadline.
+///
+/// Accepts a pre-built `cmd: &mut Command`, a total wall-clock `timeout`, and a `max_bytes` cap on
+/// retained stdout. Configures `stdin`/`stderr` to null and `stdout` to piped, drains `stdout` on
+/// a bounded reader thread (retaining at most `max_bytes` and discarding overflow so large output
+/// never deadlocks the pipe), polls `child.try_wait()` until the shared deadline, and kills/reaps
+/// the child on timeout. Returns `Some(String)` on exit 0 with valid UTF-8 stdout, or `None` if
+/// spawning fails, the command exits non-zero, stdout is invalid UTF-8, or the deadline expires.
+#[cfg(target_os = "windows")]
+fn run_bounded_stdout_command(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = tx.send(Ok((buf, truncated)));
+                    break;
+                }
+                Ok(n) => {
+                    if buf.len() < max_bytes {
+                        let keep = (max_bytes - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                        if keep < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = tx.send(Err(()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(NVIDIA_SMI_POLL_MS).min(remaining));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if !status.success() {
+        return None;
+    }
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let (buf, truncated) = match rx.recv_timeout(remaining) {
+        Ok(Ok(pair)) => pair,
+        _ => return None,
+    };
+
+    match String::from_utf8(buf) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            if truncated && utf8_err.error_len().is_none() {
+                let valid_up_to = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes).ok()
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Runs read-only `nvidia-smi` with a strict 1.5 s wall-clock timeout and guaranteed child reap.
 ///
 /// Accepts no arguments. Executes `nvidia-smi --query-gpu=name,pci.bus_id,memory.total
 /// --format=csv,noheader,nounits` through [`run_bounded_stdout_command`] so stdout draining and
 /// process exit share a single 1.5 s deadline and 64 KiB cap. Returns parsed GPU rows, or an empty
 /// vector if `nvidia-smi` is absent, fails, exits non-zero, or times out.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn probe_nvidia_smi_bounded() -> Vec<(String, String, u64)> {
     use std::process::Command;
     use std::time::Duration;
@@ -2313,5 +2594,184 @@ done"#;
             elapsed < Duration::from_secs(1),
             "early-EOF sleeping child took too long: {elapsed:?}"
         );
+    }
+
+    /// Verifies heterogeneous multi-GPU hosts intersect hardware precision capabilities independently of PCI order (`709145db5fe2`).
+    ///
+    /// Accepts no arguments. Classifies `[RTX 5090, RTX 3090]` vs `[RTX 3090, RTX 5090]`,
+    /// `[RTX 5090, RTX 4090]` vs `[RTX 4090, RTX 5090]`, and `[RTX 5090, Unknown GPU]` vs
+    /// `[Unknown GPU, RTX 5090]`, asserting identical order-independent `supported_hw_quants` and
+    /// `compute_ceilings` with neither `NVFP4` nor `FP8` advertised unless every rank supports it.
+    /// Panics on assertion mismatch.
+    #[test]
+    fn mixed_discrete_gpus_intersect_precision_independently_of_order() {
+        let make_snapshot = |gpus: Vec<(&str, &str, u64)>| ProbeSnapshot {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            total_ram_bytes: 128 * GIB,
+            available_ram_bytes: Some(112 * GIB),
+            dmi_product_name: Some("Mixed-GPU Workstation".to_string()),
+            nvidia_smi_gpus: gpus
+                .into_iter()
+                .map(|(name, slot, vram)| (name.to_string(), slot.to_string(), vram))
+                .collect(),
+            free_disk_bytes: Some(500 * GIB),
+            ..ProbeSnapshot::default()
+        };
+
+        // 1. RTX 5090 + RTX 3090 in both enumeration orders -> neither NVFP4 nor FP8.
+        let p_5090_3090 = classify_hardware_from_snapshot(&make_snapshot(vec![
+            ("NVIDIA GeForce RTX 5090", "00000000:01:00.0", 32 * GIB),
+            ("NVIDIA GeForce RTX 3090", "00000000:02:00.0", 24 * GIB),
+        ]));
+        let p_3090_5090 = classify_hardware_from_snapshot(&make_snapshot(vec![
+            ("NVIDIA GeForce RTX 3090", "00000000:02:00.0", 24 * GIB),
+            ("NVIDIA GeForce RTX 5090", "00000000:01:00.0", 32 * GIB),
+        ]));
+        assert_eq!(
+            p_5090_3090.supported_hw_quants,
+            p_3090_5090.supported_hw_quants
+        );
+        assert!(p_5090_3090.supported_hw_quants.is_empty());
+        assert!(!p_5090_3090.supports_hw_quant("NVFP4"));
+        assert!(!p_5090_3090.supports_hw_quant("FP8"));
+        assert_eq!(p_5090_3090.compute_ceilings, p_3090_5090.compute_ceilings);
+        assert_eq!(p_5090_3090.compute_ceilings.fp8_tflops, None);
+        assert_eq!(p_5090_3090.compute_ceilings.fp4_tflops, None);
+        assert_eq!(p_5090_3090.compute_ceilings.fp16_bf16_tflops, Some(142.0));
+
+        // 2. RTX 5090 + RTX 4090 in both enumeration orders -> common FP8 only, no NVFP4.
+        let p_5090_4090 = classify_hardware_from_snapshot(&make_snapshot(vec![
+            ("NVIDIA GeForce RTX 5090", "00000000:01:00.0", 32 * GIB),
+            ("NVIDIA GeForce RTX 4090", "00000000:02:00.0", 24 * GIB),
+        ]));
+        let p_4090_5090 = classify_hardware_from_snapshot(&make_snapshot(vec![
+            ("NVIDIA GeForce RTX 4090", "00000000:02:00.0", 24 * GIB),
+            ("NVIDIA GeForce RTX 5090", "00000000:01:00.0", 32 * GIB),
+        ]));
+        assert_eq!(p_5090_4090.supported_hw_quants, vec!["FP8".to_string()]);
+        assert_eq!(
+            p_5090_4090.supported_hw_quants,
+            p_4090_5090.supported_hw_quants
+        );
+        assert!(!p_5090_4090.supports_hw_quant("NVFP4"));
+        assert_eq!(p_5090_4090.compute_ceilings, p_4090_5090.compute_ceilings);
+
+        // 3. Known RTX 5090 + unknown discrete GPU in either order -> empty supported_hw_quants.
+        let p_known_unknown = classify_hardware_from_snapshot(&make_snapshot(vec![
+            ("NVIDIA GeForce RTX 5090", "00000000:01:00.0", 32 * GIB),
+            ("NVIDIA Future Prototype GPU", "00000000:02:00.0", 24 * GIB),
+        ]));
+        let p_unknown_known = classify_hardware_from_snapshot(&make_snapshot(vec![
+            ("NVIDIA Future Prototype GPU", "00000000:02:00.0", 24 * GIB),
+            ("NVIDIA GeForce RTX 5090", "00000000:01:00.0", 32 * GIB),
+        ]));
+        assert!(p_known_unknown.supported_hw_quants.is_empty());
+        assert_eq!(
+            p_known_unknown.supported_hw_quants,
+            p_unknown_known.supported_hw_quants
+        );
+        assert_eq!(
+            p_known_unknown.compute_ceilings,
+            p_unknown_known.compute_ceilings
+        );
+    }
+
+    /// Verifies Windows `MemoryStatusEx` ABI layout, RAM conversion helper, `resolve_disk_probe_dir`, and discrete Windows snapshot classification (`V-IC-08`).
+    ///
+    /// Accepts no arguments. Validates `size_of::<MemoryStatusEx>() == 64`, tests normal, clamped,
+    /// and zero-field `windows_memory_status_to_ram_bytes` conversions, exercises
+    /// `resolve_disk_probe_dir` across existing dirs, files, missing children, and `None`, and
+    /// verifies a Windows host snapshot with `nvidia-smi` RTX 4090 telemetry classifies with
+    /// `ProbeConfidence::Exact`. Panics on assertion mismatch.
+    #[test]
+    fn windows_memory_status_disk_probe_dir_and_discrete_gpu_classification() {
+        assert_eq!(
+            std::mem::size_of::<MemoryStatusEx>(),
+            64,
+            "Win32 MEMORYSTATUSEX must match 64-byte ABI layout"
+        );
+
+        let normal = MemoryStatusEx {
+            dw_length: 64,
+            ull_total_phys: 64 * GIB,
+            ull_avail_phys: 48 * GIB,
+            ..MemoryStatusEx::default()
+        };
+        assert_eq!(
+            windows_memory_status_to_ram_bytes(&normal),
+            (64 * GIB, Some(48 * GIB))
+        );
+
+        let clamped = MemoryStatusEx {
+            dw_length: 64,
+            ull_total_phys: 32 * GIB,
+            ull_avail_phys: 40 * GIB,
+            ..MemoryStatusEx::default()
+        };
+        assert_eq!(
+            windows_memory_status_to_ram_bytes(&clamped),
+            (32 * GIB, Some(32 * GIB))
+        );
+
+        let zero_avail = MemoryStatusEx {
+            dw_length: 64,
+            ull_total_phys: 16 * GIB,
+            ull_avail_phys: 0,
+            ..MemoryStatusEx::default()
+        };
+        assert_eq!(
+            windows_memory_status_to_ram_bytes(&zero_avail),
+            (16 * GIB, None)
+        );
+
+        let zero_total = MemoryStatusEx::default();
+        assert_eq!(windows_memory_status_to_ram_bytes(&zero_total), (0, None));
+
+        // Verify resolve_disk_probe_dir resolves existing dirs, existing files' parents,
+        // missing files inside existing parents, and None -> current dir.
+        let tmp = ProbeTempDir::new("disk-probe-dir");
+        tmp.write("subdir/model.gguf", "stub");
+        let sub = tmp.path().join("subdir");
+        let file = sub.join("model.gguf");
+        let missing_in_sub = sub.join("does-not-exist.gguf");
+
+        assert_eq!(resolve_disk_probe_dir(Some(&sub)), sub);
+        assert_eq!(resolve_disk_probe_dir(Some(&file)), sub);
+        assert_eq!(resolve_disk_probe_dir(Some(&missing_in_sub)), sub);
+        assert!(resolve_disk_probe_dir(None).exists());
+
+        // Verify a Windows snapshot populated from GlobalMemoryStatusEx + GetDiskFreeSpaceExW +
+        // nvidia-smi classifies cleanly as a discrete Exact host.
+        let (total_ram, avail_ram) = windows_memory_status_to_ram_bytes(&normal);
+        let win_snapshot = ProbeSnapshot {
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            total_ram_bytes: total_ram,
+            available_ram_bytes: avail_ram,
+            nvidia_smi_gpus: parse_nvidia_smi_csv(
+                "NVIDIA GeForce RTX 4090, 00000000:01:00.0, 24576\n",
+            ),
+            free_disk_bytes: Some(400 * GIB),
+            ..ProbeSnapshot::default()
+        };
+        let profile = classify_hardware_from_snapshot(&win_snapshot);
+        assert_eq!(profile.probe_confidence, ProbeConfidence::Exact);
+        assert_eq!(profile.free_disk_bytes, Some(400 * GIB));
+        assert!(profile.supports_hw_quant("FP8"));
+        match profile.memory_topology {
+            MemoryTopology::Discrete {
+                gpu_ranks,
+                host_ram_total_bytes,
+                ..
+            } => {
+                assert_eq!(gpu_ranks.len(), 1);
+                assert_eq!(gpu_ranks[0].vram_total_bytes, 24 * GIB);
+                assert_eq!(host_ram_total_bytes, 64 * GIB);
+            }
+            MemoryTopology::Unified { .. } => {
+                panic!("Windows RTX 4090 host must classify as Discrete")
+            }
+        }
     }
 }

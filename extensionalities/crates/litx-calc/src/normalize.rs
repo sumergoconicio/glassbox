@@ -4,8 +4,8 @@
 
 use crate::error::CalcError;
 use crate::types::{
-    AttentionKind, AuxiliaryArtifact, FfnKind, GeometryCompleteness, LayerGeometry, ModelGeometry,
-    ObservedArtifact,
+    ArtifactFormat, AttentionKind, AuxiliaryArtifact, FfnKind, GeometryCompleteness, LayerGeometry,
+    ModelGeometry, ObservedArtifact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -111,6 +111,10 @@ pub struct NormalizeConfigRequest<'a> {
     pub config_json: &'a [u8],
     /// Optional raw UTF-8 bytes of `tokenizer_config.json` for reasoning marker inspection.
     pub tokenizer_config_json: Option<&'a [u8]>,
+    /// True when `config.json` came from the target repository or directory itself; false when
+    /// borrowed from a 1-hop `base_model` repository so its quantization metadata is never copied
+    /// onto the target's observed Safetensors artifacts.
+    pub config_is_target_owned: bool,
     /// Observed primary model weight artifacts.
     pub observed_artifacts: Vec<ObservedArtifact>,
     /// Observed auxiliary artifacts separated from primary LLM variants.
@@ -193,13 +197,15 @@ struct BuiltLayers {
 
 /// Normalizes a Hugging Face `config.json` (and optional `tokenizer_config.json`) into [`ModelGeometry`].
 ///
-/// Accepts a [`NormalizeConfigRequest`] containing raw config bytes and observed artifacts.
-/// Unwraps `text_config` ahead of top-level keys for VLM configs, builds per-layer attention,
-/// sliding-window, MLA, recurrent/GDN/Mamba-2, and MoE schedules, derives analytical parameter
-/// counts when unobserved, and checks explicit reasoning markers without using filename heuristics.
-/// Returns a normalized [`ModelGeometry`] or [`CalcError::InsufficientGeometry`] if JSON is
-/// malformed or required dimensions (`num_hidden_layers`, `hidden_size`, attention/SSM geometry)
-/// are missing or invalid.
+/// Accepts a [`NormalizeConfigRequest`] containing raw config bytes, config ownership provenance,
+/// and observed artifacts. Unwraps `text_config` ahead of top-level keys for VLM configs, builds
+/// per-layer attention, sliding-window, MLA, recurrent/GDN/Mamba-2, and MoE schedules, derives
+/// analytical parameter counts when unobserved, populates missing `quant_id` (and generic display
+/// labels) on root-level observed Safetensors artifacts from `quantization_config` or `torch_dtype`
+/// strictly when `req.config_is_target_owned` is `true`, and checks explicit reasoning markers
+/// without using filename heuristics. Returns a normalized [`ModelGeometry`] or
+/// [`CalcError::InsufficientGeometry`] if JSON is malformed or required dimensions
+/// (`num_hidden_layers`, `hidden_size`, attention/SSM geometry) are missing or invalid.
 pub fn normalize_from_hf_config(
     req: NormalizeConfigRequest<'_>,
 ) -> Result<ModelGeometry, CalcError> {
@@ -270,7 +276,11 @@ pub fn normalize_from_hf_config(
     let num_kv_heads = extract_hf_kv_heads(text_cfg, &root);
     let global_num_kv_heads =
         get_u32(text_cfg, &root, &["num_global_key_value_heads"]).filter(|&v| v > 0);
-    let explicit_head_dim = get_u32(text_cfg, &root, &["head_dim", "qk_head_dim"]);
+    let explicit_head_dim = get_u32(
+        text_cfg,
+        &root,
+        &["head_dim", "attention_head_dim", "qk_head_dim"],
+    );
     let explicit_v_head_dim = get_u32(text_cfg, &root, &["v_head_dim", "value_head_dim"]);
     let global_head_dim = get_u32(text_cfg, &root, &["global_head_dim"]);
 
@@ -339,6 +349,13 @@ pub fn normalize_from_hf_config(
     speed_completeness = worst_completeness(speed_completeness, built.speed_completeness);
     assumptions.extend(built.assumptions);
 
+    let mut observed_artifacts = req.observed_artifacts;
+    if req.config_is_target_owned
+        && let Some(config_quant) = extract_hf_safetensors_quant_hint(text_cfg, &root)
+    {
+        apply_hf_config_quant_hint(&mut observed_artifacts, config_quant);
+    }
+
     Ok(ModelGeometry {
         display_name: req.display_name.to_string(),
         source_ref: req.source_ref.to_string(),
@@ -356,7 +373,7 @@ pub fn normalize_from_hf_config(
         fit_completeness,
         speed_completeness,
         assumptions,
-        observed_artifacts: req.observed_artifacts,
+        observed_artifacts,
         auxiliary_artifacts: req.auxiliary_artifacts,
     })
 }
@@ -756,6 +773,12 @@ fn resolve_layer_attention(
         && let Some(kind_str) = types.get(idx)
     {
         let lower = kind_str.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "mlp_only" | "moe_only" | "mlp" | "moe" | "feed_forward" | "none"
+        ) {
+            return Ok(AttentionKind::None);
+        }
         if lower.contains("linear")
             || lower.contains("gdn")
             || lower.contains("deltanet")
@@ -1032,17 +1055,42 @@ fn resolve_layer_kv_heads(
         })
 }
 
-/// Resolves the [`FfnKind`] for one layer index, handling dense replacement and sparse MoE steps.
+/// Resolves the [`FfnKind`] for one layer index, handling explicit FFN-only schedules, dense replacement, and sparse MoE steps.
 ///
-/// Accepts `spec`, `layer_idx`, mutable `speed_completeness`, and `assumptions`. Returns
-/// [`FfnKind::Dense`] or [`FfnKind::MoE`], or [`CalcError::ArithmeticOverflow`] if expert parameter
-/// multiplication overflows `u64`.
+/// Accepts `spec`, `layer_idx`, mutable `speed_completeness`, and `assumptions`. When
+/// `spec.layer_types` declares `"mlp_only"`/`"mlp"` at `layer_idx`, returns [`FfnKind::Dense`];
+/// when it declares `"moe_only"`/`"moe"`, builds [`FfnKind::MoE`] if MoE dims exist (else
+/// [`FfnKind::Dense`]); when `spec.layer_types` explicitly marks `"moe_only"`/`"moe"` layers
+/// (as in Nemotron-H `hybrid_override_pattern`), non-MoE blocks (`*`, `M`) stay [`FfnKind::Dense`].
+/// Returns [`FfnKind::Dense`] or [`FfnKind::MoE`], or [`CalcError::ArithmeticOverflow`] if expert
+/// parameter multiplication overflows `u64`.
 fn resolve_layer_ffn(
     spec: &LayerBuildSpec,
     layer_idx: u32,
     speed_completeness: &mut GeometryCompleteness,
     assumptions: &mut Vec<String>,
 ) -> Result<FfnKind, CalcError> {
+    if let Some(types) = &spec.layer_types {
+        if let Some(kind_str) = types.get(layer_idx as usize) {
+            let lower = kind_str.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "mlp_only" | "mlp") {
+                return Ok(FfnKind::Dense);
+            }
+            if matches!(lower.as_str(), "moe_only" | "moe") {
+                return match &spec.moe {
+                    Some(moe) => build_moe_ffn(spec, moe, speed_completeness, assumptions),
+                    None => Ok(FfnKind::Dense),
+                };
+            }
+        }
+        if types
+            .iter()
+            .any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "moe_only" | "moe"))
+        {
+            return Ok(FfnKind::Dense);
+        }
+    }
+
     let Some(moe) = &spec.moe else {
         return Ok(FfnKind::Dense);
     };
@@ -1053,6 +1101,21 @@ fn resolve_layer_ffn(
         return Ok(FfnKind::Dense);
     }
 
+    build_moe_ffn(spec, moe, speed_completeness, assumptions)
+}
+
+/// Builds an [`FfnKind::MoE`] descriptor from extracted [`MoeDims`] and hidden/intermediate sizes.
+///
+/// Accepts `spec`, `moe`, mutable `speed_completeness`, and `assumptions`. Computes routed and
+/// shared expert SwiGLU parameter counts when intermediate widths are available, downgrading
+/// `speed_completeness` with an explicit assumption if `moe_intermediate_size` is absent. Returns
+/// [`FfnKind::MoE`] or [`CalcError::ArithmeticOverflow`] on integer overflow.
+fn build_moe_ffn(
+    spec: &LayerBuildSpec,
+    moe: &MoeDims,
+    speed_completeness: &mut GeometryCompleteness,
+    assumptions: &mut Vec<String>,
+) -> Result<FfnKind, CalcError> {
     let resolved_routed_inter = moe
         .moe_intermediate_size
         .filter(|&v| v > 0)
@@ -1386,6 +1449,7 @@ fn estimate_layer_attention_params(
                 context: "recurrent_total_params",
             })
         }
+        AttentionKind::None => Ok(0),
     }
 }
 
@@ -1596,6 +1660,8 @@ fn extract_hf_layer_types(
             .filter_map(|ch| match ch {
                 'M' | 'm' => Some("mamba".to_string()),
                 '*' | 'A' | 'a' => Some("full_attention".to_string()),
+                '-' => Some("mlp_only".to_string()),
+                'E' | 'e' => Some("moe_only".to_string()),
                 _ => None,
             })
             .collect();
@@ -1709,7 +1775,7 @@ fn extract_hf_recurrent(
         .or_else(|| {
             let expand = ssm_cfg
                 .and_then(|c| get_u64(Some(c), root, &["expand"]))
-                .or_else(|| get_u64(text_cfg, root, &["mamba_expand"]))?;
+                .or_else(|| get_u64(text_cfg, root, &["mamba_expand", "expand"]))?;
             hidden_size.checked_mul(expand)
         })
         .filter(|&v| v > 0);
@@ -1735,7 +1801,7 @@ fn extract_hf_recurrent(
             get_u32(
                 text_cfg,
                 root,
-                &["ssm_conv_kernel", "mamba_d_conv", "d_conv"],
+                &["ssm_conv_kernel", "mamba_d_conv", "d_conv", "conv_kernel"],
             )
         })
         .filter(|&v| v > 0)
@@ -2050,6 +2116,296 @@ fn sum_required_aux_bytes(auxiliaries: &[AuxiliaryArtifact]) -> Result<u64, Calc
         }
     }
     Ok(total)
+}
+
+/// Extracts a canonical quantization or dtype identifier for Safetensors checkpoints from HF `config.json`.
+///
+/// Accepts optional `text_cfg` and top-level `root`. Checks `quantization_config` first (inspecting
+/// `quant_method`, `quant_algo`, `algo`, `format`, `weight_dtype`, `weights_dtype`, `quant_type`,
+/// `dtype`, nested `config_groups.*.weights` / `weights`, `load_in_4bit`/`load_in_8bit`, and
+/// `bits`/`w_bit`/`num_bits`) so explicit checkpoint quantization always takes precedence over
+/// compute-precision `torch_dtype`, then falls back to `torch_dtype` / `dtype`. Returns
+/// `Some(quant_id)` when recognized, else `None`. Cannot fail.
+fn extract_hf_safetensors_quant_hint(
+    text_cfg: Option<&Value>,
+    root: &Value,
+) -> Option<&'static str> {
+    if let Some(qcfg) =
+        get_value(text_cfg, root, &["quantization_config"]).filter(|v| v.is_object())
+        && let Some(quant) = extract_quant_from_quantization_config(qcfg)
+    {
+        return Some(quant);
+    }
+
+    if let Some(raw_dtype) = get_str(text_cfg, root, &["torch_dtype", "dtype"]) {
+        return classify_torch_dtype_str(raw_dtype);
+    }
+
+    None
+}
+
+/// Resolves a canonical quantization identifier from a Hugging Face `quantization_config` JSON object.
+///
+/// Accepts `qcfg: &Value` (JSON object). Inspects explicit method/algorithm/format/dtype string
+/// fields first, then nested `config_groups.*.weights` and top-level `weights` descriptors, then
+/// `load_in_4bit` / `load_in_8bit` flags and integer bit widths (`bits`, `w_bit`, `num_bits`).
+/// Returns `Some(quant_id)` when unambiguously recognized, else `None`. Cannot fail.
+fn extract_quant_from_quantization_config(qcfg: &Value) -> Option<&'static str> {
+    for key in [
+        "quant_method",
+        "quant_algo",
+        "algo",
+        "format",
+        "weight_dtype",
+        "weights_dtype",
+        "quant_type",
+        "dtype",
+    ] {
+        if let Some(raw) = qcfg.get(key).and_then(Value::as_str)
+            && let Some(quant) = classify_quant_config_token(raw)
+        {
+            return Some(quant);
+        }
+    }
+
+    if let Some(groups) = qcfg.get("config_groups").and_then(Value::as_object) {
+        for group in groups.values() {
+            if let Some(weights) = group.get("weights").filter(|v| v.is_object())
+                && let Some(quant) = classify_weight_quant_object(weights)
+            {
+                return Some(quant);
+            }
+        }
+    }
+
+    if let Some(weights) = qcfg.get("weights").filter(|v| v.is_object())
+        && let Some(quant) = classify_weight_quant_object(weights)
+    {
+        return Some(quant);
+    }
+
+    if qcfg.get("load_in_4bit").and_then(Value::as_bool) == Some(true) {
+        return Some("INT4");
+    }
+    if qcfg.get("load_in_8bit").and_then(Value::as_bool) == Some(true) {
+        return Some("INT8");
+    }
+
+    for key in ["bits", "w_bit", "num_bits"] {
+        match qcfg.get(key).and_then(Value::as_u64) {
+            Some(4) => return Some("INT4"),
+            Some(8) => return Some("INT8"),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Classifies a nested `weights` quantization descriptor (for example, `compressed-tensors` `config_groups.*.weights`).
+///
+/// Accepts `weights: &Value` (JSON object). Inspects explicit dtype/format string fields first,
+/// then `(type, num_bits | bits)` pairs (`float` + 8 -> `"FP8"`, `float` + 4 with MX/NV scale cues
+/// -> `"MXFP4"` / `"NVFP4"`, `int` + 4 -> `"INT4"`, `int` + 8 -> `"INT8"`). Returns `Some(quant_id)`
+/// on match, else `None`. Cannot fail.
+fn classify_weight_quant_object(weights: &Value) -> Option<&'static str> {
+    for key in ["dtype", "weight_dtype", "format"] {
+        if let Some(raw) = weights.get(key).and_then(Value::as_str)
+            && let Some(quant) = classify_quant_config_token(raw)
+        {
+            return Some(quant);
+        }
+    }
+
+    let ty = weights.get("type").and_then(Value::as_str)?;
+    let bits = weights
+        .get("num_bits")
+        .or_else(|| weights.get("bits"))
+        .and_then(Value::as_u64)?;
+
+    if ty.eq_ignore_ascii_case("float") {
+        match bits {
+            8 => Some("FP8"),
+            4 => {
+                let scale_dtype = weights
+                    .get("scale_dtype")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                if weights.get("is_mx").and_then(Value::as_bool) == Some(true)
+                    || scale_dtype.as_deref().is_some_and(|s| s.contains("e8m0"))
+                {
+                    Some("MXFP4")
+                } else if scale_dtype
+                    .as_deref()
+                    .is_some_and(|s| s.contains("e4m3") || s.contains("fp8"))
+                {
+                    Some("NVFP4")
+                } else if weights.get("group_size").and_then(Value::as_u64) == Some(32) {
+                    Some("MXFP4")
+                } else if weights.get("group_size").and_then(Value::as_u64) == Some(16) {
+                    Some("NVFP4")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else if ty.eq_ignore_ascii_case("int") {
+        match bits {
+            4 => Some("INT4"),
+            8 => Some("INT8"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Maps a raw quantization method, algorithm, format, or weight-dtype string to a canonical quant ID.
+///
+/// Accepts `raw: &str`. Matches ASCII case-insensitively across NVFP4, MXFP4, FP8 (`fp8`,
+/// `f8_e4m3`, `float8`, `e4m3`, `e5m2`), AWQ, GPTQ, INT4 (`w4a16`, `int4`, `nf4`, `uint4`,
+/// `qint4`), and INT8 (`w8a8`, `w8a16`, `int8`, `uint8`, `qint8`). Returns `Some(quant_id)` on
+/// match, else `None`. Cannot fail.
+fn classify_quant_config_token(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("nvfp4") {
+        Some("NVFP4")
+    } else if lower.contains("mxfp4") {
+        Some("MXFP4")
+    } else if lower.contains("fp8")
+        || lower.contains("f8_e4m3")
+        || lower.contains("float8")
+        || lower.contains("e4m3")
+        || lower.contains("e5m2")
+    {
+        Some("FP8")
+    } else if lower.contains("awq") {
+        Some("AWQ")
+    } else if lower.contains("gptq") {
+        Some("GPTQ")
+    } else if lower.contains("w4a16")
+        || lower.contains("int4")
+        || lower.contains("nf4")
+        || lower == "uint4"
+        || lower == "qint4"
+    {
+        Some("INT4")
+    } else if lower.contains("w8a8")
+        || lower.contains("w8a16")
+        || lower.contains("int8")
+        || lower == "uint8"
+        || lower == "qint8"
+    {
+        Some("INT8")
+    } else {
+        None
+    }
+}
+
+/// Maps a Hugging Face `torch_dtype` / `dtype` string to a canonical quantization/precision ID.
+///
+/// Accepts `raw: &str`. Recognizes `bfloat16`/`bf16` -> `"BF16"`, `float16`/`fp16`/`f16`/`half` ->
+/// `"F16"`, `float32`/`fp32`/`f32`/`float` -> `"F32"`, FP8 dtypes (`float8_e4m3fn`,
+/// `float8_e4m3fnuz`, `float8_e5m2`, `float8_e5m2fnuz`, `fp8`, `f8_e4m3`) -> `"FP8"`, and
+/// `int8`/`int4`. Returns `Some(quant_id)` when recognized, else `None`. Cannot fail.
+fn classify_torch_dtype_str(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bfloat16" | "bf16" => Some("BF16"),
+        "float16" | "fp16" | "f16" | "half" => Some("F16"),
+        "float32" | "fp32" | "f32" | "float" => Some("F32"),
+        "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e5m2" | "float8_e5m2fnuz" | "fp8"
+        | "f8_e4m3" => Some("FP8"),
+        "int8" => Some("INT8"),
+        "int4" => Some("INT4"),
+        _ => None,
+    }
+}
+
+/// Populates missing `quant_id` and generic display labels on root-level observed Safetensors artifacts from `config.json`.
+///
+/// Accepts mutable `observed_artifacts: &mut [ObservedArtifact]` and `config_quant: &str`. Updates
+/// only `ArtifactFormat::Safetensors` entries whose `quant_id` is `None` and whose backing files
+/// all reside at the repository/directory root (`!filenames.is_empty()` with no `/` or `\`
+/// separators), setting `quant_id` to `Some(config_quant)` and replacing placeholder or
+/// filename-derived `display_label` values while leaving nested subdirectory variants and explicit
+/// labels untouched. Cannot fail.
+fn apply_hf_config_quant_hint(observed_artifacts: &mut [ObservedArtifact], config_quant: &str) {
+    for artifact in observed_artifacts {
+        if artifact.format != ArtifactFormat::Safetensors
+            || artifact.quant_id.is_some()
+            || !is_root_level_artifact(artifact)
+        {
+            continue;
+        }
+        artifact.quant_id = Some(config_quant.to_string());
+        if is_generic_safetensors_display_label(artifact) {
+            artifact.display_label = config_quant.to_string();
+        }
+    }
+}
+
+/// Reports whether an observed artifact's backing files all reside at the repository or directory root.
+///
+/// Accepts `artifact: &ObservedArtifact`. Returns `true` when `filenames` is non-empty and every
+/// member path contains neither `/` nor `\`, preventing root `config.json` quantization metadata
+/// from being applied to nested subdirectory Safetensors variants. Cannot fail.
+fn is_root_level_artifact(artifact: &ObservedArtifact) -> bool {
+    !artifact.filenames.is_empty()
+        && artifact
+            .filenames
+            .iter()
+            .all(|f| !f.contains('/') && !f.contains('\\'))
+}
+
+/// Reports whether an observed Safetensors artifact carries a generic or filename-derived label.
+///
+/// Accepts `artifact: &ObservedArtifact`. Returns `true` when `display_label` is empty,
+/// `"Safetensors"`, placeholder `"BF16"`, or matches a member basename, `.safetensors` stem, or
+/// canonical `-DDDDD-of-DDDDD` shard stem; returns `false` otherwise. Cannot fail.
+fn is_generic_safetensors_display_label(artifact: &ObservedArtifact) -> bool {
+    let existing = artifact.display_label.trim();
+    if existing.is_empty()
+        || existing.eq_ignore_ascii_case("safetensors")
+        || existing.eq_ignore_ascii_case("bf16")
+    {
+        return true;
+    }
+    artifact.filenames.iter().any(|filename| {
+        let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+        if base.eq_ignore_ascii_case(existing) {
+            return true;
+        }
+        if let Some(stem) = base
+            .strip_suffix(".safetensors")
+            .or_else(|| base.strip_suffix(".SAFETENSORS"))
+        {
+            if stem.eq_ignore_ascii_case(existing) {
+                return true;
+            }
+            if stem.len() >= 16 {
+                let split_at = stem.len() - 15;
+                if stem.is_char_boundary(split_at) {
+                    let prefix = &stem[..split_at];
+                    let suffix = &stem[split_at..];
+                    let b = suffix.as_bytes();
+                    if b.len() == 15
+                        && b[0] == b'-'
+                        && &b[6..10] == b"-of-"
+                        && b[1..6].iter().all(u8::is_ascii_digit)
+                        && b[10..15].iter().all(u8::is_ascii_digit)
+                        && prefix.eq_ignore_ascii_case(existing)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
 }
 
 /// Combines two [`GeometryCompleteness`] grades, returning the stricter (less complete) grade.

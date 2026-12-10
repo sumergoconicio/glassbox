@@ -174,8 +174,8 @@ pub fn evaluate_placement(input: &PlacementInput<'_>) -> Result<PlacementPlan, C
 ///
 /// Accepts `attention: &AttentionKind` and `kv_quant: KvQuantFormat`. Uses exact rational block
 /// widths (`F16 = 2/1`, `Fp8 = 1/1`, `Q8_0 = 34/32`, `Q4_0 = 18/32`, `MlxAffine4BitG64 = 36/64`)
-/// with ceiling division and checked `u64` math. Returns `0` for recurrent/SSM layers, or
-/// [`CalcError::ArithmeticOverflow`] on overflow.
+/// with ceiling division and checked `u64` math. Returns `0` for recurrent/SSM and feed-forward-only
+/// ([`AttentionKind::None`]) layers, or [`CalcError::ArithmeticOverflow`] on overflow.
 pub fn layer_kv_bytes_per_token(
     attention: &AttentionKind,
     kv_quant: KvQuantFormat,
@@ -223,7 +223,7 @@ pub fn layer_kv_bytes_per_token(
                     context: "mla_kv_pad_bytes",
                 })
         }
-        AttentionKind::Recurrent { .. } => Ok(0),
+        AttentionKind::Recurrent { .. } | AttentionKind::None => Ok(0),
     }
 }
 
@@ -236,7 +236,7 @@ pub fn layer_kv_bytes_per_token(
 ///   per rank when `0 < num_kv_heads < ranks` (matching vLLM KV-head replication).
 /// - [`AttentionKind::Mla`] replicates its compressed latent KV cache on every TP rank (full
 ///   layer KV bytes per rank).
-/// - [`AttentionKind::Recurrent`] returns `0`.
+/// - [`AttentionKind::Recurrent`] and [`AttentionKind::None`] return `0`.
 ///
 /// Returns per-rank KV bytes per token as `u64`, or [`CalcError::ArithmeticOverflow`] on overflow.
 pub fn layer_per_rank_kv_bytes_per_token(
@@ -281,7 +281,7 @@ pub fn layer_per_rank_kv_bytes_per_token(
             rational_ceil_mul(elems, num, den, "per_rank_kv_bytes_per_token")
         }
         AttentionKind::Mla { .. } => layer_kv_bytes_per_token(attention, kv_quant),
-        AttentionKind::Recurrent { .. } => Ok(0),
+        AttentionKind::Recurrent { .. } | AttentionKind::None => Ok(0),
     }
 }
 
@@ -289,7 +289,8 @@ pub fn layer_per_rank_kv_bytes_per_token(
 ///
 /// Accepts `attention: &AttentionKind`. For [`AttentionKind::Recurrent`], computes
 /// `conv_channels * conv_kernel * 4 + state_elements * state_dtype_bytes` with checked `u64` math.
-/// Returns `0` for attention layers, or [`CalcError::ArithmeticOverflow`] on overflow.
+/// Returns `0` for attention and feed-forward-only ([`AttentionKind::None`]) layers, or
+/// [`CalcError::ArithmeticOverflow`] on overflow.
 pub fn layer_recurrent_state_bytes(attention: &AttentionKind) -> Result<u64, CalcError> {
     match attention {
         AttentionKind::Recurrent {
@@ -316,7 +317,8 @@ pub fn layer_recurrent_state_bytes(attention: &AttentionKind) -> Result<u64, Cal
         }
         AttentionKind::FullGqa { .. }
         | AttentionKind::SlidingWindow { .. }
-        | AttentionKind::Mla { .. } => Ok(0),
+        | AttentionKind::Mla { .. }
+        | AttentionKind::None => Ok(0),
     }
 }
 
@@ -367,7 +369,7 @@ pub fn forward_per_rank_kv_bytes(
                 blocks.min(w_blocks)
             }
             AttentionKind::FullGqa { .. } | AttentionKind::Mla { .. } => blocks,
-            AttentionKind::Recurrent { .. } => 0,
+            AttentionKind::Recurrent { .. } | AttentionKind::None => 0,
         };
         let tokens =
             layer_blocks
@@ -465,7 +467,7 @@ pub fn invert_context_piecewise_per_rank(
                     sliding.push((w_blocks, bpt));
                 }
             }
-            AttentionKind::Recurrent { .. } => {}
+            AttentionKind::Recurrent { .. } | AttentionKind::None => {}
         }
     }
 
@@ -1158,7 +1160,10 @@ fn build_discrete_attempt(
 ///
 /// Accepts `input`, `attempt`, offloaded GPU layer count, total layers, whether RAM offload
 /// resolved VRAM overflow, full-attention KV bytes/token, recurrent state/seq, and factual notes.
-/// Returns [`PlacementPlan`] or [`CalcError`] on arithmetic overflow.
+/// Evaluates every active discrete pool (`gpu_pools` when `gpu_layers_offloaded > 0`, plus active
+/// `host_ram` when `binding_peak_bytes > 0`) against its own [`tight_margin_for`] reserve so
+/// `Verdict::Fits` is emitted only when every active pool fits and clears its own tight margin.
+/// Returns [`PlacementPlan`] or [`CalcError`] on arithmetic overflow or missing pools.
 #[allow(clippy::too_many_arguments)]
 fn finalize_discrete_plan(
     input: &PlacementInput<'_>,
@@ -1189,26 +1194,23 @@ fn finalize_discrete_plan(
         input.workload.concurrency,
     )?;
 
-    // Identify the tightest active pool across active GPU ranks and modeled host RAM.
+    // Collect every active discrete pool: GPU ranks when layers are on GPU, plus active host RAM.
     let mut active_pools: Vec<&PoolBudget> = Vec::new();
     if gpu_layers_offloaded > 0 {
         active_pools.extend(attempt.gpu_pools.iter());
     }
-    if let Some(ref ram) = attempt.host_ram {
+    if let Some(ref ram) = attempt.host_ram
+        && ram.binding_peak_bytes > 0
+    {
+        active_pools.push(ram);
+    }
+    if active_pools.is_empty()
+        && let Some(ref ram) = attempt.host_ram
+    {
         active_pools.push(ram);
     }
 
-    let binding = active_pools
-        .into_iter()
-        .min_by(|a, b| {
-            a.headroom_bytes
-                .cmp(&b.headroom_bytes)
-                .then_with(|| a.pool_id.cmp(&b.pool_id))
-        })
-        .ok_or_else(|| CalcError::InsufficientGeometry {
-            detail: "no active memory pools present on discrete hardware profile".to_string(),
-        })?;
-
+    let (binding, non_offload_verdict) = select_binding_discrete_pool(&active_pools)?;
     let binding_pool_id = binding.pool_id.clone();
     let headroom_bytes = binding.headroom_bytes;
     let tight_margin_bytes = tight_margin_for(binding.usable_bytes);
@@ -1216,7 +1218,7 @@ fn finalize_discrete_plan(
     let verdict = if is_ram_offload {
         Verdict::RamOffloadSlow
     } else {
-        classify_non_offload_verdict(headroom_bytes, tight_margin_bytes)
+        non_offload_verdict
     };
 
     let alpha_gpu = if total_layers > 0 {
@@ -1245,6 +1247,70 @@ fn finalize_discrete_plan(
         headroom_bytes,
         notes,
     })
+}
+
+/// Evaluates every active discrete [`PoolBudget`] against its own tight-margin threshold and selects the binding pool.
+///
+/// Accepts `active_pools: &[&PoolBudget]`. Evaluates each pool's `headroom_bytes` against
+/// `tight_margin_for(pool.usable_bytes)`:
+/// - If any active pool overflows (`headroom_bytes < 0`), returns `Verdict::DoesNotFit` and binds
+///   to the pool with the lowest `headroom_bytes` (tie-broken by `pool_id`).
+/// - Else if any active pool misses its own tight-margin threshold
+///   (`(headroom_bytes as u64) < tight_margin_for(pool.usable_bytes)`), returns `Verdict::TightFit`
+///   and binds to the violating pool with the deepest deficit below its own tight margin
+///   (`headroom_bytes - tight_margin`, then lowest `headroom_bytes`, then `pool_id`).
+/// - Otherwise every active pool fits and clears its own reserve; returns `Verdict::Fits` and binds
+///   to the pool with the lowest `headroom_bytes` (tie-broken by `pool_id`).
+///
+/// Returns `Ok((binding_pool, non_offload_verdict))` or [`CalcError::InsufficientGeometry`] when
+/// `active_pools` is empty.
+fn select_binding_discrete_pool<'a>(
+    active_pools: &[&'a PoolBudget],
+) -> Result<(&'a PoolBudget, Verdict), CalcError> {
+    let mut worst: Option<(&'a PoolBudget, u8, i128)> = None;
+
+    for &pool in active_pools {
+        let margin = tight_margin_for(pool.usable_bytes);
+        let pool_verdict = classify_non_offload_verdict(pool.headroom_bytes, margin);
+        let severity_rank = match pool_verdict {
+            Verdict::DoesNotFit => 0_u8,
+            Verdict::TightFit => 1_u8,
+            Verdict::Fits | Verdict::RamOffloadSlow => 2_u8,
+        };
+        let metric = match pool_verdict {
+            Verdict::TightFit => i128::from(pool.headroom_bytes) - i128::from(margin),
+            _ => i128::from(pool.headroom_bytes),
+        };
+        let is_worse = match worst {
+            None => true,
+            Some((cur_pool, cur_rank, cur_metric)) => {
+                (
+                    severity_rank,
+                    metric,
+                    pool.headroom_bytes,
+                    pool.pool_id.as_str(),
+                ) < (
+                    cur_rank,
+                    cur_metric,
+                    cur_pool.headroom_bytes,
+                    cur_pool.pool_id.as_str(),
+                )
+            }
+        };
+        if is_worse {
+            worst = Some((pool, severity_rank, metric));
+        }
+    }
+
+    let (binding, severity_rank, _) = worst.ok_or_else(|| CalcError::InsufficientGeometry {
+        detail: "no active memory pools present on discrete hardware profile".to_string(),
+    })?;
+    let verdict = match severity_rank {
+        0 => Verdict::DoesNotFit,
+        1 => Verdict::TightFit,
+        _ => Verdict::Fits,
+    };
+    Ok((binding, verdict))
 }
 
 /// Solves piecewise-linear context inversion across discrete GPU ranks and optional host RAM layers.

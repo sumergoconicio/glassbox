@@ -455,6 +455,10 @@ pub fn validate_receipt_registry(registry: &CalibrationReceiptRegistry) -> Resul
 /// Validates one [`CalibrationReceipt`] against single-run provenance and positive metric rules.
 ///
 /// Accepts `receipt: &CalibrationReceipt` and `seen_ids: &mut BTreeSet<String>`.
+/// Enforces unique non-empty IDs, single-run provenance (`pp_run_id` and `tg_run_id`, when present,
+/// must be non-blank and equal to `run_id`), required metric definitions (including
+/// `metric_definitions.ttvt_definition` whenever `ttvt_ms` is populated), positive token/concurrency
+/// bounds, and finite positive metrics with `ttvt_ms >= ttft_ms`.
 /// Returns `Ok(())` when valid and unique. Returns [`CalcError::MissingReceiptField`],
 /// [`CalcError::DuplicateReceiptId`], or [`CalcError::InvalidReceiptMetric`] on violation.
 fn validate_single_receipt(
@@ -476,6 +480,31 @@ fn validate_single_receipt(
 
     require_non_empty_receipt_field(id, "source_ref", &receipt.source_ref)?;
     require_non_empty_receipt_field(id, "run_id", &receipt.run_id)?;
+    let canonical_run_id = receipt.run_id.trim();
+    if let Some(pp_run_id) = receipt.pp_run_id.as_deref() {
+        let trimmed = pp_run_id.trim();
+        if trimmed.is_empty() || trimmed != canonical_run_id {
+            return Err(CalcError::InvalidReceiptMetric {
+                receipt_id: id.to_string(),
+                field: "pp_run_id",
+                detail: format!(
+                    "pp_run_id ('{trimmed}') must match single-run run_id ('{canonical_run_id}')"
+                ),
+            });
+        }
+    }
+    if let Some(tg_run_id) = receipt.tg_run_id.as_deref() {
+        let trimmed = tg_run_id.trim();
+        if trimmed.is_empty() || trimmed != canonical_run_id {
+            return Err(CalcError::InvalidReceiptMetric {
+                receipt_id: id.to_string(),
+                field: "tg_run_id",
+                detail: format!(
+                    "tg_run_id ('{trimmed}') must match single-run run_id ('{canonical_run_id}')"
+                ),
+            });
+        }
+    }
     require_non_empty_receipt_field(id, "host_profile_id", &receipt.host_profile_id)?;
     require_non_empty_receipt_field(id, "engine", &receipt.engine)?;
     require_non_empty_receipt_field(id, "engine_version", &receipt.engine_version)?;
@@ -486,6 +515,18 @@ fn validate_single_receipt(
         "metric_definitions.ttft_definition",
         &receipt.metric_definitions.ttft_definition,
     )?;
+    if receipt.ttvt_ms.is_some()
+        && receipt
+            .metric_definitions
+            .ttvt_definition
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(CalcError::MissingReceiptField {
+            receipt_id: id.to_string(),
+            field: "metric_definitions.ttvt_definition",
+        });
+    }
 
     if receipt.prompt_tokens < 1 {
         return Err(CalcError::InvalidReceiptMetric {
@@ -595,6 +636,8 @@ mod tests {
             receipt_id: receipt_id.to_string(),
             source_ref: "bench/2026-12-09/run-001.json".to_string(),
             run_id: "run-20261209-001".to_string(),
+            pp_run_id: None,
+            tg_run_id: None,
             host_profile_id: "psychedervish".to_string(),
             engine: "llamacpp".to_string(),
             engine_version: "b5000".to_string(),

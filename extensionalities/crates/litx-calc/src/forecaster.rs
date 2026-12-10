@@ -2,7 +2,7 @@
 //! File: forecaster.rs.
 //! Responsibility: Compute Theoretical roofline ceilings, Path A receipt-backed and Path B regime-derated Estimated forecasts, task durations, and ProjectionReport assembly.
 
-use crate::allocator::{PlacementInput, evaluate_placement, layer_kv_bytes_per_token};
+use crate::allocator::{PlacementInput, evaluate_placement, layer_per_rank_kv_bytes_per_token};
 use crate::error::CalcError;
 use crate::types::{
     AllocatorModel, ArchitectureKind, AttentionKind, CacheState, CalibrationReceipt,
@@ -243,6 +243,17 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
             context_shortfall,
         );
     }
+    if hw.ranks > 1
+        && alpha_gpu > 0.0
+        && input.placement.gpu_pools.len() > 1
+        && hw.interconnect_bw_gb_s.is_none()
+    {
+        return unknown_bandwidth_forecast(
+            "Multi-GPU interconnect bandwidth is unknown; speed forecast omitted.",
+            input.placement.verdict,
+            context_shortfall,
+        );
+    }
     if beta_cpu > 0.0 && hw.ram_bw_gb_s.is_none() {
         return unknown_bandwidth_forecast(
             "Host RAM memory bandwidth is unknown for CPU-offloaded layers; supply --host or a profile with host_ram_bw_gb_s.",
@@ -280,7 +291,7 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
         evidence_source,
         receipt_ids,
         regime_bounds_used,
-        matched_receipt_ttft_ms,
+        matched_receipt_ttft,
     ) = match try_path_a_receipts(input, effective_ctx, theo_per_seq, theo_prefill) {
         Some(path_a) => (
             path_a.est_per_seq,
@@ -288,7 +299,7 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
             path_a.evidence_source,
             path_a.receipt_ids,
             Vec::new(),
-            path_a.exact_ttft_ms,
+            path_a.exact_ttft,
         ),
         None => {
             let prefill = compute_path_b_prefill_range(theo_prefill, beta_cpu);
@@ -345,8 +356,11 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
 
     // Non-speculative TTFT = vision + prefill(L_uncached) + first decode token.
     // Never derive first-token latency from steady-state speculative decode throughput (`ADR-003`).
+    // Reuse a measured receipt TTFT only when the receipt's prompt length equals `prompt_for_ttft`.
     let prompt_for_ttft = ref_input.min(effective_ctx);
-    let ttft_ms = if let Some(exact_ttft) = matched_receipt_ttft_ms {
+    let ttft_ms = if let Some((receipt_prompt_tokens, exact_ttft)) = matched_receipt_ttft
+        && receipt_prompt_tokens == prompt_for_ttft
+    {
         Some(exact_ttft)
     } else if pp_mid > 0.0 && first_decode_tg_mid > 0.0 {
         let t_prefill = (prompt_for_ttft as f64) / pp_mid;
@@ -700,7 +714,8 @@ struct PathAResult {
     est_prefill: SpeedRange,
     evidence_source: EvidenceSource,
     receipt_ids: Vec<String>,
-    exact_ttft_ms: Option<f64>,
+    /// Optional exact `(receipt_prompt_tokens, ttft_ms)` captured from an exact-match receipt.
+    exact_ttft: Option<(u64, f64)>,
 }
 
 /// Attempts Path A single-run receipt matching or strict single-axis log-linear bracket interpolation.
@@ -796,8 +811,10 @@ fn try_path_a_receipts(
             pp_min = pp_min.min(r.pp_tok_s);
             pp_max = pp_max.max(r.pp_tok_s);
             ids.push(r.receipt_id.clone());
-            if exact_ttft.is_none() {
-                exact_ttft = r.ttft_ms;
+            if exact_ttft.is_none()
+                && let Some(ttft_ms) = r.ttft_ms
+            {
+                exact_ttft = Some((r.prompt_tokens, ttft_ms));
             }
         }
 
@@ -829,7 +846,7 @@ fn try_path_a_receipts(
             },
             evidence_source: EvidenceSource::MeasuredMatch,
             receipt_ids: ids,
-            exact_ttft_ms: exact_ttft,
+            exact_ttft,
         });
     }
 
@@ -894,7 +911,7 @@ fn try_path_a_receipts(
         },
         evidence_source: EvidenceSource::Interpolated,
         receipt_ids: vec![lower.receipt_id.clone(), upper.receipt_id.clone()],
-        exact_ttft_ms: None,
+        exact_ttft: None,
     })
 }
 
@@ -1565,9 +1582,11 @@ fn compute_path_b_prefill_range(theo_prefill: f64, beta_cpu: f64) -> SpeedRange 
 /// Computes per-bus decode step time components in seconds at a given per-sequence context `ctx`.
 ///
 /// Accepts `input`, resolved `hw`, and context length `ctx`. Evaluates MoE coupon-collector active
-/// weights, active KV read bytes, recurrent state read+write bytes, per-rank roofline GPU terms,
-/// CPU RAM offload terms, serial PCIe activation transfer, NVMe fetch, and TP ring AllReduce.
-/// Returns [`StepTimeComponents`]. Cannot fail.
+/// weights, per-rank active KV read bytes (matching [`layer_per_rank_kv_bytes_per_token`] so
+/// replicated KV heads and replicated MLA latent caches are never divided by TP ranks), recurrent
+/// state read+write bytes, per-rank roofline GPU terms, CPU RAM offload terms, serial PCIe
+/// activation transfer, NVMe fetch, and TP ring AllReduce. Returns [`StepTimeComponents`]. Cannot
+/// fail.
 fn compute_step_components(
     input: &ForecastInput<'_>,
     hw: &HostThroughputSpec,
@@ -1577,10 +1596,13 @@ fn compute_step_components(
     let q_f = f64::from(q);
     let alpha_gpu = input.placement.alpha_gpu.clamp(0.0, 1.0);
     let beta_cpu = 1.0 - alpha_gpu;
-    let ranks_f = (hw.ranks.max(1)) as f64;
+    let ranks_u64 = hw.ranks.max(1) as u64;
+    let ranks_f = ranks_u64 as f64;
 
     let active_weights = active_decode_weight_bytes(input.geometry, input.resident_weight_bytes, q);
     let kv_read = active_kv_read_bytes(input.geometry, input.workload.kv_quant, ctx, q);
+    let kv_read_per_rank =
+        active_per_rank_kv_read_bytes(input.geometry, input.workload.kv_quant, ctx, q, ranks_u64);
     // Recurrent state is both read and updated each decode step (`2 * Q * state_per_seq`).
     let ssm_rw = 2.0 * q_f * (input.placement.recurrent_state_per_seq_bytes as f64);
     let total_step_bytes = active_weights + kv_read + ssm_rw;
@@ -1591,7 +1613,10 @@ fn compute_step_components(
         .unwrap_or(input.geometry.total_params) as f64;
     let flops_step = 2.0 * active_params * q_f;
 
-    let bytes_gpu_per_rank = (alpha_gpu * total_step_bytes) / ranks_f;
+    let weights_gpu_per_rank = (alpha_gpu * active_weights) / ranks_f;
+    let kv_gpu_per_rank = alpha_gpu * kv_read_per_rank;
+    let ssm_gpu_per_rank = (alpha_gpu * ssm_rw) / ranks_f;
+    let bytes_gpu_per_rank = weights_gpu_per_rank + kv_gpu_per_rank + ssm_gpu_per_rank;
     let flops_gpu_per_rank = (alpha_gpu * flops_step) / ranks_f;
 
     let gpu_bw_peak_s = if alpha_gpu > 0.0 {
@@ -1774,20 +1799,36 @@ fn integrate_decode_seconds(
     total_s
 }
 
-/// Computes total KV cache bytes read during one decode step across `concurrency` sequences at `ctx`.
+/// Computes total single-pool KV cache bytes read during one decode step across `concurrency` sequences at `ctx`.
 ///
-/// Accepts `geometry`, `kv_quant`, `ctx`, and `concurrency`. Sums full-attention/MLA KV reads
-/// (`ctx * bpt`) and bounded sliding-window reads (`min(ctx, window_size) * bpt`), multiplied by
-/// `concurrency`. Cannot fail.
+/// Accepts `geometry`, `kv_quant`, `ctx`, and `concurrency`. Delegates to
+/// [`active_per_rank_kv_read_bytes`] with `ranks = 1`. Cannot fail.
 fn active_kv_read_bytes(
     geometry: &ModelGeometry,
-    kv_quant: crate::types::KvQuantFormat,
+    kv_quant: KvQuantFormat,
     ctx: u64,
     concurrency: u32,
 ) -> f64 {
+    active_per_rank_kv_read_bytes(geometry, kv_quant, ctx, concurrency, 1)
+}
+
+/// Computes per-rank KV cache bytes read during one decode step across `concurrency` sequences at `ctx`.
+///
+/// Accepts `geometry`, `kv_quant`, `ctx`, `concurrency`, and tensor-parallel `ranks`. Uses
+/// [`layer_per_rank_kv_bytes_per_token`] so KV head replication (`num_kv_heads < ranks`), uneven
+/// head sharding (`ceil(num_kv_heads / ranks)`), and MLA latent replication match placement
+/// budgeting exactly, while [`AttentionKind::Recurrent`] and [`AttentionKind::None`] contribute
+/// `0.0`. Cannot fail.
+fn active_per_rank_kv_read_bytes(
+    geometry: &ModelGeometry,
+    kv_quant: KvQuantFormat,
+    ctx: u64,
+    concurrency: u32,
+    ranks: u64,
+) -> f64 {
     let mut per_seq_bytes = 0.0_f64;
     for layer in &geometry.layers {
-        let Ok(bpt) = layer_kv_bytes_per_token(&layer.attention, kv_quant) else {
+        let Ok(bpt) = layer_per_rank_kv_bytes_per_token(&layer.attention, kv_quant, ranks) else {
             continue;
         };
         if bpt == 0 {
@@ -1796,7 +1837,7 @@ fn active_kv_read_bytes(
         let tokens = match layer.attention {
             AttentionKind::FullGqa { .. } | AttentionKind::Mla { .. } => ctx,
             AttentionKind::SlidingWindow { window_size, .. } => ctx.min(window_size),
-            AttentionKind::Recurrent { .. } => 0,
+            AttentionKind::Recurrent { .. } | AttentionKind::None => 0,
         };
         per_seq_bytes += (tokens as f64) * (bpt as f64);
     }
@@ -1847,7 +1888,9 @@ fn extract_host_throughput(host: &HardwareProfile, quant: &QuantSpec) -> HostThr
             ram_bw_gb_s: sustained_bw_gb_s.or(*peak_bw_gb_s),
             pcie_bw_gb_s: None,
             nvme_bw_gb_s: host.nvme_read_gb_s,
-            interconnect_bw_gb_s: host.interconnect_bw_gb_s,
+            interconnect_bw_gb_s: host
+                .interconnect_bw_gb_s
+                .filter(|bw| bw.is_finite() && *bw > 0.0),
             interconnect_latency_us: host.interconnect_latency_us.unwrap_or(0.0),
             compute_tflops_per_rank,
             low_bit_tflops_per_rank,
@@ -1884,7 +1927,9 @@ fn extract_host_throughput(host: &HardwareProfile, quant: &QuantSpec) -> HostThr
                 ram_bw_gb_s: *host_ram_bw_gb_s,
                 pcie_bw_gb_s: *pcie_bw_gb_s,
                 nvme_bw_gb_s: host.nvme_read_gb_s,
-                interconnect_bw_gb_s: host.interconnect_bw_gb_s,
+                interconnect_bw_gb_s: host
+                    .interconnect_bw_gb_s
+                    .filter(|bw| bw.is_finite() && *bw > 0.0),
                 interconnect_latency_us: host.interconnect_latency_us.unwrap_or(0.0),
                 compute_tflops_per_rank,
                 low_bit_tflops_per_rank,

@@ -39,6 +39,7 @@ fn sample_dense_gqa_geometry() -> ModelGeometry {
         display_name: "Llama-3.1-8B-Instruct",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -81,6 +82,7 @@ fn sample_gemma_windowed_geometry() -> ModelGeometry {
         display_name: "Gemma-3-12B-IT",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -111,6 +113,7 @@ fn sample_qwen_moe_geometry() -> ModelGeometry {
         display_name: "Qwen3-30B-A3B",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -143,6 +146,7 @@ fn sample_qwen_hybrid_gdn_geometry() -> ModelGeometry {
         display_name: "Qwen3-Next-Hybrid",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -177,6 +181,7 @@ fn sample_deepseek_mla_geometry() -> ModelGeometry {
         display_name: "DeepSeek-V3",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -210,6 +215,7 @@ fn sample_mamba2_hybrid_geometry() -> ModelGeometry {
         display_name: "Nemotron-H-Test",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -351,6 +357,7 @@ fn normalize_architectures_and_reasoning_markers() {
         display_name: "Plain Name",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: Some(tok_cfg.to_string().as_bytes()),
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -364,6 +371,7 @@ fn normalize_architectures_and_reasoning_markers() {
         display_name: "Broken",
         config_json: br#"{"model_type":"llama"}"#,
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     });
@@ -877,6 +885,8 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
                 receipt_id: "rcpt-4k".to_string(),
                 source_ref: "bench/synth-4k.json".to_string(),
                 run_id: "run-4k".to_string(),
+                pp_run_id: None,
+                tg_run_id: None,
                 host_profile_id: "psychedervish".to_string(),
                 engine: "llamacpp".to_string(),
                 engine_version: "b5000".to_string(),
@@ -908,6 +918,8 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
                 receipt_id: "rcpt-16k".to_string(),
                 source_ref: "bench/synth-16k.json".to_string(),
                 run_id: "run-16k".to_string(),
+                pp_run_id: None,
+                tg_run_id: None,
                 host_profile_id: "psychedervish".to_string(),
                 engine: "llamacpp".to_string(),
                 engine_version: "b5000".to_string(),
@@ -1731,6 +1743,7 @@ fn df_ic_04_gpt_oss_120b_moe_intermediate_size_fallback() {
         display_name: "gpt-oss-120b",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -1919,6 +1932,7 @@ fn df_ic_06_gemma4_num_global_key_value_heads_matches_gguf() {
         display_name: "Gemma-4-26B-A4B-NVFP4",
         config_json: cfg.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     })
@@ -2528,6 +2542,8 @@ fn rem_b49f71fa_receipt_effective_flags_and_family_matching() {
         receipt_id: id.to_string(),
         source_ref: "bench/flags-test.json".to_string(),
         run_id: format!("run-{id}"),
+        pp_run_id: None,
+        tg_run_id: None,
         host_profile_id: "psychedervish".to_string(),
         engine: "llamacpp".to_string(),
         engine_version: "b5000".to_string(),
@@ -2764,6 +2780,7 @@ fn rem_afb2e654_bounded_layer_expansion_rejects_oversized_headers() {
         display_name: "Giant Layers",
         config_json: giant_hf.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     });
@@ -2786,6 +2803,7 @@ fn rem_afb2e654_bounded_layer_expansion_rejects_oversized_headers() {
         display_name: "U32Max Layers",
         config_json: max_u32_hf.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     });
@@ -2810,6 +2828,7 @@ fn rem_afb2e654_bounded_layer_expansion_rejects_oversized_headers() {
         display_name: "Oversized Layer Types",
         config_json: bad_types_hf.to_string().as_bytes(),
         tokenizer_config_json: None,
+        config_is_target_owned: true,
         observed_artifacts: Vec::new(),
         auxiliary_artifacts: Vec::new(),
     });
@@ -3068,6 +3087,8 @@ fn rem_632ed8f7_fail_closed_receipt_canonical_workload_identity() {
             receipt_id: id.to_string(),
             source_ref: "bench/fail-closed.json".to_string(),
             run_id: format!("run-{id}"),
+            pp_run_id: None,
+            tg_run_id: None,
             host_profile_id: host_id.to_string(),
             engine: engine.to_string(),
             engine_version: "b5000".to_string(),
@@ -4041,6 +4062,8 @@ fn rem_1f35ec21_receipt_interpolation_requires_single_comparable_cohort() {
         receipt_id: id.to_string(),
         source_ref: "bench/cohort-test.json".to_string(),
         run_id: format!("run-{id}"),
+        pp_run_id: None,
+        tg_run_id: None,
         host_profile_id: "psychedervish".to_string(),
         engine: "llamacpp".to_string(),
         engine_version: engine_version.to_string(),
@@ -4356,6 +4379,8 @@ fn rem_2f7a6ffa_speculative_ttft_independent_of_speculative_decode_rate() {
         receipt_id: id.to_string(),
         source_ref: "bench/spec-ttft.json".to_string(),
         run_id: format!("run-{id}"),
+        pp_run_id: None,
+        tg_run_id: None,
         host_profile_id: "fast-spec-host".to_string(),
         engine: "llamacpp".to_string(),
         engine_version: "b5000".to_string(),
@@ -4727,6 +4752,8 @@ fn rem_022a4a84_separate_logical_and_physical_batch_controls() {
             receipt_id: id.to_string(),
             source_ref: "bench/wave4-batch-controls.json".to_string(),
             run_id: format!("run-{id}"),
+            pp_run_id: None,
+            tg_run_id: None,
             host_profile_id: host_id.to_string(),
             engine: engine.to_string(),
             engine_version: "b5000".to_string(),
@@ -5142,4 +5169,1626 @@ fn rem_cb5df5be_is_gguf_shard_path_single_source_of_truth() {
     assert!(!is_gguf_shard_path("model-00005-of-00004.gguf"));
     assert!(!is_gguf_shard_path("model-00000-of-00004.gguf"));
     assert!(!is_gguf_shard_path("model-00001-of-00004.safetensors"));
+}
+
+#[test]
+/// Verifies Wave 6 `87ac04d40b3b`: generic remote Safetensors filenames defer quant resolution to `config.json` instead of hardcoding `BF16` (`V-IC-05`).
+///
+/// Accepts no arguments. Returns `()` after asserting that `group_file_tree` leaves `quant_id: None`
+/// on generic Safetensors files, `normalize_from_hf_config` populates `quant_id` and generic
+/// `display_label` from `quantization_config` (FP8, NVFP4, MXFP4, AWQ, GPTQ, compressed-tensors)
+/// ahead of `torch_dtype` (F16, F32, FP8), preserves explicit artifact quant tags and GGUF entries,
+/// and still falls back to `BF16` at candidate-scoring time when `config.json` omits both fields.
+/// Panics on mismatch.
+fn rem_87ac04d4_remote_safetensors_quant_provenance_from_config_json() {
+    let shards = vec![
+        RawFileEntry {
+            filename: "model-00001-of-00002.safetensors".to_string(),
+            bytes: 4_200_000_000,
+        },
+        RawFileEntry {
+            filename: "model-00002-of-00002.safetensors".to_string(),
+            bytes: 4_100_000_000,
+        },
+    ];
+
+    // Both filename-derived shard grouping and explicit index weight_map grouping must leave
+    // `quant_id` as `None` when filenames carry no explicit quantization token.
+    let grouped_sharded = group_file_tree(&shards, None);
+    assert_eq!(grouped_sharded.observed.len(), 1);
+    assert_eq!(grouped_sharded.observed[0].quant_id, None);
+
+    let grouped_indexed = group_file_tree(&[], Some(&shards));
+    assert_eq!(grouped_indexed.observed.len(), 1);
+    assert_eq!(grouped_indexed.observed[0].quant_id, None);
+    assert_eq!(grouped_indexed.observed[0].display_label, "Safetensors");
+
+    let single_st = group_file_tree(
+        &[RawFileEntry {
+            filename: "model.safetensors".to_string(),
+            bytes: 8_000_000_000,
+        }],
+        None,
+    );
+    assert_eq!(single_st.observed.len(), 1);
+    assert_eq!(single_st.observed[0].quant_id, None);
+
+    // 1. Generic sharded Safetensors + config.json `quantization_config.quant_method = "fp8"`
+    //    (alongside compute `torch_dtype = "bfloat16"`) must resolve to `FP8`, NOT `BF16`.
+    let fp8_cfg = serde_json::json!({
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 131072,
+        "vocab_size": 128256,
+        "torch_dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "fp8"
+        }
+    });
+    for observed in [
+        grouped_sharded.observed.clone(),
+        grouped_indexed.observed.clone(),
+    ] {
+        let geom = normalize_from_hf_config(NormalizeConfigRequest {
+            source_ref: "org/Llama-3.1-8B-FP8",
+            display_name: "Llama-3.1-8B-FP8",
+            config_json: fp8_cfg.to_string().as_bytes(),
+            tokenizer_config_json: None,
+            config_is_target_owned: true,
+            observed_artifacts: observed,
+            auxiliary_artifacts: Vec::new(),
+        })
+        .expect("FP8 config normalizes cleanly");
+        assert_eq!(geom.observed_artifacts.len(), 1);
+        assert_eq!(geom.observed_artifacts[0].quant_id.as_deref(), Some("FP8"));
+        assert_eq!(geom.observed_artifacts[0].display_label, "FP8");
+
+        let catalog = load_embedded_quant_catalog().unwrap();
+        let hosts = load_embedded_hardware_profiles().unwrap();
+        let gb1 = hosts.find("glytchbot-1").unwrap();
+        let variants = build_candidate_variants(&geom, &catalog, gb1, false);
+        let obs_variant = variants
+            .iter()
+            .find(|v| v.origin == RowOrigin::Observed)
+            .expect("observed FP8 variant present");
+        assert_eq!(obs_variant.quant.quant_id, "FP8");
+        assert_eq!(obs_variant.display_label, "FP8");
+    }
+
+    // 2. Verify additional quantization_config methods and torch_dtype fallbacks.
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (
+            serde_json::json!({ "quantization_config": { "quant_method": "nvfp4" } }),
+            "NVFP4",
+        ),
+        (
+            serde_json::json!({ "quantization_config": { "quant_method": "mxfp4" } }),
+            "MXFP4",
+        ),
+        (
+            serde_json::json!({ "quantization_config": { "quant_method": "awq", "bits": 4 } }),
+            "AWQ",
+        ),
+        (
+            serde_json::json!({ "quantization_config": { "quant_method": "gptq", "bits": 4 } }),
+            "GPTQ",
+        ),
+        (
+            serde_json::json!({
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "format": "float-quantized",
+                    "config_groups": {
+                        "group_0": { "weights": { "num_bits": 8, "type": "float" } }
+                    }
+                }
+            }),
+            "FP8",
+        ),
+        (serde_json::json!({ "torch_dtype": "float16" }), "F16"),
+        (serde_json::json!({ "torch_dtype": "float32" }), "F32"),
+        (serde_json::json!({ "torch_dtype": "float8_e4m3fn" }), "FP8"),
+    ];
+    for (extra, expected_quant) in cases {
+        let mut cfg = serde_json::json!({
+            "model_type": "llama",
+            "num_hidden_layers": 32,
+            "hidden_size": 4096,
+            "intermediate_size": 14336,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "max_position_embeddings": 131072,
+            "vocab_size": 128256
+        });
+        let obj = cfg.as_object_mut().unwrap();
+        for (k, v) in extra.as_object().unwrap() {
+            obj.insert(k.clone(), v.clone());
+        }
+        let geom = normalize_from_hf_config(NormalizeConfigRequest {
+            source_ref: "org/test-quant",
+            display_name: "test-quant",
+            config_json: cfg.to_string().as_bytes(),
+            tokenizer_config_json: None,
+            config_is_target_owned: true,
+            observed_artifacts: single_st.observed.clone(),
+            auxiliary_artifacts: Vec::new(),
+        })
+        .expect("config normalizes cleanly");
+        assert_eq!(
+            geom.observed_artifacts[0].quant_id.as_deref(),
+            Some(expected_quant),
+            "extra config {extra} should map to {expected_quant}"
+        );
+        assert_eq!(geom.observed_artifacts[0].display_label, expected_quant);
+    }
+
+    // 3. Explicit artifact quant_id and GGUF artifacts must NOT be overwritten by config.json.
+    let explicit_fp8_st = ObservedArtifact {
+        artifact_id: "safetensors:fp8/model.safetensors.index.json".to_string(),
+        display_label: "FP8".to_string(),
+        filenames: vec!["fp8/model-00001-of-00002.safetensors".to_string()],
+        quant_id: Some("FP8".to_string()),
+        exact_bytes: 8_000_000_000,
+        format: ArtifactFormat::Safetensors,
+        is_sharded: false,
+        shard_count: 1,
+        membership_source: "safetensors_index_weight_map".to_string(),
+        tensor_payload_bytes: None,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    };
+    let untagged_gguf = ObservedArtifact {
+        artifact_id: "file:custom-model.gguf".to_string(),
+        display_label: "custom-model.gguf".to_string(),
+        filenames: vec!["custom-model.gguf".to_string()],
+        quant_id: None,
+        exact_bytes: 5_000_000_000,
+        format: ArtifactFormat::Gguf,
+        is_sharded: false,
+        shard_count: 1,
+        membership_source: "single_file".to_string(),
+        tensor_payload_bytes: None,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    };
+    let bf16_cfg = serde_json::json!({
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 131072,
+        "vocab_size": 128256,
+        "torch_dtype": "bfloat16"
+    });
+    let preserved = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "org/mixed-repo",
+        display_name: "mixed-repo",
+        config_json: bf16_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: vec![explicit_fp8_st, untagged_gguf],
+        auxiliary_artifacts: Vec::new(),
+    })
+    .expect("mixed repo normalizes cleanly");
+    assert_eq!(
+        preserved.observed_artifacts[0].quant_id.as_deref(),
+        Some("FP8")
+    );
+    assert_eq!(preserved.observed_artifacts[1].quant_id, None);
+
+    // 4. Generic Safetensors with neither quantization_config nor torch_dtype stays UNKNOWN at scoring
+    //    (never fabricating BF16) while still emitting projected quantization tiers.
+    let bare_cfg = serde_json::json!({
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 131072,
+        "vocab_size": 128256
+    });
+    let bare_geom = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "org/bare-safetensors",
+        display_name: "bare-safetensors",
+        config_json: bare_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: single_st.observed,
+        auxiliary_artifacts: Vec::new(),
+    })
+    .expect("bare config normalizes cleanly");
+    assert_eq!(bare_geom.observed_artifacts[0].quant_id, None);
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let hosts = load_embedded_hardware_profiles().unwrap();
+    let mac = hosts.find("psychedervish").unwrap();
+    let bare_variants = build_candidate_variants(&bare_geom, &catalog, mac, false);
+    let bare_obs = bare_variants
+        .iter()
+        .find(|v| v.origin == RowOrigin::Observed)
+        .expect("observed unknown-precision variant present");
+    assert_eq!(bare_obs.quant.quant_id, "UNKNOWN");
+    assert_eq!(bare_obs.display_label, "Unknown");
+    assert!(
+        bare_variants
+            .iter()
+            .any(|v| v.origin == RowOrigin::Projected),
+        "unknown-precision Safetensors repo must still emit projected tiers"
+    );
+}
+
+#[test]
+/// Verifies Wave 6 `008d697017e1`: primary VLM checkpoints containing `"Vision"` stay primary while auxiliary vision encoders/projectors remain excluded (`V-IC-05`).
+///
+/// Accepts no arguments. Returns `()` after asserting `Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf`
+/// and `Qwen2.5-VL-Vision-7B-Q4_K_M.gguf` remain in `grouped.observed` and are selectable by
+/// `select_primary_gguf_shard_one`, while `mmproj-BF16.gguf`, `vision_tower.safetensors`,
+/// `clip-vision-model.gguf`, `vision-encoder.gguf`, `vision-proj-f16.gguf`,
+/// `visual_encoder.safetensors`, `clip_model.gguf`, and `mm_projector.safetensors` classify as
+/// auxiliaries. Panics on mismatch.
+fn rem_008d6970_vision_aux_filename_heuristic_keeps_primary_vlms() {
+    use glassbox_calc::variants::select_primary_gguf_shard_one;
+
+    let files = vec![
+        RawFileEntry {
+            filename: "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf".to_string(),
+            bytes: 6_500_000_000,
+        },
+        RawFileEntry {
+            filename: "Qwen2.5-VL-Vision-7B-Q4_K_M.gguf".to_string(),
+            bytes: 4_700_000_000,
+        },
+        RawFileEntry {
+            filename: "mmproj-BF16.gguf".to_string(),
+            bytes: 900_000_000,
+        },
+        RawFileEntry {
+            filename: "vision_tower.safetensors".to_string(),
+            bytes: 800_000_000,
+        },
+        RawFileEntry {
+            filename: "clip-vision-model.gguf".to_string(),
+            bytes: 600_000_000,
+        },
+        RawFileEntry {
+            filename: "vision-encoder.gguf".to_string(),
+            bytes: 500_000_000,
+        },
+        RawFileEntry {
+            filename: "vision-proj-f16.gguf".to_string(),
+            bytes: 400_000_000,
+        },
+        RawFileEntry {
+            filename: "visual_encoder.safetensors".to_string(),
+            bytes: 350_000_000,
+        },
+        RawFileEntry {
+            filename: "clip_model.gguf".to_string(),
+            bytes: 300_000_000,
+        },
+        RawFileEntry {
+            filename: "mm_projector.safetensors".to_string(),
+            bytes: 250_000_000,
+        },
+    ];
+
+    let grouped = group_file_tree(&files, None);
+    let obs_names: Vec<&str> = grouped
+        .observed
+        .iter()
+        .flat_map(|a| a.filenames.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        obs_names,
+        vec![
+            "Qwen2.5-VL-Vision-7B-Q4_K_M.gguf",
+            "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
+        ],
+        "primary VLM checkpoints with 'Vision' in their names must remain primary observed rows"
+    );
+
+    let aux_names: Vec<&str> = grouped
+        .auxiliaries
+        .iter()
+        .map(|a| a.filename.as_str())
+        .collect();
+    for expected_aux in [
+        "mmproj-BF16.gguf",
+        "vision_tower.safetensors",
+        "clip-vision-model.gguf",
+        "vision-encoder.gguf",
+        "vision-proj-f16.gguf",
+        "visual_encoder.safetensors",
+        "clip_model.gguf",
+        "mm_projector.safetensors",
+    ] {
+        assert!(
+            aux_names.contains(&expected_aux),
+            "auxiliary vision module '{expected_aux}' must remain classified as auxiliary"
+        );
+    }
+
+    assert_eq!(
+        select_primary_gguf_shard_one(&files).as_deref(),
+        Some("Qwen2.5-VL-Vision-7B-Q4_K_M.gguf")
+    );
+
+    // Verify Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf is selected when it is the sole primary VLM.
+    let llama_only: Vec<RawFileEntry> = files
+        .into_iter()
+        .filter(|f| f.filename != "Qwen2.5-VL-Vision-7B-Q4_K_M.gguf")
+        .collect();
+    assert_eq!(
+        select_primary_gguf_shard_one(&llama_only).as_deref(),
+        Some("Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf")
+    );
+}
+
+#[test]
+/// Verifies Wave 6 `0e3533ba42f2`: every active discrete pool is checked against its own tight-margin threshold (`V-IC-04`, `V-IC-05`).
+///
+/// Accepts no arguments. Returns `()` after reproducing the exact Wave 6 discrete TP2 + `--no-mmap`
+/// scenario (two 29 GiB usable GPUs each with ~3.5 GiB free clearing their 2.32 GiB 8% margin,
+/// plus a 53 GiB usable host RAM pool with ~4.0 GiB free missing its 4.24 GiB 8% margin),
+/// asserting `Verdict::TightFit` bound to `host_ram`, and asserting `Verdict::Fits` once host RAM
+/// also clears its own 8% reserve. Panics on mismatch.
+fn rem_0e3533ba_discrete_pool_tight_margin_checked_on_every_active_pool() {
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let q4 = catalog.find("Q4_K_M").unwrap();
+    // 70B-class dense geometry where ~48 GiB weights have realistic ~1.4% embedding share.
+    let mut dense = sample_dense_gqa_geometry();
+    dense.total_params = 70_000_000_000;
+    dense.embedding_params = Some(1_000_000_000);
+
+    let make_host = |host_ram_usable_gib: u64| HardwareProfile {
+        profile_id: "wave6-tp2-discrete".to_string(),
+        display_name: "Wave 6 Dual 29G + Discrete Host RAM".to_string(),
+        memory_topology: MemoryTopology::Discrete {
+            gpu_ranks: vec![
+                GpuRank {
+                    rank_index: 0,
+                    name: "GPU 0".to_string(),
+                    vram_total_bytes: 32 * GIB,
+                    vram_usable_bytes: 29 * GIB,
+                    sustained_bw_gb_s: Some(1_000.0),
+                    peak_bw_gb_s: Some(1_000.0),
+                },
+                GpuRank {
+                    rank_index: 1,
+                    name: "GPU 1".to_string(),
+                    vram_total_bytes: 32 * GIB,
+                    vram_usable_bytes: 29 * GIB,
+                    sustained_bw_gb_s: Some(1_000.0),
+                    peak_bw_gb_s: Some(1_000.0),
+                },
+            ],
+            host_ram_total_bytes: 64 * GIB,
+            host_ram_usable_bytes: host_ram_usable_gib * GIB,
+            host_ram_bw_gb_s: Some(80.0),
+            pcie_bw_gb_s: Some(32.0),
+        },
+        interconnect_bw_gb_s: Some(32.0),
+        interconnect_latency_us: Some(5.0),
+        nvme_read_gb_s: Some(5.0),
+        compute_ceilings: ComputeCeilings::default(),
+        supported_hw_quants: vec!["BF16".to_string(), "F16".to_string()],
+        free_disk_bytes: Some(500 * GIB),
+        probe_confidence: ProbeConfidence::Exact,
+        notes: Vec::new(),
+    };
+
+    let wl = WorkloadSpec {
+        target_ctx: 4_096,
+        concurrency: 1,
+        kv_quant: KvQuantFormat::Q8_0,
+        mmap_duplication_case: true,
+        ..WorkloadSpec::default()
+    };
+
+    // 48 GiB weights + 0.5 GiB largest tensor + 0.5 GiB host runtime = 49 GiB host RAM peak.
+    // On 53 GiB usable host RAM -> 4.0 GiB free (< 4.24 GiB 8% margin).
+    // On two 29 GiB usable GPUs -> ~3.3 GiB free each (>= 2.32 GiB 8% margin, and < 4.0 GiB raw host headroom).
+    let tight_host = make_host(53);
+    let plan = evaluate_placement(&PlacementInput {
+        geometry: &dense,
+        quant: q4,
+        workload: &wl,
+        host: &tight_host,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: 48 * GIB,
+        aux_bytes: 0,
+        disk_footprint_bytes: 48 * GIB,
+        largest_tensor_bytes: Some(512 * 1024 * 1024),
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .expect("discrete TP2 placement evaluates cleanly");
+
+    let gpu_margin = ((29 * GIB) * 8) / 100;
+    let host_margin = ((53 * GIB) * 8) / 100;
+    let ram = plan.host_ram.as_ref().expect("host_ram pool modeled");
+
+    // Confirm we reproduced the exact Wave 6 cross-pool inversion: GPUs have fewer raw free bytes
+    // than host RAM yet clear their own 8% reserve, while host RAM misses its own 8% reserve.
+    for gpu in &plan.gpu_pools {
+        assert!(
+            gpu.headroom_bytes >= gpu_margin as i64,
+            "GPU {} headroom ({}) should clear its own 8% margin ({gpu_margin})",
+            gpu.pool_id,
+            gpu.headroom_bytes
+        );
+        assert!(
+            gpu.headroom_bytes < ram.headroom_bytes,
+            "GPU {} headroom ({}) should be lower in raw bytes than host RAM headroom ({})",
+            gpu.pool_id,
+            gpu.headroom_bytes,
+            ram.headroom_bytes
+        );
+    }
+    assert!(ram.headroom_bytes >= 0);
+    assert!(
+        (ram.headroom_bytes as u64) < host_margin,
+        "host RAM headroom ({}) should miss its own 8% margin ({host_margin})",
+        ram.headroom_bytes
+    );
+
+    assert_eq!(plan.verdict, Verdict::TightFit);
+    assert_eq!(plan.binding_pool_id, "host_ram");
+    assert_eq!(plan.headroom_bytes, ram.headroom_bytes);
+    assert_eq!(plan.tight_margin_bytes, host_margin);
+
+    // Control: once host RAM also clears its own 8% reserve (54 GiB usable -> 5.0 GiB free >= 4.32 GiB),
+    // every active discrete pool clears its own reserve and the verdict becomes `Fits`.
+    let roomy_host = make_host(54);
+    let roomy_plan = evaluate_placement(&PlacementInput {
+        geometry: &dense,
+        quant: q4,
+        workload: &wl,
+        host: &roomy_host,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: 48 * GIB,
+        aux_bytes: 0,
+        disk_footprint_bytes: 48 * GIB,
+        largest_tensor_bytes: Some(512 * 1024 * 1024),
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .expect("roomy discrete TP2 placement evaluates cleanly");
+    assert_eq!(roomy_plan.verdict, Verdict::Fits);
+}
+
+#[test]
+/// Verifies Wave 7 `641d8a31608f`: borrowed base-model `config.json` never copies quantization onto target Safetensors, and target-owned root `config.json` scopes hints strictly to root-level Safetensors (`V-IC-05`).
+///
+/// Accepts no arguments. Returns `()` after asserting that `config_is_target_owned: false` leaves
+/// root Safetensors `quant_id` as `None` (ignoring both `quantization_config` and `torch_dtype`),
+/// while `config_is_target_owned: true` tags root `model.safetensors` with `FP8` and leaves nested
+/// `alt/model.safetensors`, `sub/model-00001-of-00002.safetensors`, and `alt\model.safetensors`
+/// untagged (`quant_id == None`). Panics on mismatch.
+fn rem_641d8a31_target_owned_config_provenance_and_root_scoping() {
+    let fp8_cfg = serde_json::json!({
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 131072,
+        "vocab_size": 128256,
+        "torch_dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "fp8"
+        }
+    });
+    let f16_cfg = serde_json::json!({
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 131072,
+        "vocab_size": 128256,
+        "torch_dtype": "float16"
+    });
+
+    let root_grouped = group_file_tree(
+        &[RawFileEntry {
+            filename: "model.safetensors".to_string(),
+            bytes: 8_000_000_000,
+        }],
+        None,
+    );
+    assert_eq!(root_grouped.observed.len(), 1);
+    assert_eq!(root_grouped.observed[0].quant_id, None);
+
+    // 1. Borrowed base-model FP8 config.json (`config_is_target_owned: false`) MUST NOT apply FP8
+    //    (or torch_dtype F16) onto the target repo's observed `model.safetensors`.
+    for cfg in [&fp8_cfg, &f16_cfg] {
+        let borrowed = normalize_from_hf_config(NormalizeConfigRequest {
+            source_ref: "org/target-repo",
+            display_name: "target-repo",
+            config_json: cfg.to_string().as_bytes(),
+            tokenizer_config_json: None,
+            config_is_target_owned: false,
+            observed_artifacts: root_grouped.observed.clone(),
+            auxiliary_artifacts: Vec::new(),
+        })
+        .expect("borrowed base config normalizes cleanly");
+        assert_eq!(borrowed.observed_artifacts.len(), 1);
+        assert_eq!(
+            borrowed.observed_artifacts[0].quant_id, None,
+            "borrowed config.json must never overwrite target Safetensors quant_id"
+        );
+        assert_eq!(
+            borrowed.observed_artifacts[0].display_label,
+            "model.safetensors"
+        );
+    }
+
+    // 2. Target-owned root FP8 config.json (`config_is_target_owned: true`) applies FP8 ONLY to
+    //    root-level Safetensors (`model.safetensors`) and leaves nested subdirectory variants
+    //    (`alt/model.safetensors`, `sub/model-00001-of-00002.safetensors`, `win\model.safetensors`)
+    //    untagged (`quant_id == None`).
+    let mixed_grouped = group_file_tree(
+        &[
+            RawFileEntry {
+                filename: "model.safetensors".to_string(),
+                bytes: 8_000_000_000,
+            },
+            RawFileEntry {
+                filename: "alt/model.safetensors".to_string(),
+                bytes: 16_000_000_000,
+            },
+            RawFileEntry {
+                filename: "sub/model-00001-of-00002.safetensors".to_string(),
+                bytes: 8_100_000_000,
+            },
+            RawFileEntry {
+                filename: "sub/model-00002-of-00002.safetensors".to_string(),
+                bytes: 8_100_000_000,
+            },
+            RawFileEntry {
+                filename: r"win\model.safetensors".to_string(),
+                bytes: 16_500_000_000,
+            },
+        ],
+        None,
+    );
+    assert_eq!(mixed_grouped.observed.len(), 4);
+
+    let owned = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "org/target-fp8-with-nested-alt",
+        display_name: "target-fp8-with-nested-alt",
+        config_json: fp8_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: mixed_grouped.observed,
+        auxiliary_artifacts: Vec::new(),
+    })
+    .expect("target-owned FP8 config normalizes cleanly");
+
+    let root_art = owned
+        .observed_artifacts
+        .iter()
+        .find(|a| a.filenames == vec!["model.safetensors".to_string()])
+        .expect("root model.safetensors present");
+    assert_eq!(root_art.quant_id.as_deref(), Some("FP8"));
+    assert_eq!(root_art.display_label, "FP8");
+
+    for nested_path in [
+        "alt/model.safetensors",
+        "sub/model-00001-of-00002.safetensors",
+        r"win\model.safetensors",
+    ] {
+        let nested_art = owned
+            .observed_artifacts
+            .iter()
+            .find(|a| a.filenames.iter().any(|f| f == nested_path))
+            .unwrap_or_else(|| panic!("nested artifact '{nested_path}' present"));
+        assert_eq!(
+            nested_art.quant_id, None,
+            "nested Safetensors artifact '{nested_path}' must NOT inherit root config.json FP8 hint"
+        );
+    }
+}
+
+#[test]
+/// Verifies Wave 7 `651914f7ed2d`: standalone vision/visual/clip sidecars classify as auxiliaries without suppressing projected tiers, while primary VLM checkpoints remain primary (`V-IC-05`).
+///
+/// Accepts no arguments. Returns `()` after asserting `vision.gguf`, `vision-f16.gguf`,
+/// `vision_q8_0.gguf`, `vision.safetensors`, `clip.gguf`, `clip-f16.gguf`, `subdir/vision.gguf`,
+/// `vision_tower/model.safetensors`, and `Llama-3.2-11B-Vision-Instruct-mmproj-f16.gguf` separate
+/// into `auxiliaries`, that a BF16 Safetensors repo plus `vision.gguf` still emits projected tiers,
+/// and that `Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf`,
+/// `Qwen2.5-VL-7B-Vision-Instruct-Q4_K_M.gguf`, `InternVL2-8B-Vision-Q4_K_M.gguf`, and
+/// `Vision-7B-Instruct-Q4_K_M.gguf` stay primary observed rows. Panics on mismatch.
+fn rem_651914f7_standalone_vision_sidecars_auxiliary_without_suppressing_projected_tiers() {
+    use glassbox_calc::variants::select_primary_gguf_shard_one;
+
+    let files = vec![
+        // Primary VLM checkpoints that MUST stay primary observed rows.
+        RawFileEntry {
+            filename: "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf".to_string(),
+            bytes: 6_500_000_000,
+        },
+        RawFileEntry {
+            filename: "Qwen2.5-VL-7B-Vision-Instruct-Q4_K_M.gguf".to_string(),
+            bytes: 4_700_000_000,
+        },
+        RawFileEntry {
+            filename: "InternVL2-8B-Vision-Q4_K_M.gguf".to_string(),
+            bytes: 5_100_000_000,
+        },
+        RawFileEntry {
+            filename: "Vision-7B-Instruct-Q4_K_M.gguf".to_string(),
+            bytes: 4_400_000_000,
+        },
+        // Standalone vision/visual/clip sidecars and mmproj that MUST classify as auxiliaries.
+        RawFileEntry {
+            filename: "vision.gguf".to_string(),
+            bytes: 900_000_000,
+        },
+        RawFileEntry {
+            filename: "vision-f16.gguf".to_string(),
+            bytes: 850_000_000,
+        },
+        RawFileEntry {
+            filename: "vision_q8_0.gguf".to_string(),
+            bytes: 480_000_000,
+        },
+        RawFileEntry {
+            filename: "vision.safetensors".to_string(),
+            bytes: 820_000_000,
+        },
+        RawFileEntry {
+            filename: "clip.gguf".to_string(),
+            bytes: 600_000_000,
+        },
+        RawFileEntry {
+            filename: "clip-f16.gguf".to_string(),
+            bytes: 620_000_000,
+        },
+        RawFileEntry {
+            filename: "subdir/vision.gguf".to_string(),
+            bytes: 610_000_000,
+        },
+        RawFileEntry {
+            filename: "vision_tower/model.safetensors".to_string(),
+            bytes: 790_000_000,
+        },
+        RawFileEntry {
+            filename: "Llama-3.2-11B-Vision-Instruct-mmproj-f16.gguf".to_string(),
+            bytes: 950_000_000,
+        },
+    ];
+
+    let grouped = group_file_tree(&files, None);
+    let obs_names: Vec<&str> = grouped
+        .observed
+        .iter()
+        .flat_map(|a| a.filenames.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        obs_names,
+        vec![
+            "Vision-7B-Instruct-Q4_K_M.gguf",
+            "Qwen2.5-VL-7B-Vision-Instruct-Q4_K_M.gguf",
+            "InternVL2-8B-Vision-Q4_K_M.gguf",
+            "Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
+        ],
+        "primary VLM checkpoints must remain primary observed rows"
+    );
+
+    for (expected_aux, expected_kind) in [
+        ("vision.gguf", "vision_tower"),
+        ("vision-f16.gguf", "vision_tower"),
+        ("vision_q8_0.gguf", "vision_tower"),
+        ("vision.safetensors", "vision_tower"),
+        ("clip.gguf", "vision_tower"),
+        ("clip-f16.gguf", "vision_tower"),
+        ("subdir/vision.gguf", "vision_tower"),
+        ("vision_tower/model.safetensors", "vision_tower"),
+        ("Llama-3.2-11B-Vision-Instruct-mmproj-f16.gguf", "mmproj"),
+    ] {
+        let aux = grouped
+            .auxiliaries
+            .iter()
+            .find(|a| a.filename == expected_aux)
+            .unwrap_or_else(|| panic!("expected auxiliary '{expected_aux}' missing"));
+        assert_eq!(
+            aux.kind, expected_kind,
+            "auxiliary '{expected_aux}' should classify as '{expected_kind}'"
+        );
+    }
+
+    assert_eq!(
+        select_primary_gguf_shard_one(&files).as_deref(),
+        Some("Vision-7B-Instruct-Q4_K_M.gguf")
+    );
+
+    // BF16 Safetensors repo + standalone `vision.gguf`: `vision.gguf` must be excluded from primary
+    // observed rows so projected GGUF tiers are NOT suppressed.
+    let bf16_plus_vision = group_file_tree(
+        &[
+            RawFileEntry {
+                filename: "model-00001-of-00002.safetensors".to_string(),
+                bytes: 8_000_000_000,
+            },
+            RawFileEntry {
+                filename: "model-00002-of-00002.safetensors".to_string(),
+                bytes: 8_000_000_000,
+            },
+            RawFileEntry {
+                filename: "vision.gguf".to_string(),
+                bytes: 900_000_000,
+            },
+        ],
+        None,
+    );
+    assert_eq!(bf16_plus_vision.observed.len(), 1);
+    assert_eq!(
+        bf16_plus_vision.observed[0].format,
+        ArtifactFormat::Safetensors
+    );
+    assert_eq!(bf16_plus_vision.auxiliaries.len(), 1);
+    assert_eq!(bf16_plus_vision.auxiliaries[0].filename, "vision.gguf");
+    assert_eq!(bf16_plus_vision.auxiliaries[0].kind, "vision_tower");
+
+    let mut geom = sample_dense_gqa_geometry();
+    geom.observed_artifacts = bf16_plus_vision.observed;
+    geom.auxiliary_artifacts = bf16_plus_vision.auxiliaries;
+
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let hosts = load_embedded_hardware_profiles().unwrap();
+    let gb1 = hosts.find("glytchbot-1").unwrap();
+    let variants = build_candidate_variants(&geom, &catalog, gb1, false);
+    assert!(
+        variants.iter().any(|v| v.origin == RowOrigin::Projected),
+        "standalone vision.gguf sidecar must NOT suppress projected tiers for BF16 Safetensors repo"
+    );
+    assert!(variants.iter().any(|v| v.row_id == "projected:q4_k_m"));
+}
+
+#[test]
+/// Verifies Wave 7 helper `variants::parse_gguf_shard_ordinal` extracts 1-based `(index, count)` strictly for canonical `.gguf` shards (`V-IC-05`, `V-IC-09`).
+///
+/// Accepts no arguments. Returns `()` after asserting canonical multi-shard `.gguf` paths return
+/// `Some((index, count))` and unsharded GGUFs, non-GGUF shards, and invalid ordinals return `None`.
+/// Panics on mismatch.
+fn wave7_parse_gguf_shard_ordinal_contract() {
+    use glassbox_calc::variants::parse_gguf_shard_ordinal;
+
+    assert_eq!(
+        parse_gguf_shard_ordinal("model-00001-of-00002.gguf"),
+        Some((1, 2))
+    );
+    assert_eq!(
+        parse_gguf_shard_ordinal("model-00002-of-00002.gguf"),
+        Some((2, 2))
+    );
+    assert_eq!(
+        parse_gguf_shard_ordinal("sub/dir/model-Q4_K_M-00003-of-00004.GGUF"),
+        Some((3, 4))
+    );
+    assert_eq!(parse_gguf_shard_ordinal("model.gguf"), None);
+    assert_eq!(
+        parse_gguf_shard_ordinal("model-00001-of-00002.safetensors"),
+        None
+    );
+    assert_eq!(parse_gguf_shard_ordinal("model-00001-of-00001.gguf"), None);
+    assert_eq!(parse_gguf_shard_ordinal("model-00000-of-00002.gguf"), None);
+    assert_eq!(parse_gguf_shard_ordinal("model-00003-of-00002.gguf"), None);
+}
+
+#[test]
+/// Verifies Wave 9 `306cdcfd168a`: Nemotron `hybrid_override_pattern` preserves `'-'` and `'E'` feed-forward-only blocks as `AttentionKind::None` with exact KV sizing (`V-IC-04`, `V-IC-05`, `V-IC-06`).
+///
+/// Accepts no arguments. Returns `()` after asserting exact attention/recurrent/none layer counts,
+/// JSON serialization `{"kind":"none"}`, exact KV cache bytes for pinned Nemotron-3-Nano-30B-A3B
+/// (128K F16 = `0.75 GiB`) and Nemotron-H-56B-Base-8K (8K F16), and clean handling of an
+/// all-`AttentionKind::None` model. Panics on mismatch.
+fn wave9_nemotron_hybrid_override_pattern_preserves_feed_forward_only_blocks() {
+    let hosts = load_embedded_hardware_profiles().unwrap();
+    let mac = hosts.find("psychedervish").unwrap();
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let q4 = catalog.find("Q4_K_M").unwrap();
+
+    // 1. Pinned NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 config (52 layers: 6 '*', 23 'M', 23 'E').
+    let nano_cfg = serde_json::json!({
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "hidden_size": 2688,
+        "head_dim": 128,
+        "intermediate_size": 1856,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 52,
+        "max_position_embeddings": 262144,
+        "vocab_size": 131072,
+        "hybrid_override_pattern": "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+        "mamba_num_heads": 64,
+        "mamba_head_dim": 64,
+        "ssm_state_size": 128,
+        "n_groups": 8,
+        "conv_kernel": 4,
+        "n_routed_experts": 128,
+        "num_experts_per_tok": 6,
+        "n_shared_experts": 1,
+        "moe_intermediate_size": 1856,
+        "moe_shared_expert_intermediate_size": 3712,
+        "torch_dtype": "bfloat16"
+    });
+    let nano = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        display_name: "Nemotron-3-Nano-30B-A3B",
+        config_json: nano_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: Vec::new(),
+        auxiliary_artifacts: Vec::new(),
+    })
+    .expect("Nemotron-3-Nano normalizes cleanly");
+
+    assert_eq!(nano.num_layers(), 52);
+    assert_eq!(nano.full_attention_layers(), 6);
+    assert_eq!(nano.recurrent_ssm_layers(), 23);
+    assert_eq!(nano.feed_forward_only_layers(), 23);
+    assert_eq!(nano.architecture_kind(), ArchitectureKind::HybridSsm);
+    assert_eq!(
+        nano.layers
+            .iter()
+            .filter(|l| matches!(l.ffn, FfnKind::MoE { .. }))
+            .count(),
+        23,
+        "only the 23 'E' blocks should carry MoE FFN layers"
+    );
+    assert_eq!(
+        serde_json::to_value(&AttentionKind::None).unwrap(),
+        serde_json::json!({ "kind": "none" })
+    );
+
+    let nano_wl = WorkloadSpec {
+        target_ctx: 131_072,
+        concurrency: 1,
+        kv_quant: KvQuantFormat::F16,
+        ..WorkloadSpec::default()
+    };
+    let nano_place = evaluate_placement(&PlacementInput {
+        geometry: &nano,
+        quant: q4,
+        workload: &nano_wl,
+        host: mac,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: 18 * GIB,
+        aux_bytes: 0,
+        disk_footprint_bytes: 18 * GIB,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .expect("Nano placement succeeds");
+    let expected_nano_kv = 6_u64 * 2 * 128 * 2 * 2 * 131_072; // 805_306_368 = 0.75 GiB
+    assert_eq!(expected_nano_kv, 805_306_368);
+    assert_eq!(
+        nano_place.unified_pool.as_ref().unwrap().kv_cache_bytes,
+        expected_nano_kv
+    );
+
+    // 2. Pinned Nemotron-H-56B-Base-8K config (118 layers: 10 '*', 54 'M', 54 '-').
+    let n56b_cfg = serde_json::json!({
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "hidden_size": 8192,
+        "attention_head_dim": 128,
+        "intermediate_size": 32768,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "num_hidden_layers": 118,
+        "max_position_embeddings": 8192,
+        "vocab_size": 131072,
+        "hybrid_override_pattern": "M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M*-M-M-M-M-M-",
+        "mamba_num_heads": 256,
+        "mamba_head_dim": 64,
+        "ssm_state_size": 256,
+        "n_groups": 8,
+        "conv_kernel": 4,
+        "torch_dtype": "bfloat16"
+    });
+    let n56b = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "nvidia/Nemotron-H-56B-Base-8K",
+        display_name: "Nemotron-H-56B",
+        config_json: n56b_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: Vec::new(),
+        auxiliary_artifacts: Vec::new(),
+    })
+    .expect("Nemotron-H-56B normalizes cleanly");
+
+    assert_eq!(n56b.num_layers(), 118);
+    assert_eq!(n56b.full_attention_layers(), 10);
+    assert_eq!(n56b.recurrent_ssm_layers(), 54);
+    assert_eq!(n56b.feed_forward_only_layers(), 54);
+    assert_eq!(n56b.architecture_kind(), ArchitectureKind::HybridSsm);
+    assert!(!n56b.is_moe());
+
+    let n56b_wl = WorkloadSpec {
+        target_ctx: 8_192,
+        concurrency: 1,
+        kv_quant: KvQuantFormat::F16,
+        ..WorkloadSpec::default()
+    };
+    let n56b_place = evaluate_placement(&PlacementInput {
+        geometry: &n56b,
+        quant: q4,
+        workload: &n56b_wl,
+        host: mac,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: 34 * GIB,
+        aux_bytes: 0,
+        disk_footprint_bytes: 34 * GIB,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .expect("56B placement succeeds");
+    let expected_56b_kv = 10_u64 * 8 * 128 * 2 * 2 * 8_192;
+    assert_eq!(
+        n56b_place.unified_pool.as_ref().unwrap().kv_cache_bytes,
+        expected_56b_kv
+    );
+
+    // 3. All-feed-forward-only (`AttentionKind::None`) model handles placement & forecasting cleanly.
+    let all_none_cfg = serde_json::json!({
+        "model_type": "nemotron_h",
+        "hidden_size": 1024,
+        "intermediate_size": 2048,
+        "num_hidden_layers": 4,
+        "max_position_embeddings": 8192,
+        "vocab_size": 32000,
+        "hybrid_override_pattern": "----"
+    });
+    let all_none = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "test/all-ffn",
+        display_name: "all-ffn",
+        config_json: all_none_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: Vec::new(),
+        auxiliary_artifacts: Vec::new(),
+    })
+    .expect("all-none model normalizes cleanly");
+    assert_eq!(all_none.feed_forward_only_layers(), 4);
+    assert_eq!(all_none.full_attention_layers(), 0);
+    assert_eq!(all_none.recurrent_ssm_layers(), 0);
+
+    let all_none_place = evaluate_placement(&PlacementInput {
+        geometry: &all_none,
+        quant: q4,
+        workload: &n56b_wl,
+        host: mac,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: 256 * 1024 * 1024,
+        aux_bytes: 0,
+        disk_footprint_bytes: 256 * 1024 * 1024,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .expect("all-none placement succeeds");
+    assert_eq!(
+        all_none_place.unified_pool.as_ref().unwrap().kv_cache_bytes,
+        0
+    );
+    assert_eq!(all_none_place.recurrent_state_per_seq_bytes, 0);
+    assert_eq!(all_none_place.max_single_request_ctx, 8_192);
+    let all_none_fc = forecast_speed(&ForecastInput {
+        geometry: &all_none,
+        quant: q4,
+        workload: &n56b_wl,
+        host: mac,
+        placement: &all_none_place,
+        receipts: &CalibrationReceiptRegistry {
+            schema_version: 1,
+            receipts: Vec::new(),
+        },
+        resident_weight_bytes: 256 * 1024 * 1024,
+    });
+    assert!(
+        all_none_fc
+            .theoretical_per_seq_tok_s
+            .is_some_and(|v| v > 0.0)
+    );
+}
+
+#[test]
+/// Verifies Wave 9 `8f25967a6423` & `b068494355a5`: TP2 KV-head replication/sharding forecast scaling and unknown multi-GPU interconnect omission (`V-IC-06`).
+///
+/// Accepts no arguments. Returns `()` after asserting:
+/// - `tp2-unknown-link` (`ranks == 2`, `interconnect_bw_gb_s == None`) emits
+///   `EvidenceSource::UnknownBandwidth` with `theoretical_per_seq_tok_s == None`, while `tp1` and
+///   `tp2-known-link` remain numeric;
+/// - under KV-dominated 128K F16 `VllmPaged`, `num_key_value_heads == 1` yields
+///   `tp2_fast / tp1 ≈ 1.0` (within `0.05`) and `num_key_value_heads == 4` yields
+///   `tp2_fast / tp1 ≈ 2.0` (within `0.05`);
+/// - MLA replicated KV read on TP2 is likewise not divided by `2`.
+///
+/// Panics on mismatch.
+fn wave9_tp2_replicated_vs_sharded_kv_and_unknown_interconnect_gate() {
+    let hosts = load_embedded_hardware_profiles().unwrap();
+    let tp2_base = hosts.find("glytchbot-tp2").unwrap();
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let bf16 = catalog.find("BF16").unwrap();
+    let empty_receipts = CalibrationReceiptRegistry {
+        schema_version: 1,
+        receipts: Vec::new(),
+    };
+
+    let make_profile = |id: &str, ranks: usize, bw: Option<f64>, lat: Option<f64>| {
+        let mut p = tp2_base.clone();
+        p.profile_id = id.to_string();
+        if let MemoryTopology::Discrete {
+            ref mut gpu_ranks, ..
+        } = p.memory_topology
+        {
+            gpu_ranks.truncate(ranks);
+        }
+        p.interconnect_bw_gb_s = bw;
+        p.interconnect_latency_us = lat;
+        p
+    };
+
+    let tp1 = make_profile("tp1", 1, None, None);
+    let tp2_unknown = make_profile("tp2-unknown-link", 2, None, None);
+    let tp2_known = make_profile("tp2-known-link", 2, Some(14.81), Some(8.0));
+    let tp2_fast = make_profile("tp2-fast-link", 2, Some(1_000_000_000.0), Some(1e-9));
+
+    let wl = WorkloadSpec {
+        target_ctx: 131_072,
+        concurrency: 1,
+        kv_quant: KvQuantFormat::F16,
+        ..WorkloadSpec::default()
+    };
+
+    for heads in [1_u32, 4_u32] {
+        let cfg = serde_json::json!({
+            "model_type": "llama",
+            "num_hidden_layers": 16,
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "num_attention_heads": 4,
+            "num_key_value_heads": heads,
+            "head_dim": 128,
+            "max_position_embeddings": 196_608,
+            "vocab_size": 32_000
+        });
+        let geom = normalize_from_hf_config(NormalizeConfigRequest {
+            source_ref: "test/kv-heads",
+            display_name: "kv-heads",
+            config_json: cfg.to_string().as_bytes(),
+            tokenizer_config_json: None,
+            config_is_target_owned: true,
+            observed_artifacts: Vec::new(),
+            auxiliary_artifacts: Vec::new(),
+        })
+        .unwrap();
+        let tiny_weights = 64 * 1024 * 1024;
+
+        let eval = |host: &HardwareProfile| {
+            let place = evaluate_placement(&PlacementInput {
+                geometry: &geom,
+                quant: bf16,
+                workload: &wl,
+                host,
+                allocator: AllocatorModel::VllmPaged,
+                resident_weight_bytes: tiny_weights,
+                aux_bytes: 0,
+                disk_footprint_bytes: tiny_weights,
+                largest_tensor_bytes: None,
+                largest_tensor_is_lower_bound: false,
+                uninspected_max_shard_bytes: None,
+            })
+            .unwrap();
+            let fc = forecast_speed(&ForecastInput {
+                geometry: &geom,
+                quant: bf16,
+                workload: &wl,
+                host,
+                placement: &place,
+                receipts: &empty_receipts,
+                resident_weight_bytes: tiny_weights,
+            });
+            (place, fc)
+        };
+
+        let (_, fc_tp1) = eval(&tp1);
+        let (_, fc_unknown) = eval(&tp2_unknown);
+        let (_, fc_known) = eval(&tp2_known);
+        let (_, fc_fast) = eval(&tp2_fast);
+
+        assert_eq!(fc_unknown.evidence_source, EvidenceSource::UnknownBandwidth);
+        assert!(
+            fc_unknown.theoretical_per_seq_tok_s.is_none(),
+            "tp2-unknown-link must omit numeric theoretical ceiling"
+        );
+        assert!(fc_unknown.estimated_per_seq_tok_s.is_none());
+        assert!(fc_unknown.unknown_reason.is_some());
+
+        let c_tp1 = fc_tp1
+            .theoretical_per_seq_tok_s
+            .expect("tp1 must produce numeric ceiling");
+        assert!(
+            fc_known.theoretical_per_seq_tok_s.is_some(),
+            "tp2-known-link must produce numeric ceiling"
+        );
+        let c_fast = fc_fast
+            .theoretical_per_seq_tok_s
+            .expect("tp2-fast-link must produce numeric ceiling");
+
+        let ratio = c_fast / c_tp1;
+        let expected_ratio = if heads == 1 { 1.0 } else { 2.0 };
+        assert!(
+            (ratio - expected_ratio).abs() < 0.05,
+            "heads={heads}: expected TP2/TP1 ratio ~{expected_ratio}, observed {ratio:.4} (tp1={c_tp1:.2}, tp2_fast={c_fast:.2})"
+        );
+    }
+
+    // MLA compressed KV is replicated per rank on TP2 -> KV-dominated fast-link ratio ~1.0.
+    let mla_cfg = serde_json::json!({
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 16,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "num_attention_heads": 4,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "qk_nope_head_dim": 128,
+        "v_head_dim": 128,
+        "max_position_embeddings": 196_608,
+        "vocab_size": 32_000
+    });
+    let mla = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "test/mla-tp2",
+        display_name: "mla-tp2",
+        config_json: mla_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: true,
+        observed_artifacts: Vec::new(),
+        auxiliary_artifacts: Vec::new(),
+    })
+    .unwrap();
+    let tiny_weights = 64 * 1024 * 1024;
+    let mla_place_1 = evaluate_placement(&PlacementInput {
+        geometry: &mla,
+        quant: bf16,
+        workload: &wl,
+        host: &tp1,
+        allocator: AllocatorModel::VllmPaged,
+        resident_weight_bytes: tiny_weights,
+        aux_bytes: 0,
+        disk_footprint_bytes: tiny_weights,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .unwrap();
+    let mla_place_2 = evaluate_placement(&PlacementInput {
+        geometry: &mla,
+        quant: bf16,
+        workload: &wl,
+        host: &tp2_fast,
+        allocator: AllocatorModel::VllmPaged,
+        resident_weight_bytes: tiny_weights,
+        aux_bytes: 0,
+        disk_footprint_bytes: tiny_weights,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .unwrap();
+    let mla_c1 = forecast_speed(&ForecastInput {
+        geometry: &mla,
+        quant: bf16,
+        workload: &wl,
+        host: &tp1,
+        placement: &mla_place_1,
+        receipts: &empty_receipts,
+        resident_weight_bytes: tiny_weights,
+    })
+    .theoretical_per_seq_tok_s
+    .unwrap();
+    let mla_c2 = forecast_speed(&ForecastInput {
+        geometry: &mla,
+        quant: bf16,
+        workload: &wl,
+        host: &tp2_fast,
+        placement: &mla_place_2,
+        receipts: &empty_receipts,
+        resident_weight_bytes: tiny_weights,
+    })
+    .theoretical_per_seq_tok_s
+    .unwrap();
+    let mla_ratio = mla_c2 / mla_c1;
+    assert!(
+        (mla_ratio - 1.0).abs() < 0.05,
+        "MLA KV-dominated TP2/TP1 ratio must stay ~1.0 (replicated latent KV), got {mla_ratio:.4}"
+    );
+}
+
+#[test]
+/// Verifies Wave 9 `3096a22d1cb1`: exact-receipt TTFT only applies when receipt `prompt_tokens` matches the reference task prompt length (`V-IC-06`).
+///
+/// Accepts no arguments. Returns `()` after asserting that under `TaskProfile::StandardChat`
+/// (`ref_input = 8192`), a 32K receipt (`ttft_ms = 65548.5`) does NOT leak into `speed.ttft_ms`
+/// at `--ctx 32768`, whereas an 8K receipt (`ttft_ms = 16548.5`) DOES preserve `16548.5` at
+/// `--ctx 8192`. Panics on mismatch.
+fn wave9_receipt_ttft_requires_exact_prompt_length_match() {
+    let hosts = load_embedded_hardware_profiles().unwrap();
+    let mac = hosts.find("psychedervish").unwrap();
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let q4 = catalog.find("Q4_K_M").unwrap();
+    let llama = sample_dense_gqa_geometry();
+    let w_bytes = 5 * GIB;
+
+    let make_case = |ctx: u64, prompt: u64, ttft_ms: f64| {
+        let wl = WorkloadSpec {
+            target_ctx: ctx,
+            concurrency: 1,
+            kv_quant: KvQuantFormat::Q8_0,
+            task_profile: TaskProfile::StandardChat,
+            ..WorkloadSpec::default()
+        };
+        let place = evaluate_placement(&PlacementInput {
+            geometry: &llama,
+            quant: q4,
+            workload: &wl,
+            host: mac,
+            allocator: AllocatorModel::LlamaCppUnified,
+            resident_weight_bytes: w_bytes,
+            aux_bytes: 0,
+            disk_footprint_bytes: w_bytes,
+            largest_tensor_bytes: None,
+            largest_tensor_is_lower_bound: false,
+            uninspected_max_shard_bytes: None,
+        })
+        .unwrap();
+        let receipts = CalibrationReceiptRegistry {
+            schema_version: 1,
+            receipts: vec![CalibrationReceipt {
+                receipt_id: format!("rcpt-{prompt}"),
+                source_ref: "bench/latency-replay.json".to_string(),
+                run_id: format!("run-{prompt}"),
+                pp_run_id: None,
+                tg_run_id: None,
+                host_profile_id: "psychedervish".to_string(),
+                engine: "llamacpp".to_string(),
+                engine_version: "b5000".to_string(),
+                model_family: "llama".to_string(),
+                architecture_kind: ArchitectureKind::FullAttention,
+                quant: "Q4_K_M".to_string(),
+                effective_flags: vec![
+                    "--kv-unified".to_string(),
+                    "--cache-type-k q8_0".to_string(),
+                    "--cache-type-v q8_0".to_string(),
+                ],
+                prompt_tokens: prompt,
+                gen_tokens: 512,
+                concurrency: 1,
+                cache_state: CacheState::Cold,
+                metric_definitions: ReceiptMetricDefinitions {
+                    decode_scope: DecodeScope::PerSequence,
+                    ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
+                    ttvt_definition: None,
+                },
+                pp_tok_s: 500.0,
+                tg_tok_s: 80.0,
+                ttft_ms: Some(ttft_ms),
+                ttvt_ms: None,
+                startup_peak_mib: None,
+                serving_peak_mib: None,
+            }],
+        };
+        forecast_speed(&ForecastInput {
+            geometry: &llama,
+            quant: q4,
+            workload: &wl,
+            host: mac,
+            placement: &place,
+            receipts: &receipts,
+            resident_weight_bytes: w_bytes,
+        })
+    };
+
+    // 32K receipt at --ctx 32768 with --task chat (8192 reference prompt): must NOT reuse 65548.5 ms.
+    let fc_32k = make_case(32_768, 32_768, 65_548.5);
+    assert_eq!(fc_32k.evidence_source, EvidenceSource::MeasuredMatch);
+    let ttft_32k = fc_32k.ttft_ms.expect("derived ttft_ms present");
+    assert!(
+        (ttft_32k - 65_548.5).abs() > 10_000.0,
+        "32K receipt TTFT (65548.5 ms) must not leak into 8K chat TTFT; got {ttft_32k:.2}"
+    );
+    assert!(
+        (ttft_32k - 16_400.0).abs() < 2_000.0,
+        "derived 8K chat TTFT at ~500 tok/s prefill should be ~16.4 s, got {ttft_32k:.2}"
+    );
+
+    // 8K receipt at --ctx 8192 with --task chat (8192 reference prompt): MUST preserve 16548.5 ms.
+    let fc_8k = make_case(8_192, 8_192, 16_548.5);
+    assert_eq!(fc_8k.evidence_source, EvidenceSource::MeasuredMatch);
+    assert_eq!(fc_8k.ttft_ms, Some(16_548.5));
+}
+
+#[test]
+/// Verifies Wave 9 `d0859eeeb50f`: receipt validation rejects mixed `pp_run_id`/`tg_run_id` provenance and `ttvt_ms` without `ttvt_definition` (`V-IC-07`).
+///
+/// Accepts no arguments. Returns `()` after asserting mixed-run JSON and Rust structs fail with
+/// `InvalidReceiptMetric`, undefined `ttvt_ms` fails with `MissingReceiptField`, and consistent
+/// single-run provenance passes validation. Panics on mismatch.
+fn wave9_receipt_validation_rejects_mixed_provenance_and_undefined_ttvt() {
+    use glassbox_calc::registry::{parse_calibration_receipts_json, validate_receipt_registry};
+
+    let base_json = serde_json::json!({
+        "schema_version": 1,
+        "receipts": [{
+            "receipt_id": "rcpt-base",
+            "source_ref": "bench/run-1.json",
+            "run_id": "run-1",
+            "host_profile_id": "psychedervish",
+            "engine": "llamacpp",
+            "engine_version": "b5000",
+            "model_family": "llama",
+            "architecture_kind": "full_attention",
+            "quant": "Q4_K_M",
+            "effective_flags": [],
+            "prompt_tokens": 8192,
+            "gen_tokens": 512,
+            "concurrency": 1,
+            "cache_state": "cold",
+            "metric_definitions": {
+                "decode_scope": "per_sequence",
+                "ttft_definition": "prompt_eval_ms + first_decode_ms",
+                "ttvt_definition": null
+            },
+            "pp_tok_s": 500.0,
+            "tg_tok_s": 80.0,
+            "ttft_ms": 16548.5,
+            "ttvt_ms": null,
+            "startup_peak_mib": null,
+            "serving_peak_mib": null
+        }]
+    });
+    assert!(parse_calibration_receipts_json(&base_json.to_string()).is_ok());
+
+    // 1. Mixed provenance: pp_run_id == run_id, tg_run_id == "other-run" -> rejected.
+    let mut mixed_tg = base_json.clone();
+    mixed_tg["receipts"][0]["pp_run_id"] = serde_json::json!("run-1");
+    mixed_tg["receipts"][0]["tg_run_id"] = serde_json::json!("other-run");
+    assert!(matches!(
+        parse_calibration_receipts_json(&mixed_tg.to_string()),
+        Err(CalcError::InvalidReceiptMetric {
+            field: "tg_run_id",
+            ..
+        })
+    ));
+
+    // 2. Mismatched pp_run_id -> rejected.
+    let mut mixed_pp = base_json.clone();
+    mixed_pp["receipts"][0]["pp_run_id"] = serde_json::json!("other-run");
+    assert!(matches!(
+        parse_calibration_receipts_json(&mixed_pp.to_string()),
+        Err(CalcError::InvalidReceiptMetric {
+            field: "pp_run_id",
+            ..
+        })
+    ));
+
+    // 3. Blank pp_run_id -> rejected.
+    let mut blank_pp = base_json.clone();
+    blank_pp["receipts"][0]["pp_run_id"] = serde_json::json!("   ");
+    assert!(matches!(
+        parse_calibration_receipts_json(&blank_pp.to_string()),
+        Err(CalcError::InvalidReceiptMetric {
+            field: "pp_run_id",
+            ..
+        })
+    ));
+
+    // 4. Matching pp_run_id & tg_run_id equal to run_id -> accepted.
+    let mut matching = base_json.clone();
+    matching["receipts"][0]["pp_run_id"] = serde_json::json!("run-1");
+    matching["receipts"][0]["tg_run_id"] = serde_json::json!("run-1");
+    let parsed_match = parse_calibration_receipts_json(&matching.to_string())
+        .expect("matching single-run provenance passes");
+    assert!(validate_receipt_registry(&parsed_match).is_ok());
+
+    // 5. Populated ttvt_ms with null ttvt_definition -> rejected.
+    let mut missing_ttvt_def = base_json.clone();
+    missing_ttvt_def["receipts"][0]["ttvt_ms"] = serde_json::json!(20000.0);
+    assert!(matches!(
+        parse_calibration_receipts_json(&missing_ttvt_def.to_string()),
+        Err(CalcError::MissingReceiptField {
+            field: "metric_definitions.ttvt_definition",
+            ..
+        })
+    ));
+
+    // 6. Populated ttvt_ms with blank ttvt_definition -> rejected.
+    let mut blank_ttvt_def = base_json.clone();
+    blank_ttvt_def["receipts"][0]["ttvt_ms"] = serde_json::json!(20000.0);
+    blank_ttvt_def["receipts"][0]["metric_definitions"]["ttvt_definition"] =
+        serde_json::json!("   ");
+    assert!(matches!(
+        parse_calibration_receipts_json(&blank_ttvt_def.to_string()),
+        Err(CalcError::MissingReceiptField {
+            field: "metric_definitions.ttvt_definition",
+            ..
+        })
+    ));
+
+    // 7. Populated ttvt_ms with non-empty ttvt_definition -> accepted.
+    let mut valid_ttvt = base_json;
+    valid_ttvt["receipts"][0]["ttvt_ms"] = serde_json::json!(20000.0);
+    valid_ttvt["receipts"][0]["metric_definitions"]["ttvt_definition"] =
+        serde_json::json!("ttft_ms + thinking_ms");
+    assert!(parse_calibration_receipts_json(&valid_ttvt.to_string()).is_ok());
+}
+
+#[test]
+/// Verifies Wave 9 `792d2573d3ed`, `8ca2aba661fd`, and `borrowed-precision`: nested vision primaries stay primary, mixed Safetensors indexes split auxiliaries, and borrowed untagged Safetensors keep `UNKNOWN` precision (`V-IC-05`).
+///
+/// Accepts no arguments. Returns `()` after asserting all three invariants and confirming projected
+/// tiers are preserved for unknown-precision Safetensors. Panics on mismatch.
+fn wave9_nested_vision_primary_mixed_index_and_unknown_safetensors_precision() {
+    // 1. `vision/Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf` stays primary; `vision.gguf` stays auxiliary.
+    let nested_files = vec![
+        RawFileEntry {
+            filename: "vision/Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf".to_string(),
+            bytes: 6_500_000_000,
+        },
+        RawFileEntry {
+            filename: "visual/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf".to_string(),
+            bytes: 4_700_000_000,
+        },
+        RawFileEntry {
+            filename: "vision.gguf".to_string(),
+            bytes: 900_000_000,
+        },
+        RawFileEntry {
+            filename: "subdir/vision.gguf".to_string(),
+            bytes: 850_000_000,
+        },
+        RawFileEntry {
+            filename: "vision_tower/weights.safetensors".to_string(),
+            bytes: 800_000_000,
+        },
+    ];
+    let nested_grouped = group_file_tree(&nested_files, None);
+    let primary_paths: Vec<&str> = nested_grouped
+        .observed
+        .iter()
+        .flat_map(|a| a.filenames.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        primary_paths,
+        vec![
+            "visual/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            "vision/Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf",
+        ]
+    );
+    let aux_paths: Vec<&str> = nested_grouped
+        .auxiliaries
+        .iter()
+        .map(|a| a.filename.as_str())
+        .collect();
+    assert_eq!(
+        aux_paths,
+        vec![
+            "subdir/vision.gguf",
+            "vision.gguf",
+            "vision_tower/weights.safetensors",
+        ]
+    );
+
+    // 2. Mixed Safetensors index separates `vision.safetensors` and `mmproj.safetensors` into auxiliaries.
+    let mixed_members = vec![
+        RawFileEntry {
+            filename: "model-00001-of-00002.safetensors".to_string(),
+            bytes: 4_000_000_000,
+        },
+        RawFileEntry {
+            filename: "model-00002-of-00002.safetensors".to_string(),
+            bytes: 3_500_000_000,
+        },
+        RawFileEntry {
+            filename: "vision.safetensors".to_string(),
+            bytes: 900_000_000,
+        },
+        RawFileEntry {
+            filename: "mmproj.safetensors".to_string(),
+            bytes: 400_000_000,
+        },
+    ];
+    let mixed_grouped = group_file_tree(&mixed_members, Some(&mixed_members));
+    assert_eq!(mixed_grouped.observed.len(), 1);
+    assert_eq!(
+        mixed_grouped.observed[0].filenames,
+        vec![
+            "model-00001-of-00002.safetensors".to_string(),
+            "model-00002-of-00002.safetensors".to_string(),
+        ]
+    );
+    assert_eq!(mixed_grouped.observed[0].exact_bytes, 7_500_000_000);
+    assert_eq!(mixed_grouped.observed[0].shard_count, 2);
+    assert_eq!(mixed_grouped.auxiliaries.len(), 2);
+    assert_eq!(mixed_grouped.auxiliaries[0].filename, "mmproj.safetensors");
+    assert_eq!(mixed_grouped.auxiliaries[0].kind, "mmproj");
+    assert_eq!(mixed_grouped.auxiliaries[1].filename, "vision.safetensors");
+    assert_eq!(mixed_grouped.auxiliaries[1].kind, "vision_tower");
+
+    // 3. Borrowed config + untagged Safetensors keeps `quant_id: None` on artifact and `"UNKNOWN"` on row.
+    let borrowed_cfg = serde_json::json!({
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "max_position_embeddings": 131072,
+        "vocab_size": 128256,
+        "torch_dtype": "bfloat16",
+        "quantization_config": { "quant_method": "fp8" }
+    });
+    let st_tree = group_file_tree(
+        &[RawFileEntry {
+            filename: "model.safetensors".to_string(),
+            bytes: 8_000_000_000,
+        }],
+        None,
+    );
+    let borrowed_geom = normalize_from_hf_config(NormalizeConfigRequest {
+        source_ref: "org/borrowed-quant-target",
+        display_name: "borrowed-quant-target",
+        config_json: borrowed_cfg.to_string().as_bytes(),
+        tokenizer_config_json: None,
+        config_is_target_owned: false,
+        observed_artifacts: st_tree.observed,
+        auxiliary_artifacts: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(borrowed_geom.observed_artifacts[0].quant_id, None);
+
+    let catalog = load_embedded_quant_catalog().unwrap();
+    let hosts = load_embedded_hardware_profiles().unwrap();
+    let mac = hosts.find("psychedervish").unwrap();
+    let variants = build_candidate_variants(&borrowed_geom, &catalog, mac, false);
+    let obs = variants
+        .iter()
+        .find(|v| v.origin == RowOrigin::Observed)
+        .expect("observed row present");
+    assert_eq!(obs.quant.quant_id, "UNKNOWN");
+    assert_ne!(obs.quant.quant_id, "BF16");
+    assert_ne!(obs.quant.quant_id, "FP8");
+    assert_eq!(obs.display_label, "Unknown");
+    assert!(
+        variants.iter().any(|v| v.origin == RowOrigin::Projected),
+        "unknown-precision Safetensors must preserve projected tiers"
+    );
+
+    // Local unknown-precision Safetensors also preserves projected tiers.
+    let local_variants = build_candidate_variants(&borrowed_geom, &catalog, mac, true);
+    assert!(
+        local_variants
+            .iter()
+            .any(|v| v.origin == RowOrigin::Projected),
+        "local unknown-precision Safetensors must preserve projected tiers"
+    );
 }
