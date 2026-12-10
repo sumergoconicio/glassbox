@@ -179,9 +179,9 @@
       },
       "filename": "automation.md",
       "url": "./automation.md",
-      "sha256": "75c2b0887c3c47bd7a57b576224588353110326c613c316e508f30a1ea68df9f",
-      "size": 17512,
-      "body_sha256": "c0603fca0826ef362980890fc49c3bab29f692d24d0d96fcefd9af7443d73fa0",
+      "sha256": "e33880d8c95e67a8ef6fbb83ae35120800945c67266e709b1aff75855bf773f9",
+      "size": 17757,
+      "body_sha256": "0087c026a4b8100cc02aec4839eafc0e9f6e402a9a0a96564f7c083df0d14185",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -210,7 +210,7 @@
               "anchor": "automation-and-directory-inventories",
               "title": "Automation and directory inventories",
               "start_line": 11,
-              "end_line": 327,
+              "end_line": 328,
               "parent": null
             },
             {
@@ -273,49 +273,49 @@
               "anchor": "continuous-integration",
               "title": "Continuous integration",
               "start_line": 180,
-              "end_line": 206,
+              "end_line": 207,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "local-build-cleanup",
               "title": "Local build cleanup",
-              "start_line": 207,
-              "end_line": 221,
+              "start_line": 208,
+              "end_line": 222,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "branch-and-merge-policy",
               "title": "Branch and merge policy",
-              "start_line": 222,
-              "end_line": 235,
+              "start_line": 223,
+              "end_line": 236,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "weekly-upstream-synchronization",
               "title": "Weekly upstream synchronization",
-              "start_line": 236,
-              "end_line": 254,
+              "start_line": 237,
+              "end_line": 255,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "one-time-activation-checklist",
               "title": "One-time activation checklist",
-              "start_line": 255,
-              "end_line": 277,
+              "start_line": 256,
+              "end_line": 278,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "drive-glassbox-from-python",
               "title": "Drive Glassbox from Python",
-              "start_line": 278,
-              "end_line": 321,
+              "start_line": 279,
+              "end_line": 322,
               "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 322,
-              "end_line": 327,
+              "start_line": 323,
+              "end_line": 328,
               "parent": "automation-and-directory-inventories"
             }
           ],
@@ -1197,9 +1197,9 @@
       },
       "filename": "installation.md",
       "url": "./installation.md",
-      "sha256": "cfa67d2629d0a8f7122dacec4d3ff2590c763b84b593875b67eaf3756be1270e",
-      "size": 6296,
-      "body_sha256": "381314952a2e3308cb9abaab32fe46b620b87b4659adc212a3dac44a3f8f8cec",
+      "sha256": "6b198ad8955bcd4db175b59b104ff2685dcbaba86097005666fb4ad71f77d468",
+      "size": 6406,
+      "body_sha256": "35dd91b455c3f329a1809ba55d7bcd610c60c12b22e224ed38cdb7de518ddee8",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {

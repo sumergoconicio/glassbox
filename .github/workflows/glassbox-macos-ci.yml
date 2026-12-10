@@ -1,0 +1,38 @@
+name: Glassbox macOS CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glassbox-macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TARGET_DIR: ${{ github.workspace }}/extensionalities/target/ci
+      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/extensionalities/target/ci
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install native dependencies and English OCR data (macOS)
+        run: |
+          brew install tesseract leptonica
+          echo "TESSDATA_PREFIX=$(brew --prefix)/share/tessdata" >> "$GITHUB_ENV"
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup default stable
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/Library/Caches/pdfium-rs
+          key: glassbox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'extensionalities/Cargo.lock') }}
+      - run: python3 -B extensionalities/scripts/ci.py check

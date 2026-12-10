@@ -187,7 +187,8 @@ Checks cover:
 - Workflow syntax and expressions using pinned `actionlint`.
 - Clippy with warnings denied, full downstream workspace tests, and Python automation and helper-installer tests.
 - Release builds and smoke checks: schema v3 inspection, extraction, batch requests, and offline OCR failure behavior.
-- Linux x64, Linux ARM64, and macOS Intel (`macos-15-intel`) on standard GitHub-hosted runners.
+- Blocking PR and `main` checks cover Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`) on GitHub-hosted runners.
+- macOS Apple Silicon (`macos-latest`) runs non-blocking on demand through the manual [Glassbox macOS CI workflow](../../.github/workflows/glassbox-macos-ci.yml) (`workflow_dispatch`) or local macOS verification.
 
 Upstream dependency changes also trigger downstream checks.
 Change detection skips heavy jobs for unrelated changes while keeping `Glassbox downstream gate` reporting cleanly.

@@ -70,6 +70,12 @@ def run(*args):
 
 
 def workflows():
+    """Lint all downstream Glassbox GitHub Actions workflows with pinned actionlint.
+
+    Accepts no parameters and isolates Go module and build caches under extensionalities/target/workflow-lint.
+    Returns None after actionlint validates glassbox-ci.yml, glassbox-macos-ci.yml, and glassbox-upstream-sync.yml.
+    Raises subprocess.CalledProcessError, subprocess.TimeoutExpired, or FileNotFoundError if Go or actionlint fails.
+    """
     # Pin actionlint; isolate Go's module/build caches from application sources.
     cache = ROOT / "extensionalities/target/workflow-lint"
     env = {
@@ -80,6 +86,7 @@ def workflows():
         ["go", "run", "github.com/rhysd/actionlint/cmd/actionlint@v1.7.12",
          "-shellcheck=", "-pyflakes=",
          ".github/workflows/glassbox-ci.yml",
+         ".github/workflows/glassbox-macos-ci.yml",
          ".github/workflows/glassbox-upstream-sync.yml"],
         cwd=ROOT, env=env, check=True, timeout=240,
     )

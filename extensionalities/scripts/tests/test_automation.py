@@ -473,12 +473,13 @@ class GateTests(unittest.TestCase):
             self.assertEqual(accepted, values in valid, values)
 
     def test_real_workflow_checks_matrix_covers_linux_and_macos_with_caches_and_tessdata(self):
-        """Verify glassbox-ci.yml checks matrix covers Linux and macOS with PDFium caches and OCR setup.
+        """Verify blocking Linux CI matrix and non-blocking manual macOS workflow caches and OCR setup.
 
         Accepts only self (GateTests).
-        Returns None after asserting matrix OS legs, PDFium cache paths, and OS-specific
-        TESSDATA_PREFIX/Homebrew configuration inside the checks job.
-        Raises AssertionError or OSError if the workflow file cannot be read or any contract regresses.
+        Returns None after asserting Linux x64/ARM64 matrix legs, PDFium cache paths, and OCR setup
+        in glassbox-ci.yml, plus workflow_dispatch-only macos-latest execution, Homebrew OCR setup,
+        and macOS PDFium cache paths in glassbox-macos-ci.yml.
+        Raises AssertionError or OSError if either workflow file cannot be read or any contract regresses.
         """
         source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
         checks_section = source.split("\n  checks:\n", 1)[1].split("\n  gate:\n", 1)[0]
@@ -489,25 +490,43 @@ class GateTests(unittest.TestCase):
         )
         raw_oses = matrix_line.split("[", 1)[1].rsplit("]", 1)[0]
         matrix_oses = [item.strip() for item in raw_oses.split(",") if item.strip()]
-        self.assertEqual(matrix_oses, ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel"])
+        self.assertEqual(matrix_oses, ["ubuntu-24.04", "ubuntu-24.04-arm"])
         self.assertNotIn("TESSDATA_PREFIX:", env_section)
 
         steps = steps_section.split("\n      - ")
         linux_step = next(step for step in steps if "if: runner.os == 'Linux'" in step)
-        macos_step = next(step for step in steps if "if: runner.os == 'macOS'" in step)
         cache_step = next(step for step in steps if "actions/cache@" in step)
 
         self.assertIn(
             'echo "TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata" >> "$GITHUB_ENV"',
             linux_step,
         )
-        self.assertIn("brew install tesseract leptonica", macos_step)
+        self.assertIn("~/.cache/pdfium-rs", cache_step)
+        self.assertNotIn("~/Library/Caches/pdfium-rs", cache_step)
+        self.assertNotIn("runner.os == 'macOS'", steps_section)
+
+        macos_source = (ci.ROOT / ".github/workflows/glassbox-macos-ci.yml").read_text(encoding="utf-8")
+        trigger_section = macos_source.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertIn("workflow_dispatch:", trigger_section)
+        self.assertNotIn("pull_request:", trigger_section)
+        self.assertNotIn("push:", trigger_section)
+
+        macos_checks = macos_source.split("\n  checks:\n", 1)[1]
+        macos_env, macos_steps_section = macos_checks.split("\n    steps:\n", 1)
+        self.assertIn("runs-on: macos-latest", macos_env)
+        self.assertNotIn("TESSDATA_PREFIX:", macos_env)
+
+        macos_steps = macos_steps_section.split("\n      - ")
+        macos_install_step = next(
+            step for step in macos_steps if "brew install tesseract leptonica" in step
+        )
+        macos_cache_step = next(step for step in macos_steps if "actions/cache@" in step)
+
         self.assertIn(
             'echo "TESSDATA_PREFIX=$(brew --prefix)/share/tessdata" >> "$GITHUB_ENV"',
-            macos_step,
+            macos_install_step,
         )
-        self.assertIn("~/.cache/pdfium-rs", cache_step)
-        self.assertIn("~/Library/Caches/pdfium-rs", cache_step)
+        self.assertIn("~/Library/Caches/pdfium-rs", macos_cache_step)
 
     def test_requires_actual_named_gate_and_every_check_successful(self):
         self.assertFalse(sync.all_green([]))
@@ -832,12 +851,20 @@ class ChangesTests(unittest.TestCase):
                 self.assertEqual(list(TARGET.glob("ci-calc-*")), [])
 
     def test_workflow_linter_is_pinned_scoped_and_cache_isolated(self):
+        """Verify ci.workflows runs pinned actionlint across all three Glassbox workflows with isolated Go caches.
+
+        Accepts only self (ChangesTests) and mocks ci.subprocess.run.
+        Returns None after asserting actionlint version pinning, exact workflow paths, check=True,
+        and Go cache paths isolated under TARGET.
+        Raises AssertionError if pinning, workflow scope, or cache isolation regresses.
+        """
         with patch.object(ci.subprocess, "run") as run:
             ci.workflows()
         args = run.call_args.args[0]
         self.assertIn("github.com/rhysd/actionlint/cmd/actionlint@v1.7.12", args)
-        self.assertEqual(args[-2:], [
+        self.assertEqual(args[-3:], [
             ".github/workflows/glassbox-ci.yml",
+            ".github/workflows/glassbox-macos-ci.yml",
             ".github/workflows/glassbox-upstream-sync.yml",
         ])
         self.assertTrue(run.call_args.kwargs["check"])
