@@ -873,6 +873,7 @@ fn classify_partial_fallback(
 /// Accepts raw `/proc/meminfo` contents. Converts KiB values into bytes with checked arithmetic.
 /// Returns `(total_bytes, available_bytes)` where missing fields yield `0` / `None`.
 /// Performs no I/O and cannot fail.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_meminfo(content: &str) -> (u64, Option<u64>) {
     let mut total_bytes = 0_u64;
     let mut avail_bytes = None;
@@ -897,6 +898,7 @@ pub fn parse_proc_meminfo(content: &str) -> (u64, Option<u64>) {
 /// Accepts raw file text. Ignores `"max"` and sentinel values (`>= 1 << 60`) indicating unlimited
 /// memory. Returns `Some(limit_bytes)` when a positive finite cap is present, otherwise `None`.
 /// Performs no I/O and cannot fail.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_cgroup_limit(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
@@ -914,6 +916,7 @@ pub fn parse_cgroup_limit(raw: &str) -> Option<u64> {
 /// Accepts raw CSV stdout text. Converts `memory.total` from MiB to bytes via checked arithmetic
 /// and ignores malformed or empty rows (including `[N/A]` UMA rows). Returns
 /// `Vec<(name, pci_bus_id, vram_bytes)>`. Performs no I/O and cannot fail.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub fn parse_nvidia_smi_csv(output: &str) -> Vec<(String, String, u64)> {
     let mut rows = Vec::new();
     for line in output.lines() {
@@ -948,6 +951,7 @@ pub fn parse_nvidia_smi_csv(output: &str) -> Vec<(String, String, u64)> {
 ///
 /// Accepts a string slice. Returns `Some(u64)` when the leading token parses cleanly, else `None`.
 /// Performs no I/O and cannot fail.
+#[cfg(any(target_os = "linux", test))]
 fn parse_leading_u64(text: &str) -> Option<u64> {
     text.split_whitespace().next()?.parse::<u64>().ok()
 }

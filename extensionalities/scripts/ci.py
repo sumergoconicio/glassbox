@@ -158,7 +158,7 @@ def _smoke_calc(executable, target):
 def smoke():
     """Exercise release inspect/extract behavior, bodymatter markers, batching, offline OCR, and calc modelfit.
 
-    Accepts no parameters and resolves release binaries through CARGO_TARGET_DIR.
+    Accepts no parameters and resolves release binaries and symlinked target directories through CARGO_TARGET_DIR.
     Returns None after asserting schema v3 inspection, canonical native-unit extraction,
     bodymatter:v1 Markdown markers, offline OCR, and offline calc modelfit JSON/text checks.
     Raises subprocess errors or AssertionError for contract, alias, or exit failures.
@@ -166,6 +166,7 @@ def smoke():
     target = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "extensionalities/target"))
     if not target.is_absolute():
         target = ROOT / target
+    target = target.resolve()
     fixture = ROOT / "extensionalities/fixtures/hello.txt"
     pdf_fixture = ROOT / "extensionalities/fixtures/native.pdf"
     reports = []
