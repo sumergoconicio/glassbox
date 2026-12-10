@@ -1,20 +1,19 @@
 //! Module: glassbox-calc integration tests for normalization, grouping, allocator, and forecaster.
 //! File: tests/allocator_and_forecaster.rs.
-//! Responsibility: Verify V-IC-04, V-IC-05, V-IC-06, and V-IC-07 invariants across dense, windowed, MoE, hybrid GDN/Mamba-2, MLA, TP2, and receipt-backed forecasts.
+//! Responsibility: Verify V-IC-04, V-IC-05, and V-IC-06 analytical invariants across dense, windowed, MoE, hybrid GDN/Mamba-2, MLA, and TP2 placement and roofline forecasts.
 
 use glassbox_calc::{
-    AllocatorModel, ArchitectureKind, ArtifactFormat, AttentionKind, AuxiliaryArtifact, CacheState,
-    CalcError, CalibrationReceipt, CalibrationReceiptRegistry, ComputeCeilings, DecodeScope,
-    EvidenceSource, FfnKind, ForecastInput, GeometryCompleteness, GpuRank, HardwareProfile,
-    KV_BLOCK_TOKENS, KernelRegime, KvQuantFormat, LayerGeometry, MemoryTopology, ModelGeometry,
-    NormalizeConfigRequest, ObservedArtifact, PROJECTION_REPORT_SCHEMA_VERSION, PlacementInput,
-    ProbeConfidence, QuantSpec, RawFileEntry, RawGgufInput, ReceiptMetricDefinitions,
-    ReportRequest, RowOrigin, TaskProfile, Verdict, WorkloadSpec, active_decode_weight_bytes,
+    AllocatorModel, ArchitectureKind, ArtifactFormat, AttentionKind, AuxiliaryArtifact, CalcError,
+    ComputeCeilings, EvidenceSource, FfnKind, ForecastInput, GeometryCompleteness, GpuRank,
+    HardwareProfile, KV_BLOCK_TOKENS, KernelRegime, KvQuantFormat, LayerGeometry, MemoryTopology,
+    ModelGeometry, NormalizeConfigRequest, ObservedArtifact, PROJECTION_REPORT_SCHEMA_VERSION,
+    PlacementInput, ProbeConfidence, QuantSpec, RawFileEntry, RawGgufInput, ReportRequest,
+    RowOrigin, TaskProfile, Verdict, WorkloadSpec, active_decode_weight_bytes,
     build_candidate_variants, build_projection_report, estimate_projected_weight_bytes,
     evaluate_placement, forecast_speed, forward_kv_bytes, group_file_tree,
-    invert_context_piecewise, load_embedded_calibration_receipts, load_embedded_hardware_profiles,
-    load_embedded_quant_catalog, moe_expected_unique_experts, normalize_from_gguf,
-    normalize_from_hf_config, select_recommended_row,
+    invert_context_piecewise, load_embedded_hardware_profiles, load_embedded_quant_catalog,
+    moe_expected_unique_experts, normalize_from_gguf, normalize_from_hf_config,
+    select_recommended_row,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -846,16 +845,14 @@ fn discrete_offload_no_mmap_nvme_separation_and_tp2() {
 }
 
 #[test]
-/// Verifies MoE `U(Q)` scaling, Path A receipt exact & log-linear interpolation, Path B regimes, and reasoning TTVT (`V-IC-06`, `V-IC-07`).
+/// Verifies MoE `U(Q)` scaling, analytical bottleneck regimes, unknown-bandwidth degradation, and reasoning TTVT (`V-IC-06`).
 ///
-/// Accepts no arguments. Returns `()` after asserting coupon-collector scaling, Path A exact/bracket
-/// accuracy and Theoretical cap, Path B no-double-derating, Q1_0 low-bit compute bound, NVMe cap,
-/// unknown bandwidth degradation, and reasoning `ttft_ms < ttvt_ms`. Panics on mismatch.
-fn forecaster_moe_path_a_path_b_and_reasoning() {
+/// Accepts no arguments. Returns `()` after asserting coupon-collector scaling, analytical regime
+/// no-double-derating and `Theoretical` cap, `Q1_0` low-bit compute bound, NVMe cap, unknown
+/// bandwidth degradation, and reasoning `ttft_ms < ttvt_ms`. Panics on mismatch.
+fn forecaster_moe_regimes_unknown_bandwidth_and_reasoning() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let empty_receipts = load_embedded_calibration_receipts().unwrap();
-    assert!(empty_receipts.receipts.is_empty());
 
     // 1. MoE coupon-collector scaling U(Q) = E * (1 - (1 - K/E)^Q)
     let u1 = moe_expected_unique_experts(128, 8, 1);
@@ -872,172 +869,21 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
     assert!(w_q1 < (moe_bytes as f64) * 0.25);
     assert!(w_q8 > w_q1 && w_q8 < (moe_bytes as f64));
 
-    // 2. Path A synthetic receipt exact match (with Aggregate decode normalization) & log-linear bracket
+    // 2. Analytical regime no-double-derating when sustained_bw_gb_s is provided vs peak-only host
     let mac = hosts.find("psychedervish").unwrap();
     let dense = sample_dense_gqa_geometry();
     let q4 = catalog.find("Q4_K_M").unwrap();
     let w_bytes = 5 * GIB;
-
-    let synth_receipts = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            CalibrationReceipt {
-                receipt_id: "rcpt-4k".to_string(),
-                source_ref: "bench/synth-4k.json".to_string(),
-                run_id: "run-4k".to_string(),
-                pp_run_id: None,
-                tg_run_id: None,
-                host_profile_id: "psychedervish".to_string(),
-                engine: "llamacpp".to_string(),
-                engine_version: "b5000".to_string(),
-                model_family: "llama".to_string(),
-                architecture_kind: ArchitectureKind::FullAttention,
-                quant: "Q4_K_M".to_string(),
-                effective_flags: vec![
-                    "--kv-unified".to_string(),
-                    "--cache-type-k q8_0".to_string(),
-                    "--cache-type-v q8_0".to_string(),
-                ],
-                prompt_tokens: 4_096,
-                gen_tokens: 512,
-                concurrency: 2,
-                cache_state: CacheState::Cold,
-                metric_definitions: ReceiptMetricDefinitions {
-                    decode_scope: DecodeScope::Aggregate,
-                    ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-                    ttvt_definition: None,
-                },
-                pp_tok_s: 500.0,
-                tg_tok_s: 60.0, // Aggregate across Q=2 -> 30.0 per-seq!
-                ttft_ms: Some(8200.0),
-                ttvt_ms: None,
-                startup_peak_mib: None,
-                serving_peak_mib: None,
-            },
-            CalibrationReceipt {
-                receipt_id: "rcpt-16k".to_string(),
-                source_ref: "bench/synth-16k.json".to_string(),
-                run_id: "run-16k".to_string(),
-                pp_run_id: None,
-                tg_run_id: None,
-                host_profile_id: "psychedervish".to_string(),
-                engine: "llamacpp".to_string(),
-                engine_version: "b5000".to_string(),
-                model_family: "llama".to_string(),
-                architecture_kind: ArchitectureKind::FullAttention,
-                quant: "Q4_K_M".to_string(),
-                effective_flags: vec![
-                    "--kv-unified".to_string(),
-                    "--cache-type-k q8_0".to_string(),
-                    "--cache-type-v q8_0".to_string(),
-                ],
-                prompt_tokens: 16_384,
-                gen_tokens: 512,
-                concurrency: 2,
-                cache_state: CacheState::Cold,
-                metric_definitions: ReceiptMetricDefinitions {
-                    decode_scope: DecodeScope::Aggregate,
-                    ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-                    ttvt_definition: None,
-                },
-                pp_tok_s: 400.0,
-                tg_tok_s: 40.0, // Aggregate across Q=2 -> 20.0 per-seq (same comparable cohort)
-                ttft_ms: None,
-                ttvt_ms: None,
-                startup_peak_mib: None,
-                serving_peak_mib: None,
-            },
-        ],
-    };
-
-    // Exact match at 4096, Q=2
-    let wl_exact = WorkloadSpec {
-        target_ctx: 4_096,
-        concurrency: 2,
-        kv_quant: KvQuantFormat::Q8_0,
-        ..WorkloadSpec::default()
-    };
-    let exact_place = evaluate_placement(&PlacementInput {
-        geometry: &dense,
-        quant: q4,
-        workload: &wl_exact,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let exact_fc = forecast_speed(&ForecastInput {
-        geometry: &dense,
-        quant: q4,
-        workload: &wl_exact,
-        host: mac,
-        placement: &exact_place,
-        receipts: &synth_receipts,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(exact_fc.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(exact_fc.receipt_ids, vec!["rcpt-4k".to_string()]);
-    let exact_est = exact_fc.estimated_per_seq_tok_s.unwrap();
-    let exact_theo = exact_fc.theoretical_per_seq_tok_s.unwrap();
-    assert!(exact_est.low_tok_s <= 30.0 && exact_est.high_tok_s >= 30.0);
-    assert!(exact_est.high_tok_s <= exact_theo);
-
-    // Midpoint log-linear bracket at 10_240 (t = 0.5 between 4_096 and 16_384 -> sqrt(30*20) = 24.4949)
-    let wl_mid = WorkloadSpec {
-        target_ctx: 10_240,
-        concurrency: 2,
-        kv_quant: KvQuantFormat::Q8_0,
-        ..WorkloadSpec::default()
-    };
-    let mid_place = evaluate_placement(&PlacementInput {
-        geometry: &dense,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let mid_fc = forecast_speed(&ForecastInput {
-        geometry: &dense,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &mid_place,
-        receipts: &synth_receipts,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(mid_fc.evidence_source, EvidenceSource::Interpolated);
-    assert_eq!(
-        mid_fc.receipt_ids,
-        vec!["rcpt-4k".to_string(), "rcpt-16k".to_string()]
-    );
-    let expected_mid = (30.0_f64 * 20.0_f64).sqrt();
-    let mid_est = mid_fc.estimated_per_seq_tok_s.unwrap();
-    assert!(mid_est.low_tok_s <= expected_mid && mid_est.high_tok_s >= expected_mid);
-    assert!(mid_est.high_tok_s <= mid_fc.theoretical_per_seq_tok_s.unwrap());
-
-    // Extrapolation outside bracket (32_768 > 16_384) must fall back to Path B RegimeEstimated!
-    let wl_extrap = WorkloadSpec {
+    let wl_32k = WorkloadSpec {
         target_ctx: 32_768,
         concurrency: 2,
         kv_quant: KvQuantFormat::Q8_0,
         ..WorkloadSpec::default()
     };
-    let extrap_place = evaluate_placement(&PlacementInput {
+    let place_32k = evaluate_placement(&PlacementInput {
         geometry: &dense,
         quant: q4,
-        workload: &wl_extrap,
+        workload: &wl_32k,
         host: mac,
         allocator: AllocatorModel::LlamaCppUnified,
         resident_weight_bytes: w_bytes,
@@ -1048,19 +894,7 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
         uninspected_max_shard_bytes: None,
     })
     .unwrap();
-    let extrap_fc = forecast_speed(&ForecastInput {
-        geometry: &dense,
-        quant: q4,
-        workload: &wl_extrap,
-        host: mac,
-        placement: &extrap_place,
-        receipts: &synth_receipts,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(extrap_fc.evidence_source, EvidenceSource::RegimeEstimated);
-    assert!(extrap_fc.receipt_ids.is_empty());
 
-    // 3. Path B no-double-derating when sustained_bw_gb_s is provided vs peak-only host
     let mut peak_only_mac = mac.clone();
     if let MemoryTopology::Unified {
         ref mut sustained_bw_gb_s,
@@ -1072,21 +906,24 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
     let sust_fc = forecast_speed(&ForecastInput {
         geometry: &dense,
         quant: q4,
-        workload: &wl_extrap,
+        workload: &wl_32k,
         host: mac,
-        placement: &extrap_place,
-        receipts: &empty_receipts,
+        placement: &place_32k,
         resident_weight_bytes: w_bytes,
     });
     let peak_only_fc = forecast_speed(&ForecastInput {
         geometry: &dense,
         quant: q4,
-        workload: &wl_extrap,
+        workload: &wl_32k,
         host: &peak_only_mac,
-        placement: &extrap_place,
-        receipts: &empty_receipts,
+        placement: &place_32k,
         resident_weight_bytes: w_bytes,
     });
+    assert_eq!(sust_fc.evidence_source, EvidenceSource::RegimeEstimated);
+    assert_eq!(
+        peak_only_fc.evidence_source,
+        EvidenceSource::RegimeEstimated
+    );
     assert!(
         !sust_fc
             .regime_bounds_used
@@ -1112,13 +949,13 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
     // Double-derating sustained (232 * 0.85 * 0.95) would push high_tok_s below 0.72 * theoretical.
     let sust_theo = sust_fc.theoretical_per_seq_tok_s.unwrap();
     assert!(
-        sust_est.high_tok_s > sust_theo * 0.78,
+        sust_est.high_tok_s > sust_theo * 0.78 && sust_est.high_tok_s <= sust_theo,
         "sustained_bw_gb_s must not be double-derated by peak->sustained ({} vs theo {})",
         sust_est.high_tok_s,
         sust_theo
     );
 
-    // 4. Q1_0 hits LowBitComputeBound regime and NVMe streaming caps at <= 3.0 tok/s
+    // 3. Q1_0 hits LowBitComputeBound regime and NVMe streaming caps at <= 3.0 tok/s
     let q1 = catalog.find("Q1_0").unwrap();
     let q1_bytes = 2 * GIB;
     let q1_place = evaluate_placement(&PlacementInput {
@@ -1141,7 +978,6 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
         workload: &WorkloadSpec::default(),
         host: mac,
         placement: &q1_place,
-        receipts: &empty_receipts,
         resident_weight_bytes: q1_bytes,
     });
     assert!(
@@ -1163,12 +999,11 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
         workload: &WorkloadSpec::default(),
         host: mac,
         placement: &nvme_place,
-        receipts: &empty_receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(nvme_fc.estimated_per_seq_tok_s.unwrap().high_tok_s <= 3.0);
 
-    // 5. Unknown bandwidth degrades cleanly to UnknownBandwidth
+    // 4. Unknown bandwidth degrades cleanly to UnknownBandwidth
     let unknown_host = HardwareProfile {
         profile_id: "unknown-gpu".to_string(),
         display_name: "Unknown GPU".to_string(),
@@ -1215,14 +1050,13 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
         workload: &WorkloadSpec::default(),
         host: &unknown_host,
         placement: &unk_place,
-        receipts: &empty_receipts,
         resident_weight_bytes: w_bytes,
     });
     assert_eq!(unk_fc.evidence_source, EvidenceSource::UnknownBandwidth);
     assert!(unk_fc.estimated_per_seq_tok_s.is_none());
     assert!(unk_fc.unknown_reason.is_some());
 
-    // 6. Reasoning workload: ttft_ms < ttvt_ms and includes_thinking == true; omitted if guaranteed_ctx too small
+    // 5. Reasoning workload: ttft_ms < ttvt_ms and includes_thinking == true; omitted if guaranteed_ctx too small
     let reasoning_wl = WorkloadSpec {
         target_ctx: 65_536,
         concurrency: 1,
@@ -1250,7 +1084,6 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
         workload: &reasoning_wl,
         host: mac,
         placement: &r_place,
-        receipts: &empty_receipts,
         resident_weight_bytes: w_bytes,
     });
     let ttft = r_fc.ttft_ms.expect("ttft_ms present");
@@ -1277,7 +1110,6 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
         workload: &reasoning_wl,
         host: mac,
         placement: &tiny_ctx_place,
-        receipts: &empty_receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(
@@ -1294,7 +1126,6 @@ fn forecaster_moe_path_a_path_b_and_reasoning() {
 fn top_level_projection_report_compare_engines_and_recommendation() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
 
     let mut geom = sample_dense_gqa_geometry();
     geom.observed_artifacts.push(ObservedArtifact {
@@ -1339,7 +1170,6 @@ fn top_level_projection_report_compare_engines_and_recommendation() {
         primary_allocator: AllocatorModel::LlamaCppUnified,
         compare_engines: true,
         catalog: &catalog,
-        receipts: &receipts,
         is_local_source: false,
     })
     .expect("projection report builds cleanly");
@@ -1518,7 +1348,6 @@ fn df_ic_01_defense_in_depth_auxiliary_filtering() {
 fn df_ic_02_local_quantized_safetensors_do_not_emit_projected_rows() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
     let gb1 = hosts.find("glytchbot-1").unwrap();
 
     for quant_tag in ["NVFP4", "MXFP4", "FP8", "AWQ", "GPTQ", "INT4"] {
@@ -1576,7 +1405,6 @@ fn df_ic_02_local_quantized_safetensors_do_not_emit_projected_rows() {
         primary_allocator: AllocatorModel::LlamaCppUnified,
         compare_engines: false,
         catalog: &catalog,
-        receipts: &receipts,
         is_local_source: false,
     })
     .unwrap();
@@ -2066,7 +1894,6 @@ fn df_ic_05b_embedded_mtp_suffix_kept_as_primary_observed_pq2() {
 fn rem_43e05e2c_startup_scratch_largest_tensor_bytes_propagated() {
     const MIB: u64 = 1024 * 1024;
     let catalog = load_embedded_quant_catalog().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
 
     let host = HardwareProfile {
         profile_id: "tight-uma-2304m".to_string(),
@@ -2122,7 +1949,6 @@ fn rem_43e05e2c_startup_scratch_largest_tensor_bytes_propagated() {
         primary_allocator: AllocatorModel::LlamaCppUnified,
         compare_engines: false,
         catalog: &catalog,
-        receipts: &receipts,
         is_local_source: true,
     })
     .unwrap();
@@ -2525,240 +2351,6 @@ fn rem_34233714_zero_slope_recurrent_capacity_feasibility() {
 }
 
 #[test]
-/// Verifies BLOCKER `b49f71fad344`: Path A receipt matching enforces `effective_flags` (KV quant, `--no-mmap`, `--kv-unified`, `-tp`) and `model_family` (`V-IC-06`).
-///
-/// Accepts no arguments. Returns `()` after asserting exact Q8_0 match, F16 rejection, omitted-KV
-/// F16 default, asymmetric K/V rejection, `--no-mmap` mismatch rejection, and `model_family`
-/// mismatch rejection. Panics on mismatch.
-fn rem_b49f71fa_receipt_effective_flags_and_family_matching() {
-    let catalog = load_embedded_quant_catalog().unwrap();
-    let hosts = load_embedded_hardware_profiles().unwrap();
-    let mac = hosts.find("psychedervish").unwrap();
-    let q4 = catalog.find("Q4_K_M").unwrap();
-    let llama = sample_dense_gqa_geometry();
-    let w_bytes = 5 * GIB;
-
-    let make_receipt = |id: &str, family: &str, flags: Vec<&str>| CalibrationReceipt {
-        receipt_id: id.to_string(),
-        source_ref: "bench/flags-test.json".to_string(),
-        run_id: format!("run-{id}"),
-        pp_run_id: None,
-        tg_run_id: None,
-        host_profile_id: "psychedervish".to_string(),
-        engine: "llamacpp".to_string(),
-        engine_version: "b5000".to_string(),
-        model_family: family.to_string(),
-        architecture_kind: ArchitectureKind::FullAttention,
-        quant: "Q4_K_M".to_string(),
-        effective_flags: flags.into_iter().map(String::from).collect(),
-        prompt_tokens: 4_096,
-        gen_tokens: 512,
-        concurrency: 1,
-        cache_state: CacheState::Cold,
-        metric_definitions: ReceiptMetricDefinitions {
-            decode_scope: DecodeScope::PerSequence,
-            ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-            ttvt_definition: None,
-        },
-        pp_tok_s: 500.0,
-        tg_tok_s: 35.0,
-        ttft_ms: Some(8200.0),
-        ttvt_ms: None,
-        startup_peak_mib: None,
-        serving_peak_mib: None,
-    };
-
-    let q8_only = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt(
-            "q8-only",
-            "llama",
-            vec!["--cache-type-k q8_0", "--cache-type-v q8_0"],
-        )],
-    };
-
-    // (a) q8-only receipt matches KvQuantFormat::Q8_0 -> MeasuredMatch
-    let wl_q8 = WorkloadSpec {
-        target_ctx: 4_096,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Q8_0,
-        ..WorkloadSpec::default()
-    };
-    let place_q8 = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_q8,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let fc_q8 = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_q8,
-        host: mac,
-        placement: &place_q8,
-        receipts: &q8_only,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_q8.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(fc_q8.receipt_ids, vec!["q8-only".to_string()]);
-
-    // (b) Same q8-only receipt with KvQuantFormat::F16 MUST fall back to Path B (RegimeEstimated)
-    let wl_f16 = WorkloadSpec {
-        kv_quant: KvQuantFormat::F16,
-        ..wl_q8.clone()
-    };
-    let place_f16 = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_f16,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let fc_f16 = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_f16,
-        host: mac,
-        placement: &place_f16,
-        receipts: &q8_only,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_f16.evidence_source, EvidenceSource::RegimeEstimated);
-    assert!(fc_f16.receipt_ids.is_empty());
-
-    // (c) Receipt omitting KV flags represents engine's real default (F16): matches F16, rejects Q8_0
-    let default_kv_receipt = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt("f16-default", "llama", vec![])],
-    };
-    let fc_default_f16 = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_f16,
-        host: mac,
-        placement: &place_f16,
-        receipts: &default_kv_receipt,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_default_f16.evidence_source,
-        EvidenceSource::MeasuredMatch
-    );
-    let fc_default_q8 = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_q8,
-        host: mac,
-        placement: &place_q8,
-        receipts: &default_kv_receipt,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_default_q8.evidence_source,
-        EvidenceSource::RegimeEstimated
-    );
-
-    // (d) --no-mmap mismatch falls back to Path B
-    let wl_no_mmap = WorkloadSpec {
-        mmap_duplication_case: true,
-        ..wl_q8.clone()
-    };
-    let place_no_mmap = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_no_mmap,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let fc_no_mmap = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_no_mmap,
-        host: mac,
-        placement: &place_no_mmap,
-        receipts: &q8_only,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_no_mmap.evidence_source, EvidenceSource::RegimeEstimated);
-
-    // (e) Asymmetric K/V or wrong TP rank or partitioned flag rejected
-    let bad_flag_receipts = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt("asym-kv", "llama", vec!["-ctk q8_0", "-ctv q4_0"]),
-            make_receipt("wrong-tp", "llama", vec!["-ctk q8_0", "-ctv q8_0", "-tp 2"]),
-            make_receipt(
-                "wrong-pool",
-                "llama",
-                vec!["-ctk q8_0", "-ctv q8_0", "--no-kv-unified"],
-            ),
-        ],
-    };
-    let fc_bad = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_q8,
-        host: mac,
-        placement: &place_q8,
-        receipts: &bad_flag_receipts,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_bad.evidence_source, EvidenceSource::RegimeEstimated);
-
-    // (f) Wrong model_family falls back to Path B (Llama receipt never matches Qwen3 MoE)
-    let qwen_moe = sample_qwen_moe_geometry();
-    let place_qwen = evaluate_placement(&PlacementInput {
-        geometry: &qwen_moe,
-        quant: q4,
-        workload: &wl_q8,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let fc_wrong_family = forecast_speed(&ForecastInput {
-        geometry: &qwen_moe,
-        quant: q4,
-        workload: &wl_q8,
-        host: mac,
-        placement: &place_qwen,
-        receipts: &q8_only,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_wrong_family.evidence_source,
-        EvidenceSource::RegimeEstimated
-    );
-}
-
-#[test]
 /// Verifies BLOCKER `afb2e654783b`: oversized `num_hidden_layers`, `block_count`, `layer_types`, and `kv_heads_per_layer` fail cleanly without OOM (`V-IC-03`, `V-IC-09`).
 ///
 /// Accepts no arguments. Returns `()` after testing bounded rejection across HF JSON and GGUF inputs.
@@ -2928,7 +2520,6 @@ fn rem_4f5df185_gguf_file_type_map_aligned_with_catalog() {
 fn rem_afe5469a_reasoning_task_duration_unavailable_reason() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
     let mac = hosts.find("psychedervish").unwrap();
     let q4 = catalog.find("Q4_K_M").unwrap();
 
@@ -2967,7 +2558,6 @@ fn rem_afe5469a_reasoning_task_duration_unavailable_reason() {
         workload: &wl,
         host: mac,
         placement: &place,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(fc.task_duration.is_none());
@@ -3019,7 +2609,6 @@ fn rem_afe5469a_reasoning_task_duration_unavailable_reason() {
         workload: &wl_64k,
         host: mac,
         placement: &place_ok,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(fc_ok.task_duration.is_some());
@@ -3042,7 +2631,6 @@ fn rem_afe5469a_reasoning_task_duration_unavailable_reason() {
         workload: &wl_64k,
         host: &unknown_bw_mac,
         placement: &place_ok,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(fc_unk.task_duration.is_none());
@@ -3060,358 +2648,10 @@ fn rem_afe5469a_reasoning_task_duration_unavailable_reason() {
         workload: &wl_64k,
         host: mac,
         placement: &oom_place,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(fc_oom.task_duration.is_none());
     assert!(fc_oom.task_duration_unavailable_reason.is_none());
-}
-
-#[test]
-/// Verifies BLOCKER `632ed8f76e40`: Path A receipt matching is strictly fail-closed over canonical workload flags (`V-IC-06`).
-///
-/// Accepts no arguments. Returns `()` after asserting micro-batch mismatch rejection/acceptance,
-/// unmodeled flag rejection across both exact match and bracket interpolation, speculative flag
-/// matching, and mandatory explicit `-tp N` matching on TP2 hosts. Panics on mismatch.
-fn rem_632ed8f7_fail_closed_receipt_canonical_workload_identity() {
-    let catalog = load_embedded_quant_catalog().unwrap();
-    let hosts = load_embedded_hardware_profiles().unwrap();
-    let mac = hosts.find("psychedervish").unwrap();
-    let tp2 = hosts.find("glytchbot-tp2").unwrap();
-    let q4 = catalog.find("Q4_K_M").unwrap();
-    let llama = sample_dense_gqa_geometry();
-    let w_bytes = 5 * GIB;
-
-    let make_receipt =
-        |id: &str, host_id: &str, engine: &str, prompt: u64, flags: Vec<&str>| CalibrationReceipt {
-            receipt_id: id.to_string(),
-            source_ref: "bench/fail-closed.json".to_string(),
-            run_id: format!("run-{id}"),
-            pp_run_id: None,
-            tg_run_id: None,
-            host_profile_id: host_id.to_string(),
-            engine: engine.to_string(),
-            engine_version: "b5000".to_string(),
-            model_family: "llama".to_string(),
-            architecture_kind: ArchitectureKind::FullAttention,
-            quant: "Q4_K_M".to_string(),
-            effective_flags: flags.into_iter().map(String::from).collect(),
-            prompt_tokens: prompt,
-            gen_tokens: 512,
-            concurrency: 1,
-            cache_state: CacheState::Cold,
-            metric_definitions: ReceiptMetricDefinitions {
-                decode_scope: DecodeScope::PerSequence,
-                ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-                ttvt_definition: None,
-            },
-            pp_tok_s: 500.0,
-            tg_tok_s: 35.0,
-            ttft_ms: Some(8200.0),
-            ttvt_ms: None,
-            startup_peak_mib: None,
-            serving_peak_mib: None,
-        };
-
-    let wl_512 = WorkloadSpec {
-        target_ctx: 4_096,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Q8_0,
-        micro_batch_tokens: 512,
-        ..WorkloadSpec::default()
-    };
-    let place_512 = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_512,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-
-    // 1. Micro-batch 128 variants MUST be rejected for a 512-token workload.
-    for (idx, flag) in [
-        "--ubatch-size 128",
-        "--ubatch-size=128",
-        "-ub 128",
-        "micro_batch_tokens=128",
-        "--batch-size 128",
-        "-b 128",
-        "--max-num-batched-tokens 128",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let reg = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![make_receipt(
-                &format!("ub128-{idx}"),
-                "psychedervish",
-                "llamacpp",
-                4_096,
-                vec!["--cache-type-k q8_0", "--cache-type-v q8_0", flag],
-            )],
-        };
-        let fc = forecast_speed(&ForecastInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl_512,
-            host: mac,
-            placement: &place_512,
-            receipts: &reg,
-            resident_weight_bytes: w_bytes,
-        });
-        assert_eq!(
-            fc.evidence_source,
-            EvidenceSource::RegimeEstimated,
-            "128-token microbatch flag '{flag}' must not match 512-token workload"
-        );
-    }
-
-    // 2. Matching micro-batch 512 flags MUST be accepted for a 512-token workload.
-    for (idx, flag) in ["--ubatch-size 512", "-ub 512", "micro_batch_tokens=512"]
-        .iter()
-        .enumerate()
-    {
-        let reg = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![make_receipt(
-                &format!("ub512-{idx}"),
-                "psychedervish",
-                "llamacpp",
-                4_096,
-                vec!["--cache-type-k q8_0", "--cache-type-v q8_0", flag],
-            )],
-        };
-        let fc = forecast_speed(&ForecastInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl_512,
-            host: mac,
-            placement: &place_512,
-            receipts: &reg,
-            resident_weight_bytes: w_bytes,
-        });
-        assert_eq!(
-            fc.evidence_source,
-            EvidenceSource::MeasuredMatch,
-            "matching 512-token microbatch flag '{flag}' must match"
-        );
-    }
-
-    // 3. Unmodeled / unrecognized flags and conflicting duplicates MUST fail closed (Path B).
-    for (idx, bad_flags) in [
-        vec!["-ctk q8_0", "-ctv q8_0", "--flash-attn off"],
-        vec!["-ctk q8_0", "-ctv q8_0", "-fa off"],
-        vec!["-ctk q8_0", "-ctv q8_0", "--threads 4"],
-        vec!["-ctk q8_0", "-ctv q8_0", "--draft-max 8"],
-        vec!["-ctk q8_0", "-ctv q8_0", "--unknown-flag"],
-        vec!["-ctk q8_0", "-ctv q8_0", "stray-positional"],
-        vec!["-ctk q8_0", "-ctv q8_0", "-ub 512", "-ub 128"],
-        vec!["-ctk q8_0", "-ctv q8_0", "--speculative"],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let reg = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![make_receipt(
-                &format!("unmodeled-{idx}"),
-                "psychedervish",
-                "llamacpp",
-                4_096,
-                bad_flags.clone(),
-            )],
-        };
-        let fc = forecast_speed(&ForecastInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl_512,
-            host: mac,
-            placement: &place_512,
-            receipts: &reg,
-            resident_weight_bytes: w_bytes,
-        });
-        assert_eq!(
-            fc.evidence_source,
-            EvidenceSource::RegimeEstimated,
-            "unmodeled or conflicting flags {:?} must fail closed",
-            bad_flags
-        );
-    }
-
-    // 4. Interpolation MUST also fail closed if either bracket endpoint carries an unmodeled flag.
-    let wl_mid = WorkloadSpec {
-        target_ctx: 8_192,
-        ..wl_512.clone()
-    };
-    let place_mid = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let tainted_bracket = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "clean-4k",
-                "psychedervish",
-                "llamacpp",
-                4_096,
-                vec!["-ctk q8_0", "-ctv q8_0", "-ub 512"],
-            ),
-            make_receipt(
-                "dirty-16k",
-                "psychedervish",
-                "llamacpp",
-                16_384,
-                vec!["-ctk q8_0", "-ctv q8_0", "-ub 128"],
-            ),
-        ],
-    };
-    let fc_tainted_mid = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &tainted_bracket,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_tainted_mid.evidence_source,
-        EvidenceSource::RegimeEstimated,
-        "bracket interpolation must reject mismatched upper endpoint"
-    );
-
-    // 5. Speculative flag matches when workload enables speculative decoding.
-    let wl_spec = WorkloadSpec {
-        enable_speculative: true,
-        ..wl_512.clone()
-    };
-    let place_spec = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_spec,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let spec_reg = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt(
-            "spec-match",
-            "psychedervish",
-            "llamacpp",
-            4_096,
-            vec!["-ctk q8_0", "-ctv q8_0", "--speculative"],
-        )],
-    };
-    let fc_spec = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_spec,
-        host: mac,
-        placement: &place_spec,
-        receipts: &spec_reg,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_spec.evidence_source, EvidenceSource::MeasuredMatch);
-
-    // 6. TP2 run MUST reject receipts omitting `-tp 2` and accept receipts explicitly declaring `-tp 2`.
-    let wl_tp2 = WorkloadSpec {
-        target_ctx: 4_096,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Fp8,
-        micro_batch_tokens: 512,
-        ..WorkloadSpec::default()
-    };
-    let place_tp2 = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_tp2,
-        host: tp2,
-        allocator: AllocatorModel::VllmPaged,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    assert_eq!(place_tp2.gpu_pools.len(), 2);
-
-    let tp2_missing_flag = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt(
-            "tp2-omitted",
-            "glytchbot-tp2",
-            "vllm",
-            4_096,
-            vec!["--kv-cache-dtype fp8"],
-        )],
-    };
-    let fc_tp2_missing = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_tp2,
-        host: tp2,
-        placement: &place_tp2,
-        receipts: &tp2_missing_flag,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_tp2_missing.evidence_source,
-        EvidenceSource::RegimeEstimated,
-        "TP2 run must reject receipt omitting explicit -tp 2"
-    );
-
-    let tp2_with_flag = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt(
-            "tp2-explicit",
-            "glytchbot-tp2",
-            "vllm",
-            4_096,
-            vec!["--kv-cache-dtype fp8", "-tp 2"],
-        )],
-    };
-    let fc_tp2_match = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_tp2,
-        host: tp2,
-        placement: &place_tp2,
-        receipts: &tp2_with_flag,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_tp2_match.evidence_source,
-        EvidenceSource::MeasuredMatch,
-        "TP2 run must accept receipt with explicit -tp 2"
-    );
 }
 
 #[test]
@@ -3423,7 +2663,6 @@ fn rem_632ed8f7_fail_closed_receipt_canonical_workload_identity() {
 fn rem_301b58fc_explicit_standard_chat_respected_on_reasoning_model() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
     let mac = hosts.find("psychedervish").unwrap();
     let q4 = catalog.find("Q4_K_M").unwrap();
 
@@ -3460,7 +2699,6 @@ fn rem_301b58fc_explicit_standard_chat_respected_on_reasoning_model() {
         workload: &chat_wl,
         host: mac,
         placement: &chat_place,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     let chat_dur = chat_fc
@@ -3483,7 +2721,6 @@ fn rem_301b58fc_explicit_standard_chat_respected_on_reasoning_model() {
         workload: &chat_wl,
         host: mac,
         placement: &short_ctx_place,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(short_chat_fc.task_duration.is_none());
@@ -3508,7 +2745,6 @@ fn rem_301b58fc_explicit_standard_chat_respected_on_reasoning_model() {
         workload: &reasoning_wl,
         host: mac,
         placement: &chat_place,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(reasoning_fc.task_duration.is_none());
@@ -3753,7 +2989,6 @@ fn rem_df9dc271_partial_lower_bound_startup_scratch() {
     const MIB: u64 = 1024 * 1024;
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
     let mac = hosts.find("psychedervish").unwrap();
     let q4 = catalog.find("Q4_K_M").unwrap();
     let dense = sample_dense_gqa_geometry(); // 32 layers
@@ -3870,7 +3105,6 @@ fn rem_df9dc271_partial_lower_bound_startup_scratch() {
         primary_allocator: AllocatorModel::LlamaCppUnified,
         compare_engines: false,
         catalog: &catalog,
-        receipts: &receipts,
         is_local_source: false,
     })
     .unwrap();
@@ -3897,7 +3131,6 @@ fn rem_df9dc271_partial_lower_bound_startup_scratch() {
 fn rem_ee1d32f6_provable_uninspected_shard_startup_bound() {
     const MIB: u64 = 1024 * 1024;
     let catalog = load_embedded_quant_catalog().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
     let q4 = catalog.find("Q4_0").unwrap();
     let dense = sample_dense_gqa_geometry();
 
@@ -4025,7 +3258,6 @@ fn rem_ee1d32f6_provable_uninspected_shard_startup_bound() {
         primary_allocator: AllocatorModel::LlamaCppUnified,
         compare_engines: false,
         catalog: &catalog,
-        receipts: &receipts,
         is_local_source: false,
     })
     .unwrap();
@@ -4036,16 +3268,12 @@ fn rem_ee1d32f6_provable_uninspected_shard_startup_bound() {
 }
 
 #[test]
-/// Verifies BLOCKER `1f35ec218f93`: Path A interpolation requires bracket endpoints in ONE comparable cohort (`V-IC-06`).
+/// Verifies analytical `ttft_ms` stays strictly non-speculative under `enable_speculative: true` and uses `min(ref_input, effective_ctx)` (`V-IC-06`).
 ///
-/// Accepts no arguments. Returns `()` after asserting:
-/// - two receipts differing only in `gen_tokens` (`512` vs `4,096`) do NOT interpolate (`RegimeEstimated`, empty `receipt_ids`);
-/// - two receipts differing only in `engine_version` (`"b5000"` vs `"b5100"`) do NOT interpolate (`RegimeEstimated`, empty `receipt_ids`);
-/// - two receipts differing only in `decode_scope` do NOT interpolate (`RegimeEstimated`);
-/// - two receipts with identical `engine_version`, `gen_tokens`, `metric_definitions`, and canonical flags DO interpolate (`Interpolated`).
-///
-/// Panics on mismatch.
-fn rem_1f35ec21_receipt_interpolation_requires_single_comparable_cohort() {
+/// Accepts no arguments. Returns `()` after asserting `forecast_speed` produces identical
+/// non-speculative `ttft_ms` for `enable_speculative: false` and `enable_speculative: true`, and
+/// caps prefill latency at `ref_input` (`8,192`) even when `target_ctx` is `32,768`. Panics on mismatch.
+fn analytical_ttft_stays_non_speculative_and_respects_reference_prompt_length() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
     let mac = hosts.find("psychedervish").unwrap();
@@ -4053,318 +3281,37 @@ fn rem_1f35ec21_receipt_interpolation_requires_single_comparable_cohort() {
     let llama = sample_dense_gqa_geometry();
     let w_bytes = 5 * GIB;
 
-    let make_receipt = |id: &str,
-                        prompt_tokens: u64,
-                        gen_tokens: u64,
-                        engine_version: &str,
-                        decode_scope: DecodeScope,
-                        tg_tok_s: f64| CalibrationReceipt {
-        receipt_id: id.to_string(),
-        source_ref: "bench/cohort-test.json".to_string(),
-        run_id: format!("run-{id}"),
-        pp_run_id: None,
-        tg_run_id: None,
-        host_profile_id: "psychedervish".to_string(),
-        engine: "llamacpp".to_string(),
-        engine_version: engine_version.to_string(),
-        model_family: "llama".to_string(),
-        architecture_kind: ArchitectureKind::FullAttention,
-        quant: "Q4_K_M".to_string(),
-        effective_flags: vec![
-            "--kv-unified".to_string(),
-            "--cache-type-k q8_0".to_string(),
-            "--cache-type-v q8_0".to_string(),
-        ],
-        prompt_tokens,
-        gen_tokens,
-        concurrency: 1,
-        cache_state: CacheState::Cold,
-        metric_definitions: ReceiptMetricDefinitions {
-            decode_scope,
-            ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-            ttvt_definition: None,
-        },
-        pp_tok_s: 500.0,
-        tg_tok_s,
-        ttft_ms: None,
-        ttvt_ms: None,
-        startup_peak_mib: None,
-        serving_peak_mib: None,
-    };
-
-    let wl_mid = WorkloadSpec {
+    let wl_non_spec = WorkloadSpec {
         target_ctx: 8_192,
         concurrency: 1,
         kv_quant: KvQuantFormat::Q8_0,
+        enable_speculative: false,
         ..WorkloadSpec::default()
     };
-    let place_mid = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-
-    // 1. Differing ONLY in gen_tokens (512 vs 4096) -> must NOT interpolate.
-    let diff_gen = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "r-4k-g512",
-                4_096,
-                512,
-                "b5000",
-                DecodeScope::PerSequence,
-                36.0,
-            ),
-            make_receipt(
-                "r-16k-g4096",
-                16_384,
-                4_096,
-                "b5000",
-                DecodeScope::PerSequence,
-                24.0,
-            ),
-        ],
-    };
-    let fc_diff_gen = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &diff_gen,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_diff_gen.evidence_source, EvidenceSource::RegimeEstimated);
-    assert!(fc_diff_gen.receipt_ids.is_empty());
-
-    // 2. Differing ONLY in engine_version ("b5000" vs "b5100") -> must NOT interpolate.
-    let diff_ver = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "r-4k-b5000",
-                4_096,
-                512,
-                "b5000",
-                DecodeScope::PerSequence,
-                36.0,
-            ),
-            make_receipt(
-                "r-16k-b5100",
-                16_384,
-                512,
-                "b5100",
-                DecodeScope::PerSequence,
-                24.0,
-            ),
-        ],
-    };
-    let fc_diff_ver = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &diff_ver,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_diff_ver.evidence_source, EvidenceSource::RegimeEstimated);
-    assert!(fc_diff_ver.receipt_ids.is_empty());
-
-    // 3. Differing ONLY in decode_scope (Aggregate vs PerSequence) -> must NOT interpolate.
-    let diff_scope = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "r-4k-agg",
-                4_096,
-                512,
-                "b5000",
-                DecodeScope::Aggregate,
-                36.0,
-            ),
-            make_receipt(
-                "r-16k-ps",
-                16_384,
-                512,
-                "b5000",
-                DecodeScope::PerSequence,
-                24.0,
-            ),
-        ],
-    };
-    let fc_diff_scope = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &diff_scope,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_diff_scope.evidence_source,
-        EvidenceSource::RegimeEstimated
-    );
-    assert!(fc_diff_scope.receipt_ids.is_empty());
-
-    // 4. Matching cohort (same engine_version, gen_tokens, metric_definitions, and canonical flags) -> Interpolated!
-    let same_cohort = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "r-4k-ok",
-                4_096,
-                512,
-                "b5000",
-                DecodeScope::PerSequence,
-                36.0,
-            ),
-            make_receipt(
-                "r-16k-ok",
-                16_384,
-                512,
-                "b5000",
-                DecodeScope::PerSequence,
-                24.0,
-            ),
-        ],
-    };
-    let fc_ok = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &same_cohort,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_ok.evidence_source, EvidenceSource::Interpolated);
-    assert_eq!(
-        fc_ok.receipt_ids,
-        vec!["r-4k-ok".to_string(), "r-16k-ok".to_string()]
-    );
-
-    // 5. Exact prompt match with two different engine versions selects ONE deterministic cohort without mixing them.
-    let wl_exact = WorkloadSpec {
-        target_ctx: 4_096,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Q8_0,
-        ..WorkloadSpec::default()
-    };
-    let place_exact = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_exact,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let multi_cohort_exact = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "r-b5000",
-                4_096,
-                512,
-                "b5000",
-                DecodeScope::PerSequence,
-                30.0,
-            ),
-            make_receipt(
-                "r-b5100",
-                4_096,
-                512,
-                "b5100",
-                DecodeScope::PerSequence,
-                40.0,
-            ),
-        ],
-    };
-    let fc_exact = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_exact,
-        host: mac,
-        placement: &place_exact,
-        receipts: &multi_cohort_exact,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_exact.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(
-        fc_exact.receipt_ids,
-        vec!["r-b5000".to_string()],
-        "exact match must select one deterministic cohort instead of mixing engine versions"
-    );
-}
-
-#[test]
-/// Verifies BLOCKER `2f7a6ffabbd0`: speculative TTFT never uses steady-state speculative decode throughput (`V-IC-06`).
-///
-/// Accepts no arguments. Returns `()` after calling `forecast_speed` with `enable_speculative: true`
-/// against two speculative receipts (`ttft_ms: None`, identical `pp_tok_s: 500.0`) having distinct,
-/// uncapped `tg_tok_s` of `80.0` vs `800.0` and asserting `forecast_a.ttft_ms == forecast_b.ttft_ms`,
-/// plus asserting an exact speculative receipt with `ttft_ms: Some(42.0)` still returns `Some(42.0)`.
-/// Panics on mismatch.
-fn rem_2f7a6ffa_speculative_ttft_independent_of_speculative_decode_rate() {
-    let catalog = load_embedded_quant_catalog().unwrap();
-    let q4 = catalog.find("Q4_K_M").unwrap();
-    let llama = sample_dense_gqa_geometry();
-    let w_bytes = 2 * GIB;
-
-    // High-bandwidth host so Theoretical > 1,000 tok/s and neither 80.0 nor 800.0 is capped.
-    let fast_host = HardwareProfile {
-        profile_id: "fast-spec-host".to_string(),
-        display_name: "Fast Speculative Test Host".to_string(),
-        memory_topology: MemoryTopology::Unified {
-            total_bytes: 64 * GIB,
-            gpu_working_set_bytes: 48 * GIB,
-            sustained_bw_gb_s: Some(2_400.0),
-            peak_bw_gb_s: Some(3_000.0),
-        },
-        interconnect_bw_gb_s: None,
-        interconnect_latency_us: None,
-        nvme_read_gb_s: Some(5.0),
-        compute_ceilings: ComputeCeilings {
-            fp16_bf16_tflops: Some(500.0),
-            fp8_tflops: None,
-            fp4_tflops: None,
-            int8_dp4a_tflops: None,
-        },
-        supported_hw_quants: Vec::new(),
-        free_disk_bytes: Some(100 * GIB),
-        probe_confidence: ProbeConfidence::DeclarativePreset,
-        notes: Vec::new(),
-    };
-
     let wl_spec = WorkloadSpec {
-        target_ctx: 4_096,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Q8_0,
         enable_speculative: true,
-        ..WorkloadSpec::default()
+        speculative_extra_state_copies: 2,
+        ..wl_non_spec.clone()
     };
+    let place_non_spec = evaluate_placement(&PlacementInput {
+        geometry: &llama,
+        quant: q4,
+        workload: &wl_non_spec,
+        host: mac,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: w_bytes,
+        aux_bytes: 0,
+        disk_footprint_bytes: w_bytes,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .unwrap();
     let place_spec = evaluate_placement(&PlacementInput {
         geometry: &llama,
         quant: q4,
         workload: &wl_spec,
-        host: &fast_host,
+        host: mac,
         allocator: AllocatorModel::LlamaCppUnified,
         resident_weight_bytes: w_bytes,
         aux_bytes: 0,
@@ -4375,100 +3322,60 @@ fn rem_2f7a6ffa_speculative_ttft_independent_of_speculative_decode_rate() {
     })
     .unwrap();
 
-    let make_spec_receipt = |id: &str, tg_tok_s: f64, ttft_ms: Option<f64>| CalibrationReceipt {
-        receipt_id: id.to_string(),
-        source_ref: "bench/spec-ttft.json".to_string(),
-        run_id: format!("run-{id}"),
-        pp_run_id: None,
-        tg_run_id: None,
-        host_profile_id: "fast-spec-host".to_string(),
-        engine: "llamacpp".to_string(),
-        engine_version: "b5000".to_string(),
-        model_family: "llama".to_string(),
-        architecture_kind: ArchitectureKind::FullAttention,
-        quant: "Q4_K_M".to_string(),
-        effective_flags: vec![
-            "--cache-type-k q8_0".to_string(),
-            "--cache-type-v q8_0".to_string(),
-            "--speculative".to_string(),
-        ],
-        prompt_tokens: 4_096,
-        gen_tokens: 512,
-        concurrency: 1,
-        cache_state: CacheState::Cold,
-        metric_definitions: ReceiptMetricDefinitions {
-            decode_scope: DecodeScope::PerSequence,
-            ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-            ttvt_definition: None,
-        },
-        pp_tok_s: 500.0,
-        tg_tok_s,
-        ttft_ms,
-        ttvt_ms: None,
-        startup_peak_mib: None,
-        serving_peak_mib: None,
-    };
-
-    let reg_a = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_spec_receipt("spec-80", 80.0, None)],
-    };
-    let reg_b = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_spec_receipt("spec-800", 800.0, None)],
-    };
-
-    let forecast_a = forecast_speed(&ForecastInput {
+    let fc_non_spec = forecast_speed(&ForecastInput {
+        geometry: &llama,
+        quant: q4,
+        workload: &wl_non_spec,
+        host: mac,
+        placement: &place_non_spec,
+        resident_weight_bytes: w_bytes,
+    });
+    let fc_spec = forecast_speed(&ForecastInput {
         geometry: &llama,
         quant: q4,
         workload: &wl_spec,
-        host: &fast_host,
+        host: mac,
         placement: &place_spec,
-        receipts: &reg_a,
         resident_weight_bytes: w_bytes,
     });
-    let forecast_b = forecast_speed(&ForecastInput {
+    assert_eq!(fc_non_spec.evidence_source, EvidenceSource::RegimeEstimated);
+    assert_eq!(fc_spec.evidence_source, EvidenceSource::RegimeEstimated);
+    assert!(fc_non_spec.ttft_ms.is_some_and(|v| v > 0.0));
+    assert_eq!(fc_non_spec.ttft_ms, fc_spec.ttft_ms);
+
+    // At 32,768 context under StandardChat (8,192 ref prompt), TTFT prefill stays ~8K prompt time (not 4x).
+    let wl_32k = WorkloadSpec {
+        target_ctx: 32_768,
+        ..wl_non_spec
+    };
+    let place_32k = evaluate_placement(&PlacementInput {
         geometry: &llama,
         quant: q4,
-        workload: &wl_spec,
-        host: &fast_host,
-        placement: &place_spec,
-        receipts: &reg_b,
+        workload: &wl_32k,
+        host: mac,
+        allocator: AllocatorModel::LlamaCppUnified,
+        resident_weight_bytes: w_bytes,
+        aux_bytes: 0,
+        disk_footprint_bytes: w_bytes,
+        largest_tensor_bytes: None,
+        largest_tensor_is_lower_bound: false,
+        uninspected_max_shard_bytes: None,
+    })
+    .unwrap();
+    let fc_32k = forecast_speed(&ForecastInput {
+        geometry: &llama,
+        quant: q4,
+        workload: &wl_32k,
+        host: mac,
+        placement: &place_32k,
         resident_weight_bytes: w_bytes,
     });
-
-    assert_eq!(forecast_a.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(forecast_b.evidence_source, EvidenceSource::MeasuredMatch);
+    let ttft_8k = fc_non_spec.ttft_ms.unwrap();
+    let ttft_32k = fc_32k.ttft_ms.unwrap();
     assert!(
-        forecast_b.estimated_per_seq_tok_s.unwrap().low_tok_s
-            > forecast_a.estimated_per_seq_tok_s.unwrap().high_tok_s * 5.0,
-        "speculative decode rates must be genuinely distinct and uncapped"
+        (ttft_32k - ttft_8k).abs() < 25.0,
+        "StandardChat TTFT at 32K ctx ({ttft_32k:.2} ms) must prefill 8,192 ref_input tokens (~{ttft_8k:.2} ms)"
     );
-    assert!(forecast_a.ttft_ms.is_some());
-    assert_eq!(
-        forecast_a.ttft_ms, forecast_b.ttft_ms,
-        "speculative TTFT must be strictly independent of steady-state speculative tg_tok_s"
-    );
-
-    // Explicit measured TTFT on an exact speculative receipt is still honored directly.
-    let reg_explicit = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_spec_receipt("spec-measured-ttft", 800.0, Some(42.0))],
-    };
-    let forecast_explicit = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_spec,
-        host: &fast_host,
-        placement: &place_spec,
-        receipts: &reg_explicit,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        forecast_explicit.evidence_source,
-        EvidenceSource::MeasuredMatch
-    );
-    assert_eq!(forecast_explicit.ttft_ms, Some(42.0));
 }
 
 #[test]
@@ -4483,7 +3390,6 @@ fn rem_2f7a6ffa_speculative_ttft_independent_of_speculative_decode_rate() {
 fn rem_c35a8706_reference_task_context_limit_and_unknown_bandwidth() {
     let catalog = load_embedded_quant_catalog().unwrap();
     let hosts = load_embedded_hardware_profiles().unwrap();
-    let receipts = load_embedded_calibration_receipts().unwrap();
     let mac = hosts.find("psychedervish").unwrap();
     let q4 = catalog.find("Q4_K_M").unwrap();
     let w_bytes = 5 * GIB;
@@ -4531,7 +3437,6 @@ fn rem_c35a8706_reference_task_context_limit_and_unknown_bandwidth() {
         workload: &reasoning_wl,
         host: &unknown_bw_mac,
         placement: &place_reasoning,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert_eq!(
@@ -4579,7 +3484,6 @@ fn rem_c35a8706_reference_task_context_limit_and_unknown_bandwidth() {
         workload: &chat_8k_wl,
         host: mac,
         placement: &place_chat_8k,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(fc_chat_8k.task_duration.is_none());
@@ -4613,7 +3517,6 @@ fn rem_c35a8706_reference_task_context_limit_and_unknown_bandwidth() {
         workload: &chat_12k_wl,
         host: mac,
         placement: &place_chat_12k,
-        receipts: &receipts,
         resident_weight_bytes: w_bytes,
     });
     assert!(fc_chat_12k.task_duration.is_some());
@@ -4729,428 +3632,6 @@ fn rem_2ef25fda_tp2_per_rank_startup_scratch_not_divided() {
     assert_eq!(tight_plan.gpu_pools[0].load_scratch_bytes, 3 * GIB);
     assert_eq!(tight_plan.gpu_pools[1].load_scratch_bytes, 3 * GIB);
     assert_eq!(tight_plan.verdict, Verdict::DoesNotFit);
-}
-
-#[test]
-/// Verifies BLOCKER `022a4a84f7e2`: logical vs physical batch controls and engine-scoped receipt flags are strictly separated (`V-IC-06`).
-///
-/// Accepts no arguments. Returns `()` after reproducing all three Wave 4 sandbox scenarios
-/// (`different-logical-batch`, `distinct-explicit-controls`, `same-controls`) plus non-default
-/// logical batch rejection and cross-engine flag rejection (`llamacpp`, `vllm`, `mlx`). Panics
-/// on mismatch.
-fn rem_022a4a84_separate_logical_and_physical_batch_controls() {
-    let catalog = load_embedded_quant_catalog().unwrap();
-    let hosts = load_embedded_hardware_profiles().unwrap();
-    let mac = hosts.find("psychedervish").unwrap();
-    let tp2 = hosts.find("glytchbot-tp2").unwrap();
-    let q4 = catalog.find("Q4_K_M").unwrap();
-    let llama = sample_dense_gqa_geometry();
-    let w_bytes = 5 * GIB;
-
-    let make_receipt =
-        |id: &str, host_id: &str, engine: &str, prompt: u64, flags: Vec<&str>| CalibrationReceipt {
-            receipt_id: id.to_string(),
-            source_ref: "bench/wave4-batch-controls.json".to_string(),
-            run_id: format!("run-{id}"),
-            pp_run_id: None,
-            tg_run_id: None,
-            host_profile_id: host_id.to_string(),
-            engine: engine.to_string(),
-            engine_version: "b5000".to_string(),
-            model_family: "llama".to_string(),
-            architecture_kind: ArchitectureKind::FullAttention,
-            quant: "Q4_K_M".to_string(),
-            effective_flags: flags.into_iter().map(String::from).collect(),
-            prompt_tokens: prompt,
-            gen_tokens: 512,
-            concurrency: 1,
-            cache_state: CacheState::Cold,
-            metric_definitions: ReceiptMetricDefinitions {
-                decode_scope: DecodeScope::PerSequence,
-                ttft_definition: "request_to_first_token".to_string(),
-                ttvt_definition: None,
-            },
-            pp_tok_s: 420.0,
-            tg_tok_s: 42.0,
-            ttft_ms: None,
-            ttvt_ms: None,
-            startup_peak_mib: None,
-            serving_peak_mib: None,
-        };
-
-    let wl_mid = WorkloadSpec {
-        target_ctx: 16_384,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Q8_0,
-        micro_batch_tokens: 512,
-        ..WorkloadSpec::default()
-    };
-    let place_mid = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        allocator: AllocatorModel::LlamaCppUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-
-    // 1. Wave 4 `different-logical-batch`: omitted `-b` vs `--batch-size 512` -> RegimeEstimated ([]).
-    let diff_logical = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "low",
-                "psychedervish",
-                "llamacpp",
-                8_192,
-                vec!["--cache-type-k q8_0", "--cache-type-v q8_0"],
-            ),
-            make_receipt(
-                "high",
-                "psychedervish",
-                "llamacpp",
-                32_768,
-                vec![
-                    "--cache-type-k q8_0",
-                    "--cache-type-v q8_0",
-                    "--batch-size 512",
-                ],
-            ),
-        ],
-    };
-    let fc_diff_logical = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &diff_logical,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_diff_logical.evidence_source,
-        EvidenceSource::RegimeEstimated
-    );
-    assert!(fc_diff_logical.receipt_ids.is_empty());
-
-    // 2. Wave 4 `distinct-explicit-controls`: `--ubatch-size 512` vs `--batch-size 512` -> RegimeEstimated ([]).
-    let distinct_controls = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "low",
-                "psychedervish",
-                "llamacpp",
-                8_192,
-                vec![
-                    "--cache-type-k q8_0",
-                    "--cache-type-v q8_0",
-                    "--ubatch-size 512",
-                ],
-            ),
-            make_receipt(
-                "high",
-                "psychedervish",
-                "llamacpp",
-                32_768,
-                vec![
-                    "--cache-type-k q8_0",
-                    "--cache-type-v q8_0",
-                    "--batch-size 512",
-                ],
-            ),
-        ],
-    };
-    let fc_distinct = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &distinct_controls,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_distinct.evidence_source, EvidenceSource::RegimeEstimated);
-    assert!(fc_distinct.receipt_ids.is_empty());
-
-    // 3. Wave 4 `same-controls`: BOTH endpoints `--batch-size 2048 --ubatch-size 512` -> Interpolated (["low", "high"]).
-    let same_controls = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "low",
-                "psychedervish",
-                "llamacpp",
-                8_192,
-                vec![
-                    "--cache-type-k q8_0",
-                    "--cache-type-v q8_0",
-                    "--batch-size 2048",
-                    "--ubatch-size 512",
-                ],
-            ),
-            make_receipt(
-                "high",
-                "psychedervish",
-                "llamacpp",
-                32_768,
-                vec![
-                    "--cache-type-k q8_0",
-                    "--cache-type-v q8_0",
-                    "--batch-size 2048",
-                    "--ubatch-size 512",
-                ],
-            ),
-        ],
-    };
-    let fc_same = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mid,
-        host: mac,
-        placement: &place_mid,
-        receipts: &same_controls,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_same.evidence_source, EvidenceSource::Interpolated);
-    assert_eq!(
-        fc_same.receipt_ids,
-        vec!["low".to_string(), "high".to_string()]
-    );
-
-    // 4. Non-default logical batch (`--batch-size 4096`) or invalid `logical < physical` (`-b 256 -ub 512`) rejected.
-    for (idx, flags) in [
-        vec![
-            "--cache-type-k q8_0",
-            "--cache-type-v q8_0",
-            "--batch-size 4096",
-            "--ubatch-size 512",
-        ],
-        vec![
-            "--cache-type-k q8_0",
-            "--cache-type-v q8_0",
-            "-b 256",
-            "-ub 512",
-        ],
-        vec![
-            "--cache-type-k q8_0",
-            "--cache-type-v q8_0",
-            "--max-num-batched-tokens 512",
-        ],
-        vec!["--kv-cache-dtype fp8"],
-        vec!["--kv-bits 4"],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let reg = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![make_receipt(
-                &format!("llamacpp-reject-{idx}"),
-                "psychedervish",
-                "llamacpp",
-                16_384,
-                flags.clone(),
-            )],
-        };
-        let fc = forecast_speed(&ForecastInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl_mid,
-            host: mac,
-            placement: &place_mid,
-            receipts: &reg,
-            resident_weight_bytes: w_bytes,
-        });
-        assert_eq!(
-            fc.evidence_source,
-            EvidenceSource::RegimeEstimated,
-            "llamacpp must reject flags {:?}",
-            flags
-        );
-    }
-
-    // 5. Cross-engine rejection on vLLM (`--batch-size`, `--ubatch-size`, `-ctk`, `--kv-unified`, `--no-mmap`, `--kv-bits`)
-    //    plus positive vLLM `--max-num-batched-tokens 512` and cohort separation vs omitted.
-    let wl_vllm = WorkloadSpec {
-        target_ctx: 16_384,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::Fp8,
-        micro_batch_tokens: 512,
-        ..WorkloadSpec::default()
-    };
-    let place_vllm = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_vllm,
-        host: tp2,
-        allocator: AllocatorModel::VllmPaged,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-
-    for (idx, flags) in [
-        vec!["--kv-cache-dtype fp8", "-tp 2", "--batch-size 2048"],
-        vec!["--kv-cache-dtype fp8", "-tp 2", "--ubatch-size 512"],
-        vec!["--cache-type-k fp8", "--cache-type-v fp8", "-tp 2"],
-        vec!["--kv-cache-dtype fp8", "-tp 2", "--kv-unified"],
-        vec!["--kv-cache-dtype fp8", "-tp 2", "--no-mmap"],
-        vec!["--kv-bits 4", "-tp 2"],
-        vec![
-            "--kv-cache-dtype fp8",
-            "-tp 2",
-            "--max-num-batched-tokens 1024",
-        ],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let reg = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![make_receipt(
-                &format!("vllm-reject-{idx}"),
-                "glytchbot-tp2",
-                "vllm",
-                16_384,
-                flags.clone(),
-            )],
-        };
-        let fc = forecast_speed(&ForecastInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl_vllm,
-            host: tp2,
-            placement: &place_vllm,
-            receipts: &reg,
-            resident_weight_bytes: w_bytes,
-        });
-        assert_eq!(
-            fc.evidence_source,
-            EvidenceSource::RegimeEstimated,
-            "vLLM must reject cross-engine or mismatched flags {:?}",
-            flags
-        );
-    }
-
-    // Matching `--max-num-batched-tokens 512` on vLLM matches exact prompt, while mixing omitted vs explicit does not interpolate.
-    let vllm_exact = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt(
-            "vllm-ok",
-            "glytchbot-tp2",
-            "vllm",
-            16_384,
-            vec![
-                "--kv-cache-dtype fp8",
-                "-tp 2",
-                "--max-num-batched-tokens 512",
-            ],
-        )],
-    };
-    let fc_vllm_ok = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_vllm,
-        host: tp2,
-        placement: &place_vllm,
-        receipts: &vllm_exact,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_vllm_ok.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(fc_vllm_ok.receipt_ids, vec!["vllm-ok".to_string()]);
-
-    let vllm_mixed_batched = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![
-            make_receipt(
-                "vllm-low-omitted",
-                "glytchbot-tp2",
-                "vllm",
-                8_192,
-                vec!["--kv-cache-dtype fp8", "-tp 2"],
-            ),
-            make_receipt(
-                "vllm-high-explicit",
-                "glytchbot-tp2",
-                "vllm",
-                32_768,
-                vec![
-                    "--kv-cache-dtype fp8",
-                    "-tp 2",
-                    "--max-num-batched-tokens 512",
-                ],
-            ),
-        ],
-    };
-    let fc_vllm_mixed = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_vllm,
-        host: tp2,
-        placement: &place_vllm,
-        receipts: &vllm_mixed_batched,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(
-        fc_vllm_mixed.evidence_source,
-        EvidenceSource::RegimeEstimated
-    );
-    assert!(fc_vllm_mixed.receipt_ids.is_empty());
-
-    // 6. MLX accepts `--kv-bits 4` and rejects llama.cpp/vLLM-specific flags.
-    let wl_mlx = WorkloadSpec {
-        target_ctx: 16_384,
-        concurrency: 1,
-        kv_quant: KvQuantFormat::MlxAffine4BitG64,
-        micro_batch_tokens: 512,
-        ..WorkloadSpec::default()
-    };
-    let place_mlx = evaluate_placement(&PlacementInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mlx,
-        host: mac,
-        allocator: AllocatorModel::MlxUnified,
-        resident_weight_bytes: w_bytes,
-        aux_bytes: 0,
-        disk_footprint_bytes: w_bytes,
-        largest_tensor_bytes: None,
-        largest_tensor_is_lower_bound: false,
-        uninspected_max_shard_bytes: None,
-    })
-    .unwrap();
-    let mlx_ok = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: vec![make_receipt(
-            "mlx-kv4",
-            "psychedervish",
-            "mlx",
-            16_384,
-            vec!["--kv-bits 4"],
-        )],
-    };
-    let fc_mlx_ok = forecast_speed(&ForecastInput {
-        geometry: &llama,
-        quant: q4,
-        workload: &wl_mlx,
-        host: mac,
-        placement: &place_mlx,
-        receipts: &mlx_ok,
-        resident_weight_bytes: w_bytes,
-    });
-    assert_eq!(fc_mlx_ok.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(fc_mlx_ok.receipt_ids, vec!["mlx-kv4".to_string()]);
 }
 
 #[test]
@@ -6197,10 +4678,6 @@ fn wave9_nemotron_hybrid_override_pattern_preserves_feed_forward_only_blocks() {
         workload: &n56b_wl,
         host: mac,
         placement: &all_none_place,
-        receipts: &CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: Vec::new(),
-        },
         resident_weight_bytes: 256 * 1024 * 1024,
     });
     assert!(
@@ -6228,10 +4705,6 @@ fn wave9_tp2_replicated_vs_sharded_kv_and_unknown_interconnect_gate() {
     let tp2_base = hosts.find("glytchbot-tp2").unwrap();
     let catalog = load_embedded_quant_catalog().unwrap();
     let bf16 = catalog.find("BF16").unwrap();
-    let empty_receipts = CalibrationReceiptRegistry {
-        schema_version: 1,
-        receipts: Vec::new(),
-    };
 
     let make_profile = |id: &str, ranks: usize, bw: Option<f64>, lat: Option<f64>| {
         let mut p = tp2_base.clone();
@@ -6304,7 +4777,6 @@ fn wave9_tp2_replicated_vs_sharded_kv_and_unknown_interconnect_gate() {
                 workload: &wl,
                 host,
                 placement: &place,
-                receipts: &empty_receipts,
                 resident_weight_bytes: tiny_weights,
             });
             (place, fc)
@@ -6401,7 +4873,6 @@ fn wave9_tp2_replicated_vs_sharded_kv_and_unknown_interconnect_gate() {
         workload: &wl,
         host: &tp1,
         placement: &mla_place_1,
-        receipts: &empty_receipts,
         resident_weight_bytes: tiny_weights,
     })
     .theoretical_per_seq_tok_s
@@ -6412,7 +4883,6 @@ fn wave9_tp2_replicated_vs_sharded_kv_and_unknown_interconnect_gate() {
         workload: &wl,
         host: &tp2_fast,
         placement: &mla_place_2,
-        receipts: &empty_receipts,
         resident_weight_bytes: tiny_weights,
     })
     .theoretical_per_seq_tok_s
@@ -6422,224 +4892,6 @@ fn wave9_tp2_replicated_vs_sharded_kv_and_unknown_interconnect_gate() {
         (mla_ratio - 1.0).abs() < 0.05,
         "MLA KV-dominated TP2/TP1 ratio must stay ~1.0 (replicated latent KV), got {mla_ratio:.4}"
     );
-}
-
-#[test]
-/// Verifies Wave 9 `3096a22d1cb1`: exact-receipt TTFT only applies when receipt `prompt_tokens` matches the reference task prompt length (`V-IC-06`).
-///
-/// Accepts no arguments. Returns `()` after asserting that under `TaskProfile::StandardChat`
-/// (`ref_input = 8192`), a 32K receipt (`ttft_ms = 65548.5`) does NOT leak into `speed.ttft_ms`
-/// at `--ctx 32768`, whereas an 8K receipt (`ttft_ms = 16548.5`) DOES preserve `16548.5` at
-/// `--ctx 8192`. Panics on mismatch.
-fn wave9_receipt_ttft_requires_exact_prompt_length_match() {
-    let hosts = load_embedded_hardware_profiles().unwrap();
-    let mac = hosts.find("psychedervish").unwrap();
-    let catalog = load_embedded_quant_catalog().unwrap();
-    let q4 = catalog.find("Q4_K_M").unwrap();
-    let llama = sample_dense_gqa_geometry();
-    let w_bytes = 5 * GIB;
-
-    let make_case = |ctx: u64, prompt: u64, ttft_ms: f64| {
-        let wl = WorkloadSpec {
-            target_ctx: ctx,
-            concurrency: 1,
-            kv_quant: KvQuantFormat::Q8_0,
-            task_profile: TaskProfile::StandardChat,
-            ..WorkloadSpec::default()
-        };
-        let place = evaluate_placement(&PlacementInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl,
-            host: mac,
-            allocator: AllocatorModel::LlamaCppUnified,
-            resident_weight_bytes: w_bytes,
-            aux_bytes: 0,
-            disk_footprint_bytes: w_bytes,
-            largest_tensor_bytes: None,
-            largest_tensor_is_lower_bound: false,
-            uninspected_max_shard_bytes: None,
-        })
-        .unwrap();
-        let receipts = CalibrationReceiptRegistry {
-            schema_version: 1,
-            receipts: vec![CalibrationReceipt {
-                receipt_id: format!("rcpt-{prompt}"),
-                source_ref: "bench/latency-replay.json".to_string(),
-                run_id: format!("run-{prompt}"),
-                pp_run_id: None,
-                tg_run_id: None,
-                host_profile_id: "psychedervish".to_string(),
-                engine: "llamacpp".to_string(),
-                engine_version: "b5000".to_string(),
-                model_family: "llama".to_string(),
-                architecture_kind: ArchitectureKind::FullAttention,
-                quant: "Q4_K_M".to_string(),
-                effective_flags: vec![
-                    "--kv-unified".to_string(),
-                    "--cache-type-k q8_0".to_string(),
-                    "--cache-type-v q8_0".to_string(),
-                ],
-                prompt_tokens: prompt,
-                gen_tokens: 512,
-                concurrency: 1,
-                cache_state: CacheState::Cold,
-                metric_definitions: ReceiptMetricDefinitions {
-                    decode_scope: DecodeScope::PerSequence,
-                    ttft_definition: "prompt_eval_ms + first_decode_ms".to_string(),
-                    ttvt_definition: None,
-                },
-                pp_tok_s: 500.0,
-                tg_tok_s: 80.0,
-                ttft_ms: Some(ttft_ms),
-                ttvt_ms: None,
-                startup_peak_mib: None,
-                serving_peak_mib: None,
-            }],
-        };
-        forecast_speed(&ForecastInput {
-            geometry: &llama,
-            quant: q4,
-            workload: &wl,
-            host: mac,
-            placement: &place,
-            receipts: &receipts,
-            resident_weight_bytes: w_bytes,
-        })
-    };
-
-    // 32K receipt at --ctx 32768 with --task chat (8192 reference prompt): must NOT reuse 65548.5 ms.
-    let fc_32k = make_case(32_768, 32_768, 65_548.5);
-    assert_eq!(fc_32k.evidence_source, EvidenceSource::MeasuredMatch);
-    let ttft_32k = fc_32k.ttft_ms.expect("derived ttft_ms present");
-    assert!(
-        (ttft_32k - 65_548.5).abs() > 10_000.0,
-        "32K receipt TTFT (65548.5 ms) must not leak into 8K chat TTFT; got {ttft_32k:.2}"
-    );
-    assert!(
-        (ttft_32k - 16_400.0).abs() < 2_000.0,
-        "derived 8K chat TTFT at ~500 tok/s prefill should be ~16.4 s, got {ttft_32k:.2}"
-    );
-
-    // 8K receipt at --ctx 8192 with --task chat (8192 reference prompt): MUST preserve 16548.5 ms.
-    let fc_8k = make_case(8_192, 8_192, 16_548.5);
-    assert_eq!(fc_8k.evidence_source, EvidenceSource::MeasuredMatch);
-    assert_eq!(fc_8k.ttft_ms, Some(16_548.5));
-}
-
-#[test]
-/// Verifies Wave 9 `d0859eeeb50f`: receipt validation rejects mixed `pp_run_id`/`tg_run_id` provenance and `ttvt_ms` without `ttvt_definition` (`V-IC-07`).
-///
-/// Accepts no arguments. Returns `()` after asserting mixed-run JSON and Rust structs fail with
-/// `InvalidReceiptMetric`, undefined `ttvt_ms` fails with `MissingReceiptField`, and consistent
-/// single-run provenance passes validation. Panics on mismatch.
-fn wave9_receipt_validation_rejects_mixed_provenance_and_undefined_ttvt() {
-    use glassbox_calc::registry::{parse_calibration_receipts_json, validate_receipt_registry};
-
-    let base_json = serde_json::json!({
-        "schema_version": 1,
-        "receipts": [{
-            "receipt_id": "rcpt-base",
-            "source_ref": "bench/run-1.json",
-            "run_id": "run-1",
-            "host_profile_id": "psychedervish",
-            "engine": "llamacpp",
-            "engine_version": "b5000",
-            "model_family": "llama",
-            "architecture_kind": "full_attention",
-            "quant": "Q4_K_M",
-            "effective_flags": [],
-            "prompt_tokens": 8192,
-            "gen_tokens": 512,
-            "concurrency": 1,
-            "cache_state": "cold",
-            "metric_definitions": {
-                "decode_scope": "per_sequence",
-                "ttft_definition": "prompt_eval_ms + first_decode_ms",
-                "ttvt_definition": null
-            },
-            "pp_tok_s": 500.0,
-            "tg_tok_s": 80.0,
-            "ttft_ms": 16548.5,
-            "ttvt_ms": null,
-            "startup_peak_mib": null,
-            "serving_peak_mib": null
-        }]
-    });
-    assert!(parse_calibration_receipts_json(&base_json.to_string()).is_ok());
-
-    // 1. Mixed provenance: pp_run_id == run_id, tg_run_id == "other-run" -> rejected.
-    let mut mixed_tg = base_json.clone();
-    mixed_tg["receipts"][0]["pp_run_id"] = serde_json::json!("run-1");
-    mixed_tg["receipts"][0]["tg_run_id"] = serde_json::json!("other-run");
-    assert!(matches!(
-        parse_calibration_receipts_json(&mixed_tg.to_string()),
-        Err(CalcError::InvalidReceiptMetric {
-            field: "tg_run_id",
-            ..
-        })
-    ));
-
-    // 2. Mismatched pp_run_id -> rejected.
-    let mut mixed_pp = base_json.clone();
-    mixed_pp["receipts"][0]["pp_run_id"] = serde_json::json!("other-run");
-    assert!(matches!(
-        parse_calibration_receipts_json(&mixed_pp.to_string()),
-        Err(CalcError::InvalidReceiptMetric {
-            field: "pp_run_id",
-            ..
-        })
-    ));
-
-    // 3. Blank pp_run_id -> rejected.
-    let mut blank_pp = base_json.clone();
-    blank_pp["receipts"][0]["pp_run_id"] = serde_json::json!("   ");
-    assert!(matches!(
-        parse_calibration_receipts_json(&blank_pp.to_string()),
-        Err(CalcError::InvalidReceiptMetric {
-            field: "pp_run_id",
-            ..
-        })
-    ));
-
-    // 4. Matching pp_run_id & tg_run_id equal to run_id -> accepted.
-    let mut matching = base_json.clone();
-    matching["receipts"][0]["pp_run_id"] = serde_json::json!("run-1");
-    matching["receipts"][0]["tg_run_id"] = serde_json::json!("run-1");
-    let parsed_match = parse_calibration_receipts_json(&matching.to_string())
-        .expect("matching single-run provenance passes");
-    assert!(validate_receipt_registry(&parsed_match).is_ok());
-
-    // 5. Populated ttvt_ms with null ttvt_definition -> rejected.
-    let mut missing_ttvt_def = base_json.clone();
-    missing_ttvt_def["receipts"][0]["ttvt_ms"] = serde_json::json!(20000.0);
-    assert!(matches!(
-        parse_calibration_receipts_json(&missing_ttvt_def.to_string()),
-        Err(CalcError::MissingReceiptField {
-            field: "metric_definitions.ttvt_definition",
-            ..
-        })
-    ));
-
-    // 6. Populated ttvt_ms with blank ttvt_definition -> rejected.
-    let mut blank_ttvt_def = base_json.clone();
-    blank_ttvt_def["receipts"][0]["ttvt_ms"] = serde_json::json!(20000.0);
-    blank_ttvt_def["receipts"][0]["metric_definitions"]["ttvt_definition"] =
-        serde_json::json!("   ");
-    assert!(matches!(
-        parse_calibration_receipts_json(&blank_ttvt_def.to_string()),
-        Err(CalcError::MissingReceiptField {
-            field: "metric_definitions.ttvt_definition",
-            ..
-        })
-    ));
-
-    // 7. Populated ttvt_ms with non-empty ttvt_definition -> accepted.
-    let mut valid_ttvt = base_json;
-    valid_ttvt["receipts"][0]["ttvt_ms"] = serde_json::json!(20000.0);
-    valid_ttvt["receipts"][0]["metric_definitions"]["ttvt_definition"] =
-        serde_json::json!("ttft_ms + thinking_ms");
-    assert!(parse_calibration_receipts_json(&valid_ttvt.to_string()).is_ok());
 }
 
 #[test]

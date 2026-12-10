@@ -1,18 +1,16 @@
 //! Module: glassbox-calc two-number speed forecaster and report builder.
 //! File: forecaster.rs.
-//! Responsibility: Compute Theoretical roofline ceilings, Path A receipt-backed and Path B regime-derated Estimated forecasts, task durations, and ProjectionReport assembly.
+//! Responsibility: Compute Theoretical roofline ceilings, analytical bottleneck-regime Estimated forecasts, latencies, task durations, and ProjectionReport assembly.
 
 use crate::allocator::{PlacementInput, evaluate_placement, layer_per_rank_kv_bytes_per_token};
 use crate::error::CalcError;
 use crate::types::{
-    AllocatorModel, ArchitectureKind, AttentionKind, CacheState, CalibrationReceipt,
-    CalibrationReceiptRegistry, DecodeScope, EvidenceSource, FfnKind, GeometryCompleteness,
-    HardwareProfile, KernelRegime, KvQuantFormat, MemoryTopology, ModelGeometry, PlacementPlan,
-    ProjectionReport, ProjectionRow, QuantCatalog, QuantSpec, RowOrigin, SetupSummary,
-    SpeedForecast, SpeedRange, TaskDurationEstimate, TaskProfile, Verdict, WorkloadSpec,
+    AllocatorModel, AttentionKind, EvidenceSource, FfnKind, GeometryCompleteness, HardwareProfile,
+    KernelRegime, KvQuantFormat, MemoryTopology, ModelGeometry, PlacementPlan, ProjectionReport,
+    ProjectionRow, QuantCatalog, QuantSpec, RowOrigin, SetupSummary, SpeedForecast, SpeedRange,
+    TaskDurationEstimate, TaskProfile, Verdict, WorkloadSpec,
 };
 use crate::variants::{build_candidate_variants, select_recommended_row};
-use std::collections::BTreeMap;
 
 /// Reference prompt length for [`TaskProfile::StandardChat`] (`8,192` tokens).
 const STANDARD_CHAT_INPUT_TOKENS: u64 = 8_192;
@@ -28,10 +26,6 @@ const REASONING_VISIBLE_TOKENS: u64 = 5_120;
 const REASONING_OUTPUT_TOKENS: u64 = REASONING_THINKING_TOKENS + REASONING_VISIBLE_TOKENS;
 /// Midpoint quadrature segments used to integrate decode step times across growing context.
 const TASK_INTEGRATION_SEGMENTS: usize = 16;
-/// Default physical micro-batch token count assumed when a receipt omits physical microbatch flags (`llama.cpp` `-ub 512`).
-const DEFAULT_PHYSICAL_UBATCH_TOKENS: u64 = 512;
-/// Default `llama.cpp` logical batch token count assumed when a `llama.cpp` receipt omits `-b`/`--batch-size` (`2048`).
-const LLAMACPP_DEFAULT_LOGICAL_BATCH_TOKENS: u64 = 2048;
 
 /// Peak-to-sustained GPU bandwidth derating band applied only when `sustained_bw_gb_s` is absent.
 const PEAK_TO_SUSTAINED_LOW: f64 = 0.65;
@@ -72,8 +66,6 @@ pub struct ForecastInput<'a> {
     pub host: &'a HardwareProfile,
     /// Evaluated per-pool memory placement plan.
     pub placement: &'a PlacementPlan,
-    /// Single-run calibration receipt registry (embedded or user-supplied).
-    pub receipts: &'a CalibrationReceiptRegistry,
     /// Resident model weight bytes placed into memory.
     pub resident_weight_bytes: u64,
 }
@@ -93,8 +85,6 @@ pub struct ReportRequest<'a> {
     pub compare_engines: bool,
     /// Single-counted quantization catalog.
     pub catalog: &'a QuantCatalog,
-    /// Single-run calibration receipt registry.
-    pub receipts: &'a CalibrationReceiptRegistry,
     /// True when the inspected target is already present on local disk.
     pub is_local_source: bool,
 }
@@ -214,14 +204,15 @@ pub fn active_decode_weight_bytes(
     total_w
 }
 
-/// Computes the two-number (`Theoretical` + `Estimated`) throughput, latency, and task-duration forecast.
+/// Computes the two-number (`Theoretical` + `Estimated`) analytical throughput, latency, and task-duration forecast.
 ///
 /// Accepts `input: &ForecastInput<'_>`. Evaluates multi-bus hardware rooflines (GPU/unified, CPU
-/// RAM, PCIe, NVMe, and TP ring AllReduce) for `Theoretical` ceilings; resolves `Estimated` via
-/// **Path A** (exact receipt match or single-axis log-linear bracket interpolation, capped at
-/// `Theoretical`) or **Path B** (bottleneck-specific regime bands without double-derating
-/// `sustained_bw_gb_s`); and computes non-speculative `ttft_ms`, reasoning `ttvt_ms`, and
-/// context-integrated reference task duration in minutes. Returns [`SpeedForecast`]. Cannot fail.
+/// RAM, PCIe, NVMe, and TP ring AllReduce) for `Theoretical` ceilings; computes `Estimated` decode
+/// and prefill throughput ranges strictly through analytical bottleneck-regime derating without
+/// double-derating `sustained_bw_gb_s`; and derives non-speculative `ttft_ms`, reasoning `ttvt_ms`,
+/// and context-integrated reference task duration in minutes. Returns [`SpeedForecast`] (degrading
+/// cleanly to [`EvidenceSource::UnknownBandwidth`] when required hardware bandwidths are unknown).
+/// Cannot fail.
 pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
     let hw = extract_host_throughput(input.host, input.quant);
     let alpha_gpu = input.placement.alpha_gpu.clamp(0.0, 1.0);
@@ -278,48 +269,17 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
     let theo_agg = q / t_step_peak;
     let theo_prefill = compute_theoretical_prefill_tok_s(input, &hw, effective_ctx);
 
-    // Always compute non-speculative Path B decode throughput so speculative TTFT never derives
-    // first-token latency from steady-state speculative decode rates (`ADR-003`).
-    let (path_b_per_seq, path_b_regimes) =
+    let (est_per_seq, regime_bounds_used) =
         compute_path_b_decode_range(input, &hw, &step_at_target, theo_per_seq);
-    let base_non_spec_tg_mid =
-        geometric_midpoint(path_b_per_seq.low_tok_s, path_b_per_seq.high_tok_s);
-
-    let (
-        est_per_seq,
-        est_prefill,
-        evidence_source,
-        receipt_ids,
-        regime_bounds_used,
-        matched_receipt_ttft,
-    ) = match try_path_a_receipts(input, effective_ctx, theo_per_seq, theo_prefill) {
-        Some(path_a) => (
-            path_a.est_per_seq,
-            path_a.est_prefill,
-            path_a.evidence_source,
-            path_a.receipt_ids,
-            Vec::new(),
-            path_a.exact_ttft,
-        ),
-        None => {
-            let prefill = compute_path_b_prefill_range(theo_prefill, beta_cpu);
-            (
-                path_b_per_seq,
-                prefill,
-                EvidenceSource::RegimeEstimated,
-                Vec::new(),
-                path_b_regimes,
-                None,
-            )
-        }
-    };
+    let est_prefill = compute_path_b_prefill_range(theo_prefill, beta_cpu);
+    let evidence_source = EvidenceSource::RegimeEstimated;
 
     let est_agg = SpeedRange {
         low_tok_s: (est_per_seq.low_tok_s * q).min(theo_agg),
         high_tok_s: (est_per_seq.high_tok_s * q).min(theo_agg),
     };
 
-    // Derive decode scale factors relative to theoretical so context quadrature matches Path A/B.
+    // Derive decode scale factors relative to theoretical so context quadrature matches regime bounds.
     let eff_low_ratio = (est_per_seq.low_tok_s / theo_per_seq).clamp(1e-6, 1.0);
     let eff_high_ratio = (est_per_seq.high_tok_s / theo_per_seq).clamp(eff_low_ratio, 1.0);
 
@@ -347,22 +307,12 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
         0.0
     };
     let pp_mid = geometric_midpoint(est_prefill.low_tok_s, est_prefill.high_tok_s);
-    let tg_mid = geometric_midpoint(est_per_seq.low_tok_s, est_per_seq.high_tok_s);
-    let first_decode_tg_mid = if input.workload.enable_speculative {
-        base_non_spec_tg_mid
-    } else {
-        tg_mid
-    };
+    let first_decode_tg_mid = geometric_midpoint(est_per_seq.low_tok_s, est_per_seq.high_tok_s);
 
-    // Non-speculative TTFT = vision + prefill(L_uncached) + first decode token.
-    // Never derive first-token latency from steady-state speculative decode throughput (`ADR-003`).
-    // Reuse a measured receipt TTFT only when the receipt's prompt length equals `prompt_for_ttft`.
+    // Non-speculative TTFT = vision + prefill(L_uncached) + first non-speculative decode token.
+    // Analytical `compute_path_b_decode_range` is strictly non-speculative (`ADR-003`).
     let prompt_for_ttft = ref_input.min(effective_ctx);
-    let ttft_ms = if let Some((receipt_prompt_tokens, exact_ttft)) = matched_receipt_ttft
-        && receipt_prompt_tokens == prompt_for_ttft
-    {
-        Some(exact_ttft)
-    } else if pp_mid > 0.0 && first_decode_tg_mid > 0.0 {
+    let ttft_ms = if pp_mid > 0.0 && first_decode_tg_mid > 0.0 {
         let t_prefill = (prompt_for_ttft as f64) / pp_mid;
         let t_first_decode = 1.0 / first_decode_tg_mid;
         Some((vision_s + t_prefill + t_first_decode) * 1000.0)
@@ -445,7 +395,6 @@ pub fn forecast_speed(input: &ForecastInput<'_>) -> SpeedForecast {
         task_duration,
         task_duration_unavailable_reason,
         evidence_source,
-        receipt_ids,
         regime_bounds_used,
         unknown_reason: None,
     }
@@ -586,7 +535,6 @@ fn evaluate_variant_row(
         workload,
         host: req.host,
         placement: &placement,
-        receipts: req.receipts,
         resident_weight_bytes: variant.resident_weight_bytes,
     });
 
@@ -640,818 +588,7 @@ fn evaluate_variant_row(
     })
 }
 
-/// Canonical parsed workload flags extracted from a compatible [`CalibrationReceipt`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CanonicalEffectiveFlags {
-    kv_quant: KvQuantFormat,
-    mmap_duplication_case: bool,
-    kv_unified_pool: Option<bool>,
-    tp_size: usize,
-    physical_ubatch_tokens: u64,
-    logical_batch_tokens: Option<u64>,
-    vllm_max_num_batched_tokens: Option<u64>,
-    enable_speculative: bool,
-}
-
-/// Canonical comparable benchmark cohort key covering every non-prompt receipt axis.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ReceiptCohortKey {
-    host_profile_id_lower: String,
-    engine_lower: String,
-    engine_version: String,
-    model_family_lower: String,
-    architecture_kind: ArchitectureKind,
-    quant_lower: String,
-    concurrency: u32,
-    cache_state: CacheState,
-    gen_tokens: u64,
-    decode_scope: DecodeScope,
-    ttft_definition: String,
-    ttvt_definition: Option<String>,
-    canonical_flags: CanonicalEffectiveFlags,
-}
-
-impl ReceiptCohortKey {
-    /// Builds a deterministic [`ReceiptCohortKey`] from one validated receipt and its parsed flags.
-    ///
-    /// Accepts `receipt: &CalibrationReceipt` and `canonical_flags: CanonicalEffectiveFlags`.
-    /// Normalizes case-insensitive identifiers while preserving exact trimmed `engine_version`,
-    /// `gen_tokens`, metric definitions, and canonical flags so receipts from distinct benchmark
-    /// cohorts can never be mixed during matching or interpolation. Cannot fail.
-    fn from_receipt(
-        receipt: &CalibrationReceipt,
-        canonical_flags: CanonicalEffectiveFlags,
-    ) -> Self {
-        Self {
-            host_profile_id_lower: receipt.host_profile_id.trim().to_ascii_lowercase(),
-            engine_lower: receipt.engine.trim().to_ascii_lowercase(),
-            engine_version: receipt.engine_version.trim().to_string(),
-            model_family_lower: receipt.model_family.trim().to_ascii_lowercase(),
-            architecture_kind: receipt.architecture_kind,
-            quant_lower: receipt.quant.trim().to_ascii_lowercase(),
-            concurrency: receipt.concurrency,
-            cache_state: receipt.cache_state,
-            gen_tokens: receipt.gen_tokens,
-            decode_scope: receipt.metric_definitions.decode_scope,
-            ttft_definition: receipt
-                .metric_definitions
-                .ttft_definition
-                .trim()
-                .to_ascii_lowercase(),
-            ttvt_definition: receipt
-                .metric_definitions
-                .ttvt_definition
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase()),
-            canonical_flags,
-        }
-    }
-}
-
-/// Receipt-backed Path A forecast result returned by [`try_path_a_receipts`].
-struct PathAResult {
-    est_per_seq: SpeedRange,
-    est_prefill: SpeedRange,
-    evidence_source: EvidenceSource,
-    receipt_ids: Vec<String>,
-    /// Optional exact `(receipt_prompt_tokens, ttft_ms)` captured from an exact-match receipt.
-    exact_ttft: Option<(u64, f64)>,
-}
-
-/// Attempts Path A single-run receipt matching or strict single-axis log-linear bracket interpolation.
-///
-/// Accepts `input`, `effective_ctx`, `theo_per_seq`, and `theo_prefill`. Filters receipts strictly
-/// matching `(host_profile_id, engine, model_family, architecture_kind, quant, effective_flags,
-/// concurrency, Cold)`, groups eligible receipts by canonical [`ReceiptCohortKey`] (holding
-/// `engine_version`, `gen_tokens`, metric definitions, and parsed canonical flags fixed within each
-/// cohort), normalizes `Aggregate` decode rates to per-sequence, and returns `Some(PathAResult)`
-/// only on an exact single-cohort match or a strict single-cohort interior bracket
-/// `[r0.prompt_tokens < effective_ctx < r1.prompt_tokens]` (never extrapolating or mixing cohorts).
-/// Caps all returned rates at `Theoretical`. Cannot fail.
-fn try_path_a_receipts(
-    input: &ForecastInput<'_>,
-    effective_ctx: u64,
-    theo_per_seq: f64,
-    theo_prefill: f64,
-) -> Option<PathAResult> {
-    let target_engine = input.placement.allocator.engine_id();
-    let target_arch = input.geometry.architecture_kind();
-
-    let mut cohorts: BTreeMap<ReceiptCohortKey, Vec<&CalibrationReceipt>> = BTreeMap::new();
-    for r in &input.receipts.receipts {
-        if !(r
-            .host_profile_id
-            .eq_ignore_ascii_case(&input.host.profile_id)
-            && r.engine.eq_ignore_ascii_case(target_engine)
-            && r.model_family
-                .eq_ignore_ascii_case(&input.geometry.architecture_family)
-            && r.architecture_kind == target_arch
-            && r.quant.eq_ignore_ascii_case(&input.quant.quant_id)
-            && r.concurrency == input.workload.concurrency
-            && r.cache_state == CacheState::Cold)
-        {
-            continue;
-        }
-        let Some(canonical_flags) =
-            parse_and_validate_receipt_effective_flags(&r.effective_flags, input)
-        else {
-            continue;
-        };
-        let key = ReceiptCohortKey::from_receipt(r, canonical_flags);
-        cohorts.entry(key).or_default().push(r);
-    }
-
-    if cohorts.is_empty() {
-        return None;
-    }
-
-    for receipts in cohorts.values_mut() {
-        receipts.sort_by(|a, b| {
-            a.prompt_tokens
-                .cmp(&b.prompt_tokens)
-                .then_with(|| a.receipt_id.cmp(&b.receipt_id))
-        });
-    }
-
-    // 1. Exact prompt-length match within ONE deterministic cohort (prefer largest receipt count,
-    //    then lexicographical `ReceiptCohortKey`; never mix distinct cohorts into one range).
-    let mut best_exact: Option<(&ReceiptCohortKey, Vec<&CalibrationReceipt>)> = None;
-    for (key, receipts) in &cohorts {
-        let exact: Vec<&CalibrationReceipt> = receipts
-            .iter()
-            .copied()
-            .filter(|r| r.prompt_tokens == effective_ctx)
-            .collect();
-        if exact.is_empty() {
-            continue;
-        }
-        let is_better = match &best_exact {
-            None => true,
-            Some((best_key, best_vec)) => {
-                exact.len() > best_vec.len() || (exact.len() == best_vec.len() && key < *best_key)
-            }
-        };
-        if is_better {
-            best_exact = Some((key, exact));
-        }
-    }
-
-    if let Some((_, exact)) = best_exact {
-        let mut tg_min = f64::INFINITY;
-        let mut tg_max = 0.0_f64;
-        let mut pp_min = f64::INFINITY;
-        let mut pp_max = 0.0_f64;
-        let mut ids = Vec::with_capacity(exact.len());
-        let mut exact_ttft = None;
-
-        for r in &exact {
-            let tg = normalized_per_seq_decode(r);
-            tg_min = tg_min.min(tg);
-            tg_max = tg_max.max(tg);
-            pp_min = pp_min.min(r.pp_tok_s);
-            pp_max = pp_max.max(r.pp_tok_s);
-            ids.push(r.receipt_id.clone());
-            if exact_ttft.is_none()
-                && let Some(ttft_ms) = r.ttft_ms
-            {
-                exact_ttft = Some((r.prompt_tokens, ttft_ms));
-            }
-        }
-
-        let (tg_low, tg_high) = if exact.len() == 1 {
-            (
-                (tg_min * 0.97).min(theo_per_seq),
-                (tg_max * 1.03).min(theo_per_seq),
-            )
-        } else {
-            (tg_min.min(theo_per_seq), tg_max.min(theo_per_seq))
-        };
-        let (pp_low, pp_high) = if exact.len() == 1 {
-            (
-                (pp_min * 0.97).min(theo_prefill),
-                (pp_max * 1.03).min(theo_prefill),
-            )
-        } else {
-            (pp_min.min(theo_prefill), pp_max.min(theo_prefill))
-        };
-
-        return Some(PathAResult {
-            est_per_seq: SpeedRange {
-                low_tok_s: tg_low.min(tg_high),
-                high_tok_s: tg_high,
-            },
-            est_prefill: SpeedRange {
-                low_tok_s: pp_low.min(pp_high),
-                high_tok_s: pp_high,
-            },
-            evidence_source: EvidenceSource::MeasuredMatch,
-            receipt_ids: ids,
-            exact_ttft,
-        });
-    }
-
-    // 2. Strict interior single-axis log-linear bracket `[r0.prompt_tokens < effective_ctx < r1.prompt_tokens]`
-    //    searched strictly within each individual cohort (pick narrowest span, then lexicographical cohort key).
-    let mut best_bracket: Option<(
-        u64,
-        &ReceiptCohortKey,
-        &CalibrationReceipt,
-        &CalibrationReceipt,
-    )> = None;
-    for (key, receipts) in &cohorts {
-        let Some(lower) = receipts
-            .iter()
-            .copied()
-            .rfind(|r| r.prompt_tokens < effective_ctx)
-        else {
-            continue;
-        };
-        let Some(upper) = receipts
-            .iter()
-            .copied()
-            .find(|r| r.prompt_tokens > effective_ctx)
-        else {
-            continue;
-        };
-        let span = upper.prompt_tokens - lower.prompt_tokens;
-        let is_better = match best_bracket {
-            None => true,
-            Some((best_span, best_key, _, _)) => {
-                span < best_span || (span == best_span && key < best_key)
-            }
-        };
-        if is_better {
-            best_bracket = Some((span, key, lower, upper));
-        }
-    }
-
-    let (_, _, lower, upper) = best_bracket?;
-
-    let span = (upper.prompt_tokens - lower.prompt_tokens) as f64;
-    let frac = ((effective_ctx - lower.prompt_tokens) as f64) / span;
-
-    let tg0 = normalized_per_seq_decode(lower);
-    let tg1 = normalized_per_seq_decode(upper);
-    let interp_tg = ((1.0 - frac) * tg0.ln() + frac * tg1.ln()).exp();
-    let interp_pp = ((1.0 - frac) * lower.pp_tok_s.ln() + frac * upper.pp_tok_s.ln()).exp();
-
-    let tg_high = (interp_tg * 1.05).min(theo_per_seq);
-    let tg_low = (interp_tg * 0.95).min(tg_high);
-    let pp_high = (interp_pp * 1.05).min(theo_prefill);
-    let pp_low = (interp_pp * 0.95).min(pp_high);
-
-    Some(PathAResult {
-        est_per_seq: SpeedRange {
-            low_tok_s: tg_low,
-            high_tok_s: tg_high,
-        },
-        est_prefill: SpeedRange {
-            low_tok_s: pp_low,
-            high_tok_s: pp_high,
-        },
-        evidence_source: EvidenceSource::Interpolated,
-        receipt_ids: vec![lower.receipt_id.clone(), upper.receipt_id.clone()],
-        exact_ttft: None,
-    })
-}
-
-/// Validates and parses a receipt's `effective_flags` against the active engine, workload, and topology.
-///
-/// Accepts `effective_flags: &[String]` and `input: &ForecastInput<'_>`. Enforces a fail-closed,
-/// engine-scoped canonical workload allowlist over every token in `effective_flags`:
-/// - KV cache quantization: `--cache-type-k`/`-ctk` and `--cache-type-v`/`-ctv` (`llamacpp` /
-///   `llamacpp-partitioned` only), `--kv-cache-dtype` (`vllm` only), `--kv-bits` (`mlx` only),
-///   and generic `kv_quant=`/`kv_quant:`, defaulting to `F16` when omitted and rejecting
-///   asymmetric K/V types;
-/// - mmap residency mode: `--no-mmap`/`--mmap` (`llamacpp` / `llamacpp-partitioned` only) and
-///   generic `mmap_duplication_case=<bool>`, defaulting to `false`;
-/// - allocator KV pool mode: `--kv-unified`/`--no-kv-unified`/`partitioned` (`llamacpp` /
-///   `llamacpp-partitioned` only);
-/// - tensor-parallel rank count (`--tensor-parallel-size`, `-tp`, `tp=<n>`), requiring an explicit
-///   matching declaration whenever active GPU ranks `> 1`;
-/// - engine-specific batch controls kept strictly distinct:
-///   - `physical_ubatch_tokens`: `--ubatch-size`/`-ub`/`--micro-batch`/`--micro-batch-tokens`
-///     (`llamacpp` / `llamacpp-partitioned` only) or generic `micro_batch_tokens=`, defaulting to
-///     `512` when omitted and required to equal `input.workload.micro_batch_tokens`;
-///   - `logical_batch_tokens`: `--batch-size`/`-b`/`batch_tokens=` (`llamacpp` /
-///     `llamacpp-partitioned` only), defaulting to `Some(2048)` on `llama.cpp`, rejecting
-///     `logical < physical_ubatch_tokens` and non-default logical batch sizes;
-///   - `vllm_max_num_batched_tokens`: `--max-num-batched-tokens` (`vllm` only), required to equal
-///     `input.workload.micro_batch_tokens` when present and preserved in [`CanonicalEffectiveFlags`];
-/// - speculative decoding mode (`--speculative`, `--no-speculative`, `enable_speculative=<bool>`),
-///   defaulting to `false`.
-///
-/// Returns `Some(CanonicalEffectiveFlags)` when every token is recognized for the target engine
-/// and strictly matches `input`, or `None` on any unrecognized or cross-engine flag, extra
-/// positional token, blank entry, invalid value, conflicting duplicate declaration, or workload
-/// mismatch. Cannot fail.
-fn parse_and_validate_receipt_effective_flags(
-    effective_flags: &[String],
-    input: &ForecastInput<'_>,
-) -> Option<CanonicalEffectiveFlags> {
-    if effective_flags.iter().any(|entry| entry.trim().is_empty()) {
-        return None;
-    }
-
-    let is_llamacpp = matches!(
-        input.placement.allocator,
-        AllocatorModel::LlamaCppUnified | AllocatorModel::LlamaCppPartitioned
-    );
-    let is_vllm = input.placement.allocator == AllocatorModel::VllmPaged;
-    let is_mlx = input.placement.allocator == AllocatorModel::MlxUnified;
-
-    let tokens: Vec<&str> = effective_flags
-        .iter()
-        .flat_map(|entry| entry.split_ascii_whitespace())
-        .collect();
-
-    let mut k_quant: Option<KvQuantFormat> = None;
-    let mut v_quant: Option<KvQuantFormat> = None;
-    let mut unified_kv: Option<KvQuantFormat> = None;
-    let mut no_mmap: Option<bool> = None;
-    let mut kv_unified_pool: Option<bool> = None;
-    let mut tp_size: Option<usize> = None;
-    let mut physical_ubatch_tokens: Option<u64> = None;
-    let mut logical_batch_tokens: Option<u64> = None;
-    let mut vllm_max_num_batched_tokens: Option<u64> = None;
-    let mut enable_speculative: Option<bool> = None;
-
-    let mut i = 0;
-    while i < tokens.len() {
-        let lower = tokens[i].to_ascii_lowercase();
-
-        if let Some(val) = lower
-            .strip_prefix("--cache-type-k=")
-            .or_else(|| lower.strip_prefix("-ctk="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_receipt_kv_quant(val)?;
-            if !assign_consistent_opt(&mut k_quant, parsed) {
-                return None;
-            }
-        } else if lower == "--cache-type-k" || lower == "-ctk" {
-            if !is_llamacpp {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_receipt_kv_quant(next)?;
-            if !assign_consistent_opt(&mut k_quant, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--cache-type-v=")
-            .or_else(|| lower.strip_prefix("-ctv="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_receipt_kv_quant(val)?;
-            if !assign_consistent_opt(&mut v_quant, parsed) {
-                return None;
-            }
-        } else if lower == "--cache-type-v" || lower == "-ctv" {
-            if !is_llamacpp {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_receipt_kv_quant(next)?;
-            if !assign_consistent_opt(&mut v_quant, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower.strip_prefix("--kv-cache-dtype=") {
-            if !is_vllm {
-                return None;
-            }
-            let parsed = parse_receipt_kv_quant(val)?;
-            if !assign_consistent_opt(&mut unified_kv, parsed) {
-                return None;
-            }
-        } else if lower == "--kv-cache-dtype" {
-            if !is_vllm {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_receipt_kv_quant(next)?;
-            if !assign_consistent_opt(&mut unified_kv, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower.strip_prefix("--kv-bits=") {
-            if !is_mlx {
-                return None;
-            }
-            let parsed = parse_receipt_kv_quant(val)?;
-            if !assign_consistent_opt(&mut unified_kv, parsed) {
-                return None;
-            }
-        } else if lower == "--kv-bits" {
-            if !is_mlx {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_receipt_kv_quant(next)?;
-            if !assign_consistent_opt(&mut unified_kv, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("kv_quant=")
-            .or_else(|| lower.strip_prefix("kv_quant:"))
-        {
-            let parsed = parse_receipt_kv_quant(val)?;
-            if !assign_consistent_opt(&mut unified_kv, parsed) {
-                return None;
-            }
-        } else if matches!(lower.as_str(), "--no-mmap" | "no_mmap" | "no-mmap") {
-            if !is_llamacpp {
-                return None;
-            }
-            if !assign_consistent_opt(&mut no_mmap, true) {
-                return None;
-            }
-        } else if lower == "--mmap-duplication-case" {
-            if !assign_consistent_opt(&mut no_mmap, true) {
-                return None;
-            }
-        } else if matches!(lower.as_str(), "--mmap" | "mmap") {
-            if !is_llamacpp {
-                return None;
-            }
-            if !assign_consistent_opt(&mut no_mmap, false) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--no-mmap=")
-            .or_else(|| lower.strip_prefix("no_mmap="))
-            .or_else(|| lower.strip_prefix("no-mmap="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_receipt_bool(val)?;
-            if !assign_consistent_opt(&mut no_mmap, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("mmap_duplication_case=")
-            .or_else(|| lower.strip_prefix("--mmap-duplication-case="))
-        {
-            let parsed = parse_receipt_bool(val)?;
-            if !assign_consistent_opt(&mut no_mmap, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--mmap=")
-            .or_else(|| lower.strip_prefix("mmap="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_receipt_bool(val)?;
-            if !assign_consistent_opt(&mut no_mmap, !parsed) {
-                return None;
-            }
-        } else if matches!(lower.as_str(), "--kv-unified" | "kv_unified" | "kv-unified") {
-            if !is_llamacpp {
-                return None;
-            }
-            if !assign_consistent_opt(&mut kv_unified_pool, true) {
-                return None;
-            }
-        } else if matches!(
-            lower.as_str(),
-            "--no-kv-unified"
-                | "no_kv_unified"
-                | "no-kv-unified"
-                | "partitioned"
-                | "--kv-partitioned"
-        ) {
-            if !is_llamacpp {
-                return None;
-            }
-            if !assign_consistent_opt(&mut kv_unified_pool, false) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--kv-unified=")
-            .or_else(|| lower.strip_prefix("kv_unified="))
-            .or_else(|| lower.strip_prefix("kv-unified="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_receipt_bool(val)?;
-            if !assign_consistent_opt(&mut kv_unified_pool, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--tensor-parallel-size=")
-            .or_else(|| lower.strip_prefix("-tp="))
-            .or_else(|| lower.strip_prefix("tp="))
-        {
-            let parsed = parse_positive_usize(val)?;
-            if !assign_consistent_opt(&mut tp_size, parsed) {
-                return None;
-            }
-        } else if lower == "--tensor-parallel-size" || lower == "-tp" {
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_positive_usize(next)?;
-            if !assign_consistent_opt(&mut tp_size, parsed) {
-                return None;
-            }
-        } else if let Some(val) = lower.strip_prefix("micro_batch_tokens=") {
-            let parsed = parse_positive_u32(val)?;
-            if !assign_consistent_opt(&mut physical_ubatch_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--ubatch-size=")
-            .or_else(|| lower.strip_prefix("-ub="))
-            .or_else(|| lower.strip_prefix("--micro-batch="))
-            .or_else(|| lower.strip_prefix("--micro-batch-tokens="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_positive_u32(val)?;
-            if !assign_consistent_opt(&mut physical_ubatch_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if matches!(
-            lower.as_str(),
-            "--ubatch-size" | "-ub" | "--micro-batch" | "--micro-batch-tokens"
-        ) {
-            if !is_llamacpp {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_positive_u32(next)?;
-            if !assign_consistent_opt(&mut physical_ubatch_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if let Some(val) = lower
-            .strip_prefix("--batch-size=")
-            .or_else(|| lower.strip_prefix("-b="))
-            .or_else(|| lower.strip_prefix("batch_tokens="))
-        {
-            if !is_llamacpp {
-                return None;
-            }
-            let parsed = parse_positive_u32(val)?;
-            if !assign_consistent_opt(&mut logical_batch_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if matches!(lower.as_str(), "--batch-size" | "-b") {
-            if !is_llamacpp {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_positive_u32(next)?;
-            if !assign_consistent_opt(&mut logical_batch_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if let Some(val) = lower.strip_prefix("--max-num-batched-tokens=") {
-            if !is_vllm {
-                return None;
-            }
-            let parsed = parse_positive_u32(val)?;
-            if !assign_consistent_opt(&mut vllm_max_num_batched_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if lower == "--max-num-batched-tokens" {
-            if !is_vllm {
-                return None;
-            }
-            let next = tokens.get(i + 1)?;
-            i += 1;
-            let parsed = parse_positive_u32(next)?;
-            if !assign_consistent_opt(&mut vllm_max_num_batched_tokens, u64::from(parsed)) {
-                return None;
-            }
-        } else if matches!(
-            lower.as_str(),
-            "--speculative" | "speculative" | "--enable-speculative"
-        ) {
-            if !assign_consistent_opt(&mut enable_speculative, true) {
-                return None;
-            }
-        } else if matches!(
-            lower.as_str(),
-            "--no-speculative" | "no_speculative" | "no-speculative"
-        ) {
-            if !assign_consistent_opt(&mut enable_speculative, false) {
-                return None;
-            }
-        } else {
-            // Fail-closed: any unrecognized or unmodeled flag/token cannot establish receipt compatibility.
-            let val = lower
-                .strip_prefix("--speculative=")
-                .or_else(|| lower.strip_prefix("speculative="))
-                .or_else(|| lower.strip_prefix("enable_speculative="))
-                .or_else(|| lower.strip_prefix("--enable-speculative="))?;
-            let parsed = parse_receipt_bool(val)?;
-            if !assign_consistent_opt(&mut enable_speculative, parsed) {
-                return None;
-            }
-        }
-
-        i += 1;
-    }
-
-    let receipt_kv_quant = if k_quant.is_some() || v_quant.is_some() {
-        let k = k_quant.unwrap_or(KvQuantFormat::F16);
-        let v = v_quant.unwrap_or(KvQuantFormat::F16);
-        if k != v {
-            return None;
-        }
-        if unified_kv.is_some_and(|u| u != k) {
-            return None;
-        }
-        k
-    } else if let Some(u) = unified_kv {
-        u
-    } else {
-        // Real engine default when no KV quantization flag is passed (`llama.cpp`, `vLLM`, `MLX`).
-        KvQuantFormat::F16
-    };
-
-    if receipt_kv_quant != input.workload.kv_quant {
-        return None;
-    }
-
-    let receipt_no_mmap = no_mmap.unwrap_or(false);
-    if receipt_no_mmap != input.workload.mmap_duplication_case {
-        return None;
-    }
-
-    if kv_unified_pool == Some(true)
-        && input.placement.allocator == AllocatorModel::LlamaCppPartitioned
-    {
-        return None;
-    }
-    if kv_unified_pool == Some(false)
-        && input.placement.allocator == AllocatorModel::LlamaCppUnified
-    {
-        return None;
-    }
-
-    let active_ranks = active_gpu_ranks(input.placement);
-    let canonical_tp_size = if active_ranks > 1 {
-        if tp_size != Some(active_ranks) {
-            return None;
-        }
-        active_ranks
-    } else {
-        if let Some(tp) = tp_size
-            && tp != 1
-        {
-            return None;
-        }
-        1
-    };
-
-    let receipt_vllm_batched = if is_vllm {
-        if let Some(batched) = vllm_max_num_batched_tokens
-            && batched != input.workload.micro_batch_tokens
-        {
-            return None;
-        }
-        vllm_max_num_batched_tokens
-    } else {
-        None
-    };
-
-    let receipt_physical_ubatch = if is_vllm {
-        physical_ubatch_tokens
-            .or(receipt_vllm_batched)
-            .unwrap_or(DEFAULT_PHYSICAL_UBATCH_TOKENS)
-    } else {
-        physical_ubatch_tokens.unwrap_or(DEFAULT_PHYSICAL_UBATCH_TOKENS)
-    };
-    if receipt_physical_ubatch != input.workload.micro_batch_tokens {
-        return None;
-    }
-
-    let receipt_logical_batch = if is_llamacpp {
-        let logical = logical_batch_tokens.unwrap_or(LLAMACPP_DEFAULT_LOGICAL_BATCH_TOKENS);
-        let expected_logical = LLAMACPP_DEFAULT_LOGICAL_BATCH_TOKENS.max(receipt_physical_ubatch);
-        if logical < receipt_physical_ubatch || logical != expected_logical {
-            return None;
-        }
-        Some(logical)
-    } else {
-        None
-    };
-
-    let receipt_speculative = enable_speculative.unwrap_or(false);
-    if receipt_speculative != input.workload.enable_speculative {
-        return None;
-    }
-
-    Some(CanonicalEffectiveFlags {
-        kv_quant: receipt_kv_quant,
-        mmap_duplication_case: receipt_no_mmap,
-        kv_unified_pool,
-        tp_size: canonical_tp_size,
-        physical_ubatch_tokens: receipt_physical_ubatch,
-        logical_batch_tokens: receipt_logical_batch,
-        vllm_max_num_batched_tokens: receipt_vllm_batched,
-        enable_speculative: receipt_speculative,
-    })
-}
-
-/// Returns the number of active GPU ranks executing layers in a [`PlacementPlan`] (`>= 1`).
-///
-/// Accepts `placement: &PlacementPlan`. Returns `placement.gpu_pools.len()` when at least one
-/// layer is offloaded onto discrete GPU ranks, or `1` for unified-memory or CPU-only placements.
-/// Cannot fail.
-fn active_gpu_ranks(placement: &PlacementPlan) -> usize {
-    if placement.gpu_layers_offloaded > 0 && !placement.gpu_pools.is_empty() {
-        placement.gpu_pools.len()
-    } else {
-        1
-    }
-}
-
-/// Parses a receipt boolean flag value (`true`/`1`/`yes`/`on` vs. `false`/`0`/`no`/`off`).
-///
-/// Accepts `raw: &str`. Returns `Some(bool)` for recognized ASCII boolean tokens, or `None` for
-/// unrecognized values. Cannot fail.
-fn parse_receipt_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-/// Parses a strictly positive `u32` integer token from a receipt flag value.
-///
-/// Accepts `raw: &str`. Returns `Some(v)` when `raw` parses as a `u32` greater than `0`, or
-/// `None` on zero or parse error. Cannot fail.
-fn parse_positive_u32(raw: &str) -> Option<u32> {
-    raw.trim().parse::<u32>().ok().filter(|&v| v > 0)
-}
-
-/// Parses a strictly positive `usize` integer token from a receipt flag value.
-///
-/// Accepts `raw: &str`. Returns `Some(v)` when `raw` parses as a `usize` greater than `0`, or
-/// `None` on zero or parse error. Cannot fail.
-fn parse_positive_usize(raw: &str) -> Option<usize> {
-    raw.trim().parse::<usize>().ok().filter(|&v| v > 0)
-}
-
-/// Normalizes a receipt KV cache quantization flag value into [`KvQuantFormat`].
-///
-/// Accepts `raw: &str`. Maps `q8_0`/`q8` -> `Q8_0`, `q4_0`/`q4` -> `Q4_0`,
-/// `f16`/`fp16`/`bf16`/`auto` -> `F16`, `fp8`/`fp8_e4m3`/`fp8_e5m2` -> `Fp8`, and
-/// `4`/`4bit`/`mlx-4bit`/`mlx_affine_4bit_g64` -> `MlxAffine4BitG64`. Returns `None` on
-/// unrecognized values. Cannot fail.
-fn parse_receipt_kv_quant(raw: &str) -> Option<KvQuantFormat> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "q8_0" | "q8" => Some(KvQuantFormat::Q8_0),
-        "q4_0" | "q4" => Some(KvQuantFormat::Q4_0),
-        "f16" | "fp16" | "bf16" | "auto" => Some(KvQuantFormat::F16),
-        "fp8" | "fp8_e4m3" | "fp8_e5m2" => Some(KvQuantFormat::Fp8),
-        "4" | "4bit" | "mlx-4bit" | "mlx_affine_4bit_g64" => Some(KvQuantFormat::MlxAffine4BitG64),
-        _ => None,
-    }
-}
-
-/// Assigns `value` into an optional slot, rejecting conflicting duplicate declarations.
-///
-/// Accepts `slot: &mut Option<T>` and `value: T`. Sets `*slot = Some(value)` if empty, returning
-/// `true`; returns `true` if already equal to `value`, or `false` on conflict. Cannot fail.
-fn assign_consistent_opt<T: Copy + PartialEq>(slot: &mut Option<T>, value: T) -> bool {
-    match *slot {
-        None => {
-            *slot = Some(value);
-            true
-        }
-        Some(existing) => existing == value,
-    }
-}
-
-/// Normalizes a calibration receipt's decode rate to per-sequence tokens/sec.
-///
-/// Accepts `receipt: &CalibrationReceipt`. Divides `tg_tok_s` by `concurrency` when
-/// `decode_scope == DecodeScope::Aggregate`, or returns `tg_tok_s` directly for `PerSequence`.
-/// Cannot fail.
-fn normalized_per_seq_decode(receipt: &CalibrationReceipt) -> f64 {
-    match receipt.metric_definitions.decode_scope {
-        DecodeScope::PerSequence => receipt.tg_tok_s,
-        DecodeScope::Aggregate => receipt.tg_tok_s / f64::from(receipt.concurrency.max(1)),
-    }
-}
-
-/// Computes Path B bottleneck-regime estimated per-sequence decode range and applied regime labels.
+/// Computes analytical bottleneck-regime estimated per-sequence decode range and applied regime labels.
 ///
 /// Accepts `input`, resolved `hw`, `step` time components, and `theo_per_seq`. Skips the
 /// `peak->sustained` factor whenever `sustained_bw_gb_s` is already provided, applies low-bit
@@ -1560,7 +697,7 @@ fn compute_path_b_decode_range(
     )
 }
 
-/// Computes Path B estimated prefill throughput range capped at `theo_prefill`.
+/// Computes analytical bottleneck-regime estimated prefill throughput range capped at `theo_prefill`.
 ///
 /// Accepts `theo_prefill` and `beta_cpu` (CPU layer fraction). Returns [`SpeedRange`]. Cannot fail.
 fn compute_path_b_prefill_range(theo_prefill: f64, beta_cpu: f64) -> SpeedRange {
@@ -2004,7 +1141,6 @@ fn unknown_bandwidth_forecast(
         task_duration: None,
         task_duration_unavailable_reason,
         evidence_source: EvidenceSource::UnknownBandwidth,
-        receipt_ids: Vec::new(),
         regime_bounds_used: Vec::new(),
         unknown_reason: Some(reason.to_string()),
     }

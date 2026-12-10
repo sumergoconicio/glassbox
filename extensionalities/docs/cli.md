@@ -195,10 +195,9 @@ Glassbox needs no local inference runtime to run this check.
 | `--task <TASK>` | Reference task profile: `chat` (8K in + 4K out, overrides reasoning auto-detection) or `reasoning` (20K in + 25K thinking and visible out). Auto-detects reasoning when omitted. |
 | `--no-mmap` | Model startup memory duplication when memory mapping is disabled. |
 | `--format <FORMAT>` | Output format: `text` (default, 99-column jargon-free table) or `json` (`ProjectionReport` schema v1 JSON). |
-| `--verbose` | Append engineering pool math, receipt IDs, and latency breakdowns in text output. JSON output stays unchanged. |
+| `--verbose` | Append engineering pool math, bottleneck regimes, and latency breakdowns in text output. JSON output stays unchanged. |
 | `--offline` | Forbid all network access. Rejects remote Hugging Face targets with exit 1. |
 | `--profile-file <PATH>` | Optional custom `hardware_profiles.json` registry override (UTF-8 JSON, max 4 MiB). |
-| `--receipts-file <PATH>` | Optional custom `calibration_receipts.json` registry override (UTF-8 JSON, max 4 MiB). |
 
 Default `--kv-quant` selection follows `--engine`:
 - `llamacpp` and `llamacpp-partitioned` default to `q8_0`.
