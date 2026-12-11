@@ -64,6 +64,9 @@ class TreeTests(unittest.TestCase):
             ".github/workflows/glassbox-ci.yml": b"ours\n",
             "extensionalities/Cargo.toml": b"[workspace]\n",
             "extensionalities/README.md": b"downstream\n",
+            "extensionalities/UPSTREAM.json": b'{"commit":"pinned"}\n',
+            "firecrawl/anydoc/Cargo.toml": b'[package]\nname = "anydoc"\n',
+            "firecrawl/anydoc/src/lib.rs": b"pub fn pinned() {}\n",
             "README.md": b"upstream old\n",
             "old-only.txt": b"remove with upstream\n",
         }
@@ -109,6 +112,8 @@ class TreeTests(unittest.TestCase):
             ".cargo/config.toml": b'[build]\nbuild-dir = "upstream-target"\n',
             "extensionalities/README.md": b"must not win\n",
             "extensionalities/new.rs": b"must not be imported\n",
+            "firecrawl/anydoc/src/lib.rs": b"must not overwrite pinned anydoc\n",
+            "firecrawl/new.rs": b"must not be imported into firecrawl\n",
             ".github/workflows/new-upstream.yml": b"must not run\n",
             "new.rs": b"upstream code\n",
         })
@@ -118,6 +123,7 @@ class TreeTests(unittest.TestCase):
                              sync.oid(self.root, f"{self.base}:{path}"))
         entries = sync.tree_entries(self.root, result["tree"])
         self.assertNotIn(b"old-only.txt", entries)
+        self.assertNotIn(b"firecrawl/new.rs", entries)
         self.assertIn(b"new.rs", entries)
         self.assertEqual(sync.git(self.root, "show", result["tree"] + ":README.md"), b"new upstream\n")
         self.assertEqual(sync.git(self.root, "show", result["tree"] + ":.gitignore"),
@@ -178,6 +184,68 @@ class TreeTests(unittest.TestCase):
                 doc_head = self.commit(doc_files, self.base)
                 self.assertFalse(ci.needs_checks(self.root, self.base, doc_head))
 
+    def test_change_detection_selects_vendor_only_and_receipt_only_commits(self):
+        """Verify git diff change detection selects vendor-only and receipt-only commits independently.
+
+        Accepts only self (TreeTests).
+        Returns None after committing isolated changes under firecrawl/anydoc/ and
+        extensionalities/UPSTREAM.json and asserting ci.needs_checks returns True for each.
+        Raises AssertionError or sync.SyncError if Git fixture creation or relevance detection fails.
+        """
+        for label, changed_path, payload in (
+            ("vendor-source-only", "firecrawl/anydoc/src/lib.rs", b"pub fn updated() {}\n"),
+            ("vendor-manifest-only", "firecrawl/anydoc/Cargo.toml", b'[package]\nname = "anydoc"\nversion = "0.1.1"\n'),
+            ("receipt-only", "extensionalities/UPSTREAM.json", b'{"commit":"updated"}\n'),
+        ):
+            with self.subTest(case=label, path=changed_path):
+                head = self.commit({**self.files, changed_path: payload}, self.base)
+                self.assertTrue(ci.needs_checks(self.root, self.base, head))
+
+    def test_firecrawl_overlay_preserved_across_simulated_upstream_refresh(self):
+        """Verify upstream_sync.plan preserves the exact firecrawl/ tree SHA across overwrite, deletion, and symlink attacks.
+
+        Accepts only self (TreeTests).
+        Returns None after asserting exact firecrawl tree OID parity and overlay entry emission
+        across upstream overwrite, full deletion, and root symlink replacement, and rejecting a
+        non-directory base firecrawl entry.
+        Raises AssertionError or sync.SyncError if firecrawl protection regresses.
+        """
+        base_firecrawl_oid = sync.oid(self.root, f"{self.base}:firecrawl")
+
+        with self.subTest(case="upstream-overwrite-and-extra-file"):
+            upstream = self.upstream(**{
+                "firecrawl/anydoc/src/lib.rs": b"hostile upstream replacement\n",
+                "firecrawl/anydoc/extra.rs": b"hostile extra file\n",
+            })
+            result = sync.plan(self.root, self.base, upstream)
+            self.assertEqual(sync.oid(self.root, f"{result['tree']}:firecrawl"), base_firecrawl_oid)
+            self.assertNotIn(b"firecrawl/anydoc/extra.rs", sync.tree_entries(self.root, result["tree"]))
+            self.assertIn(
+                {"path": "firecrawl", "mode": "040000", "type": "tree", "sha": base_firecrawl_oid},
+                result["overlays"],
+            )
+
+        with self.subTest(case="upstream-deletes-firecrawl"):
+            upstream_files = {p: c for p, c in self.files.items() if not p.startswith("firecrawl/")}
+            upstream_files["README.md"] = b"refreshed upstream without firecrawl\n"
+            upstream = self.commit(upstream_files, self.base)
+            result = sync.plan(self.root, self.base, upstream)
+            self.assertEqual(sync.oid(self.root, f"{result['tree']}:firecrawl"), base_firecrawl_oid)
+
+        with self.subTest(case="upstream-replaces-firecrawl-with-symlink"):
+            upstream_files = {p: c for p, c in self.files.items() if not p.startswith("firecrawl/")}
+            upstream_files["firecrawl"] = ("120000", b"/outside")
+            upstream = self.commit(upstream_files, self.base)
+            result = sync.plan(self.root, self.base, upstream)
+            self.assertEqual(sync.oid(self.root, f"{result['tree']}:firecrawl"), base_firecrawl_oid)
+
+        with self.subTest(case="base-non-directory-firecrawl-rejected"):
+            bad_base_files = {p: c for p, c in self.files.items() if not p.startswith("firecrawl/")}
+            bad_base_files["firecrawl"] = ("120000", b"/outside")
+            bad_base = self.commit(bad_base_files)
+            with self.assertRaises(sync.SyncError):
+                sync.plan(self.root, bad_base, self.upstream())
+
     def test_upstream_protected_root_symlink_cannot_replace_downstream(self):
         files = {p: c for p, c in self.files.items() if not p.startswith("extensionalities/")}
         files["extensionalities"] = ("120000", b"/outside")
@@ -231,13 +299,15 @@ class TreeTests(unittest.TestCase):
         """Verify upstream deletion of protected trees and files does not remove downstream overlays.
 
         Accepts only self (TreeTests).
-        Returns None after asserting extensionalities, .github/README.md, and ignore guard survive.
+        Returns None after asserting extensionalities, firecrawl, .github/README.md, and ignore guard survive.
         Raises AssertionError or sync.SyncError if any protected path is dropped.
         """
         upstream = self.commit({"README.md": b"upstream only\n"}, self.base)
         result = sync.plan(self.root, self.base, upstream)
         self.assertEqual(sync.oid(self.root, result["tree"] + ":extensionalities"),
                          sync.oid(self.root, self.base + ":extensionalities"))
+        self.assertEqual(sync.oid(self.root, result["tree"] + ":firecrawl"),
+                         sync.oid(self.root, self.base + ":firecrawl"))
         self.assertEqual(sync.oid(self.root, result["tree"] + ":.github/README.md"),
                          sync.oid(self.root, self.base + ":.github/README.md"))
         self.assertEqual(result["overlays"][-1]["content"], "/extensionalities/dev/\n")
@@ -473,12 +543,13 @@ class GateTests(unittest.TestCase):
             self.assertEqual(accepted, values in valid, values)
 
     def test_real_workflow_checks_matrix_covers_linux_and_macos_with_caches_and_tessdata(self):
-        """Verify blocking Linux CI matrix and non-blocking manual macOS workflow caches and OCR setup.
+        """Verify blocking Linux CI matrix, pinned anydoc check ordering, and non-blocking manual macOS workflow setup.
 
         Accepts only self (GateTests).
-        Returns None after asserting Linux x64/ARM64 matrix legs, PDFium cache paths, and OCR setup
-        in glassbox-ci.yml, plus workflow_dispatch-only macos-latest execution, Homebrew OCR setup,
-        and macOS PDFium cache paths in glassbox-macos-ci.yml.
+        Returns None after asserting Linux x64/ARM64 matrix legs, PDFium cache paths, OCR setup,
+        and `sync_anydoc.py --check` ordering before `ci.py check` in glassbox-ci.yml, plus
+        workflow_dispatch-only macos-latest execution, Homebrew OCR setup, and macOS PDFium cache
+        paths in glassbox-macos-ci.yml.
         Raises AssertionError or OSError if either workflow file cannot be read or any contract regresses.
         """
         source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
@@ -504,6 +575,16 @@ class GateTests(unittest.TestCase):
         self.assertIn("~/.cache/pdfium-rs", cache_step)
         self.assertNotIn("~/Library/Caches/pdfium-rs", cache_step)
         self.assertNotIn("runner.os == 'macOS'", steps_section)
+
+        sync_check_idx = next(
+            idx for idx, step in enumerate(steps)
+            if "python3 -B extensionalities/scripts/sync_anydoc.py --check" in step
+        )
+        ci_check_idx = next(
+            idx for idx, step in enumerate(steps)
+            if "python3 -B extensionalities/scripts/ci.py check" in step
+        )
+        self.assertLess(sync_check_idx, ci_check_idx)
 
         macos_source = (ci.ROOT / ".github/workflows/glassbox-macos-ci.yml").read_text(encoding="utf-8")
         trigger_section = macos_source.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
@@ -646,36 +727,42 @@ class ChangesTests(unittest.TestCase):
         self.assertNotIn("litx-calc", arguments)
 
     def test_full_check_runs_automation_tests_rust_checks_and_smoke(self):
-        """Verify the check command runs scoped automation, driver, and installer tests, Cargo checks, and smoke.
+        """Verify the check command runs offline sync check, scoped unit tests, Cargo checks, and smoke.
 
         Accepts only self (ChangesTests) and mocks ci.run and ci.smoke.
-        Returns None after asserting exact command order and no harness references.
+        Returns None after asserting exact command order, sync_anydoc.py --check,
+        test_sync_anydoc.py registration, and no legacy harness references.
         Raises AssertionError when any required check is missing, misordered, or invokes verify-settling-in.py.
         """
         with patch.object(ci, "run") as run, patch.object(ci, "smoke") as smoke, patch.object(
                 sys, "argv", ["ci.py", "check"]):
             ci.main()
         commands = [call.args for call in run.call_args_list]
-        self.assertEqual(len(commands), 5)
+        self.assertEqual(len(commands), 6)
         self.assertEqual(
             commands[0],
+            ("python3", "-B", "extensionalities/scripts/sync_anydoc.py", "--check"),
+        )
+        self.assertEqual(
+            commands[1],
             (
                 "python3", "-B", "-m", "unittest",
                 "extensionalities/scripts/tests/test_automation.py",
                 "extensionalities/scripts/tests/test_inspect_extract_outputs_driver.py",
+                "extensionalities/scripts/tests/test_sync_anydoc.py",
                 "-v",
             ),
         )
         self.assertEqual(
-            commands[1],
+            commands[2],
             (
                 "python3", "-B", "-m", "unittest", "discover", "-s",
                 "extensionalities/scripts/tests", "-p", "test_install_helpers*.py", "-v",
             ),
         )
-        self.assertEqual(commands[2][:2], ("cargo", "clippy"))
-        self.assertEqual(commands[3][:2], ("cargo", "test"))
-        self.assertEqual(commands[4][:4], ("cargo", "build", "--locked", "--release"))
+        self.assertEqual(commands[3][:2], ("cargo", "clippy"))
+        self.assertEqual(commands[4][:2], ("cargo", "test"))
+        self.assertEqual(commands[5][:4], ("cargo", "build", "--locked", "--release"))
         for command in commands:
             self.assertFalse(
                 any("verify-settling-in.py" in arg for arg in command),
@@ -872,10 +959,10 @@ class ChangesTests(unittest.TestCase):
             self.assertTrue(Path(run.call_args.kwargs["env"][key]).is_relative_to(TARGET))
 
     def test_downstream_and_dependency_paths(self):
-        """Verify ci.relevant selects downstream code, manifests, and workflows while skipping docs.
+        """Verify ci.relevant selects downstream code, vendor overlay, receipt, manifests, and workflows while skipping docs.
 
         Accepts only self (ChangesTests).
-        Returns None after checking representative code, dependency, workflow, and docs paths.
+        Returns None after checking representative code, vendor, receipt, dependency, workflow, and docs paths.
         Raises AssertionError when any path is misclassified by ci.relevant.
         """
         for path in [
@@ -884,6 +971,9 @@ class ChangesTests(unittest.TestCase):
             "extensionalities/scripts/ci.py",
             "extensionalities/Cargo.toml",
             "extensionalities/Cargo.lock",
+            "extensionalities/UPSTREAM.json",
+            "firecrawl/anydoc/src/lib.rs",
+            "firecrawl/anydoc/Cargo.toml",
             "crates/liteparse/src/lib.rs",
             "crates/pdfium-sys/build.rs",
             "Cargo.toml",
@@ -901,6 +991,8 @@ class ChangesTests(unittest.TestCase):
             "extensionalities/atlas.json",
             "extensionalities/docs/automation.md",
             "extensionalities/.gitignore",
+            "extensionalities/UPSTREAM.json.bak",
+            "firecrawl-notes.md",
             "packages/node/README.md",
             "docs/index.md",
         ]:

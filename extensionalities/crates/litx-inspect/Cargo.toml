@@ -39,6 +39,8 @@ tokio = { version = "1", features = ["rt"] }
 # Match the inspected Go scorer's Unicode 15 letter and uppercase categories.
 unicode-general-category = "=0.6.0"
 liteparse = { path = "../../../crates/liteparse", features = ["tesseract"] }
+anydoc = { path = "../../../firecrawl/anydoc" }
+cfb = "0.14.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Test fixture writers only; no Parquet decoder is linked into runtime builds.

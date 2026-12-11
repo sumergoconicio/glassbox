@@ -89,6 +89,8 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
           key: glassbox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'extensionalities/Cargo.lock') }}
+      - name: Verify pinned anydoc snapshot
+        run: python3 -B extensionalities/scripts/sync_anydoc.py --check
       - run: python3 -B extensionalities/scripts/ci.py check
 
   gate:
