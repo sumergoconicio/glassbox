@@ -880,6 +880,319 @@ fn inspect_large_sparse_file_samples_by_default_and_honors_full_hash_and_fp_stem
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// Generates the deterministic W1 synthetic Office/ODF/RTF/EPUB/legacy corpus once per
+/// test binary under `extensionalities/target/tests/inspect_cli_anydoc_corpus`.
+///
+/// Accepts no parameters. Returns the directory path containing all generated synthetic
+/// fixtures. Panics if `python3` or `build_fixtures.py` fails.
+fn anydoc_corpus_dir() -> &'static Path {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = manifest_dir.join("../../fixtures/anydoc-office/build_fixtures.py");
+        let out_dir = manifest_dir.join("../../target/tests/inspect_cli_anydoc_corpus");
+        std::fs::create_dir_all(&out_dir).expect("create inspect_cli corpus dir");
+        let output = Command::new("python3")
+            .arg("-B")
+            .arg(&script)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .expect("invoke build_fixtures.py");
+        assert!(
+            output.status.success(),
+            "build_fixtures.py failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        out_dir
+    })
+}
+
+/// Runs the compiled Glassbox binary with `PATH=""` so external helpers cannot execute.
+///
+/// Accepts argument strings. Returns captured process output. Panics on spawn failure.
+fn run_scrubbed(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args(args)
+        .env("PATH", "")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap()
+}
+
+/// Computes IEEE 802.3 CRC-32 for building minimal pure-Rust stored-ZIP test fixtures.
+///
+/// Accepts raw entry bytes. Returns the 32-bit checksum. Performs no I/O and cannot fail.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Builds a minimal valid uncompressed (STORED) ZIP archive from `(name, body)` pairs.
+///
+/// Accepts ordered entry slices. Returns deterministic ZIP bytes suitable for synthetic
+/// OOXML/ODF template fixtures without extra test dependencies. Performs no I/O and cannot fail.
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let offset = buf.len() as u32;
+        let name_bytes = name.as_bytes();
+        let checksum = crc32(data);
+        let size = data.len() as u32;
+
+        // Local file header
+        buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // stored
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+        buf.extend_from_slice(data);
+
+        // Central directory file header
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // stored
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&checksum.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = buf.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    buf.extend_from_slice(&central);
+    // End of central directory record
+    buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+/// Verifies `inspect` classifies every new G2 Office variant, template, slideshow,
+/// legacy OLE2 document/deck/workbook, and RTF file accurately without body leakage.
+///
+/// Accepts no parameters. Runs `glassbox inspect` with `PATH=""` over all 17 G2 Office
+/// suffixes (`.docm`, `.dotx`, `.dotm`, `.ott`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`,
+/// `.potm`, `.otp`, `.doc`, `.rtf`, `.ppt`, `.pps`, `.pot`, `.xls`, `.xlsb`). Panics on
+/// unexpected exit code, wrong `format.type`, false `extension_mismatch`, or leaked body keys.
+#[test]
+fn inspect_classifies_every_g2_office_variant_without_body_leakage() {
+    let corpus = anydoc_corpus_dir();
+    let cases = [
+        ("macro_doc.docm", "office_docs", "docm"),
+        ("template_doc.dotx", "office_docs", "dotx"),
+        ("macro_template_doc.dotm", "office_docs", "dotm"),
+        ("template_odf.ott", "office_docs", "ott"),
+        ("legacy_word.doc", "office_docs", "doc"),
+        ("rich_memo.rtf", "office_docs", "rtf"),
+        ("deck_macro.pptm", "presentations", "pptm"),
+        ("show_modern.ppsx", "presentations", "ppsx"),
+        ("show_macro.ppsm", "presentations", "ppsm"),
+        ("template_deck.potx", "presentations", "potx"),
+        ("template_macro_deck.potm", "presentations", "potm"),
+        ("template_odp.otp", "presentations", "otp"),
+        ("legacy_deck.ppt", "presentations", "ppt"),
+        ("legacy_show.pps", "presentations", "pps"),
+        ("legacy_template.pot", "presentations", "pot"),
+        ("workbook_single.xls", "spreadsheets", "xls"),
+        ("workbook_single.xlsb", "spreadsheets", "xlsb"),
+    ];
+
+    for (filename, expected_type, expected_ext) in cases {
+        let path = corpus.join(filename);
+        let output = run_scrubbed(&["inspect", path.to_str().unwrap()]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{filename}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = json(&output);
+        assert_eq!(report["schema_version"], 3, "{filename}");
+        assert_eq!(report["kind"], "inspect", "{filename}");
+        assert_eq!(report["status"], "complete", "{filename}");
+        assert_eq!(report["format"]["type"], expected_type, "{filename}");
+        assert_eq!(report["format"]["extension"], expected_ext, "{filename}");
+        assert!(
+            report["format"].get("extension_mismatch").is_none(),
+            "{filename}: unexpected extension_mismatch: {report}"
+        );
+        assert_eq!(
+            report["readiness"]["extractable"], "supported",
+            "{filename}"
+        );
+        assert_eq!(report["readiness"]["encrypted"], "none", "{filename}");
+        assert_metadata_only(&report);
+    }
+}
+
+/// Verifies out-of-scope spreadsheet templates (`.xltx`, `.xltm`, `.ots`) stay unsupported
+/// and genuine byte-vs-suffix mismatches are flagged accurately during `inspect`.
+///
+/// Accepts no parameters. Writes synthetic `.xltx`, `.xltm`, and `.ots` packages under an
+/// ignored target scratch directory and inspects them alongside the corpus mismatch controls.
+/// Panics if a template reports supported or if genuine mismatches are missed.
+#[test]
+fn inspect_keeps_spreadsheet_templates_unsupported_and_flags_genuine_mismatches() {
+    let dir = workdir("inspect-templates-and-mismatches");
+
+    let xltx_bytes = build_stored_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"/></Types>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="TemplateSheet" sheetId="1"/></sheets></workbook>"#,
+        ),
+    ]);
+    let xltm_bytes = build_stored_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.template.macroEnabled.main+xml"/></Types>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="MacroTemplate" sheetId="1"/></sheets></workbook>"#,
+        ),
+    ]);
+    let ots_bytes = build_stored_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet-template",
+        ),
+        (
+            "content.xml",
+            br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="OtsSheet"/></office:spreadsheet></office:body></office:document-content>"#,
+        ),
+    ]);
+
+    for (name, bytes) in [
+        ("budget.xltx", xltx_bytes),
+        ("macro_budget.xltm", xltm_bytes),
+        ("calc_template.ots", ots_bytes),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let output = run_scrubbed(&["inspect", path.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        let report = json(&output);
+        assert_eq!(report["format"]["type"], "spreadsheets", "{name}");
+        assert_eq!(
+            report["readiness"]["extractable"], "unsupported",
+            "{name}: {report}"
+        );
+        assert_metadata_only(&report);
+    }
+
+    let corpus = anydoc_corpus_dir();
+    for (filename, expected_type, expected_ext) in [
+        ("mismatch_png_as_docx.docx", "images", "docx"),
+        ("mismatch_rtf_as_pdf.pdf", "office_docs", "pdf"),
+    ] {
+        let path = corpus.join(filename);
+        let output = run_scrubbed(&["inspect", path.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(0), "{filename}");
+        let report = json(&output);
+        assert_eq!(report["format"]["type"], expected_type, "{filename}");
+        assert_eq!(report["format"]["extension"], expected_ext, "{filename}");
+        assert_eq!(report["format"]["extension_mismatch"], true, "{filename}");
+        assert_metadata_only(&report);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies `inspect` reports `readiness.encrypted = "locked"` while keeping
+/// `readiness.extractable = "supported"` and leaking zero sentinel prose/cells across
+/// OLE `EncryptedPackage`, BIFF `FILEPASS`, and Word FIB `fEncrypted` inputs.
+///
+/// Accepts no parameters. Panics if encryption is not locked, capability is overwritten,
+/// or any sentinel leaks into stdout or stderr.
+#[test]
+fn inspect_reports_locked_encryption_and_leaks_zero_sentinels() {
+    let corpus = anydoc_corpus_dir();
+    let cases = [
+        (
+            "encrypted_ooxml.docx",
+            "office_docs",
+            "SECRET_OOXML_SENTINEL_4401",
+        ),
+        (
+            "encrypted_biff.xls",
+            "spreadsheets",
+            "SECRET_XLS_SENTINEL_7733",
+        ),
+        (
+            "encrypted_word.doc",
+            "office_docs",
+            "SECRET_WORD_SENTINEL_9911",
+        ),
+    ];
+
+    for (filename, expected_type, sentinel) in cases {
+        let path = corpus.join(filename);
+        let output = run_scrubbed(&["inspect", path.to_str().unwrap()]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{filename}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains(sentinel),
+            "{filename} leaked sentinel in stdout"
+        );
+        assert!(
+            !stderr.contains(sentinel),
+            "{filename} leaked sentinel in stderr"
+        );
+        let report = json(&output);
+        assert_eq!(report["format"]["type"], expected_type, "{filename}");
+        assert_eq!(report["readiness"]["encrypted"], "locked", "{filename}");
+        assert_eq!(
+            report["readiness"]["extractable"], "supported",
+            "{filename}: format capability must stay supported separately from lock"
+        );
+        assert_metadata_only(&report);
+    }
+}
+
 /// Verifies `inspect` accepts a flag-like filename after `--` while still rejecting prior content flags.
 ///
 /// Accepts no parameters and writes a temporary file literally named

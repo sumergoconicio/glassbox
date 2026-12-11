@@ -510,6 +510,274 @@ pub(crate) struct IdentityObservation {
     pub(crate) snapshot_link_binding: Option<HfSnapshotLinkBinding>,
 }
 
+/// Comparable descriptor-level identity captured from an admitted regular file.
+///
+/// Tracks byte length, modification time, and (on Unix) device and inode so callers can verify
+/// that an open descriptor refers to the exact admitted inode without in-place content mutation,
+/// even after the pathname on disk is unlinked or atomically replaced (which updates `st_nlink`
+/// and `st_ctime` on POSIX without modifying the unlinked inode's data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileIdentity {
+    /// Captures a comparable [`FileIdentity`] snapshot from filesystem metadata.
+    ///
+    /// Accepts `metadata` obtained from an already-opened file descriptor. Returns
+    /// [`FileIdentity`]. Performs no I/O and cannot fail.
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        let obs = observation(metadata);
+        Self {
+            length: obs.length,
+            modified: obs.modified,
+            #[cfg(unix)]
+            device: obs.device,
+            #[cfg(unix)]
+            inode: obs.inode,
+        }
+    }
+
+    /// Captures a comparable [`FileIdentity`] snapshot directly from an open regular file handle.
+    ///
+    /// Accepts a live [`std::fs::File`] handle. Queries descriptor metadata via `fstat` without
+    /// reopening any pathname. Returns `Err(InvalidInput)` when the descriptor is not a regular
+    /// file, or any metadata I/O error.
+    pub fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "admitted descriptor is not a regular file",
+            ));
+        }
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    /// Returns the regular-file byte length recorded in this identity snapshot.
+    ///
+    /// Accepts `&self`. Returns `u64`. Performs no I/O and cannot fail.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// Returns the Unix filesystem device identifier recorded in this snapshot.
+    ///
+    /// Accepts `&self`. Returns `u64`. Performs no I/O and cannot fail.
+    #[cfg(unix)]
+    pub fn device(&self) -> u64 {
+        self.device
+    }
+
+    /// Returns the Unix filesystem inode number recorded in this snapshot.
+    ///
+    /// Accepts `&self`. Returns `u64`. Performs no I/O and cannot fail.
+    #[cfg(unix)]
+    pub fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    /// Verifies that an open file descriptor still describes a regular file matching `self`.
+    ///
+    /// Accepts a live [`std::fs::File`] handle. Inspects descriptor metadata via `fstat` only
+    /// (never reopens by pathname). Returns `Ok(true)` when the handle is a regular file with
+    /// identical `(device, inode, length, modified)`, `Ok(false)` on any non-regular type or
+    /// in-place content mutation, or an I/O error.
+    pub fn matches_file(&self, file: &std::fs::File) -> std::io::Result<bool> {
+        let metadata = file.metadata()?;
+        Ok(metadata.is_file() && Self::from_metadata(&metadata) == *self)
+    }
+}
+
+/// Structured no-follow regular-file admission failure classification.
+#[derive(Debug)]
+pub(crate) enum AdmitOpenError {
+    /// Lexical path resolution or root-escape failure.
+    Path(std::io::Error),
+    /// Any ancestor or leaf symbolic link was encountered.
+    Symlink(std::io::Error),
+    /// The opened descriptor is not a regular file (directory, FIFO, socket, or device).
+    NotRegularFile,
+    /// A macOS dataless cloud placeholder was rejected without hydrating.
+    Dataless(std::io::Error),
+    /// Filesystem open or metadata I/O failure.
+    Io(std::io::Error),
+}
+
+impl AdmitOpenError {
+    /// Converts a structured admission error into an `std::io::Error`.
+    ///
+    /// Accepts `self`. Returns the underlying or synthesized `std::io::Error`. Performs no I/O.
+    pub(crate) fn into_io(self) -> std::io::Error {
+        match self {
+            Self::Path(err) | Self::Symlink(err) | Self::Dataless(err) | Self::Io(err) => err,
+            Self::NotRegularFile => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "input is not a regular file",
+            ),
+        }
+    }
+}
+
+/// One admitted read-only regular-file descriptor bound to its admission [`FileIdentity`].
+///
+/// Downstream stages clone and rewind this single descriptor instead of reopening the pathname,
+/// and verify post-read descriptor identity against [`Self::identity`].
+#[derive(Debug)]
+pub struct PinnedFile {
+    path: PathBuf,
+    file: std::fs::File,
+    identity: FileIdentity,
+    stat_identity: FileStatIdentity,
+}
+
+impl PinnedFile {
+    /// Opens and pins one regular file through no-follow admission.
+    ///
+    /// Accepts a caller-supplied path. Rejects symbolic links, non-regular files, and dataless
+    /// placeholders without hydrating or blocking on FIFOs. Returns [`PinnedFile`] or an
+    /// `std::io::Error`.
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        admit_regular_file(path).map_err(AdmitOpenError::into_io)
+    }
+
+    /// Wraps an already-opened regular file handle and verifies it still matches `identity`.
+    ///
+    /// Accepts the validated logical `path`, owned [`std::fs::File`], and expected
+    /// [`FileIdentity`]. Queries descriptor metadata via `fstat` without reopening `path`.
+    /// Returns `Err(InvalidInput)` for non-regular handles, `Err(InvalidData)` when the
+    /// descriptor no longer matches `identity`, or any metadata I/O error.
+    pub fn from_admitted(
+        path: PathBuf,
+        file: std::fs::File,
+        identity: FileIdentity,
+    ) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "admitted descriptor is not a regular file",
+            ));
+        }
+        let current = FileIdentity::from_metadata(&metadata);
+        if current != identity {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "admitted file descriptor identity mismatch",
+            ));
+        }
+        Ok(Self {
+            path,
+            file,
+            identity,
+            stat_identity: file_stat_identity(&metadata),
+        })
+    }
+
+    /// Wraps an already-opened regular file handle, capturing its current [`FileIdentity`].
+    ///
+    /// Accepts the logical `path` and owned [`std::fs::File`]. Verifies the descriptor refers to
+    /// a regular file via `fstat` without reopening `path`. Returns [`PinnedFile`] or an error.
+    pub fn from_file(path: PathBuf, file: std::fs::File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "admitted descriptor is not a regular file",
+            ));
+        }
+        let identity = FileIdentity::from_metadata(&metadata);
+        Ok(Self {
+            path,
+            file,
+            identity,
+            stat_identity: file_stat_identity(&metadata),
+        })
+    }
+
+    /// Returns the validated absolute path recorded at admission.
+    ///
+    /// Accepts `&self`. Returns `&Path`. Performs no I/O and cannot fail.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the regular-file byte length recorded at admission.
+    ///
+    /// Accepts `&self`. Returns `u64`. Performs no I/O and cannot fail.
+    pub fn len(&self) -> u64 {
+        self.identity.length()
+    }
+
+    /// Reports whether the admitted regular file had zero byte length at admission.
+    ///
+    /// Accepts `&self`. Returns `bool`. Performs no I/O and cannot fail.
+    pub fn is_empty(&self) -> bool {
+        self.identity.length() == 0
+    }
+
+    /// Returns the [`FileIdentity`] captured at admission.
+    ///
+    /// Accepts `&self`. Returns `&FileIdentity`. Performs no I/O and cannot fail.
+    pub fn identity(&self) -> &FileIdentity {
+        &self.identity
+    }
+
+    /// Returns a shared reference to the pinned read-only file descriptor.
+    ///
+    /// Accepts `&self`. Returns `&std::fs::File`. Performs no I/O and cannot fail.
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    /// Clones the pinned descriptor and rewinds it to byte offset `0` without reopening any path.
+    ///
+    /// Accepts `&self`. Returns a cloned [`std::fs::File`] positioned at byte `0`, or any
+    /// descriptor duplication / seek I/O error.
+    pub fn try_clone_rewound(&self) -> std::io::Result<std::fs::File> {
+        let mut cloned = self.file.try_clone()?;
+        cloned.seek(SeekFrom::Start(0))?;
+        Ok(cloned)
+    }
+
+    /// Verifies that the pinned descriptor still matches its admission [`FileIdentity`].
+    ///
+    /// Accepts `&self`. Queries `fstat` on the open descriptor (never reopens by pathname).
+    /// Returns `Ok(true)` when unchanged, `Ok(false)` on mutation, or an I/O error.
+    pub fn verify_descriptor_identity(&self) -> std::io::Result<bool> {
+        self.identity.matches_file(&self.file)
+    }
+
+    /// Builds an internal [`IdentityObservation`] from this admitted file's initial stat snapshot.
+    ///
+    /// Accepts `&self`. Returns [`IdentityObservation`]. Performs no I/O and cannot fail.
+    pub(crate) fn identity_observation(&self) -> IdentityObservation {
+        IdentityObservation {
+            stat: self.stat_identity.clone(),
+            snapshot_link_binding: None,
+        }
+    }
+
+    /// Clones and rewinds this pinned descriptor into a [`PinnedInspectSource`] for metadata reuse.
+    ///
+    /// Accepts `&self`. Never reopens the pathname. Returns [`PinnedInspectSource`] or an I/O error.
+    pub(crate) fn to_inspect_source(&self) -> std::io::Result<PinnedInspectSource> {
+        let file = self.try_clone_rewound()?;
+        Ok(PinnedInspectSource {
+            path: self.path.clone(),
+            file,
+            file_len: self.identity.length(),
+            initial_identity: Some(self.stat_identity.clone()),
+            snapshot_link_binding: None,
+        })
+    }
+}
+
 /// Captures identity and modification facts from filesystem metadata.
 ///
 /// Accepts metadata from an opened handle or a no-follow path query. Returns
@@ -902,6 +1170,68 @@ pub(crate) fn validate_regular_file(path: &Path) -> std::io::Result<(PathBuf, u6
         ));
     }
     Ok((absolute, metadata.len()))
+}
+
+/// Admits and pins one ordinary regular file through anchored no-follow opening.
+///
+/// Accepts a caller-supplied path. Rejects symbolic links (including before `..` folding),
+/// non-regular files (directories, FIFOs, sockets, device nodes), and macOS dataless cloud
+/// placeholders without hydrating. Returns a [`PinnedFile`] bound to the opened descriptor's
+/// [`FileIdentity`], or a structured [`AdmitOpenError`].
+pub(crate) fn admit_regular_file(path: &Path) -> Result<PinnedFile, AdmitOpenError> {
+    let _no_materialize = NoMaterializeGuard::enter().map_err(AdmitOpenError::Io)?;
+    let absolute = resolve_no_symlink_path(path).map_err(|reject| match reject {
+        PathReject::Path(err) => AdmitOpenError::Path(err),
+        PathReject::Symlink(err) => AdmitOpenError::Symlink(err),
+        PathReject::Open(err) => AdmitOpenError::Io(err),
+    })?;
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "x86_64"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    let file = open_no_follow_anchored_reject(&absolute).map_err(|reject| match reject {
+        PathReject::Path(err) => AdmitOpenError::Path(err),
+        PathReject::Symlink(err) => AdmitOpenError::Symlink(err),
+        PathReject::Open(err) if err.to_string().contains("dataless") => {
+            AdmitOpenError::Dataless(err)
+        }
+        PathReject::Open(err) => AdmitOpenError::Io(err),
+    })?;
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "x86_64"
+            )
+        ),
+        target_os = "macos"
+    )))]
+    let file = open_no_follow(&absolute).map_err(AdmitOpenError::Io)?;
+    if is_dataless_descriptor(&file).map_err(AdmitOpenError::Io)? {
+        return Err(AdmitOpenError::Dataless(dataless_placeholder_error()));
+    }
+    let metadata = file.metadata().map_err(AdmitOpenError::Io)?;
+    if !metadata.is_file() {
+        return Err(AdmitOpenError::NotRegularFile);
+    }
+    let identity = FileIdentity::from_metadata(&metadata);
+    Ok(PinnedFile {
+        path: absolute,
+        file,
+        identity,
+        stat_identity: file_stat_identity(&metadata),
+    })
 }
 
 /// Reports whether `segment` is a safe single Hugging Face org or repo name token.
@@ -2804,6 +3134,7 @@ pub(crate) fn verify_unchanged_after_read(
 /// during hashing. Delegates to [`verify_unchanged_after_read`] without a pinned
 /// handle. Returns `false` on any symlink, open, metadata, target-binding, or
 /// identity mismatch.
+#[cfg(test)]
 pub(crate) fn verify_identity(path: &Path, expected: &IdentityObservation) -> bool {
     verify_unchanged_after_read(path, None, expected)
 }

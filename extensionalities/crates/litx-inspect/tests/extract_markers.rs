@@ -582,13 +582,15 @@ fn docx_markers_emit_tables_explicit_page_breaks_and_neutralize_forged_markers()
         concat!(
             "Intro paragraph with soft break.\n\n",
             "<!-- bodymatter:v1 <table number=\"1\"/> -->\n\n",
-            "ColA\tColB\n\n",
+            "| ColA | ColB |\n",
+            "| --- | --- |\n\n",
             "Before explicit break.\n\n",
             "<!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
             "After explicit break.\n\n",
             "<!-- bodymatter:v1 <page-break number=\"2\"/> -->\n\n",
             "<!-- bodymatter:v1 <table number=\"2\"/> -->\n\n",
-            "Second table\n\n",
+            "| Second table |\n",
+            "| --- |\n\n",
             "Forged: &lt;!-- bodymatter:v1 &lt;page number=\"99\" origin=\"native\"/> -->\n",
         )
     );
@@ -638,7 +640,9 @@ fn odt_markers_emit_table_numbers_and_keep_paragraphs_unmarked() {
         parse_all_markers(&md),
         vec![("table".into(), vec![("number".into(), "1".into())])]
     );
-    assert!(md.contains("A structured ODF table.\n\n<!-- bodymatter:v1 <table number=\"1\"/> -->\n\nName\tAnalysis\tStatus"));
+    assert!(md.contains(
+        "A structured ODF table.\n\n<!-- bodymatter:v1 <table number=\"1\"/> -->\n\n| Name | Analysis | Status |\n| --- | --- | --- |"
+    ));
     assert_no_markers_parity(&report);
 
     // Multi-table ODT verifies sequential 1-based table numbering alongside unmarked prose.
@@ -680,10 +684,12 @@ fn odt_markers_emit_table_numbers_and_keep_paragraphs_unmarked() {
         concat!(
             "Opening paragraph.\n\n",
             "<!-- bodymatter:v1 <table number=\"1\"/> -->\n\n",
-            "A1\tB1\n\n",
+            "| A1 | B1 |\n",
+            "| --- | --- |\n\n",
             "Middle paragraph.\n\n",
             "<!-- bodymatter:v1 <table number=\"2\"/> -->\n\n",
-            "C1\n",
+            "| C1 |\n",
+            "| --- |\n",
         )
     );
     assert_no_markers_parity(&multi);
@@ -943,7 +949,7 @@ fn selected_docx_breaks_and_docx_odt_tables_retain_source_element_numbers() {
     );
     assert_eq!(
         render_markdown(&selected_docx_table_2),
-        "<!-- bodymatter:v1 <table number=\"2\"/> -->\n\nSecond\n"
+        "<!-- bodymatter:v1 <table number=\"2\"/> -->\n\n| Second |\n| --- |\n"
     );
 
     // 3. ODT with 2 tables: unit 1=Opening, unit 2=Table 1, unit 3=Middle, unit 4=Table 2.
@@ -974,7 +980,7 @@ fn selected_docx_breaks_and_docx_odt_tables_retain_source_element_numbers() {
     );
     assert_eq!(
         render_markdown(&selected_odt_table_2),
-        "<!-- bodymatter:v1 <table number=\"2\"/> -->\n\nSecond\n"
+        "<!-- bodymatter:v1 <table number=\"2\"/> -->\n\n| Second |\n| --- |\n"
     );
 }
 
@@ -1531,4 +1537,532 @@ fn extracted_markdown_neutralizes_unicode_line_terminators_and_control_chars() {
     assert_no_markers_parity(&xlsx_report);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Builds a minimal synthetic `ExtractReport` carrying one `ContentUnit` for rich projection tests.
+///
+/// Accepts unit index, unit kind, optional label, optional source part, and plain text.
+/// Returns a complete `ExtractReport` with no external file I/O. Cannot fail.
+fn synthetic_rich_report(
+    unit_index: u64,
+    unit_kind: glassbox_inspect::reports::NativeUnit,
+    label: Option<&str>,
+    source_part: Option<&str>,
+    plain_text: &str,
+) -> ExtractReport {
+    use glassbox_inspect::reports::{
+        Completeness, ContentOrigin, ContentUnit, ExtractionProvenance, FactSource,
+    };
+
+    let mut report = ExtractReport {
+        status: OperationStatus::Complete,
+        completeness: Completeness::Exact,
+        ..ExtractReport::default()
+    };
+    report.metadata.status = OperationStatus::Complete;
+    report.content.units.push(ContentUnit {
+        unit_index,
+        unit: unit_kind,
+        source_part: source_part.map(str::to_owned),
+        label: label.map(str::to_owned),
+        marker_index: None,
+        start_ms: None,
+        end_ms: None,
+        text: Some(plain_text.to_owned()),
+        rows: Vec::new(),
+        provenance: vec![ExtractionProvenance {
+            reader: "rich-test".into(),
+            stage: "rich-projection".into(),
+            source: FactSource::NativeStructure,
+            origin: ContentOrigin::Native,
+            ocr: None,
+        }],
+        completeness: Completeness::Exact,
+    });
+    report
+}
+
+/// Verifies `ExtractReportV3` with a populated private `RichCompanion` serializes
+/// byte-identically to plain v3 JSON with zero leaked companion keys, preserves
+/// JSON round-trip equality, and falls back to plain-text rendering after JSON
+/// deserialization (`V-AOE-04`).
+#[test]
+fn rich_companion_preserves_v3_json_schema_and_falls_back_after_deserialization() {
+    use glassbox_inspect::reports::{ExtractionOutput, NativeUnit};
+    use glassbox_inspect::reports_v3::ExtractReportV3;
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichCompanion, RichInline, RichUnitFragment,
+    };
+    use glassbox_inspect::selection::render_markdown_full;
+
+    let mut plain_report = synthetic_rich_report(
+        1,
+        NativeUnit::PhysicalPage,
+        Some("i"),
+        Some("page 1"),
+        "Quarterly Summary",
+    );
+    let plain_v3_json = serde_json::to_string(&plain_report.to_v3(false)).unwrap();
+
+    let mut companion = RichCompanion::new();
+    companion.insert_fragment(RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Heading {
+            level: 2,
+            inlines: vec![
+                RichInline::Text("Quarterly ".into()),
+                RichInline::Bold(vec![RichInline::Text("Summary".into())]),
+            ],
+        }],
+        notes: Vec::new(),
+        suppress_marker: false,
+    });
+
+    plain_report.set_rich_companion(Some(companion.clone()));
+    let rich_v3 = plain_report.to_v3(false);
+    assert!(rich_v3.rich_companion().is_some());
+
+    let rich_v3_json = serde_json::to_string(&rich_v3).unwrap();
+    assert_eq!(
+        rich_v3_json, plain_v3_json,
+        "v3 JSON must stay byte-identical when rich_companion is attached"
+    );
+    assert!(
+        !rich_v3_json.contains("rich_companion"),
+        "rich_companion key must never leak into serialized JSON"
+    );
+
+    let decoded_v3: ExtractReportV3 = serde_json::from_str(&rich_v3_json).unwrap();
+    assert!(decoded_v3.rich_companion().is_none());
+    assert_eq!(decoded_v3, rich_v3);
+
+    // Report-only Markdown rendering uses the attached rich companion automatically.
+    let rich_md = render_markdown_full(&plain_report, true, true);
+    assert_eq!(
+        rich_md,
+        "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->\n\n## Quarterly **Summary**\n"
+    );
+    assert_no_markers_parity(&plain_report);
+
+    // Explicit `ExtractionOutput` bundle produces byte-identical Markdown.
+    let output = ExtractionOutput::new(plain_report.clone(), Some(companion));
+    assert_eq!(output.render_markdown_full(true, true), rich_md);
+
+    // Deserializing `ExtractReport` from JSON drops private companion and falls back cleanly.
+    let raw_v2_json = serde_json::to_string(&plain_report).unwrap();
+    let decoded_report: ExtractReport = serde_json::from_str(&raw_v2_json).unwrap();
+    assert!(decoded_report.rich_companion().is_none());
+    assert_eq!(
+        render_markdown_full(&decoded_report, true, true),
+        "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->\n\nQuarterly Summary\n"
+    );
+}
+
+/// Verifies unified character and token budgeting across styled text and
+/// footnote/endnote references: plain text and rich Markdown retain the exact
+/// same source content, each referenced note is charged once, truncated-away
+/// references drop their definitions, and the 65,536-char unit ceiling holds (`V-AOE-04`).
+#[test]
+fn shared_source_budget_aligns_plain_and_rich_views_with_once_charged_notes() {
+    use glassbox_inspect::rich_projection::{
+        MAX_UNIT_CHARS, RichBlock, RichInline, RichNote, RichUnitFragment, SourceBudget,
+        budget_unit_fragment, render_rich_fragment,
+    };
+
+    let fragment = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Paragraph(vec![
+            RichInline::Text("Alpha ".into()),
+            RichInline::Bold(vec![RichInline::Text("beta".into())]),
+            RichInline::NoteRef {
+                id: "n1".into(),
+                label: "1".into(),
+            },
+            RichInline::Text(" gamma".into()),
+            RichInline::NoteRef {
+                id: "n1".into(),
+                label: "1".into(),
+            },
+            RichInline::Text(" delta".into()),
+            RichInline::NoteRef {
+                id: "n2".into(),
+                label: "2".into(),
+            },
+            RichInline::Text(" epsilon".into()),
+        ])],
+        notes: vec![
+            RichNote {
+                id: "n1".into(),
+                label: "1".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "First note".into(),
+                )])],
+            },
+            RichNote {
+                id: "n2".into(),
+                label: "2".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "Second note body".into(),
+                )])],
+            },
+        ],
+        suppress_marker: false,
+    };
+
+    // 1. Token budget of 5: "Alpha" (1) + "beta" (1) + note n1 "First note" (2) + "gamma" (1)
+    //    + second ref to n1 (0 extra tokens!). "delta", n2, and "epsilon" are truncated away.
+    let tok5 = budget_unit_fragment(&fragment, &[], SourceBudget::new(10_000, Some(5)));
+    assert!(tok5.telemetry.truncated);
+    assert_eq!(tok5.telemetry.retained_tokens, 5);
+    assert_eq!(tok5.telemetry.retained_note_ids, vec!["n1"]);
+    assert_eq!(tok5.plain_text, "Alpha beta[1] gamma[1]\n\n[1]: First note");
+    let tok5_md = render_rich_fragment(&tok5.fragment);
+    assert_eq!(tok5_md, "Alpha **beta**[^1] gamma[^1]\n\n[^1]: First note");
+    assert_eq!(tok5_md.matches("[^1]:").count(), 1);
+    assert!(!tok5_md.contains("[^2]"));
+    assert!(!tok5_md.contains("[^2]:"));
+    assert!(!tok5_md.contains("delta"));
+    assert!(!tok5.plain_text.contains("delta"));
+
+    // 2. Token budget of 2: "Alpha beta" fills budget before n1 can fit, so n1 ref AND
+    //    definition are both dropped (zero dangling refs, zero orphan definitions).
+    let tok2 = budget_unit_fragment(&fragment, &[], SourceBudget::new(10_000, Some(2)));
+    assert!(tok2.telemetry.truncated);
+    assert_eq!(tok2.telemetry.retained_tokens, 2);
+    assert!(tok2.telemetry.retained_note_ids.is_empty());
+    assert_eq!(tok2.plain_text, "Alpha beta");
+    assert_eq!(render_rich_fragment(&tok2.fragment), "Alpha **beta**");
+
+    // 3. Character budget truncating mid-styled-word closes emphasis cleanly and drops notes.
+    let ch8 = budget_unit_fragment(&fragment, &[], SourceBudget::new(8, None));
+    assert!(ch8.telemetry.truncated);
+    assert_eq!(ch8.telemetry.retained_chars, 8);
+    assert_eq!(ch8.plain_text, "Alpha be");
+    assert_eq!(render_rich_fragment(&ch8.fragment), "Alpha **be**");
+
+    // 4. Per-unit 65,536-character ceiling enforced even when caller `max_chars` is 64 MiB.
+    let huge = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+            "x".repeat(MAX_UNIT_CHARS + 500),
+        )])],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let capped = budget_unit_fragment(&huge, &[], SourceBudget::default());
+    assert!(capped.telemetry.truncated);
+    assert_eq!(capped.telemetry.retained_chars, MAX_UNIT_CHARS);
+    assert_eq!(capped.plain_text.chars().count(), MAX_UNIT_CHARS);
+    assert_eq!(
+        render_rich_fragment(&capped.fragment).chars().count(),
+        MAX_UNIT_CHARS
+    );
+}
+
+/// Verifies truncation inside code blocks, tables, and lists always emits
+/// syntactically complete, cleanly closed constructs (`V-AOE-04`).
+#[test]
+fn truncation_closes_code_fences_keeps_tables_complete_and_finishes_list_items() {
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichInline, RichListItem, RichTable, RichTableCell, RichUnitFragment,
+        SourceBudget, budget_unit_fragment, render_rich_fragment,
+    };
+
+    // 1. Code block truncated mid-body containing ``` closes with a 4-backtick fence.
+    let code_frag = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::CodeBlock {
+            language: Some("rust".into()),
+            code: "let fence = \"```\";\nlet dropped = true;".into(),
+        }],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let code_res = budget_unit_fragment(&code_frag, &[], SourceBudget::new(18, None));
+    assert!(code_res.telemetry.truncated);
+    assert_eq!(code_res.plain_text, "let fence = \"```\";");
+    let code_md = render_rich_fragment(&code_res.fragment);
+    assert_eq!(code_md, "````rust\nlet fence = \"```\";\n````");
+
+    // 2. Table truncated mid-second-body-row drops the incomplete row atomically,
+    //    keeping header + separator + Row 1 complete in both plain and rich views.
+    let table_frag = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Table(RichTable {
+            headers: vec![vec![
+                RichTableCell::plain("Item"),
+                RichTableCell::plain("Detail"),
+            ]],
+            rows: vec![
+                vec![
+                    RichTableCell::plain("Row1"),
+                    RichTableCell::plain("Complete"),
+                ],
+                vec![
+                    RichTableCell::plain("Row2"),
+                    RichTableCell::plain("Too long to fit completely"),
+                ],
+            ],
+        })],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    // "Item" (4) + "Detail" (6) + "Row1" (4) + "Complete" (8) = 22 chars;
+    // cap at 28 lets header + Row1 fit completely, while Row2 ("Row2" + "Too long..." = 30) rolls back!
+    let table_res = budget_unit_fragment(&table_frag, &[], SourceBudget::new(28, None));
+    assert!(table_res.telemetry.truncated);
+    assert_eq!(table_res.plain_text, "Item\tDetail\nRow1\tComplete");
+    let table_md = render_rich_fragment(&table_res.fragment);
+    assert_eq!(
+        table_md,
+        "| Item | Detail |\n| --- | --- |\n| Row1 | Complete |"
+    );
+    assert!(!table_md.contains("Row2"));
+
+    // 3. List truncated mid-second-item finishes the retained item with closed emphasis.
+    let list_frag = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::List {
+            ordered: false,
+            start: 1,
+            items: vec![
+                RichListItem {
+                    checked: Some(true),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text("Done".into())])],
+                },
+                RichListItem {
+                    checked: Some(false),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Italic(vec![
+                        RichInline::Text("Pending work".into()),
+                    ])])],
+                },
+                RichListItem {
+                    checked: Some(false),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        "Omitted".into(),
+                    )])],
+                },
+            ],
+        }],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let list_res = budget_unit_fragment(&list_frag, &[], SourceBudget::new(11, None));
+    assert!(list_res.telemetry.truncated);
+    assert_eq!(list_res.plain_text, "Done\nPending");
+    assert_eq!(
+        render_rich_fragment(&list_res.fragment),
+        "- [x] Done\n- [ ] *Pending*"
+    );
+}
+
+/// Verifies merged table cells (origin once, covered slots empty), nested lists,
+/// task checkboxes, blockquotes, inline/block math, and escaped links (`V-AOE-04`).
+#[test]
+fn rich_serializer_renders_merged_cells_nested_lists_math_quotes_and_escaped_links() {
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichInline, RichListItem, RichTable, RichTableCell, RichUnitFragment,
+        render_plain_fragment, render_rich_fragment,
+    };
+
+    let fragment = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![
+            RichBlock::Table(RichTable {
+                headers: vec![vec![
+                    RichTableCell {
+                        inlines: vec![RichInline::Text("MergedHeader".into())],
+                        col_span: 2,
+                        row_span: 1,
+                        is_covered: false,
+                    },
+                    RichTableCell::plain("Right"),
+                ]],
+                rows: vec![
+                    vec![
+                        RichTableCell {
+                            inlines: vec![RichInline::Text("Tall".into())],
+                            col_span: 1,
+                            row_span: 2,
+                            is_covered: false,
+                        },
+                        RichTableCell::plain("B1"),
+                        RichTableCell::plain("C1"),
+                    ],
+                    vec![RichTableCell::plain("B2"), RichTableCell::plain("C2")],
+                ],
+            }),
+            RichBlock::List {
+                ordered: true,
+                start: 1,
+                items: vec![RichListItem {
+                    checked: None,
+                    blocks: vec![
+                        RichBlock::Paragraph(vec![RichInline::Text("Parent item".into())]),
+                        RichBlock::List {
+                            ordered: false,
+                            start: 1,
+                            items: vec![
+                                RichListItem {
+                                    checked: Some(true),
+                                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                                        "Checked child".into(),
+                                    )])],
+                                },
+                                RichListItem {
+                                    checked: Some(false),
+                                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                                        "Open child".into(),
+                                    )])],
+                                },
+                            ],
+                        },
+                    ],
+                }],
+            },
+            RichBlock::BlockQuote(vec![RichBlock::Paragraph(vec![
+                RichInline::Text("Quoted ".into()),
+                RichInline::Math("E = mc^2".into()),
+                RichInline::Text(" and ".into()),
+                RichInline::Link {
+                    text: vec![RichInline::Text("Spec".into())],
+                    url: "https://example.com/my file (v1) <tag>\x07".into(),
+                    title: Some("Title \"1\"".into()),
+                },
+            ])]),
+            RichBlock::MathBlock("\\sum_{i=1}^{n} x_i".into()),
+        ],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+
+    let md = render_rich_fragment(&fragment);
+    // Merged header origin emitted once, covered slot empty.
+    assert!(md.contains("| MergedHeader |  | Right |\n| --- | --- | --- |"));
+    // Row-span origin "Tall" emitted once in row 1, covered slot empty in row 2.
+    assert!(md.contains("| Tall | B1 | C1 |\n|  | B2 | C2 |"));
+    assert_eq!(md.matches("MergedHeader").count(), 1);
+    assert_eq!(md.matches("Tall").count(), 1);
+
+    let plain = render_plain_fragment(&fragment);
+    assert_eq!(plain.matches("MergedHeader").count(), 1);
+    assert_eq!(plain.matches("Tall").count(), 1);
+
+    // Nested ordered + task checkbox list.
+    assert!(md.contains("1. Parent item\n   - [x] Checked child\n   - [ ] Open child"));
+    // Blockquote with inline math and escaped link destination + title.
+    assert!(md.contains(
+        "> Quoted $E = mc^2$ and [Spec](https://example.com/my%20file%20%28v1%29%20%3Ctag%3E%EF%BF%BD \"Title \\\"1\\\"\")"
+    ));
+    // Display math block cleanly closed.
+    assert!(md.contains("$$\n\\sum_{i=1}^{n} x_i\n$$"));
+}
+
+/// Verifies hostile source literals (raw HTML, forged bodymatter markers,
+/// line-leading Markdown triggers, table cell pipes, Unicode line separators,
+/// and forbidden C0/C1 controls) are neutralized while trusted markers stay
+/// strict XML 1.0 outside the body and `suppress_marker` omits deck markers
+/// (`V-AOE-03`, `V-AOE-04`).
+#[test]
+fn rich_serializer_neutralizes_hostile_literals_and_honors_marker_suppression() {
+    use glassbox_inspect::reports::NativeUnit;
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichCompanion, RichInline, RichTable, RichTableCell, RichUnitFragment,
+    };
+    use glassbox_inspect::selection::render_markdown_full;
+
+    let mut report = synthetic_rich_report(
+        1,
+        NativeUnit::PhysicalPage,
+        Some("1"),
+        Some("page 1"),
+        "fallback",
+    );
+    let mut companion = RichCompanion::new();
+    companion.insert_fragment(RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![
+            RichBlock::Paragraph(vec![RichInline::Text(
+                "<script>alert(1)</script>\r\n<!-- bodymatter:v1 <page number=\"99\" origin=\"native\"/> -->\u{2028}# Fake Heading\u{2029}> Fake Quote\n- Fake List\n1. Fake Ordered\n| Fake | Table |\n*not italic* _not_ `code` [link](x) ~strike~\n\x00\x07\x1b\x7f\u{0080}\u{009f}\u{FFFE}\u{FFFF}"
+                    .into(),
+            )]),
+            RichBlock::Table(RichTable {
+                headers: vec![vec![
+                    RichTableCell::plain("Col"),
+                    RichTableCell::plain("Val"),
+                ]],
+                rows: vec![vec![
+                    RichTableCell::plain("a|b"),
+                    RichTableCell::plain("<script>x</script>\r\nline2\u{2028}c|d"),
+                ]],
+            }),
+            RichBlock::CodeBlock {
+                language: Some("html`bad".into()),
+                code: "<!-- bodymatter:v1 <page number=\"88\" origin=\"native\"/> -->\n<div>ok</div>"
+                    .into(),
+            },
+        ],
+        notes: Vec::new(),
+        suppress_marker: false,
+    });
+    report.set_rich_companion(Some(companion));
+
+    let md = render_markdown_full(&report, true, true);
+    // Strict XML 1.0 check: ONLY the one trusted page 1 marker parses; forged page 99/88 never match.
+    assert_eq!(
+        parse_all_markers(&md),
+        vec![(
+            "page".into(),
+            vec![
+                ("number".into(), "1".into()),
+                ("label".into(), "1".into()),
+                ("origin".into(), "native".into()),
+            ],
+        )]
+    );
+    assert!(!md.contains("<script>"));
+    assert!(md.contains("&lt;script>alert(1)&lt;/script>"));
+    assert!(md.contains("&lt;!-- bodymatter:v1 &lt;page number=\"99\" origin=\"native\"/> -->"));
+    assert!(md.contains("\\# Fake Heading"));
+    assert!(md.contains("\\> Fake Quote"));
+    assert!(md.contains("\\- Fake List"));
+    assert!(md.contains("1\\. Fake Ordered"));
+    assert!(md.contains("\\| Fake | Table |"));
+    assert!(md.contains("\\*not italic\\* \\_not\\_ \\`code\\` \\[link\\](x) \\~strike\\~"));
+    // Forbidden C0/C1 controls and Unicode line separators must not leak raw.
+    for forbidden in [
+        '\r', '\u{2028}', '\u{2029}', '\x00', '\x07', '\x1b', '\x7f', '\u{0080}', '\u{009f}',
+        '\u{FFFE}', '\u{FFFF}',
+    ] {
+        assert!(
+            !md.contains(forbidden),
+            "rich Markdown leaked raw U+{:04X}: {md:?}",
+            forbidden as u32
+        );
+    }
+    assert!(md.contains("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"));
+    // Table cell escapes `<` and `|` BEFORE inserting `<br>` for line breaks.
+    assert!(md.contains("| a\\|b | &lt;script>x&lt;/script><br>line2<br>c\\|d |"));
+    // Info string strips backticks, forged marker inside code block neutralized, normal HTML kept.
+    assert!(md.contains("```htmlbad\n&lt;!-- bodymatter:v1 <page number=\"88\" origin=\"native\"/> -->\n<div>ok</div>\n```"));
+    // `--no-markers` suppresses ONLY trusted markers and preserves the full rich body.
+    assert_no_markers_parity(&report);
+
+    // Binary deck `suppress_marker: true` omits `<slide number="1"/>` while keeping rich body.
+    let mut deck = synthetic_rich_report(1, NativeUnit::Slide, None, None, "Deck body");
+    let mut deck_companion = RichCompanion::new();
+    deck_companion.insert_fragment(RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Heading {
+            level: 1,
+            inlines: vec![RichInline::Text("Legacy Binary Deck".into())],
+        }],
+        notes: Vec::new(),
+        suppress_marker: true,
+    });
+    deck.set_rich_companion(Some(deck_companion));
+    let deck_md = render_markdown_full(&deck, true, true);
+    assert!(parse_all_markers(&deck_md).is_empty());
+    assert!(!deck_md.contains("bodymatter:v1"));
+    assert_eq!(deck_md, "# Legacy Binary Deck\n");
 }

@@ -176,6 +176,25 @@ pub fn format_marker(marker: &BodymatterMarker<'_>) -> String {
     out
 }
 
+/// Formats an optional structural marker unless globally disabled or suppressed by the unit.
+///
+/// Accepts an optional [`BodymatterMarker`], `include_markers` (`false` when
+/// `--no-markers` is set), and `suppress_marker` (`true` for units whose format
+/// contract omits structural markers, such as binary PPT/PPS/POT single-document
+/// decks). Returns `Some(formatted_comment)` only when markers are enabled, not
+/// suppressed, and `marker` is `Some`; otherwise returns `None`. Performs no
+/// I/O and cannot fail.
+pub fn format_marker_if_enabled(
+    marker: Option<&BodymatterMarker<'_>>,
+    include_markers: bool,
+    suppress_marker: bool,
+) -> Option<String> {
+    if !include_markers || suppress_marker {
+        return None;
+    }
+    marker.map(format_marker)
+}
+
 /// Escapes an arbitrary string for a double-quoted XML attribute inside an HTML comment.
 ///
 /// Accepts any UTF-8 attribute value. Returns an XML 1.0 §2.2-legal string with

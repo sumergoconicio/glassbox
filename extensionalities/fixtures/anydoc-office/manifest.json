@@ -725,16 +725,17 @@
         "extractable": "supported",
         "encrypted": "none"
       },
-      "expected_exit_code": 0,
+      "expected_exit_code": 2,
+      "expected_status": "partial",
       "expected_units": {
         "spine_total": 4,
         "empty_spine_ordinals": [
           2
         ],
         "preserved_hrefs": [
-          "chapters/ch1.xhtml",
-          "chapters/ch3.xhtml",
-          "chapters/ch4.xhtml"
+          "OEBPS/chapters/ch1.xhtml",
+          "OEBPS/chapters/ch3.xhtml",
+          "OEBPS/chapters/ch4.xhtml"
         ]
       },
       "size_bytes": 1891,
@@ -953,9 +954,11 @@
       "expected_readiness": {
         "admission_rejected": true
       },
-      "expected_exit_code": 2,
+      "expected_exit_code": 1,
+      "expected_status": "failed",
       "expected_units": {
-        "boundary": "duplicate_zip_entry"
+        "boundary": "duplicate_zip_entry",
+        "units": 0
       },
       "size_bytes": 997,
       "sha256": "cb269b162b25151a758e72c04b2e897c2dcfb5181bc4b22099c47d34d87ed809"

@@ -865,6 +865,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     include_frontmatter,
                     rendered_markdown.as_deref(),
                 )?;
+                if args.format != Format::Json
+                    && report.extraction_status() == OperationStatus::Failed
+                {
+                    for diagnostic in report
+                        .diagnostics
+                        .iter()
+                        .filter(|item| item.severity == DiagnosticSeverity::Error)
+                    {
+                        eprintln!("error: {}", diagnostic.message);
+                    }
+                }
                 finish_inspect(report.extraction_status())?;
             }
         }

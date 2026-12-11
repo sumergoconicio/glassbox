@@ -6,14 +6,25 @@ use crate::{
     InspectOptions, InspectReport,
     archive::Archive,
     office,
+    office_plan::{PlanOmission, RecoveredUnit},
     profile::WorkBudget,
     xml::{self, Content, Node},
 };
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
 
 pub(crate) const O: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 pub(crate) const T: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 pub(crate) const TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const DRAW: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+const PRES: &str = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0";
+const STYLE: &str = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
+const FO: &str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
+
+/// Maximum native units enumerated from one ODT/OTT body.
+const ODT_UNIT_CAP: usize = 4096;
+/// Maximum Unicode characters retained per recovered ODF unit.
+const ODF_RECOVERY_UNIT_CHAR_CAP: usize = 65_536;
 
 pub(crate) fn text(node: &Node) -> xml::Result<String> {
     text_capped(node, 16 << 20, "ODF expanded text cap exceeded")
@@ -156,15 +167,140 @@ fn cell_text(
     Ok(value)
 }
 
-/// Inspects an OpenDocument (`.odt`, `.odp`, `.ods`) package from an open ZIP archive.
+/// Explicit page-break style flags declared on ODF `<style:style>` entries.
+#[derive(Debug, Default, Clone, Copy)]
+struct OdfBreakFlags {
+    break_before: bool,
+    break_after: bool,
+}
+
+/// One source-order ODT/OTT unit enumerated prior to selection slicing.
+enum OdtPlannedItem<'a> {
+    Block(&'a Node),
+    PageBreak,
+}
+
+/// Collects `fo:break-before="page"` and `fo:break-after="page"` style flags from
+/// an ODF `content.xml` or `styles.xml` tree.
+///
+/// Accepts a parsed ODF root node and mutable map keyed by `style:name`.
+/// Performs no I/O and cannot fail.
+fn collect_page_break_styles(root: &Node, map: &mut HashMap<String, OdfBreakFlags>) {
+    for style in root.descendants(STYLE, "style") {
+        let Some(name) = style.attr_ns(STYLE, "name") else {
+            continue;
+        };
+        let mut flags = map.get(name).copied().unwrap_or_default();
+        for props in style
+            .children()
+            .filter(|c| c.is(STYLE, "paragraph-properties") || c.is(STYLE, "table-properties"))
+        {
+            if props.attr_ns(FO, "break-before") == Some("page") {
+                flags.break_before = true;
+            }
+            if props.attr_ns(FO, "break-after") == Some("page") {
+                flags.break_after = true;
+            }
+        }
+        if flags.break_before || flags.break_after {
+            map.insert(name.to_string(), flags);
+        }
+    }
+}
+
+/// Collects direct `<text:p>`, `<text:h>`, `<text:list>`, and `<table:table>`
+/// blocks inside `<office:text>` (recursively descending into `<text:section>`)
+/// up to [`ODT_UNIT_CAP`], matching `office_plan::plan_odt` 1:1.
+///
+/// Accepts a container node, destination vector, and mutable cap flag set when
+/// block enumeration hits [`ODT_UNIT_CAP`]. Performs no I/O and cannot fail.
+fn collect_odt_blocks<'a>(node: &'a Node, out: &mut Vec<&'a Node>, capped: &mut bool) {
+    for child in node.children() {
+        if *capped {
+            return;
+        }
+        if child.is(T, "section") {
+            collect_odt_blocks(child, out, capped);
+        } else if child.is(T, "p")
+            || child.is(T, "h")
+            || child.is(T, "list")
+            || child.is(TABLE, "table")
+        {
+            if out.len() >= ODT_UNIT_CAP {
+                *capped = true;
+                return;
+            }
+            out.push(child);
+        }
+    }
+}
+
+/// Expands collected ODT/OTT body blocks with explicit `fo:break-before="page"`
+/// and `fo:break-after="page"` markers up to [`ODT_UNIT_CAP`].
+///
+/// Accepts raw block nodes, collected break-style flags, and mutable cap flag.
+/// Returns ordered [`OdtPlannedItem`] entries matching `office_plan::plan_odt`
+/// 1:1 while ignoring `<text:soft-page-break/>`. Performs no I/O and cannot fail.
+fn expand_odt_planned_items<'a>(
+    raw_blocks: Vec<&'a Node>,
+    break_styles: &HashMap<String, OdfBreakFlags>,
+    capped: &mut bool,
+) -> Vec<OdtPlannedItem<'a>> {
+    let mut items = Vec::with_capacity(raw_blocks.len());
+    for block in raw_blocks {
+        let style_name = block
+            .attr_ns(T, "style-name")
+            .or_else(|| block.attr_ns(TABLE, "style-name"));
+        let flags = style_name
+            .and_then(|name| break_styles.get(name).copied())
+            .unwrap_or_default();
+        if flags.break_before {
+            if items.len() >= ODT_UNIT_CAP {
+                *capped = true;
+                break;
+            }
+            items.push(OdtPlannedItem::PageBreak);
+        }
+        if items.len() >= ODT_UNIT_CAP {
+            *capped = true;
+            break;
+        }
+        items.push(OdtPlannedItem::Block(block));
+        if flags.break_after {
+            if items.len() >= ODT_UNIT_CAP {
+                *capped = true;
+                break;
+            }
+            items.push(OdtPlannedItem::PageBreak);
+        }
+    }
+    items
+}
+
+/// Inspects an OpenDocument (`.odt`, `.ott`, `.odp`, `.otp`, `.ods`) package from an open ZIP archive.
 ///
 /// Accepts an open ZIP archive, mutable destination report, and extraction options.
-/// Returns `Ok(true)` when `mimetype` identifies an OpenDocument text, presentation,
-/// or spreadsheet package and extraction completes, or `Ok(false)` when `mimetype` is
-/// absent or names a non-ODF media type (such as EPUB). Archive read failures,
-/// invalid UTF-8 `mimetype` bytes, malformed `content.xml`, mismatched ODF body
-/// structure, and expansion/selection errors return `Err`.
+/// Delegates to [`inspect_from_archive`]. Returns `Ok(true)` when `mimetype`
+/// identifies a supported OpenDocument package, `Ok(false)` when non-ODF or
+/// unsupported template, or `Err` on structural/cap failure.
 pub(crate) fn inspect(
+    archive: &mut Archive,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<bool> {
+    inspect_from_archive(archive, report, options)
+}
+
+/// Inspects an OpenDocument (`.odt`, `.ott`, `.odp`, `.otp`, `.ods`) package
+/// directly from an already-opened [`Archive`].
+///
+/// Accepts an open ZIP archive, mutable destination report, and extraction options.
+/// Preserves independent 1-based table and explicit page-break counters on ODT/OTT
+/// (including direct `<text:list>` children inside `<office:text>`), keeps speaker
+/// notes attached to their owning `<draw:page>` slide on ODP/OTP, and enforces
+/// cumulative expansion and unit caps. Returns `Ok(true)` when handled,
+/// `Ok(false)` when non-ODF/unsupported, or `Err` on failure.
+pub(crate) fn inspect_from_archive(
     archive: &mut Archive,
     report: &mut InspectReport,
     options: &InspectOptions,
@@ -175,8 +311,14 @@ pub(crate) fn inspect(
     let mime = std::str::from_utf8(&bytes)?.trim();
     let (ext, body_kind, name) = match mime {
         "application/vnd.oasis.opendocument.text" => ("odt", "text", "OpenDocument text"),
+        "application/vnd.oasis.opendocument.text-template" => {
+            ("ott", "text", "OpenDocument text template")
+        }
         "application/vnd.oasis.opendocument.presentation" => {
             ("odp", "presentation", "OpenDocument presentation")
+        }
+        "application/vnd.oasis.opendocument.presentation-template" => {
+            ("otp", "presentation", "OpenDocument presentation template")
         }
         "application/vnd.oasis.opendocument.spreadsheet" => {
             ("ods", "spreadsheet", "OpenDocument spreadsheet")
@@ -198,7 +340,7 @@ pub(crate) fn inspect(
     let mut expansion = ExpansionBudget::new(ODF_EXPANDED_CAP);
     if ext == "ods" {
         spreadsheet(body, report, options)?;
-    } else if ext == "odp" {
+    } else if matches!(ext, "odp" | "otp") {
         let slides: Vec<_> = body.children().filter(|n| n.is(DRAW, "page")).collect();
         report.counts.slides = Some(slides.len());
         if let Some(selection) = &options.native_selection {
@@ -211,36 +353,37 @@ pub(crate) fn inspect(
             for (index, slide) in slides.into_iter().enumerate() {
                 let number = index as u64 + 1;
                 if plan.contains(number) {
-                    let mut text_nodes = Vec::new();
-                    slide.visit(&mut |node| {
-                        if node.is(T, "p") || node.is(T, "h") {
-                            text_nodes.push(node);
-                        }
-                    });
                     // COND-11: one buffer with early retention clipping. The
                     // unit keeps at most one character beyond the extraction
                     // cap, the expansion budget still charges every
-                    // paragraph, and the paragraph separators stay exact.
+                    // paragraph, and owning speaker notes remain attached.
                     let bound = options.max_chars.saturating_add(1);
-                    let mut text = String::new();
-                    let mut retained = 0usize;
-                    for (position, node) in text_nodes.into_iter().enumerate() {
-                        if position > 0 {
+                    let (mut text, notes_text, _clipped) =
+                        odf_slide_body_and_notes(slide, &mut expansion, bound)?;
+                    if let Some(notes) = notes_text {
+                        let mut retained = text.chars().count();
+                        if !text.is_empty() {
                             append_bounded(&mut text, &mut retained, bound, "\n");
                         }
-                        let value = expansion.text(node)?;
-                        append_bounded(&mut text, &mut retained, bound, &value);
+                        append_bounded(&mut text, &mut retained, bound, &notes);
                     }
-                    report.native_units.push(crate::selection::text_unit(
+                    let draw_name = slide
+                        .attr_ns(DRAW, "name")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
+                    let mut slide_unit = crate::selection::text_unit(
                         number,
                         crate::reports::NativeUnit::Slide,
                         Some(format!(
                             "content.xml#slide/{}",
-                            slide.attr_ns(DRAW, "name").unwrap_or("unnamed")
+                            draw_name.as_deref().unwrap_or("unnamed")
                         )),
                         text,
                         crate::reports::ContentOrigin::Native,
-                    ));
+                    );
+                    slide_unit.marker_index = Some(number);
+                    slide_unit.label = draw_name;
+                    report.native_units.push(slide_unit);
                 }
             }
         } else {
@@ -249,59 +392,98 @@ pub(crate) fn inspect(
             }
             report.text.truncated |= slides.len() > options.text_unit_limit();
         }
-    } else if ext == "odt" {
+    } else if matches!(ext, "odt" | "ott") {
         report.counts.paragraphs =
             Some(body.descendants(T, "p").len() + body.descendants(T, "h").len());
         if let Some(selection) = &options.native_selection {
-            let mut blocks = Vec::new();
-            for child in body.children() {
-                if child.is(T, "section") {
-                    blocks.extend(child.children().filter(|node| {
-                        node.is(T, "p") || node.is(T, "h") || node.is(TABLE, "table")
-                    }));
-                } else if child.is(T, "p") || child.is(T, "h") || child.is(TABLE, "table") {
-                    blocks.push(child);
-                }
+            let mut break_styles = HashMap::new();
+            if archive.names.iter().any(|n| n == "styles.xml")
+                && let Ok(styles_root) = office::read_xml(archive, "styles.xml")
+            {
+                collect_page_break_styles(&styles_root, &mut break_styles);
             }
-            if blocks.len() > 4096 {
+            collect_page_break_styles(&root, &mut break_styles);
+
+            let mut raw_blocks = Vec::new();
+            let mut capped = false;
+            collect_odt_blocks(body, &mut raw_blocks, &mut capped);
+            let planned = expand_odt_planned_items(raw_blocks, &break_styles, &mut capped);
+            if capped {
                 return Err("ODT native block cap exceeded".into());
             }
             let plan = crate::selection::begin(
                 report,
                 selection,
                 crate::reports::NativeUnit::DocumentBlock,
-                blocks.len() as u64,
+                planned.len() as u64,
             )?;
             let mut table_ordinal: u64 = 0;
-            for (index, block) in blocks.into_iter().enumerate() {
+            let mut page_break_ordinal: u64 = 0;
+            for (index, item) in planned.into_iter().enumerate() {
                 let number = index as u64 + 1;
-                let is_table = block.is(TABLE, "table");
-                let marker_index = if is_table {
-                    table_ordinal += 1;
-                    Some(table_ordinal)
-                } else {
-                    None
-                };
-                if plan.contains(number) {
-                    let text = if is_table {
-                        odf_table_text(block, &mut expansion, options.max_chars)?
-                    } else {
-                        expansion.text(block)?
-                    };
-                    let unit_kind = if is_table {
-                        crate::reports::NativeUnit::Table
-                    } else {
-                        crate::reports::NativeUnit::DocumentBlock
-                    };
-                    let mut unit = crate::selection::text_unit(
-                        number,
-                        unit_kind,
-                        Some(format!("content.xml#body/{number}")),
-                        text,
-                        crate::reports::ContentOrigin::Native,
-                    );
-                    unit.marker_index = marker_index;
-                    report.native_units.push(unit);
+                match item {
+                    OdtPlannedItem::PageBreak => {
+                        page_break_ordinal += 1;
+                        if plan.contains(number) {
+                            report.native_units.push(crate::reports::ContentUnit {
+                                unit_index: number,
+                                unit: crate::reports::NativeUnit::PageBreak,
+                                source_part: Some(format!("content.xml#body/{number}")),
+                                label: None,
+                                marker_index: Some(page_break_ordinal),
+                                start_ms: None,
+                                end_ms: None,
+                                text: None,
+                                rows: Vec::new(),
+                                provenance: vec![crate::reports::ExtractionProvenance {
+                                    reader: "native-reader".into(),
+                                    stage: "native-unit-extract".into(),
+                                    source: crate::reports::FactSource::NativeStructure,
+                                    origin: crate::reports::ContentOrigin::Native,
+                                    ocr: None,
+                                }],
+                                completeness: crate::reports::Completeness::Exact,
+                            });
+                        }
+                    }
+                    OdtPlannedItem::Block(block) => {
+                        let is_table = block.is(TABLE, "table");
+                        let marker_index = if is_table {
+                            table_ordinal += 1;
+                            Some(table_ordinal)
+                        } else {
+                            None
+                        };
+                        if plan.contains(number) {
+                            let text = if is_table {
+                                odf_table_text(block, &mut expansion, options.max_chars)?
+                            } else if block.is(T, "list") {
+                                odf_list_text(block, &mut expansion, options.max_chars)?
+                            } else {
+                                expansion.text(block)?
+                            };
+                            let unit_kind = if is_table {
+                                crate::reports::NativeUnit::Table
+                            } else {
+                                crate::reports::NativeUnit::DocumentBlock
+                            };
+                            let mut unit = crate::selection::text_unit(
+                                number,
+                                unit_kind,
+                                Some(format!("content.xml#body/{number}")),
+                                text,
+                                crate::reports::ContentOrigin::Native,
+                            );
+                            unit.marker_index = marker_index;
+                            if is_table {
+                                unit.label = block
+                                    .attr_ns(TABLE, "name")
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_string);
+                            }
+                            report.native_units.push(unit);
+                        }
+                    }
                 }
             }
         } else {
@@ -317,6 +499,23 @@ pub(crate) fn inspect(
         }
     }
     Ok(true)
+}
+
+/// Inspects an OpenDocument package directly from a pinned regular [`File`]
+/// descriptor without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified byte length `file_len`, mutable
+/// report, and extraction options. Opens the archive via [`Archive::open_file`]
+/// and delegates to [`inspect_from_archive`]. Returns `Ok(true)` when handled,
+/// `Ok(false)` when non-ODF/unsupported, or `Err` on ZIP or ODF error.
+pub(crate) fn inspect_from_file(
+    file: File,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<bool> {
+    let mut archive = Archive::open_file(file, file_len, report)?;
+    inspect_from_archive(&mut archive, report, options)
 }
 
 /// Appends text to a bounded unit buffer, clipping retention on a character
@@ -811,6 +1010,540 @@ fn unit(
         options,
     );
     Ok(())
+}
+
+/// Expands an ODF `<text:list>` block into bounded newline-joined item text
+/// while charging each paragraph and nested table once in `expansion`.
+///
+/// Accepts a `<text:list>` node, shared [`ExpansionBudget`], and character cap.
+/// Returns the bounded list text or an expansion error.
+fn odf_list_text(
+    list: &Node,
+    expansion: &mut ExpansionBudget,
+    max_chars: usize,
+) -> xml::Result<String> {
+    let bound = max_chars.saturating_add(1);
+    let (text, _clipped) = odf_list_text_bounded(list, expansion, bound)?;
+    Ok(text)
+}
+
+/// Expands an ODF `<text:list>` node under an explicit character `bound`,
+/// returning `(text, clipped)`.
+///
+/// Accepts a `<text:list>` node, shared [`ExpansionBudget`], and retention
+/// bound. Walks `<text:p>`, `<text:h>`, nested `<text:list>`, and nested
+/// `<table:table>` in exact document order. Returns an error on expansion-cap
+/// exhaustion.
+fn odf_list_text_bounded(
+    list: &Node,
+    expansion: &mut ExpansionBudget,
+    bound: usize,
+) -> xml::Result<(String, bool)> {
+    fn walk(
+        node: &Node,
+        out: &mut String,
+        retained: &mut usize,
+        bound: usize,
+        expansion: &mut ExpansionBudget,
+        first_line: &mut bool,
+        clipped: &mut bool,
+    ) -> xml::Result<()> {
+        for child in node.children() {
+            if child.is(TABLE, "table") {
+                let before = *retained;
+                append_table_text(child, out, retained, bound, expansion, first_line)?;
+                if *retained >= bound && *retained == before {
+                    *clipped = true;
+                }
+            } else if child.is(T, "p") || child.is(T, "h") {
+                if !*first_line {
+                    if *retained >= bound {
+                        *clipped = true;
+                    }
+                    append_bounded(out, retained, bound, "\n");
+                }
+                *first_line = false;
+                let value = expansion.text(child)?;
+                if value.chars().count() > bound.saturating_sub(*retained) {
+                    *clipped = true;
+                }
+                append_bounded(out, retained, bound, &value);
+            } else {
+                walk(child, out, retained, bound, expansion, first_line, clipped)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    let mut retained = 0usize;
+    let mut first_line = true;
+    let mut clipped = false;
+    walk(
+        list,
+        &mut out,
+        &mut retained,
+        bound,
+        expansion,
+        &mut first_line,
+        &mut clipped,
+    )?;
+    Ok((out, clipped))
+}
+
+/// Extracts slide body text and owning `<presentation:notes>` / `<draw:notes>`
+/// speaker-notes text separately from one `<draw:page>` element under a character bound.
+///
+/// Accepts a `<draw:page>` node, shared [`ExpansionBudget`], and per-part
+/// retention bound. Returns `(body_text, notes_text, clipped)` where speaker
+/// notes are kept strictly scoped to their owning `<draw:page>`. Returns an
+/// error on ODF expansion-budget exhaustion.
+fn odf_slide_body_and_notes(
+    slide: &Node,
+    expansion: &mut ExpansionBudget,
+    bound: usize,
+) -> xml::Result<(String, Option<String>, bool)> {
+    fn collect_text_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>, skip_notes: bool) {
+        if skip_notes && (node.is(PRES, "notes") || node.is(DRAW, "notes")) {
+            return;
+        }
+        if node.is(T, "p") || node.is(T, "h") {
+            out.push(node);
+            return;
+        }
+        for child in node.children() {
+            collect_text_nodes(child, out, skip_notes);
+        }
+    }
+
+    let mut body_nodes = Vec::new();
+    let mut notes_nodes = Vec::new();
+    for child in slide.children() {
+        if child.is(PRES, "notes") || child.is(DRAW, "notes") {
+            collect_text_nodes(child, &mut notes_nodes, false);
+        } else {
+            collect_text_nodes(child, &mut body_nodes, true);
+        }
+    }
+
+    let mut clipped = false;
+    let mut body_text = String::new();
+    let mut body_retained = 0usize;
+    for (position, node) in body_nodes.into_iter().enumerate() {
+        if position > 0 {
+            if body_retained >= bound {
+                clipped = true;
+            }
+            append_bounded(&mut body_text, &mut body_retained, bound, "\n");
+        }
+        let value = expansion.text(node)?;
+        if value.chars().count() > bound.saturating_sub(body_retained) {
+            clipped = true;
+        }
+        append_bounded(&mut body_text, &mut body_retained, bound, &value);
+    }
+
+    let mut notes_text = String::new();
+    let mut notes_retained = 0usize;
+    for (position, node) in notes_nodes.into_iter().enumerate() {
+        if position > 0 {
+            if notes_retained >= bound {
+                clipped = true;
+            }
+            append_bounded(&mut notes_text, &mut notes_retained, bound, "\n");
+        }
+        let value = expansion.text(node)?;
+        if value.chars().count() > bound.saturating_sub(notes_retained) {
+            clipped = true;
+        }
+        append_bounded(&mut notes_text, &mut notes_retained, bound, &value);
+    }
+
+    let notes_opt = (!notes_text.trim().is_empty()).then_some(notes_text);
+    Ok((body_text, notes_opt, clipped))
+}
+
+/// Extracts bounded tabular rows and joined text from an ODF `<table:table>`
+/// node in a single pass.
+///
+/// Accepts a `<table:table>` node, shared [`ExpansionBudget`], and character cap
+/// (clamped to [`ODF_RECOVERY_UNIT_CHAR_CAP`]). Returns `(joined_text, rows, clipped)`
+/// or an expansion error.
+fn odf_table_text_and_rows(
+    table: &Node,
+    expansion: &mut ExpansionBudget,
+    char_cap: usize,
+) -> xml::Result<(String, Vec<Vec<String>>, bool)> {
+    let bound = char_cap.min(ODF_RECOVERY_UNIT_CHAR_CAP);
+    let mut rows_out = Vec::new();
+    let mut joined = String::new();
+    let mut total_retained = 0usize;
+    let mut clipped = false;
+
+    for (row_idx, row) in owned_table_rows(table).into_iter().enumerate() {
+        if row_idx > 0 {
+            if total_retained >= bound {
+                clipped = true;
+            }
+            append_bounded(&mut joined, &mut total_retained, bound, "\n");
+        }
+        let mut row_cells = Vec::new();
+        for (cell_idx, cell) in row
+            .children()
+            .filter(|node| node.is(TABLE, "table-cell") || node.is(TABLE, "covered-table-cell"))
+            .enumerate()
+        {
+            if cell_idx > 0 {
+                if total_retained >= bound {
+                    clipped = true;
+                }
+                append_bounded(&mut joined, &mut total_retained, bound, "\t");
+            }
+            let remaining = bound.saturating_sub(total_retained);
+            let mut cell_text = String::new();
+            let mut cell_retained = 0usize;
+            let mut first_line = true;
+            append_cell_text(
+                cell,
+                &mut cell_text,
+                &mut cell_retained,
+                remaining.saturating_add(1),
+                expansion,
+                &mut first_line,
+            )?;
+            if cell_retained > remaining {
+                clipped = true;
+                cell_text = cell_text.chars().take(remaining).collect();
+                cell_retained = remaining;
+            }
+            joined.push_str(&cell_text);
+            total_retained += cell_retained;
+            row_cells.push(cell_text);
+        }
+        rows_out.push(row_cells);
+    }
+
+    Ok((joined, rows_out, clipped))
+}
+
+/// Recovers selected ODT/OTT units directly from an already-admitted [`Archive`]
+/// without reopening any pathname.
+///
+/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` ordinals,
+/// and `per_unit_char_cap` (clamped to [`ODF_RECOVERY_UNIT_CHAR_CAP`]).
+/// Enumerates `<text:p>`, `<text:h>`, `<text:list>`, `<table:table>` (descending
+/// into `<text:section>`), and explicit `fo:break-before="page"` / `fo:break-after="page"`
+/// page breaks with exact 1:1 ordinal parity against `office_plan::plan_odt`.
+/// Returns `(recovered_units, omissions)` or an error if ODF XML is invalid.
+pub(crate) fn recover_odt_from_archive(
+    archive: &mut Archive,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    if let Some(mime_bytes) = archive.read("mimetype").map_err(|e| e.to_string())? {
+        let mime = std::str::from_utf8(&mime_bytes)
+            .map_err(|_| "ODF mimetype is not valid UTF-8".to_string())?
+            .trim();
+        if !matches!(
+            mime,
+            "application/vnd.oasis.opendocument.text"
+                | "application/vnd.oasis.opendocument.text-template"
+        ) {
+            return Err(format!("unexpected ODT/OTT mimetype: {mime}"));
+        }
+    }
+    let mut break_styles = HashMap::new();
+    if archive.names.iter().any(|n| n == "styles.xml")
+        && let Ok(styles_root) = office::read_xml(archive, "styles.xml")
+    {
+        collect_page_break_styles(&styles_root, &mut break_styles);
+    }
+    let root = office::read_xml(archive, "content.xml").map_err(|e| e.to_string())?;
+    if !root.is(O, "document-content") {
+        return Err("invalid ODF content namespace/root".into());
+    }
+    collect_page_break_styles(&root, &mut break_styles);
+    let body = root
+        .children()
+        .find(|n| n.is(O, "body"))
+        .and_then(|n| n.children().find(|n| n.is(O, "text")))
+        .ok_or_else(|| "ODT content.xml has no office:text body".to_string())?;
+
+    let mut raw_blocks = Vec::new();
+    let mut capped = false;
+    collect_odt_blocks(body, &mut raw_blocks, &mut capped);
+    let planned = expand_odt_planned_items(raw_blocks, &break_styles, &mut capped);
+
+    let clamped_cap = per_unit_char_cap.min(ODF_RECOVERY_UNIT_CHAR_CAP);
+    let mut expansion = ExpansionBudget::new(ODF_EXPANDED_CAP);
+    let mut recovered = Vec::new();
+    let mut omissions = Vec::new();
+    let mut table_ordinal = 0usize;
+    let mut page_break_ordinal = 0usize;
+    let total_planned = planned.len();
+
+    for (index, item) in planned.into_iter().enumerate() {
+        let unit_index = index + 1;
+        match item {
+            OdtPlannedItem::PageBreak => {
+                page_break_ordinal += 1;
+                if requested.contains(&unit_index) {
+                    recovered.push(RecoveredUnit {
+                        unit_index,
+                        unit_kind: crate::reports::NativeUnit::PageBreak,
+                        source_part: Some(format!("content.xml#body/{unit_index}")),
+                        marker_index: Some(page_break_ordinal),
+                        label: None,
+                        text: String::new(),
+                        notes_text: None,
+                        rows: None,
+                        truncated: false,
+                    });
+                }
+            }
+            OdtPlannedItem::Block(block) => {
+                let is_table = block.is(TABLE, "table");
+                let marker_index = if is_table {
+                    table_ordinal += 1;
+                    Some(table_ordinal)
+                } else {
+                    None
+                };
+                if !requested.contains(&unit_index) {
+                    continue;
+                }
+                if is_table {
+                    match odf_table_text_and_rows(block, &mut expansion, clamped_cap) {
+                        Ok((text, rows, clipped)) => {
+                            let label = block
+                                .attr_ns(TABLE, "name")
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_string);
+                            recovered.push(RecoveredUnit {
+                                unit_index,
+                                unit_kind: crate::reports::NativeUnit::Table,
+                                source_part: Some(format!("content.xml#body/{unit_index}")),
+                                marker_index,
+                                label,
+                                text,
+                                notes_text: None,
+                                rows: Some(rows),
+                                truncated: clipped,
+                            });
+                        }
+                        Err(error) => {
+                            omissions.push(PlanOmission {
+                                unit_index,
+                                source_part: Some(format!("content.xml#body/{unit_index}")),
+                                code: "odt_table_recovery_failed".into(),
+                                reason: format!("ODT table {unit_index}: {error}"),
+                            });
+                        }
+                    }
+                } else if block.is(T, "list") {
+                    match odf_list_text_bounded(block, &mut expansion, clamped_cap) {
+                        Ok((text, clipped)) => {
+                            recovered.push(RecoveredUnit {
+                                unit_index,
+                                unit_kind: crate::reports::NativeUnit::DocumentBlock,
+                                source_part: Some(format!("content.xml#body/{unit_index}")),
+                                marker_index: None,
+                                label: None,
+                                text,
+                                notes_text: None,
+                                rows: None,
+                                truncated: clipped,
+                            });
+                        }
+                        Err(error) => {
+                            omissions.push(PlanOmission {
+                                unit_index,
+                                source_part: Some(format!("content.xml#body/{unit_index}")),
+                                code: "odt_list_recovery_failed".into(),
+                                reason: format!("ODT list {unit_index}: {error}"),
+                            });
+                        }
+                    }
+                } else {
+                    match expansion.text(block) {
+                        Ok(raw) => {
+                            let char_count = raw.chars().count();
+                            let truncated = char_count > clamped_cap;
+                            let text = if truncated {
+                                raw.chars().take(clamped_cap).collect()
+                            } else {
+                                raw
+                            };
+                            recovered.push(RecoveredUnit {
+                                unit_index,
+                                unit_kind: crate::reports::NativeUnit::DocumentBlock,
+                                source_part: Some(format!("content.xml#body/{unit_index}")),
+                                marker_index: None,
+                                label: None,
+                                text,
+                                notes_text: None,
+                                rows: None,
+                                truncated,
+                            });
+                        }
+                        Err(error) => {
+                            omissions.push(PlanOmission {
+                                unit_index,
+                                source_part: Some(format!("content.xml#body/{unit_index}")),
+                                code: "odt_block_recovery_failed".into(),
+                                reason: format!("ODT block {unit_index}: {error}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for &unit_index in requested {
+        if unit_index == 0 || unit_index > total_planned {
+            let (code, reason) = if capped && unit_index > ODT_UNIT_CAP {
+                (
+                    "odt_unit_cap_exceeded",
+                    format!("ODT native recovery capped at {ODT_UNIT_CAP} units"),
+                )
+            } else {
+                (
+                    "odt_unit_unavailable",
+                    format!("ODT unit {unit_index} not present in content.xml"),
+                )
+            };
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some("content.xml".into()),
+                code: code.into(),
+                reason,
+            });
+        }
+    }
+
+    Ok((recovered, omissions))
+}
+
+/// Recovers selected ODT/OTT units directly from a pinned [`File`] descriptor
+/// via [`Archive::audit_file`] without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
+/// `requested` ordinals, and `per_unit_char_cap`. Returns `(recovered_units, omissions)`
+/// or an error if ZIP admission or ODF parsing fails.
+pub(crate) fn recover_odt_from_file(
+    file: File,
+    file_len: u64,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_file(file, file_len)
+        .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_odt_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected ODP/OTP `<draw:page>` slides directly from an already-admitted
+/// [`Archive`] without reopening any pathname.
+///
+/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` slide ordinals,
+/// and `per_unit_char_cap` (clamped to [`ODF_RECOVERY_UNIT_CHAR_CAP`]).
+/// Preserves original 1-based slide ordinals, `draw:name` labels, and owning
+/// `<presentation:notes>` / `<draw:notes>` speaker notes in `notes_text`.
+/// Returns `(recovered_units, omissions)` or an error if ODF presentation XML is invalid.
+pub(crate) fn recover_odp_from_archive(
+    archive: &mut Archive,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    if let Some(mime_bytes) = archive.read("mimetype").map_err(|e| e.to_string())? {
+        let mime = std::str::from_utf8(&mime_bytes)
+            .map_err(|_| "ODF mimetype is not valid UTF-8".to_string())?
+            .trim();
+        if !matches!(
+            mime,
+            "application/vnd.oasis.opendocument.presentation"
+                | "application/vnd.oasis.opendocument.presentation-template"
+        ) {
+            return Err(format!("unexpected ODP/OTP mimetype: {mime}"));
+        }
+    }
+    let root = office::read_xml(archive, "content.xml").map_err(|e| e.to_string())?;
+    if !root.is(O, "document-content") {
+        return Err("invalid ODF content namespace/root".into());
+    }
+    let body = root
+        .children()
+        .find(|n| n.is(O, "body"))
+        .and_then(|n| n.children().find(|n| n.is(O, "presentation")))
+        .ok_or_else(|| "ODP content.xml has no office:presentation body".to_string())?;
+    let slides: Vec<&Node> = body.children().filter(|n| n.is(DRAW, "page")).collect();
+
+    let clamped_cap = per_unit_char_cap.min(ODF_RECOVERY_UNIT_CHAR_CAP);
+    let mut expansion = ExpansionBudget::new(ODF_EXPANDED_CAP);
+    let mut recovered = Vec::new();
+    let mut omissions = Vec::new();
+
+    for &unit_index in requested {
+        if unit_index == 0 || unit_index > slides.len() {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some("content.xml".into()),
+                code: "odp_slide_out_of_range".into(),
+                reason: format!("ODP slide {unit_index} is outside presentation slide count"),
+            });
+            continue;
+        }
+        let slide = slides[unit_index - 1];
+        let draw_name = slide
+            .attr_ns(DRAW, "name")
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let source_part = format!(
+            "content.xml#slide/{}",
+            draw_name.as_deref().unwrap_or("unnamed")
+        );
+        match odf_slide_body_and_notes(slide, &mut expansion, clamped_cap) {
+            Ok((text, notes_text, clipped)) => {
+                recovered.push(RecoveredUnit {
+                    unit_index,
+                    unit_kind: crate::reports::NativeUnit::Slide,
+                    source_part: Some(source_part),
+                    marker_index: Some(unit_index),
+                    label: draw_name,
+                    text,
+                    notes_text,
+                    rows: None,
+                    truncated: clipped,
+                });
+            }
+            Err(error) => {
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: Some(source_part),
+                    code: "odp_slide_recovery_failed".into(),
+                    reason: format!("ODP slide {unit_index}: {error}"),
+                });
+            }
+        }
+    }
+
+    Ok((recovered, omissions))
+}
+
+/// Recovers selected ODP/OTP slides directly from a pinned [`File`] descriptor
+/// via [`Archive::audit_file`] without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
+/// `requested` slide ordinals, and `per_unit_char_cap`. Returns
+/// `(recovered_units, omissions)` or an error if ZIP admission or ODF parsing fails.
+pub(crate) fn recover_odp_from_file(
+    file: File,
+    file_len: u64,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_file(file, file_len)
+        .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_odp_from_archive(&mut archive, requested, per_unit_char_cap)
 }
 
 #[cfg(test)]

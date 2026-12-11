@@ -1,4 +1,7 @@
-//! Bounded ZIP directory preflight and cumulative entry extraction.
+//! Module: glassbox-inspect bounded ZIP archive preflight and reader.
+//! File: archive.rs.
+//! Responsibility: Validate pinned ZIP central directories against physical, declared-expansion, entry-count, duplicate-name, and safe-path bounds.
+
 use crate::{ArchiveEntry, InspectOptions, InspectReport};
 use std::{
     collections::HashSet,
@@ -9,9 +12,39 @@ use std::{
 use thiserror::Error;
 use zip::ZipArchive;
 
-pub(crate) const MAX_ENTRIES: usize = 4096;
+/// Maximum central-directory entry count permitted in one admitted ZIP archive.
+pub(crate) const MAX_ENTRIES: usize = 4_096;
+/// Maximum uncompressed size permitted for one decompressed ZIP member read (16 MiB).
 pub(crate) const MAX_ENTRY_BYTES: u64 = 16 << 20;
-const MAX_TOTAL_BYTES: u64 = 256 << 20;
+/// Maximum physical ZIP container length admitted before reading the central directory (256 MiB).
+pub(crate) const MAX_PHYSICAL_BYTES: u64 = 256 << 20;
+/// Maximum cumulative declared uncompressed byte total across all central-directory entries (256 MiB).
+pub(crate) const MAX_DECLARED_EXPANSION_BYTES: u64 = 256 << 20;
+const MAX_TOTAL_BYTES: u64 = MAX_DECLARED_EXPANSION_BYTES;
+
+const ERR_NOT_REGULAR_FILE: &str = "ZIP input is not a regular file";
+const ERR_PHYSICAL_CAP: &str = "ZIP physical byte cap exceeded";
+const ERR_ENTRY_COUNT_CAP: &str = "ZIP entry-count cap exceeded";
+const ERR_ENTRY_COUNT_PREFLIGHT_CAP: &str =
+    "ZIP entry-count cap exceeded before directory allocation";
+const ERR_DECLARED_EXPANSION_CAP: &str = "ZIP total-uncompressed-bytes cap exceeded";
+const ERR_SIZE_OVERFLOW: &str = "ZIP size overflow";
+const ERR_DIRECTORY_BYTE_CAP: &str = "ZIP directory byte cap exceeded";
+const ERR_ENTRY_NAME_BYTE_CAP: &str = "ZIP entry-name byte cap exceeded";
+const ERR_PER_ENTRY_READ_CAP: &str = "ZIP per-entry read cap exceeded";
+const ERR_CUMULATIVE_READ_CAP: &str = "ZIP cumulative read cap exceeded";
+const ERR_EXPANDED_ENTRY_READ_CAP: &str = "ZIP expanded entry exceeds read cap";
+const ERR_DUPLICATE_NAMES: &str = "duplicate ZIP entry names are ambiguous";
+const ERR_UNSAFE_ENTRY_PATH: &str = "ZIP entry path traversal rejected";
+
+/// Structured classification of [`ArchiveError`] separating resource-cap stops from admission rejections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveErrorClass {
+    /// A configured resource cap was exceeded (physical length, declared expansion, or entry count).
+    ResourceCap(&'static str),
+    /// The container failed structural or security admission (duplicate names, traversal, malformed ZIP, or I/O).
+    AdmissionRejected(&'static str),
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum ArchiveError {
@@ -23,6 +56,83 @@ pub(crate) enum ArchiveError {
     Io(#[from] std::io::Error),
 }
 
+impl ArchiveError {
+    /// Classifies this archive error into a resource-cap stop or an admission rejection with a stable code.
+    ///
+    /// Accepts `&self`. Returns [`ArchiveErrorClass`]. Performs no I/O and never leaks entry payload data.
+    pub(crate) fn classify(&self) -> ArchiveErrorClass {
+        match self {
+            Self::Limit(ERR_PHYSICAL_CAP) => {
+                ArchiveErrorClass::ResourceCap("zip_physical_cap_exceeded")
+            }
+            Self::Limit(ERR_ENTRY_COUNT_CAP | ERR_ENTRY_COUNT_PREFLIGHT_CAP) => {
+                ArchiveErrorClass::ResourceCap("zip_entry_count_cap_exceeded")
+            }
+            Self::Limit(ERR_DECLARED_EXPANSION_CAP | ERR_SIZE_OVERFLOW) => {
+                ArchiveErrorClass::ResourceCap("zip_declared_expansion_cap_exceeded")
+            }
+            Self::Limit(ERR_DIRECTORY_BYTE_CAP) => {
+                ArchiveErrorClass::ResourceCap("zip_directory_cap_exceeded")
+            }
+            Self::Limit(ERR_ENTRY_NAME_BYTE_CAP) => {
+                ArchiveErrorClass::ResourceCap("zip_entry_name_cap_exceeded")
+            }
+            Self::Limit(
+                ERR_PER_ENTRY_READ_CAP | ERR_CUMULATIVE_READ_CAP | ERR_EXPANDED_ENTRY_READ_CAP,
+            ) => ArchiveErrorClass::ResourceCap("zip_read_cap_exceeded"),
+            Self::Limit(ERR_DUPLICATE_NAMES) => {
+                ArchiveErrorClass::AdmissionRejected("zip_duplicate_entry_names")
+            }
+            Self::Limit(ERR_UNSAFE_ENTRY_PATH) => {
+                ArchiveErrorClass::AdmissionRejected("zip_unsafe_entry_path")
+            }
+            Self::Limit(ERR_NOT_REGULAR_FILE) => {
+                ArchiveErrorClass::AdmissionRejected("zip_not_regular_file")
+            }
+            Self::Limit(_) => ArchiveErrorClass::AdmissionRejected("zip_container_rejected"),
+            Self::Zip(_) => ArchiveErrorClass::AdmissionRejected("zip_malformed"),
+            Self::Io(_) => ArchiveErrorClass::AdmissionRejected("zip_io_failed"),
+        }
+    }
+}
+
+/// Summary of one audited ZIP central directory returned by [`Archive::audit_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipAuditSummary {
+    /// Verified physical byte length of the pinned ZIP file.
+    pub physical_bytes: u64,
+    /// Sum of central-directory declared uncompressed sizes across all entries.
+    pub declared_expansion_bytes: u64,
+    /// Total number of central-directory entries.
+    pub entry_count: usize,
+    /// Ordered entry names recorded in the central directory.
+    pub entry_names: Vec<String>,
+}
+
+/// Normalizes a ZIP entry name for duplicate-alias detection without folding `..` traversal segments.
+///
+/// Accepts a raw central-directory entry name. Replaces `\` with `/`, drops empty and `.`
+/// path segments, and preserves trailing directory indicators so aliasing forms such as
+/// `word/document.xml`, `./word/document.xml`, `/word/document.xml`, `word//document.xml`,
+/// and `word\document.xml` collide fail-closed. Performs no I/O and cannot fail.
+fn normalize_entry_name(name: &str) -> String {
+    let is_dir = name.ends_with('/') || name.ends_with('\\');
+    let mut normalized = String::with_capacity(name.len());
+    for segment in name.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+    }
+    if is_dir && !normalized.is_empty() {
+        normalized.push('/');
+    }
+    normalized
+}
+
 pub(crate) struct Archive {
     inner: ZipArchive<File>,
     pub names: Vec<String>,
@@ -30,6 +140,9 @@ pub(crate) struct Archive {
 }
 
 /// Appends a bounded Markdown archive listing when no content has been emitted yet.
+///
+/// Accepts mutable `report` and transitional `options`. Returns unit after appending bounded
+/// entry names when `report.markdown.content` is empty. Performs no I/O and cannot fail.
 pub(crate) fn summarize(report: &mut InspectReport, options: &InspectOptions) {
     if !report.markdown.content.is_empty() {
         return;
@@ -67,7 +180,7 @@ impl Archive {
         let file = crate::hashing::open_no_follow(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Err(ArchiveError::Limit("ZIP input is not a regular file"));
+            return Err(ArchiveError::Limit(ERR_NOT_REGULAR_FILE));
         }
         Self::open_file(file, metadata.len(), report)
     }
@@ -75,85 +188,136 @@ impl Archive {
     /// Validates and opens a ZIP central directory from an already-opened regular [`File`] handle.
     ///
     /// Accepts an owned regular [`File`], its verified byte length `file_len`, and a mutable
-    /// inspection report. Rewinds `file` to byte `0`, enforces `MAX_TOTAL_BYTES`, audits the
-    /// central directory (`check_directory`, `MAX_ENTRIES`, duplicate names, uncompressed byte
-    /// and entry-name caps) without reopening any pathname. Returns [`Archive`] or [`ArchiveError`].
+    /// inspection report. Rewinds `file` to byte `0`, enforces separate physical and declared
+    /// expansion 256 MiB caps, audits the central directory (`check_directory`, `MAX_ENTRIES`,
+    /// raw and normalized duplicate names, and entry-name caps) without reopening any pathname.
+    /// Generic archive listings retain unsafe entry names as reported data warnings. Returns
+    /// [`Archive`] or [`ArchiveError`].
     pub fn open_file(
-        mut file: File,
+        file: File,
         file_len: u64,
         report: &mut InspectReport,
     ) -> Result<Self, ArchiveError> {
-        if file_len > MAX_TOTAL_BYTES {
-            return Err(ArchiveError::Limit("ZIP physical byte cap exceeded"));
+        Self::open_file_inner(file, file_len, false, Some(report)).map(|(archive, _)| archive)
+    }
+
+    /// Strictly audits and opens a pinned ZIP [`File`] for Office/ODF/EPUB admission without
+    /// reopening any pathname.
+    ///
+    /// Accepts an owned regular [`File`] and its verified physical length `file_len`. Enforces
+    /// physical length `<= 256 MiB`, separate declared expansion `<= 256 MiB`, entry count
+    /// `<= 4,096`, raw and normalized duplicate-name rejection, and fail-closed safe-path
+    /// validation (rejecting path traversal, backslashes, and absolute entry names). Returns
+    /// `(Archive, ZipAuditSummary)` or a classified [`ArchiveError`].
+    pub fn audit_file(file: File, file_len: u64) -> Result<(Self, ZipAuditSummary), ArchiveError> {
+        Self::open_file_inner(file, file_len, true, None)
+    }
+
+    /// Shared pinned-descriptor ZIP preflight and central-directory audit implementation.
+    ///
+    /// Accepts the pinned [`File`], verified physical `file_len`, whether unsafe paths fail
+    /// closed (`strict_paths`), and an optional mutable [`InspectReport`]. Never reopens any
+    /// pathname. Returns `(Archive, ZipAuditSummary)` or [`ArchiveError`].
+    fn open_file_inner(
+        mut file: File,
+        file_len: u64,
+        strict_paths: bool,
+        mut report: Option<&mut InspectReport>,
+    ) -> Result<(Self, ZipAuditSummary), ArchiveError> {
+        if file_len > MAX_PHYSICAL_BYTES {
+            return Err(ArchiveError::Limit(ERR_PHYSICAL_CAP));
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(ArchiveError::Limit(ERR_NOT_REGULAR_FILE));
+        }
+        if metadata.len() > MAX_PHYSICAL_BYTES {
+            return Err(ArchiveError::Limit(ERR_PHYSICAL_CAP));
         }
         file.seek(SeekFrom::Start(0))?;
         check_directory(&mut file)?;
         let inner = ZipArchive::new(file)?;
         if inner.len() > MAX_ENTRIES {
-            return Err(ArchiveError::Limit("ZIP entry-count cap exceeded"));
+            return Err(ArchiveError::Limit(ERR_ENTRY_COUNT_CAP));
         }
         // The decoder deduplicates exact raw names before the entry loop below
         // can observe them; a dropped duplicate would never be audited.
         if inner.has_duplicate_names() {
-            return Err(ArchiveError::Limit(
-                "duplicate ZIP entry names are ambiguous",
-            ));
+            return Err(ArchiveError::Limit(ERR_DUPLICATE_NAMES));
         }
-        let mut total = 0u64;
+        let mut declared_expansion = 0u64;
         let mut name_bytes = 0usize;
-        let mut names = Vec::new();
-        let mut seen = HashSet::new();
+        let mut names = Vec::with_capacity(inner.len());
+        let mut seen_raw = HashSet::with_capacity(inner.len());
+        let mut seen_normalized = HashSet::with_capacity(inner.len());
         for i in 0..inner.len() {
             let entry = inner.by_index_data(i)?;
             let name = entry.name()?.into_owned();
-            total = total
+            declared_expansion = declared_expansion
                 .checked_add(entry.size())
-                .ok_or(ArchiveError::Limit("ZIP size overflow"))?;
-            if total > MAX_TOTAL_BYTES {
-                return Err(ArchiveError::Limit(
-                    "ZIP total-uncompressed-bytes cap exceeded",
-                ));
+                .ok_or(ArchiveError::Limit(ERR_SIZE_OVERFLOW))?;
+            if declared_expansion > MAX_DECLARED_EXPANSION_BYTES {
+                return Err(ArchiveError::Limit(ERR_DECLARED_EXPANSION_CAP));
             }
             name_bytes += name.len();
             if name.len() > 4096 || name_bytes > 1 << 20 {
-                return Err(ArchiveError::Limit("ZIP entry-name byte cap exceeded"));
+                return Err(ArchiveError::Limit(ERR_ENTRY_NAME_BYTE_CAP));
             }
-            if !seen.insert(name.clone()) {
-                return Err(ArchiveError::Limit(
-                    "duplicate ZIP entry names are ambiguous",
-                ));
+            let normalized = normalize_entry_name(&name);
+            if !seen_raw.insert(name.clone()) || !seen_normalized.insert(normalized) {
+                return Err(ArchiveError::Limit(ERR_DUPLICATE_NAMES));
             }
-            if entry.enclosed_name().is_none() || name.contains('\\') {
-                report.error(
-                    "archive",
-                    format!("unsafe entry name retained as data: {name:?}"),
-                );
+            let unsafe_path =
+                entry.enclosed_name().is_none() || name.contains('\\') || name.starts_with('/');
+            if unsafe_path {
+                if strict_paths {
+                    return Err(ArchiveError::Limit(ERR_UNSAFE_ENTRY_PATH));
+                }
+                if let Some(report) = report.as_deref_mut() {
+                    report.error(
+                        "archive",
+                        format!("unsafe entry name retained as data: {name:?}"),
+                    );
+                }
             }
             names.push(name.clone());
-            let timestamp = entry.last_modified().map(|d| {
-                format!(
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                    d.year(),
-                    d.month(),
-                    d.day(),
-                    d.hour(),
-                    d.minute(),
-                    d.second()
-                )
-            });
-            report.entries.push(ArchiveEntry {
-                name,
-                size: entry.size(),
-                compressed_size: entry.compressed_size(),
-                timestamp,
-            });
+            if let Some(report) = report.as_deref_mut() {
+                let timestamp = entry.last_modified().map(|d| {
+                    format!(
+                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                        d.year(),
+                        d.month(),
+                        d.day(),
+                        d.hour(),
+                        d.minute(),
+                        d.second()
+                    )
+                });
+                report.entries.push(ArchiveEntry {
+                    name,
+                    size: entry.size(),
+                    compressed_size: entry.compressed_size(),
+                    timestamp,
+                });
+            }
         }
-        report.counts.entries = Some(names.len());
-        Ok(Self {
-            inner,
-            names,
-            read_bytes: 0,
-        })
+        if let Some(report) = report {
+            report.counts.entries = Some(names.len());
+        }
+        let summary = ZipAuditSummary {
+            physical_bytes: file_len,
+            declared_expansion_bytes: declared_expansion,
+            entry_count: names.len(),
+            entry_names: names.clone(),
+        };
+        Ok((
+            Self {
+                inner,
+                names,
+                read_bytes: 0,
+            },
+            summary,
+        ))
     }
 
     /// Reads and decompresses a single listed ZIP member within per-entry and cumulative byte caps.
@@ -168,13 +332,13 @@ impl Archive {
         }
         let entry = self.inner.by_name(name)?;
         if entry.size() > MAX_ENTRY_BYTES {
-            return Err(ArchiveError::Limit("ZIP per-entry read cap exceeded"));
+            return Err(ArchiveError::Limit(ERR_PER_ENTRY_READ_CAP));
         }
         // Charge the prospective worst case before any decompression so the
         // cumulative budget gates the work instead of being checked after it.
         let prospective = entry.size().min(MAX_ENTRY_BYTES) + 1;
         if self.read_bytes + prospective > MAX_TOTAL_BYTES {
-            return Err(ArchiveError::Limit("ZIP cumulative read cap exceeded"));
+            return Err(ArchiveError::Limit(ERR_CUMULATIVE_READ_CAP));
         }
         let mut bytes = Vec::new();
         if let Err(error) = entry.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut bytes) {
@@ -185,7 +349,7 @@ impl Archive {
         }
         self.read_bytes = (self.read_bytes + bytes.len() as u64).min(MAX_TOTAL_BYTES);
         if bytes.len() as u64 > MAX_ENTRY_BYTES {
-            return Err(ArchiveError::Limit("ZIP expanded entry exceeds read cap"));
+            return Err(ArchiveError::Limit(ERR_EXPANDED_ENTRY_READ_CAP));
         }
         Ok(Some(bytes))
     }
@@ -256,14 +420,12 @@ fn check_directory(file: &mut File) -> Result<(), ArchiveError> {
         }
     };
     if u16_at(i + 10) as usize > MAX_ENTRIES {
-        return Err(ArchiveError::Limit(
-            "ZIP entry-count cap exceeded before directory allocation",
-        ));
+        return Err(ArchiveError::Limit(ERR_ENTRY_COUNT_PREFLIGHT_CAP));
     }
     let directory_bytes =
         u32::from_le_bytes(tail[i + 12..i + 16].try_into().expect("fixed EOCD slice")) as u64;
     if directory_bytes > 2 << 20 {
-        return Err(ArchiveError::Limit("ZIP directory byte cap exceeded"));
+        return Err(ArchiveError::Limit(ERR_DIRECTORY_BYTE_CAP));
     }
     if u16_at(i + 4) != 0 || u16_at(i + 6) != 0 || u16_at(i + 8) != u16_at(i + 10) {
         return Err(ArchiveError::Limit("multi-disk ZIP is unsupported"));

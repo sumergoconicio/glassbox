@@ -12,6 +12,10 @@ use std::sync::{Arc, Condvar, Mutex};
 const SHARED_OCR_STAGING_BYTES: usize = 128 << 20;
 #[cfg(test)]
 const SHARED_OCR_STAGING_BYTES: usize = 1 << 20;
+#[doc(hidden)]
+pub mod anydoc_bridge;
+#[doc(hidden)]
+pub mod anydoc_render;
 mod archive;
 mod binary;
 pub mod bodymatter;
@@ -23,18 +27,28 @@ pub mod hashing;
 mod images;
 mod iwork;
 mod json_profile;
+#[doc(hidden)]
+pub mod legacy_office;
+#[doc(hidden)]
+pub mod legacy_sheet;
 mod markdown;
 pub mod metadata;
 mod mobi;
 pub mod models;
 mod odf;
 mod office;
+#[doc(hidden)]
+pub mod office_admission;
+#[doc(hidden)]
+pub mod office_plan;
 mod parquet;
 mod pdf;
 mod profile;
 mod rar;
 pub mod reports;
 pub mod reports_v3;
+#[doc(hidden)]
+pub mod rich_projection;
 pub mod selection;
 pub mod shape;
 mod spreadsheet;
@@ -555,6 +569,14 @@ pub struct InspectReport {
     pub(crate) native_unit: reports::NativeUnit,
     #[serde(skip)]
     pub(crate) native_available: reports::QualifiedCount,
+    #[serde(skip)]
+    pub(crate) rich_companion: Option<rich_projection::RichCompanion>,
+    #[serde(skip)]
+    pub(crate) structured_diagnostics: Vec<reports::Diagnostic>,
+    #[serde(skip)]
+    pub(crate) terminal_outcome: Option<office_admission::TerminalOutcome>,
+    #[serde(skip)]
+    pub(crate) pre_budgeted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -609,6 +631,10 @@ impl Default for InspectReport {
             native_units: Vec::new(),
             native_unit: reports::NativeUnit::Unknown,
             native_available: reports::QualifiedCount::default(),
+            rich_companion: None,
+            structured_diagnostics: Vec::new(),
+            terminal_outcome: None,
+            pre_budgeted: false,
         }
     }
 }
@@ -958,13 +984,14 @@ impl Inspector {
 
     /// Extracts native units through the canonical reader and owned OCR session.
     ///
-    /// Accepts a source path and extraction controls. Returns a typed report
-    /// with source-order units, honest omissions, and metadata hashed under this
-    /// inspector's configured [`hashing::HashPolicy`]. Rejected inputs (bad
-    /// paths, link components, unopenable or non-regular sources) fail at the
-    /// metadata stage and never reach the native readers. Cancellation, reader,
-    /// model, safety, and input failures remain diagnostics instead of Rust
-    /// exceptions.
+    /// Accepts a source path and extraction controls. Admits regular files once through
+    /// no-follow opening and carries that single pinned descriptor across metadata hashing,
+    /// format detection, and container extraction without reopening the pathname. Returns a
+    /// typed report with source-order units, honest omissions, and metadata hashed under this
+    /// inspector's configured [`hashing::HashPolicy`]. Rejected inputs (bad paths, link
+    /// components, unopenable or non-regular sources) fail at the metadata stage and never
+    /// reach the native readers. Cancellation, reader, model, safety, and input failures
+    /// remain diagnostics instead of Rust exceptions.
     pub fn extract(
         &mut self,
         path: &Path,
@@ -973,36 +1000,144 @@ impl Inspector {
         if !self.ocr.begin_file() {
             return unadmitted_extract(path, options, "operation cancelled before file admission");
         }
-        let (metadata, expected_observation) = metadata::inspect_with_policy_and_observation(
-            path,
-            &reports::InspectOptions {
-                thumbnail: options.thumbnail.clone(),
-                ..reports::InspectOptions::default()
-            },
-            self.hash_policy,
-        );
+        let meta_options = reports::InspectOptions {
+            thumbnail: options.thumbnail.clone(),
+            ..reports::InspectOptions::default()
+        };
+        let (metadata, expected_observation, pinned_source) =
+            match hashing::admit_regular_file(path) {
+                Ok(pinned) => match pinned.to_inspect_source() {
+                    Ok(inspect_source) => {
+                        let expected = Some(pinned.identity_observation());
+                        let metadata = metadata::inspect_pinned_source_with_policy(
+                            inspect_source,
+                            &meta_options,
+                            self.hash_policy,
+                        );
+                        (metadata, expected, Some(pinned))
+                    }
+                    Err(_) => {
+                        let (metadata, expected) = metadata::inspect_with_policy_and_observation(
+                            path,
+                            &meta_options,
+                            self.hash_policy,
+                        );
+                        (metadata, expected, None)
+                    }
+                },
+                Err(_) => {
+                    let (metadata, expected) = metadata::inspect_with_policy_and_observation(
+                        path,
+                        &meta_options,
+                        self.hash_policy,
+                    );
+                    (metadata, expected, None)
+                }
+            };
+        let verified_format = metadata.metadata.format.clone();
+        let encryption_status = metadata.metadata.encryption;
         self.extract_after_metadata(
             metadata,
             expected_observation,
+            pinned_source,
             options,
-            inspect_with_session,
+            |path, pinned, legacy_options, ocr| {
+                inspect_with_verified_pinned_session(
+                    path,
+                    pinned,
+                    Some(&verified_format),
+                    encryption_status,
+                    legacy_options,
+                    ocr,
+                )
+            },
+        )
+    }
+
+    /// Extracts native units directly from an already-admitted [`office_admission::PinnedSource`]
+    /// under the shared file lease without reopening its pathname.
+    ///
+    /// Accepts a validated [`office_admission::PinnedSource`] and [`reports::ExtractOptions`].
+    /// Hashes and inspects metadata on a cloned rewound handle, carries the same pinned descriptor
+    /// into [`Self::extract_after_metadata`], and always releases the active file lease before
+    /// returning [`reports::ExtractReport`]. Cancellation and admission failures remain diagnostics.
+    #[doc(hidden)]
+    pub fn extract_pinned_source(
+        &mut self,
+        source: office_admission::PinnedSource,
+        options: &reports::ExtractOptions,
+    ) -> reports::ExtractReport {
+        if !self.ocr.begin_file() {
+            return unadmitted_extract(
+                source.path(),
+                options,
+                "operation cancelled before file admission",
+            );
+        }
+        let meta_options = reports::InspectOptions {
+            thumbnail: options.thumbnail.clone(),
+            ..reports::InspectOptions::default()
+        };
+        let pinned = source.into_pinned_file();
+        let inspect_source = match pinned.to_inspect_source() {
+            Ok(inspect_source) => inspect_source,
+            Err(error) => {
+                self.ocr.end_file();
+                return unadmitted_extract(
+                    pinned.path(),
+                    options,
+                    &format!("failed to clone pinned source handle: {error}"),
+                );
+            }
+        };
+        let expected_observation = Some(pinned.identity_observation());
+        let metadata = metadata::inspect_pinned_source_with_policy(
+            inspect_source,
+            &meta_options,
+            self.hash_policy,
+        );
+        let verified_format = metadata.metadata.format.clone();
+        let encryption_status = metadata.metadata.encryption;
+        self.extract_after_metadata(
+            metadata,
+            expected_observation,
+            Some(pinned),
+            options,
+            |path, pinned, legacy_options, ocr| {
+                inspect_with_verified_pinned_session(
+                    path,
+                    pinned,
+                    Some(&verified_format),
+                    encryption_status,
+                    legacy_options,
+                    ocr,
+                )
+            },
         )
     }
 
     /// Completes extraction after metadata inspection, short-circuiting before `legacy_reader`
-    /// whenever source preparation, hashing/rewind, or detection failed, or when the format is
-    /// inspect-only (AI models or Apache Arrow / Feather).
+    /// whenever source preparation, hashing/rewind, or detection failed, when encryption is
+    /// confirmed inaccessible, or when the format is inspect-only (AI models, Apache Arrow /
+    /// Feather, or explicitly unsupported templates such as XLTX/XLTM/OTS).
     ///
     /// Accepts the metadata-stage [`reports::MetadataReport`], optional initial
-    /// [`hashing::IdentityObservation`], [`reports::ExtractOptions`], and `legacy_reader`
-    /// (`inspect_with_session` in production). Releases the active file lease before assembly
-    /// and returns the finalized [`reports::ExtractReport`]. Never panics.
+    /// [`hashing::IdentityObservation`], optional admitted [`hashing::PinnedFile`],
+    /// [`reports::ExtractOptions`], and `legacy_reader` (`inspect_with_verified_pinned_session`
+    /// in production). Releases the active file lease before assembly and returns the finalized
+    /// [`reports::ExtractReport`]. Never panics.
     fn extract_after_metadata(
         &mut self,
         mut metadata: reports::MetadataReport,
         expected_observation: Option<hashing::IdentityObservation>,
+        pinned_source: Option<hashing::PinnedFile>,
         options: &reports::ExtractOptions,
-        legacy_reader: impl FnOnce(&Path, &InspectOptions, &mut images::OcrSession) -> InspectReport,
+        legacy_reader: impl FnOnce(
+            &Path,
+            Option<&hashing::PinnedFile>,
+            &InspectOptions,
+            &mut images::OcrSession,
+        ) -> InspectReport,
     ) -> reports::ExtractReport {
         let validated_path = metadata.metadata.identity.path.clone();
         // A source-preparation, hashing/rewind, or detection failure already
@@ -1022,6 +1157,16 @@ impl Inspector {
         // `identification_only` readiness while preserving any metadata-stage failure.
         let inspect_only_model_or_arrow = !prep_or_detect_failed
             && is_inspect_only_model_or_arrow_format(&metadata.metadata.format);
+        let confirmed_encrypted = if !prep_or_detect_failed && !inspect_only_model_or_arrow {
+            office_admission::check_encryption_readiness(metadata.metadata.encryption).err()
+        } else {
+            None
+        };
+        let unsupported_format = !prep_or_detect_failed
+            && !inspect_only_model_or_arrow
+            && confirmed_encrypted.is_none()
+            && metadata.metadata.status != reports::OperationStatus::Failed
+            && metadata.metadata.extraction_support == reports::SupportStatus::Unsupported;
         let mut legacy = if prep_or_detect_failed {
             let mut rejected = InspectReport {
                 source_path: validated_path.clone(),
@@ -1031,6 +1176,27 @@ impl Inspector {
             rejected
         } else if inspect_only_model_or_arrow {
             metadata.metadata.extraction_support = reports::SupportStatus::IdentificationOnly;
+            let mut stopped = InspectReport {
+                source_path: validated_path.clone(),
+                ..InspectReport::default()
+            };
+            selection::unsupported(&mut stopped);
+            stopped
+        } else if let Some(ref outcome) = confirmed_encrypted {
+            let mut stopped = InspectReport {
+                source_path: validated_path.clone(),
+                ..InspectReport::default()
+            };
+            if matches!(
+                metadata.metadata.extraction_support,
+                reports::SupportStatus::IdentificationOnly | reports::SupportStatus::Unsupported
+            ) {
+                selection::unsupported(&mut stopped);
+            } else {
+                stopped.error("encryption", outcome.message());
+            }
+            stopped
+        } else if unsupported_format {
             let mut stopped = InspectReport {
                 source_path: validated_path.clone(),
                 ..InspectReport::default()
@@ -1049,22 +1215,52 @@ impl Inspector {
                 ocr_language: options.ocr.language.clone(),
                 ..InspectOptions::default()
             };
-            legacy_reader(&validated_path, &legacy_options, &mut self.ocr)
+            legacy_reader(
+                &validated_path,
+                pinned_source.as_ref(),
+                &legacy_options,
+                &mut self.ocr,
+            )
         };
+        let reader_confirmed_encrypted = legacy
+            .terminal_outcome
+            .as_ref()
+            .is_some_and(office_admission::TerminalOutcome::is_confirmed_encrypted);
         if !prep_or_detect_failed
             && let Some(ref expected) = expected_observation
-            && !hashing::verify_identity(&validated_path, expected)
+            && !hashing::verify_unchanged_after_read(
+                &validated_path,
+                pinned_source.as_ref().map(hashing::PinnedFile::file),
+                expected,
+            )
         {
             metadata::record_source_changed_during_read(&mut metadata.metadata);
         }
         self.ocr.end_file();
         if metadata.metadata.extraction_support == reports::SupportStatus::IdentificationOnly {
             legacy.errors.clear();
+            legacy.structured_diagnostics.clear();
+            legacy.terminal_outcome = None;
             selection::unsupported(&mut legacy);
         } else if legacy.dataset.is_some() || legacy.json.is_some() || legacy.xml.is_some() {
             selection::dataset_fallback(&mut legacy, &options.selection);
         }
         let mut assembled = selection::assemble(metadata, legacy, options);
+        if reader_confirmed_encrypted {
+            assembled.metadata.encryption = reports::EncryptionStatus::EncryptedInaccessible;
+        }
+        if let Some(outcome) = confirmed_encrypted
+            && !matches!(
+                assembled.metadata.extraction_support,
+                reports::SupportStatus::IdentificationOnly | reports::SupportStatus::Unsupported
+            )
+        {
+            assembled.status = outcome.operation_status(!assembled.content.units.is_empty());
+            assembled
+                .diagnostics
+                .retain(|diagnostic| diagnostic.code != "encryption");
+            assembled.diagnostics.push(outcome.to_diagnostic(None));
+        }
         if inspect_only_model_or_arrow && assembled.status == reports::OperationStatus::Unsupported
         {
             assembled.diagnostics.push(reports::Diagnostic {
@@ -1127,14 +1323,392 @@ fn is_inspect_only_model_or_arrow_format(format: &reports::FormatIdentity) -> bo
 /// Inspect one file while reusing the caller's lazy OCR session when supported.
 ///
 /// Accepts a source path, inspection limits and output options, and a mutable
-/// session. Returns a report with bounded identification and any supported
-/// extraction; ZIP archives short-circuit in precedence order (`office`, `epub`,
-/// `iwork`, `cbz`) and fall back to byte-confirmed generic ZIP identification
-/// when all specialized readers decline. Filesystem, parser, renderer, and OCR
-/// failures are recorded in `report.errors`; unsupported formats retain their
-/// static support boundary.
+/// session. Delegates to [`inspect_with_pinned_session`] without a pre-admitted handle.
 fn inspect_with_session(
     path: &Path,
+    options: &InspectOptions,
+    ocr: &mut images::OcrSession,
+) -> InspectReport {
+    inspect_with_pinned_session(path, None, options, ocr)
+}
+
+/// Inspect one file while reusing an optional admitted [`hashing::PinnedFile`] descriptor
+/// and the caller's lazy OCR session when supported.
+///
+/// Accepts a source path, an optional pre-admitted [`hashing::PinnedFile`], inspection limits
+/// and output options, and a mutable OCR session. Delegates to
+/// [`inspect_with_verified_pinned_session`] without pre-verified metadata format identity.
+fn inspect_with_pinned_session(
+    path: &Path,
+    pinned: Option<&hashing::PinnedFile>,
+    options: &InspectOptions,
+    ocr: &mut images::OcrSession,
+) -> InspectReport {
+    inspect_with_verified_pinned_session(
+        path,
+        pinned,
+        None,
+        reports::EncryptionStatus::Unknown,
+        options,
+        ocr,
+    )
+}
+
+/// Builds a [`office_admission::PinnedSource`] by duplicating an already-admitted
+/// [`hashing::PinnedFile`] descriptor without reopening any filesystem pathname.
+///
+/// Accepts `&hashing::PinnedFile`. Returns a verified [`office_admission::PinnedSource`] or a
+/// content-free [`office_admission::TerminalOutcome`] on clone, identity, or physical-cap failure.
+fn pinned_source_from_pinned_file(
+    pinned: &hashing::PinnedFile,
+) -> Result<office_admission::PinnedSource, office_admission::TerminalOutcome> {
+    let cloned = pinned.try_clone_rewound().map_err(|_| {
+        office_admission::TerminalOutcome::AdmissionRejected {
+            code: "source_clone_failed",
+            message: "failed to clone or rewind pinned descriptor".to_owned(),
+        }
+    })?;
+    office_admission::PinnedSource::from_admitted(
+        cloned,
+        pinned.path().to_path_buf(),
+        pinned.identity().clone(),
+        pinned.len(),
+    )
+}
+
+/// Reports whether a detected [`Format`] belongs to a modern OOXML workbook (`.xlsx` or `.xlsm`)
+/// handled by the bounded native spreadsheet reader rather than `anydoc`.
+///
+/// Accepts `&Format`. Returns `true` for XLSX/XLSM MIME types or extension-only XLSX/XLSM files;
+/// explicitly returns `false` for `.xls`, `.xlsb`, `.ods`, `.xltx`, `.xltm`, and `.ots`.
+/// Performs no I/O and cannot fail.
+fn is_modern_xlsx_or_xlsm(format: &Format) -> bool {
+    if let Some(mime) = format.detected_mime.as_deref()
+        && (mime.eq_ignore_ascii_case(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ) || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.macroEnabled.12"))
+    {
+        return true;
+    }
+    format.basis == "extension" && matches!(format.extension.as_str(), "xlsx" | "xlsm")
+}
+
+/// Reports whether a detected [`Format`] belongs to an OpenDocument Spreadsheet (`.ods`) handled
+/// by the bounded native ODF spreadsheet reader rather than `anydoc`.
+///
+/// Accepts `&Format`. Returns `true` for the ODS MIME type or extension-only `.ods` files;
+/// explicitly returns `false` for `.ots`, `.xls`, and `.xlsb`. Performs no I/O and cannot fail.
+fn is_modern_ods(format: &Format) -> bool {
+    if let Some(mime) = format.detected_mime.as_deref()
+        && mime.eq_ignore_ascii_case("application/vnd.oasis.opendocument.spreadsheet")
+    {
+        return true;
+    }
+    format.basis == "extension" && format.extension == "ods"
+}
+
+/// Runs the pinned `anydoc` Office/ODF/RTF/EPUB/legacy-workbook pipeline and populates `report`
+/// with units, private [`rich_projection::RichCompanion`], typed diagnostics, and any ADR-004
+/// terminal outcome.
+///
+/// Accepts the admitted [`office_admission::PinnedSource`], [`anydoc_bridge::AssignedAnydocFormat`],
+/// metadata-stage [`reports::EncryptionStatus`], mutable [`InspectReport`], and [`InspectOptions`].
+/// When an admitted modern package emits empty non-`PageBreak` units without prior recovery or a
+/// resource-cap stop (for example a PPTX slide whose `<p:sp>` omits `<p:txBody>`), executes at
+/// most one bounded native recovery pass within the remaining character/token budget and replaces
+/// only units where the native reader recovers actual content. Preserves original 1-based source
+/// ordinals, marker indices, and diagnostic severity/codes/unit indices without reopening any
+/// filesystem pathname. Never panics.
+fn extract_anydoc_into_report(
+    pinned_source: &office_admission::PinnedSource,
+    format: anydoc_bridge::AssignedAnydocFormat,
+    encryption_status: reports::EncryptionStatus,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) {
+    let selection = options
+        .native_selection
+        .clone()
+        .unwrap_or(reports::NativeSelection::All);
+    let request = anydoc_bridge::AnydocExtractRequest {
+        source: pinned_source,
+        format,
+        selection,
+        max_chars: options.max_chars,
+        max_tokens: options.max_tokens,
+        encryption_status,
+    };
+    let mut outcome = anydoc_bridge::extract_anydoc(&request);
+
+    maybe_recover_empty_modern_units(pinned_source, format, options, &mut outcome);
+
+    report.pre_budgeted = true;
+    report.native_unit = outcome.primary_unit;
+    report.native_available = outcome.available;
+    report.rich_companion = (!outcome.companion.is_empty()).then_some(outcome.companion);
+    report.terminal_outcome = outcome.terminal;
+
+    if let Some(total) = report
+        .native_available
+        .value
+        .and_then(|v| usize::try_from(v).ok())
+    {
+        match format {
+            anydoc_bridge::AssignedAnydocFormat::Pptx
+            | anydoc_bridge::AssignedAnydocFormat::Odp => {
+                report.counts.slides = Some(total);
+            }
+            anydoc_bridge::AssignedAnydocFormat::Epub => {
+                report.counts.spine_items = Some(total);
+            }
+            anydoc_bridge::AssignedAnydocFormat::Xls
+            | anydoc_bridge::AssignedAnydocFormat::Xlsb => {
+                report.counts.sheets = Some(total);
+            }
+            anydoc_bridge::AssignedAnydocFormat::Docx
+            | anydoc_bridge::AssignedAnydocFormat::Odt
+            | anydoc_bridge::AssignedAnydocFormat::Doc
+            | anydoc_bridge::AssignedAnydocFormat::Rtf => {
+                let table_count = outcome
+                    .units
+                    .iter()
+                    .filter(|u| u.unit == reports::NativeUnit::Table)
+                    .count();
+                if table_count > 0 {
+                    report.counts.tables = Some(table_count);
+                }
+                report.counts.paragraphs = Some(total);
+            }
+            anydoc_bridge::AssignedAnydocFormat::Ppt => {}
+        }
+    }
+
+    for unit in &outcome.units {
+        if let Some(text) = &unit.text
+            && !text.is_empty()
+        {
+            if !report.text.content.is_empty() {
+                report.append_text("\n\n", options.max_chars);
+            }
+            report.append_text(text, options.max_chars);
+        }
+    }
+    report.text.truncated |= outcome.truncated;
+    report.native_units = outcome.units;
+    report.structured_diagnostics = outcome.diagnostics;
+}
+
+/// Attempts at most one bounded native recovery pass when `anydoc` produced empty text for one or
+/// more non-`PageBreak` units of an admitted modern package without hitting a cap or prior
+/// recovery.
+///
+/// Accepts the admitted [`office_admission::PinnedSource`], [`anydoc_bridge::AssignedAnydocFormat`],
+/// [`InspectOptions`], and mutable [`anydoc_bridge::AnydocExtractOutcome`]. Uses the remaining
+/// character and token budgets after already-retained units, replaces only units where the native
+/// reader recovered real text (or removes units omitted by remaining-budget exhaustion), preserves
+/// original 1-based ordinals, and records a `native_fallback` warning diagnostic whenever recovery
+/// supplies content. Performs zero pathname reopens and never panics.
+fn maybe_recover_empty_modern_units(
+    pinned_source: &office_admission::PinnedSource,
+    format: anydoc_bridge::AssignedAnydocFormat,
+    options: &InspectOptions,
+    outcome: &mut anydoc_bridge::AnydocExtractOutcome,
+) {
+    if !format.is_modern_recoverable()
+        || outcome.recovery_used
+        || outcome.terminal.is_some()
+        || outcome.truncated
+    {
+        return;
+    }
+    let Some(planned_format) = format.to_planned_format() else {
+        return;
+    };
+    let empty_ordinals: Vec<usize> = outcome
+        .units
+        .iter()
+        .filter(|unit| {
+            unit.unit != reports::NativeUnit::PageBreak
+                && unit.rows.is_empty()
+                && unit.text.as_deref().unwrap_or("").trim().is_empty()
+        })
+        .filter_map(|unit| usize::try_from(unit.unit_index).ok())
+        .collect();
+    if empty_ordinals.is_empty() {
+        return;
+    }
+    let Ok(bytes) = pinned_source.read_admitted_bytes() else {
+        return;
+    };
+    let plan = match planned_format {
+        office_plan::PlannedOfficeFormat::Docx => office_plan::plan_docx(&bytes),
+        office_plan::PlannedOfficeFormat::Pptx => office_plan::plan_pptx(&bytes),
+        office_plan::PlannedOfficeFormat::Odt => office_plan::plan_odt(&bytes),
+        office_plan::PlannedOfficeFormat::Odp => office_plan::plan_odp(&bytes),
+        office_plan::PlannedOfficeFormat::Epub => office_plan::plan_epub(&bytes),
+        _ => return,
+    };
+    let Ok(plan) = plan else {
+        return;
+    };
+
+    let mut used_chars = 0usize;
+    let mut used_tokens = 0usize;
+    for unit in &outcome.units {
+        if let Some(text) = &unit.text {
+            used_chars = used_chars.saturating_add(text.chars().count());
+            used_tokens = used_tokens.saturating_add(text.split_whitespace().count());
+        }
+    }
+    let remaining_budget = office_plan::NativeRecoveryBudget {
+        remaining_chars: options.max_chars.saturating_sub(used_chars),
+        remaining_tokens: options
+            .max_tokens
+            .map(|cap| cap.saturating_sub(used_tokens)),
+        per_unit_char_cap: rich_projection::MAX_UNIT_CHARS,
+    };
+    let empty_committed = std::collections::BTreeSet::new();
+    let Ok(recovery) = office_plan::recover_modern_units(
+        planned_format,
+        pinned_source,
+        &plan,
+        &empty_ordinals,
+        &empty_committed,
+        remaining_budget,
+        "empty_rich_unit",
+        "anydoc yielded empty text for planned modern unit; recovered via native reader",
+    ) else {
+        return;
+    };
+
+    let mut recovered_by_index = std::collections::BTreeMap::new();
+    for unit in recovery.recovered_units {
+        let has_text = !unit.text.trim().is_empty()
+            || unit
+                .notes_text
+                .as_deref()
+                .is_some_and(|notes| !notes.trim().is_empty());
+        if has_text {
+            recovered_by_index.insert(unit.unit_index, unit);
+        }
+    }
+    let budget_omitted: std::collections::BTreeSet<usize> = recovery
+        .omissions
+        .iter()
+        .filter(|omission| omission.code == "recovery_budget_exhausted")
+        .map(|omission| omission.unit_index)
+        .collect();
+
+    if recovered_by_index.is_empty() && !recovery.capped {
+        return;
+    }
+
+    let recovered_count = recovered_by_index.len();
+    let mut any_truncated = recovery.capped;
+    let mut updated_units = Vec::with_capacity(outcome.units.len());
+    for unit in std::mem::take(&mut outcome.units) {
+        let idx = usize::try_from(unit.unit_index).unwrap_or(0);
+        if let Some(recovered) = recovered_by_index.remove(&idx) {
+            outcome.companion.fragments.remove(&idx);
+            any_truncated |= recovered.truncated;
+            let combined = match (recovered.text.is_empty(), recovered.notes_text) {
+                (true, Some(notes)) => notes,
+                (false, Some(notes)) if !notes.is_empty() => {
+                    format!("{}\n\n{notes}", recovered.text)
+                }
+                _ => recovered.text,
+            };
+            updated_units.push(reports::ContentUnit {
+                unit_index: recovered.unit_index as u64,
+                unit: recovered.unit_kind,
+                source_part: recovered.source_part.or(unit.source_part),
+                label: recovered.label.or(unit.label),
+                marker_index: recovered
+                    .marker_index
+                    .map(|m| m as u64)
+                    .or(unit.marker_index),
+                start_ms: None,
+                end_ms: None,
+                text: Some(combined),
+                rows: Vec::new(),
+                provenance: vec![reports::ExtractionProvenance {
+                    reader: recovery.engine.to_owned(),
+                    stage: anydoc_bridge::NATIVE_FALLBACK_ENGINE.to_owned(),
+                    source: reports::FactSource::NativeStructure,
+                    origin: reports::ContentOrigin::Native,
+                    ocr: None,
+                }],
+                completeness: if recovered.truncated {
+                    reports::Completeness::Partial
+                } else {
+                    reports::Completeness::Exact
+                },
+            });
+        } else if budget_omitted.contains(&idx) {
+            outcome.companion.fragments.remove(&idx);
+            any_truncated = true;
+            updated_units.push(reports::ContentUnit {
+                text: Some(String::new()),
+                completeness: reports::Completeness::Partial,
+                ..unit
+            });
+        } else {
+            updated_units.push(unit);
+        }
+    }
+    outcome.units = updated_units;
+    outcome.recovery_used = true;
+    outcome.truncated |= any_truncated;
+    if any_truncated {
+        outcome.completeness = reports::Completeness::Partial;
+    }
+    let first_unit = empty_ordinals.first().copied().map(|idx| idx as u64);
+    outcome.diagnostics.insert(
+        0,
+        reports::Diagnostic {
+            stage: reports::DiagnosticStage::Extraction,
+            severity: reports::DiagnosticSeverity::Warning,
+            code: anydoc_bridge::NATIVE_FALLBACK_ENGINE.to_owned(),
+            message: office_admission::sanitize_diagnostic_message(&format!(
+                "engine={} ({}); trigger=empty_rich_unit: anydoc yielded empty text for planned modern unit; recovered_units={recovered_count}; remaining_omissions={}",
+                anydoc_bridge::NATIVE_FALLBACK_ENGINE,
+                recovery.engine,
+                budget_omitted.len()
+            )),
+            unit_index: first_unit,
+        },
+    );
+    if recovery.capped {
+        outcome.terminal = Some(office_admission::TerminalOutcome::ResourceCap {
+            code: "recovery_budget_cap",
+            message: "remaining character or token budget capped native recovery".to_owned(),
+        });
+    }
+}
+
+/// Inspect one file while reusing an optional admitted [`hashing::PinnedFile`] descriptor,
+/// optional structurally verified [`reports::FormatIdentity`] from metadata inspection, and the
+/// caller's lazy OCR session.
+///
+/// Accepts the source path, optional pre-admitted [`hashing::PinnedFile`], optional metadata-stage
+/// [`reports::FormatIdentity`], metadata-stage [`reports::EncryptionStatus`], inspection limits
+/// and selection options, and mutable OCR session. Enforces strict dispatch ordering:
+/// 1. PDFs and raster images ALWAYS route to LiteParse (`pdf.rs` / `images.rs`) first, never `anydoc`.
+/// 2. Modern workbooks (`XLSX`, `XLSM`, `ODS`) route through pinned-descriptor native readers
+///    (`spreadsheet::xlsx_from_file` / `spreadsheet::ods_from_file`), never `anydoc` and never
+///    reopening pathnames.
+/// 3. Canonical extractions (`options.native_selection.is_some()`) for assigned Office/ODF/RTF/
+///    EPUB/legacy-workbook formats route through [`anydoc_bridge::extract_anydoc`] on a cloned
+///    pinned descriptor without reopening pathnames.
+/// 4. Remaining archive, media-metadata, tabular, structured, and text formats retain their
+///    existing native/pinned readers.
+///
+/// Returns [`InspectReport`]; filesystem, parser, admission, and OCR failures stay in diagnostics.
+fn inspect_with_verified_pinned_session(
+    path: &Path,
+    pinned: Option<&hashing::PinnedFile>,
+    verified_format: Option<&reports::FormatIdentity>,
+    encryption_status: reports::EncryptionStatus,
     options: &InspectOptions,
     ocr: &mut images::OcrSession,
 ) -> InspectReport {
@@ -1179,33 +1753,139 @@ fn inspect_with_session(
         native_units: Vec::new(),
         native_unit: reports::NativeUnit::Unknown,
         native_available: reports::QualifiedCount::default(),
+        rich_companion: None,
+        structured_diagnostics: Vec::new(),
+        terminal_outcome: None,
+        pre_budgeted: false,
     };
     // Enforce the validated no-follow regular-file boundary before any reader
-    // opens the path; symbolic links and non-regular inputs are rejected with
-    // the same precedence as the v2 hashing stage, so no reader can follow a
-    // rejected link or block on a FIFO behind this gate.
-    let validated_path = match crate::hashing::validate_regular_file(path) {
-        Ok((absolute, bytes)) => {
-            report.counts.bytes = bytes;
-            report.source_path = absolute.clone();
-            Some(absolute)
-        }
-        Err(error) => {
-            report.error("input", error);
-            None
+    // opens the path; when a pinned descriptor was already admitted upstream,
+    // bind directly to its verified path and length without re-statting disk.
+    let validated_path = if let Some(pinned) = pinned {
+        report.counts.bytes = pinned.len();
+        report.source_path = pinned.path().to_path_buf();
+        Some(pinned.path().to_path_buf())
+    } else {
+        match crate::hashing::validate_regular_file(path) {
+            Ok((absolute, bytes)) => {
+                report.counts.bytes = bytes;
+                report.source_path = absolute.clone();
+                Some(absolute)
+            }
+            Err(error) => {
+                report.error("input", error);
+                None
+            }
         }
     };
     if let Some(path) = validated_path.as_deref()
         && report.errors.is_empty()
     {
-        if let Err(error) = detect::detect(path, &mut report) {
+        let detect_result = if let Some(verified) = verified_format
+            && (!verified.extension.is_empty()
+                || verified.detected_mime.is_some()
+                || verified.bucket != "Other")
+        {
+            report.format = Format {
+                extension: verified.extension.clone(),
+                detected_mime: verified.detected_mime.clone(),
+                detected_name: verified.detected_name.clone(),
+                bucket: verified.bucket.clone(),
+                basis: verified.basis.clone(),
+                disagreement: verified.disagreement,
+                detector: verified.detector.clone(),
+            };
+            Ok(())
+        } else if let Some(pinned) = pinned {
+            pinned.try_clone_rewound().and_then(|mut file| {
+                detect::detect_from_reader(&mut file, pinned.len(), &mut report)
+            })
+        } else {
+            detect::detect(path, &mut report)
+        };
+        if let Err(error) = detect_result {
             report.error("detection", error);
+        } else if report.format.detected_mime.as_deref() == Some("application/pdf")
+            || (report.format.basis == "extension" && extension == "pdf")
+        {
+            // Priority 1: PDFs ALWAYS route to LiteParse, never to anydoc.
+            pdf::inspect(path, &mut report, options, ocr);
+        } else if report.format.bucket == "Images" {
+            // Priority 2: Raster images ALWAYS route to native image/OCR readers, never to anydoc.
+            let mime = report.format.detected_mime.as_deref().unwrap_or("");
+            if metadata::is_supported_raster_format(
+                mime,
+                &report.format.extension,
+                &report.format.basis,
+            ) {
+                images::inspect(path, &mut report, options, ocr);
+            } else if options.native_selection.is_some() {
+                selection::unsupported(&mut report);
+            }
+        } else if options.native_selection.is_some()
+            && is_modern_xlsx_or_xlsm(&report.format)
+            && let Some(pinned) = pinned
+        {
+            // Priority 3a: Modern XLSX/XLSM workbooks run on the admitted pinned descriptor,
+            // never through anydoc and never reopening pathnames.
+            match pinned.try_clone_rewound() {
+                Ok(file) => {
+                    if let Err(error) =
+                        spreadsheet::xlsx_from_file(file, pinned.len(), &mut report, options)
+                        && !report.errors.iter().any(|e| e.stage == "selection")
+                    {
+                        report.error("office", error);
+                    }
+                }
+                Err(error) => report.error("archive", error),
+            }
+        } else if options.native_selection.is_some()
+            && is_modern_ods(&report.format)
+            && let Some(pinned) = pinned
+        {
+            // Priority 3b: Modern ODS workbooks run on the admitted pinned descriptor,
+            // never through anydoc and never reopening pathnames.
+            match pinned.try_clone_rewound() {
+                Ok(file) => {
+                    if let Err(error) =
+                        spreadsheet::ods_from_file(file, pinned.len(), &mut report, options)
+                        && !report.errors.iter().any(|e| e.stage == "selection")
+                    {
+                        report.error("office", error);
+                    }
+                }
+                Err(error) => report.error("archive", error),
+            }
+        } else if options.native_selection.is_some()
+            && let Some(anydoc_format) = anydoc_bridge::AssignedAnydocFormat::from_metadata(&report)
+        {
+            // Priority 4: Assigned Office/ODF/RTF/EPUB/legacy-workbook formats route through
+            // `anydoc_bridge` over the already-admitted pinned descriptor.
+            let pinned_source = match pinned {
+                Some(pinned) => pinned_source_from_pinned_file(pinned),
+                None => office_admission::PinnedSource::open(path),
+            };
+            match pinned_source {
+                Ok(source) => extract_anydoc_into_report(
+                    &source,
+                    anydoc_format,
+                    encryption_status,
+                    &mut report,
+                    options,
+                ),
+                Err(terminal) => {
+                    report
+                        .structured_diagnostics
+                        .push(terminal.to_diagnostic(None));
+                    report.terminal_outcome = Some(terminal);
+                }
+            }
         } else if report.format.detected_mime.as_deref().is_some_and(|mime| {
             mime == "application/zip"
                 || mime == "application/epub+zip"
                 || mime.starts_with("application/vnd.openxmlformats-officedocument.")
                 || mime.starts_with("application/vnd.oasis.opendocument.")
-                || mime == "application/vnd.ms-excel.sheet.macroEnabled.12"
+                || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.macroEnabled.12")
                 || mime.starts_with("application/vnd.apple.")
         }) || (report.format.basis == "extension"
             && matches!(
@@ -1225,7 +1905,15 @@ fn inspect_with_session(
                     | "key"
             ))
         {
-            match archive::Archive::open(path, &mut report) {
+            let archive_result = if let Some(pinned) = pinned {
+                match pinned.try_clone_rewound() {
+                    Ok(file) => archive::Archive::open_file(file, pinned.len(), &mut report),
+                    Err(error) => Err(archive::ArchiveError::Io(error)),
+                }
+            } else {
+                archive::Archive::open(path, &mut report)
+            };
+            match archive_result {
                 Ok(mut archive) => {
                     let handled = office::inspect(&mut archive, &mut report, options)
                         || epub::inspect(&mut archive, &mut report, options)
@@ -1285,21 +1973,13 @@ fn inspect_with_session(
             .is_some_and(|m| m == "application/vnd.rar" || m == "application/x-rar-compressed")
             || (report.format.basis == "extension" && matches!(extension.as_str(), "cbr" | "rar"))
         {
-            rar::inspect(path, &mut report);
-        } else if report.format.detected_mime.as_deref() == Some("application/pdf")
-            || (report.format.basis == "extension" && extension == "pdf")
-        {
-            pdf::inspect(path, &mut report, options, ocr);
-        } else if report.format.bucket == "Images" {
-            let mime = report.format.detected_mime.as_deref().unwrap_or("");
-            if metadata::is_supported_raster_format(
-                mime,
-                &report.format.extension,
-                &report.format.basis,
-            ) {
-                images::inspect(path, &mut report, options, ocr);
-            } else if options.native_selection.is_some() {
-                selection::unsupported(&mut report);
+            if let Some(pinned) = pinned {
+                match pinned.try_clone_rewound() {
+                    Ok(file) => rar::inspect_from_file(file, pinned.len(), &mut report),
+                    Err(error) => report.error("rar", error),
+                }
+            } else {
+                rar::inspect(path, &mut report);
             }
         } else if report.format.detected_mime.as_deref() == Some("application/vnd.apache.parquet")
             || (report.format.basis == "extension" && extension == "parquet")
@@ -1341,7 +2021,8 @@ fn inspect_with_session(
     if let Some(dataset) = &report.dataset {
         report.text.truncated |= dataset.has_more || dataset.values_truncated;
     }
-    if let Some(budget) = options.token_budget()
+    if !report.pre_budgeted
+        && let Some(budget) = options.token_budget()
         && truncate_words(&mut report.text.content, budget)
     {
         report.text.chars = report.text.content.chars().count();
@@ -1590,8 +2271,9 @@ mod session_tests {
             let extracted = inspector.extract_after_metadata(
                 meta,
                 None,
+                None,
                 &reports::ExtractOptions::default(),
-                |_path, _opts, _ocr| {
+                |_path, _pinned, _opts, _ocr| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     InspectReport::default()
                 },
@@ -1615,5 +2297,51 @@ mod session_tests {
                 "diagnostic {code} must be preserved on extract metadata report"
             );
         }
+    }
+
+    /// Verifies `extract_after_metadata` stops immediately with zero reader invocations on
+    /// confirmed inaccessible encryption while preserving `encryption = EncryptedInaccessible`
+    /// and releasing the shared work-budget lease.
+    ///
+    /// Accepts no parameters. Panics if the legacy reader runs or if lease cleanup fails.
+    #[test]
+    fn extract_short_circuits_before_reader_on_confirmed_encryption_and_releases_lease() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let budget = SharedWorkBudget::new(1).unwrap();
+        let mut inspector = Inspector::with_shared_budget(budget.clone());
+        assert!(inspector.ocr.begin_file());
+        let mut meta = reports::MetadataReport::default();
+        meta.metadata.identity.path = PathBuf::from("/tmp/locked.docx");
+        meta.metadata.status = reports::OperationStatus::Complete;
+        meta.metadata.extraction_support = reports::SupportStatus::Supported;
+        meta.metadata.encryption = reports::EncryptionStatus::EncryptedInaccessible;
+
+        let calls = AtomicUsize::new(0);
+        let extracted = inspector.extract_after_metadata(
+            meta,
+            None,
+            None,
+            &reports::ExtractOptions::default(),
+            |_path, _pinned, _opts, _ocr| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                InspectReport::default()
+            },
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "confirmed encrypted package must never enter reader"
+        );
+        assert_eq!(extracted.status, reports::OperationStatus::Failed);
+        assert_eq!(
+            extracted.metadata.encryption,
+            reports::EncryptionStatus::EncryptedInaccessible
+        );
+        assert_eq!(
+            extracted.metadata.extraction_support,
+            reports::SupportStatus::Supported
+        );
+        assert_eq!(budget.snapshot().active, 0);
     }
 }

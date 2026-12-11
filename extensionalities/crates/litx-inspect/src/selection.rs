@@ -2,14 +2,21 @@
 //! File: selection.rs.
 //! Responsibility: Parse selectors, plan source-order native units, and assemble honest v2 extraction reports.
 
-use crate::bodymatter::{BodymatterMarker, format_marker, render_gfm_table, sanitize_body};
+use crate::bodymatter::{
+    BodymatterMarker, format_marker, format_marker_if_enabled, render_gfm_table, sanitize_body,
+};
 use crate::reports::{
     Completeness, ContentOrigin, ContentRow, ContentUnit, Diagnostic, DiagnosticSeverity,
     DiagnosticStage, ExtractReport, ExtractedContent, ExtractionProvenance, FactSource,
     MetadataReport, NativeRange, NativeSelection, NativeUnit, OmissionStatus, OperationStatus,
     QualifiedCount, SchemaKind, SelectionReport,
 };
+use crate::rich_projection::{
+    DocumentBudgetState, RichCompanion, SourceBudget, budget_unit_fragment_shared,
+    render_remaining_companion_notes, render_rich_fragment_with_emitted_notes,
+};
 use crate::{InspectReport, reports::ExtractOptions};
+use std::collections::BTreeSet;
 
 /// One checked selection plan for a reader-owned native-unit count.
 #[derive(Debug, Clone)]
@@ -429,9 +436,34 @@ fn truncate_tokens(value: &mut String, cap: usize) -> bool {
 /// instead of being shown clipped. Text-only units keep a prefix of the
 /// remaining text budget. Every unit reports its own truth: only a unit that
 /// was actually clipped or withheld is marked partial.
+#[cfg(test)]
 fn apply_content_limits(
     headers: &mut [String],
     units: &mut [ContentUnit],
+    max_chars: usize,
+    max_tokens: Option<usize>,
+) -> bool {
+    apply_content_limits_with_companion(headers, units, None, max_chars, max_tokens)
+}
+
+/// Applies shared character/token controls to v2 headers, units, and optional rich companions.
+///
+/// Accepts mutable tabular headers, mutable units, an optional mutable
+/// [`RichCompanion`], character cap, and optional token cap. Returns `true`
+/// when any retained representation was clipped. Rowless non-PDF units with an
+/// attached rich fragment run through the unified rich budgeting pass so both
+/// `ContentUnit.text` and the retained rich AST share one exact source budget
+/// (including the 65,536-char per-unit ceiling and once-per-reference note
+/// definitions). Physical PDF pages (`NativeUnit::PhysicalPage`) preserve their
+/// spatial `stages::project` `ContentUnit.text` while budgeting both spatial
+/// text and the parallel rich PDF Markdown fragment against the same caller
+/// character and token limits (ADR-003). Plain and row-bearing units keep their
+/// established independent text/rows budget semantics. Performs no I/O and
+/// cannot fail.
+fn apply_content_limits_with_companion(
+    headers: &mut [String],
+    units: &mut [ContentUnit],
+    mut rich_companion: Option<&mut RichCompanion>,
     max_chars: usize,
     max_tokens: Option<usize>,
 ) -> bool {
@@ -441,6 +473,13 @@ fn apply_content_limits(
     let mut rows_tokens = max_tokens;
     let mut text_chars = max_chars;
     let mut text_tokens = max_tokens;
+    let doc_notes = rich_companion
+        .as_deref()
+        .map(|companion| companion.notes.clone())
+        .unwrap_or_default();
+    let mut rich_state = DocumentBudgetState::new(SourceBudget::new(max_chars, max_tokens));
+    let mut retained_unit_indices: BTreeSet<usize> = BTreeSet::new();
+
     for header in headers.iter_mut() {
         let mut header_truncated = truncate_chars(header, rows_chars);
         rows_chars = rows_chars.saturating_sub(header.chars().count());
@@ -453,7 +492,47 @@ fn apply_content_limits(
     for unit in units {
         let mut unit_truncated = false;
         if unit.rows.is_empty() {
-            if let Some(text) = &mut unit.text {
+            let rich_fragment = rich_companion.as_deref().and_then(|companion| {
+                let unit_index = usize::try_from(unit.unit_index).ok()?;
+                companion
+                    .get_fragment(unit_index)
+                    .cloned()
+                    .map(|fragment| (unit_index, fragment))
+            });
+            if let Some((unit_index, fragment)) = rich_fragment {
+                retained_unit_indices.insert(unit_index);
+                if unit.unit == NativeUnit::PhysicalPage {
+                    // ADR-003: keep spatial `stages::project` output on PDF
+                    // `ContentUnit.text` while budgeting the parallel rich PDF
+                    // Markdown fragment against the same caller char/token caps.
+                    if let Some(text) = &mut unit.text {
+                        unit_truncated |= truncate_chars(text, text_chars);
+                        text_chars = text_chars.saturating_sub(text.chars().count());
+                        if let Some(remaining) = &mut text_tokens {
+                            unit_truncated |= truncate_tokens(text, *remaining);
+                            *remaining = remaining.saturating_sub(text.split_whitespace().count());
+                        }
+                    }
+                    let budgeted =
+                        budget_unit_fragment_shared(&fragment, &doc_notes, &mut rich_state);
+                    unit_truncated |= budgeted.telemetry.truncated;
+                    if let Some(companion) = rich_companion.as_deref_mut() {
+                        companion.insert_fragment(budgeted.fragment);
+                    }
+                } else {
+                    rich_state.remaining_chars = text_chars;
+                    rich_state.remaining_tokens = text_tokens;
+                    let budgeted =
+                        budget_unit_fragment_shared(&fragment, &doc_notes, &mut rich_state);
+                    text_chars = rich_state.remaining_chars;
+                    text_tokens = rich_state.remaining_tokens;
+                    unit.text = Some(budgeted.plain_text);
+                    unit_truncated |= budgeted.telemetry.truncated;
+                    if let Some(companion) = rich_companion.as_deref_mut() {
+                        companion.insert_fragment(budgeted.fragment);
+                    }
+                }
+            } else if let Some(text) = &mut unit.text {
                 unit_truncated |= truncate_chars(text, text_chars);
                 text_chars = text_chars.saturating_sub(text.chars().count());
                 if let Some(remaining) = &mut text_tokens {
@@ -500,6 +579,12 @@ fn apply_content_limits(
         if unit_truncated {
             unit.completeness = Completeness::Partial;
         }
+    }
+    if let Some(companion) = rich_companion {
+        companion
+            .fragments
+            .retain(|unit_index, _| retained_unit_indices.contains(unit_index));
+        companion.notes = rich_state.retained_notes();
     }
     truncated
 }
@@ -572,17 +657,19 @@ pub(crate) fn dataset_fallback(report: &mut InspectReport, requested: &NativeSel
 /// operation status while preserving `metadata` as the independent standalone
 /// inspection result. Selection-only omissions retain partial source coverage
 /// while a fully emitted request completes; parser, OCR, safety, and
-/// missing-selected-unit losses produce partial reports. Reader or input
-/// failures classify as failures with the same precedence as the metadata
-/// stage; the unsupported boundary is reserved for identification-only formats
-/// and genuinely unsupported operations, never for a broken read, so a failed
-/// identification-only document reports failure rather than unsupported.
+/// missing-selected-unit losses produce partial reports. Warning-only
+/// `native_fallback` recovery that recovers 100% of selected units without
+/// omissions or truncation retains its provenance diagnostic while completing.
+/// Reader, selection, confirmed-encryption, admission, or input failures
+/// classify as failures with the same precedence as the metadata stage; the
+/// unsupported boundary is reserved for identification-only formats and
+/// genuinely unsupported operations, never for a broken read or terminal error.
 pub(crate) fn assemble(
     metadata: MetadataReport,
     mut legacy: InspectReport,
     options: &ExtractOptions,
 ) -> ExtractReport {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = std::mem::take(&mut legacy.structured_diagnostics);
     for error in &legacy.errors {
         diagnostics.push(Diagnostic {
             stage: diagnostic_stage(error.stage),
@@ -595,6 +682,7 @@ pub(crate) fn assemble(
     if legacy.native_units.is_empty()
         && legacy.native_unit == NativeUnit::Unknown
         && !legacy.text.content.is_empty()
+        && legacy.terminal_outcome.is_none()
     {
         let plan = SelectionPlan::new(&options.selection, 1);
         match plan {
@@ -628,13 +716,21 @@ pub(crate) fn assemble(
         }
     }
     legacy.native_units.sort_by_key(|unit| unit.unit_index);
-    let safety_truncated = apply_content_limits(
+    let safety_truncated = apply_content_limits_with_companion(
         &mut legacy.native_headers,
         &mut legacy.native_units,
+        legacy.rich_companion.as_mut(),
         options.max_chars,
         options.max_tokens,
     );
-    if safety_truncated {
+    let pre_budgeted_limit_clip = legacy.pre_budgeted
+        && legacy.text.truncated
+        && legacy.terminal_outcome.is_none()
+        && legacy.native_unit != NativeUnit::Worksheet
+        && !diagnostics
+            .iter()
+            .any(|diag| diag.stage == DiagnosticStage::Extraction);
+    if safety_truncated || pre_budgeted_limit_clip {
         diagnostics.push(Diagnostic {
             stage: DiagnosticStage::Extraction,
             severity: DiagnosticSeverity::Warning,
@@ -662,13 +758,21 @@ pub(crate) fn assemble(
             .count() as u64;
         returned_selected < plan.selected_existing_count()
     });
-    let has_errors = !legacy.errors.is_empty();
+    let has_errors = !legacy.errors.is_empty()
+        || diagnostics
+            .iter()
+            .any(|diag| diag.severity == DiagnosticSeverity::Error);
     let unsupported = metadata.metadata.extraction_support
         == crate::reports::SupportStatus::IdentificationOnly
         || (legacy.native_unit == NativeUnit::Unknown
             && legacy.native_units.is_empty()
-            && legacy.errors.is_empty());
-    let selection_failed = legacy.errors.iter().any(|error| error.stage == "selection");
+            && legacy.errors.is_empty()
+            && diagnostics.is_empty()
+            && legacy.terminal_outcome.is_none());
+    let selection_failed = legacy.errors.iter().any(|error| error.stage == "selection")
+        || diagnostics.iter().any(|diag| {
+            diag.stage == DiagnosticStage::Selection && diag.severity == DiagnosticSeverity::Error
+        });
     // COND-06: a preexisting metadata-stage failure keeps its failure
     // classification ahead of the unsupported boundary. An identification-only
     // format whose header parse failed at the metadata stage (for example an
@@ -678,7 +782,8 @@ pub(crate) fn assemble(
     // the metadata stage keep their established partial classification.
     let preexisting_failure =
         selection_failed || metadata.metadata.status == OperationStatus::Failed;
-    let omitted = if preexisting_failure || missing_selected || has_errors {
+    let terminal_outcome = legacy.terminal_outcome.take();
+    let mut omitted = if preexisting_failure || missing_selected || has_errors {
         OmissionStatus::PartialFailure
     } else if unsupported {
         OmissionStatus::Unsupported
@@ -698,7 +803,7 @@ pub(crate) fn assemble(
     } else {
         OmissionStatus::None
     };
-    let completeness = if omitted == OmissionStatus::None {
+    let mut completeness = if omitted == OmissionStatus::None {
         Completeness::Exact
     } else if selection_failed && legacy.native_units.is_empty() {
         Completeness::Unavailable
@@ -722,7 +827,34 @@ pub(crate) fn assemble(
     } else {
         OperationStatus::Partial
     };
-    if metadata.metadata.status == OperationStatus::Unsupported && !preexisting_failure {
+    if let Some(ref terminal) = terminal_outcome {
+        let has_verified_units = !legacy.native_units.is_empty();
+        if terminal.is_resource_cap() {
+            omitted = OmissionStatus::SafetyLimit;
+            completeness = Completeness::Partial;
+            status = if preexisting_failure {
+                OperationStatus::Failed
+            } else {
+                OperationStatus::Partial
+            };
+        } else {
+            omitted = OmissionStatus::PartialFailure;
+            completeness = if has_verified_units {
+                Completeness::Partial
+            } else {
+                Completeness::Unavailable
+            };
+            status = if preexisting_failure {
+                OperationStatus::Failed
+            } else {
+                terminal.operation_status(has_verified_units)
+            };
+        }
+    }
+    if metadata.metadata.status == OperationStatus::Unsupported
+        && !preexisting_failure
+        && terminal_outcome.is_none()
+    {
         // A metadata stage that reports `Unsupported` keeps the unsupported
         // classification, but the guard keeps this conditional boundary from
         // overwriting a failure (COND-06): a legacy selection failure or a
@@ -737,7 +869,7 @@ pub(crate) fn assemble(
         .iter()
         .flat_map(|unit| unit.provenance.clone())
         .collect();
-    ExtractReport {
+    let mut report = ExtractReport {
         schema_version: crate::reports::LEGACY_REPORT_SCHEMA_VERSION,
         kind: crate::reports::ReportKind::Extract,
         status,
@@ -758,7 +890,9 @@ pub(crate) fn assemble(
             completeness,
         },
         media: None,
-    }
+    };
+    report.set_rich_companion(legacy.rich_companion);
+    report
 }
 
 /// Renders one canonical v2 report as content-first plain text with coverage.
@@ -826,6 +960,31 @@ pub fn render_markdown_full(
     include_markers: bool,
     include_frontmatter: bool,
 ) -> String {
+    let companion = report.rich_companion();
+    render_markdown_with_companion(
+        report,
+        companion.as_ref(),
+        include_markers,
+        include_frontmatter,
+    )
+}
+
+/// Renders one extraction report as Markdown using an optional explicit [`RichCompanion`].
+///
+/// Accepts an [`ExtractReport`], an optional [`RichCompanion`], `include_markers`,
+/// and `include_frontmatter`. When a unit has a retained [`crate::rich_projection::RichUnitFragment`]
+/// and no tabular `rows`, renders authentic GFM through [`crate::rich_projection`]
+/// while honoring `suppress_marker` (for example on binary PPT/PPS/POT single-document
+/// decks) and placing trusted `bodymatter:v1` markers strictly outside the rendered
+/// unit body. Units without a rich fragment fall back seamlessly to the existing
+/// escaped plain-text and GFM-table renderer. Performs no I/O and cannot fail.
+#[doc(hidden)]
+pub fn render_markdown_with_companion(
+    report: &ExtractReport,
+    companion: Option<&RichCompanion>,
+    include_markers: bool,
+    include_frontmatter: bool,
+) -> String {
     if report
         .media
         .as_ref()
@@ -851,6 +1010,7 @@ pub fn render_markdown_full(
         .collect();
 
     let mut blocks: Vec<String> = Vec::new();
+    let mut emitted_notes: BTreeSet<String> = BTreeSet::new();
     let mut table_counter: u64 = 0;
     let mut page_break_counter: u64 = 0;
     let mut dataset_sheet_counter: u64 = 0;
@@ -889,6 +1049,12 @@ pub fn render_markdown_full(
 
         let unit = &units[index];
         index += 1;
+
+        let rich_fragment = companion.and_then(|c| {
+            let idx = usize::try_from(unit.unit_index).ok()?;
+            c.get_fragment(idx)
+        });
+        let suppress_marker = rich_fragment.is_some_and(|fragment| fragment.suppress_marker);
 
         let marker = match unit.unit {
             NativeUnit::PhysicalPage => Some(BodymatterMarker::Page {
@@ -939,8 +1105,10 @@ pub fn render_markdown_full(
             _ => None,
         };
 
-        if include_markers && let Some(marker) = marker {
-            blocks.push(format_marker(&marker));
+        if let Some(formatted) =
+            format_marker_if_enabled(marker.as_ref(), include_markers, suppress_marker)
+        {
+            blocks.push(formatted);
         }
 
         if !unit.rows.is_empty() {
@@ -948,12 +1116,25 @@ pub fn render_markdown_full(
             if !table.is_empty() {
                 blocks.push(table);
             }
+        } else if let Some(fragment) = rich_fragment {
+            let rendered = render_rich_fragment_with_emitted_notes(fragment, &mut emitted_notes);
+            let trimmed = rendered.trim_end_matches(['\r', '\n']);
+            if !trimmed.trim().is_empty() {
+                blocks.push(trimmed.to_owned());
+            }
         } else if let Some(text) = &unit.text {
             let sanitized = sanitize_body(text);
             let trimmed = sanitized.trim_end_matches(['\r', '\n']);
             if !trimmed.trim().is_empty() {
                 blocks.push(trimmed.to_owned());
             }
+        }
+    }
+
+    if let Some(companion) = companion {
+        let trailing_notes = render_remaining_companion_notes(companion, &mut emitted_notes);
+        if !trailing_notes.trim().is_empty() {
+            blocks.push(trailing_notes);
         }
     }
 
@@ -994,9 +1175,9 @@ fn page_origin(provenance: &[ExtractionProvenance]) -> &'static str {
 ///
 /// Accepts the ordered worksheet names collected from report schema identifiers
 /// and the target [`ContentUnit`]. Returns the matching one-based worksheet name
-/// from schema identifiers when present, or falls back to `unit.source_part`
-/// (stripping any `content.xml#sheet/` prefix) when no worksheet schema
-/// identifiers exist. Empty names return `None`. Performs no I/O and cannot fail.
+/// from schema identifiers when present, otherwise falls back to `unit.label`
+/// and then `unit.source_part` (stripping any `content.xml#sheet/` prefix).
+/// Empty names return `None`. Performs no I/O and cannot fail.
 fn worksheet_name<'a>(worksheet_names: &[&'a str], unit: &'a ContentUnit) -> Option<&'a str> {
     if !worksheet_names.is_empty() {
         let index = usize::try_from(unit.unit_index.checked_sub(1)?).ok()?;
@@ -1004,6 +1185,9 @@ fn worksheet_name<'a>(worksheet_names: &[&'a str], unit: &'a ContentUnit) -> Opt
             .get(index)
             .copied()
             .filter(|name| !name.is_empty());
+    }
+    if let Some(label) = unit.label.as_deref().filter(|value| !value.is_empty()) {
+        return Some(label);
     }
     let part = unit.source_part.as_deref()?;
     let stripped = part.strip_prefix("content.xml#sheet/").unwrap_or(part);
@@ -1444,5 +1628,232 @@ mod tests {
         };
         assert_eq!(render_markdown(&fallback), "{\"ok\":true}\n");
         assert_eq!(render_markdown(&ExtractReport::default()), "");
+    }
+
+    /// Checks 100% bounded native recovery retains its `native_fallback` warning
+    /// diagnostic while completing cleanly, whereas an omission or cap produces
+    /// `OperationStatus::Partial`.
+    ///
+    /// Accepts no parameters. Returns unit after assembling complete-recovery and
+    /// partial-omission reports. Any status or diagnostic drift panics.
+    #[test]
+    fn assemble_distinguishes_complete_native_fallback_from_partial_omission() {
+        let mut metadata = MetadataReport::default();
+        metadata.metadata.status = OperationStatus::Complete;
+        metadata.metadata.extraction_support = crate::reports::SupportStatus::Supported;
+
+        let mut complete_legacy = crate::InspectReport {
+            native_unit: NativeUnit::Slide,
+            native_available: QualifiedCount {
+                unit: NativeUnit::Slide,
+                value: Some(2),
+                source: FactSource::NativeStructure,
+                completeness: Completeness::Exact,
+            },
+            native_units: vec![
+                text_unit(
+                    1,
+                    NativeUnit::Slide,
+                    Some("ppt/slides/slide1.xml".into()),
+                    "Recovered slide 1".into(),
+                    ContentOrigin::Native,
+                ),
+                text_unit(
+                    2,
+                    NativeUnit::Slide,
+                    Some("ppt/slides/slide2.xml".into()),
+                    "Recovered slide 2".into(),
+                    ContentOrigin::Native,
+                ),
+            ],
+            structured_diagnostics: vec![Diagnostic {
+                stage: DiagnosticStage::Extraction,
+                severity: DiagnosticSeverity::Warning,
+                code: "native_fallback".into(),
+                message: "engine=native_fallback; recovered_units=2; remaining_omissions=0".into(),
+                unit_index: Some(1),
+            }],
+            pre_budgeted: true,
+            ..crate::InspectReport::default()
+        };
+        let complete = assemble(
+            metadata.clone(),
+            complete_legacy,
+            &crate::reports::ExtractOptions::default(),
+        );
+        assert_eq!(complete.status, OperationStatus::Complete);
+        assert_eq!(complete.completeness, Completeness::Exact);
+        assert_eq!(complete.selection.omitted, OmissionStatus::None);
+        assert!(
+            complete
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "native_fallback" && d.severity == DiagnosticSeverity::Warning),
+            "{:?}",
+            complete.diagnostics
+        );
+
+        complete_legacy = crate::InspectReport {
+            native_unit: NativeUnit::Slide,
+            native_available: QualifiedCount {
+                unit: NativeUnit::Slide,
+                value: Some(2),
+                source: FactSource::NativeStructure,
+                completeness: Completeness::Exact,
+            },
+            native_units: vec![text_unit(
+                2,
+                NativeUnit::Slide,
+                Some("ppt/slides/slide2.xml".into()),
+                "Surviving slide 2".into(),
+                ContentOrigin::Native,
+            )],
+            structured_diagnostics: vec![Diagnostic {
+                stage: DiagnosticStage::Extraction,
+                severity: DiagnosticSeverity::Warning,
+                code: "missing_slide_part".into(),
+                message: "slide 1 part missing".into(),
+                unit_index: Some(1),
+            }],
+            pre_budgeted: true,
+            ..crate::InspectReport::default()
+        };
+        let partial = assemble(
+            metadata,
+            complete_legacy,
+            &crate::reports::ExtractOptions::default(),
+        );
+        assert_eq!(partial.status, OperationStatus::Partial);
+        assert_eq!(partial.completeness, Completeness::Partial);
+        assert_eq!(partial.selection.omitted, OmissionStatus::PartialFailure);
+        assert_eq!(partial.selection.returned_indices, vec![2]);
+    }
+
+    /// Checks binary deck single-document saturation, marker suppression,
+    /// unsupported explicit-range rejection, and ADR-004 terminal outcomes.
+    ///
+    /// Accepts no parameters. Returns unit after exercising `FirstN`, rejected
+    /// `Ranges`, `ResourceCap`, `AdmissionRejected`, and `ConfirmedEncrypted`.
+    /// Panics on mismatched statuses, omission classifications, or leaked markers.
+    #[test]
+    fn assemble_handles_binary_deck_selection_and_adr004_terminal_outcomes() {
+        use crate::office_admission::TerminalOutcome;
+        use crate::rich_projection::{RichBlock, RichInline, RichUnitFragment};
+
+        let mut metadata = MetadataReport::default();
+        metadata.metadata.status = OperationStatus::Complete;
+        metadata.metadata.extraction_support = crate::reports::SupportStatus::Supported;
+
+        let mut companion = RichCompanion::new();
+        companion.insert_fragment(RichUnitFragment {
+            unit_index: 1,
+            blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                "Legacy deck body".into(),
+            )])],
+            notes: Vec::new(),
+            suppress_marker: true,
+        });
+        let deck_legacy = crate::InspectReport {
+            native_unit: NativeUnit::Document,
+            native_available: QualifiedCount {
+                unit: NativeUnit::Document,
+                value: Some(1),
+                source: FactSource::NativeStructure,
+                completeness: Completeness::Exact,
+            },
+            native_units: vec![text_unit(
+                1,
+                NativeUnit::Document,
+                Some("PowerPoint Document".into()),
+                "Legacy deck body".into(),
+                ContentOrigin::Native,
+            )],
+            rich_companion: Some(companion),
+            pre_budgeted: true,
+            ..crate::InspectReport::default()
+        };
+        let first_n_opts = ExtractOptions {
+            selection: NativeSelection::FirstN { count: 5 },
+            ..ExtractOptions::default()
+        };
+        let deck_ok = assemble(metadata.clone(), deck_legacy, &first_n_opts);
+        assert_eq!(deck_ok.status, OperationStatus::Complete);
+        assert_eq!(deck_ok.selection.returned_indices, vec![1]);
+        let deck_md = render_markdown(&deck_ok);
+        assert!(deck_md.contains("Legacy deck body"));
+        assert!(!deck_md.contains("bodymatter:v1"));
+
+        let rejected_range = crate::InspectReport {
+            native_unit: NativeUnit::Document,
+            native_available: QualifiedCount {
+                unit: NativeUnit::Document,
+                value: Some(1),
+                source: FactSource::NativeStructure,
+                completeness: Completeness::Exact,
+            },
+            structured_diagnostics: vec![Diagnostic {
+                stage: DiagnosticStage::Selection,
+                severity: DiagnosticSeverity::Error,
+                code: "unsupported_binary_deck_selection".into(),
+                message: "explicit ranges beyond unit 1 are unsupported on binary decks".into(),
+                unit_index: None,
+            }],
+            terminal_outcome: Some(TerminalOutcome::LegacyFailure {
+                code: "unsupported_binary_deck_selection",
+                message: "explicit ranges beyond unit 1 are unsupported on binary decks".into(),
+            }),
+            ..crate::InspectReport::default()
+        };
+        let deck_err = assemble(
+            metadata.clone(),
+            rejected_range,
+            &ExtractOptions {
+                selection: NativeSelection::Ranges {
+                    ranges: vec![NativeRange { start: 2, end: 3 }],
+                },
+                ..ExtractOptions::default()
+            },
+        );
+        assert_eq!(deck_err.status, OperationStatus::Failed);
+        assert_eq!(deck_err.completeness, Completeness::Unavailable);
+        assert_eq!(deck_err.selection.omitted, OmissionStatus::PartialFailure);
+
+        let cap_legacy = crate::InspectReport {
+            structured_diagnostics: vec![Diagnostic {
+                stage: DiagnosticStage::Extraction,
+                severity: DiagnosticSeverity::Warning,
+                code: "zip_entry_count_cap_exceeded".into(),
+                message: "ZIP entry-count cap exceeded".into(),
+                unit_index: None,
+            }],
+            terminal_outcome: Some(TerminalOutcome::ResourceCap {
+                code: "zip_entry_count_cap_exceeded",
+                message: "ZIP entry-count cap exceeded".into(),
+            }),
+            ..crate::InspectReport::default()
+        };
+        let cap_report = assemble(metadata.clone(), cap_legacy, &ExtractOptions::default());
+        assert_eq!(cap_report.status, OperationStatus::Partial);
+        assert_eq!(cap_report.completeness, Completeness::Partial);
+        assert_eq!(cap_report.selection.omitted, OmissionStatus::SafetyLimit);
+
+        let adm_legacy = crate::InspectReport {
+            structured_diagnostics: vec![Diagnostic {
+                stage: DiagnosticStage::Input,
+                severity: DiagnosticSeverity::Error,
+                code: "zip_duplicate_entry_names".into(),
+                message: "duplicate ZIP entry names are ambiguous".into(),
+                unit_index: None,
+            }],
+            terminal_outcome: Some(TerminalOutcome::AdmissionRejected {
+                code: "zip_duplicate_entry_names",
+                message: "duplicate ZIP entry names are ambiguous".into(),
+            }),
+            ..crate::InspectReport::default()
+        };
+        let adm_report = assemble(metadata, adm_legacy, &ExtractOptions::default());
+        assert_eq!(adm_report.status, OperationStatus::Failed);
+        assert_eq!(adm_report.completeness, Completeness::Unavailable);
+        assert_eq!(adm_report.selection.omitted, OmissionStatus::PartialFailure);
     }
 }

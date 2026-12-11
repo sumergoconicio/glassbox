@@ -869,6 +869,82 @@ impl ExtractReport {
             self.status
         }
     }
+
+    /// Returns a cloned copy of the private rich Markdown companion attached to this live report.
+    ///
+    /// Accepts `&self`. Returns `Some(RichCompanion)` when this live report
+    /// carries retained rich fragments whose underlying unit payloads have not
+    /// been mutated, or `None` otherwise (including after JSON deserialization).
+    /// Performs no I/O and cannot fail.
+    #[doc(hidden)]
+    pub fn rich_companion(&self) -> Option<crate::rich_projection::RichCompanion> {
+        crate::rich_projection::get_report_companion(self)
+    }
+
+    /// Attaches or clears the private rich Markdown companion for this live report.
+    ///
+    /// Accepts `&mut self` and an optional [`crate::rich_projection::RichCompanion`].
+    /// Preserves the exact public fields and serialized JSON schema of
+    /// [`ExtractReport`]. Passing `None` or an empty companion clears any prior
+    /// association. Performs no I/O and cannot fail.
+    #[doc(hidden)]
+    pub fn set_rich_companion(&mut self, companion: Option<crate::rich_projection::RichCompanion>) {
+        crate::rich_projection::set_report_companion(self, companion);
+    }
+
+    /// Removes any private rich Markdown companion attached to this live report.
+    ///
+    /// Accepts `&mut self`. Returns unit. Performs no I/O and cannot fail.
+    #[doc(hidden)]
+    pub fn clear_rich_companion(&mut self) {
+        crate::rich_projection::clear_report_companion(self);
+    }
+}
+
+/// Owned pairing of a public [`ExtractReport`] and its private rich Markdown companion.
+///
+/// Allows downstream CLI/publication callers to carry rich fragments explicitly
+/// without adding serialized fields to [`ExtractReport`] or breaking existing
+/// report-only Rust entry points.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ExtractionOutput {
+    /// Canonical extraction report carrying plain text, rows, selection, and v3-projectable metadata.
+    pub report: ExtractReport,
+    /// Optional private rich companion keyed by retained one-based `unit_index`.
+    pub rich_companion: Option<crate::rich_projection::RichCompanion>,
+}
+
+impl ExtractionOutput {
+    /// Creates an [`ExtractionOutput`] from an [`ExtractReport`] and optional [`crate::rich_projection::RichCompanion`].
+    ///
+    /// Accepts a report and optional companion. Also attaches the companion to
+    /// `report` so report-only helpers see the same rich view. Performs no I/O
+    /// and cannot fail.
+    pub fn new(
+        mut report: ExtractReport,
+        rich_companion: Option<crate::rich_projection::RichCompanion>,
+    ) -> Self {
+        report.set_rich_companion(rich_companion.clone());
+        Self {
+            report,
+            rich_companion,
+        }
+    }
+
+    /// Renders Markdown using this bundle's explicit companion, markers, and frontmatter controls.
+    ///
+    /// Accepts `&self`, `include_markers`, and `include_frontmatter`. Returns
+    /// rendered GFM Markdown via [`crate::selection::render_markdown_with_companion`].
+    /// Performs no I/O and cannot fail.
+    pub fn render_markdown_full(&self, include_markers: bool, include_frontmatter: bool) -> String {
+        crate::selection::render_markdown_with_companion(
+            &self.report,
+            self.rich_companion.as_ref(),
+            include_markers,
+            include_frontmatter,
+        )
+    }
 }
 
 impl Default for ExtractReport {

@@ -325,7 +325,7 @@ pub struct InspectReportV3 {
 }
 
 /// Canonical schema v3 extraction report embedding the v3 inspection metadata projection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractReportV3 {
     pub schema_version: u32,
     pub kind: String,
@@ -344,6 +344,51 @@ pub struct ExtractReportV3 {
     /// omitted for non-media document extractions so existing v3 JSON stays byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaReceipt>,
+    /// Private rich Markdown companion skipped completely during JSON serialization so
+    /// the schema v3 JSON contract remains byte-identical.
+    #[serde(skip)]
+    pub(crate) rich_companion: Option<crate::rich_projection::RichCompanion>,
+}
+
+impl PartialEq for ExtractReportV3 {
+    /// Compares two v3 extraction reports by their public wire fields, ignoring private rich companions.
+    ///
+    /// Accepts `&self` and `other`. Returns `true` when all 11 serialized schema v3
+    /// fields match, so JSON round-trip equality holds even when `self` carries a
+    /// private [`crate::rich_projection::RichCompanion`]. Performs no I/O and cannot fail.
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.kind == other.kind
+            && self.status == other.status
+            && self.completeness == other.completeness
+            && self.metadata == other.metadata
+            && self.selection == other.selection
+            && self.content == other.content
+            && self.diagnostics == other.diagnostics
+            && self.artifacts == other.artifacts
+            && self.provenance == other.provenance
+            && self.media == other.media
+    }
+}
+
+impl ExtractReportV3 {
+    /// Returns a reference to the private rich Markdown companion if attached.
+    ///
+    /// Accepts `&self`. Returns `Some(&RichCompanion)` when retained from live
+    /// extraction, or `None` after JSON deserialization. Performs no I/O and cannot fail.
+    #[doc(hidden)]
+    pub fn rich_companion(&self) -> Option<&crate::rich_projection::RichCompanion> {
+        self.rich_companion.as_ref()
+    }
+
+    /// Attaches or replaces the private rich Markdown companion without affecting serialized JSON.
+    ///
+    /// Accepts `&mut self` and an optional [`crate::rich_projection::RichCompanion`].
+    /// Returns unit. Performs no I/O and cannot fail.
+    #[doc(hidden)]
+    pub fn set_rich_companion(&mut self, companion: Option<crate::rich_projection::RichCompanion>) {
+        self.rich_companion = companion;
+    }
 }
 
 impl MetadataReport {
@@ -408,6 +453,7 @@ pub fn extract_to_v3(report: &ExtractReport, verbose: bool) -> ExtractReportV3 {
         artifacts,
         provenance: verbose.then(|| report.provenance.clone()),
         media: report.media.clone(),
+        rich_companion: report.rich_companion(),
     }
 }
 

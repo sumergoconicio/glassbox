@@ -1,8 +1,6 @@
-//! Spreadsheet (XLSX/XLSM) inspection for the `litx-inspect` crate.
-//! File: `spreadsheet.rs`.
-//! Responsibility: walk a bounded OOXML workbook, profile each worksheet
-//! grid with shared-string merging, and emit honest partial text/Markdown
-//! previews with a capped sheet count and checked row arithmetic.
+//! Module: glassbox-inspect bounded OOXML/ODF modern workbook preview reader.
+//! File: spreadsheet.rs.
+//! Responsibility: Walk bounded OOXML (XLSX/XLSM) and pinned-descriptor modern workbooks without routing through `anydoc`, enforce the uniform 6-row by 256-column preview ceiling and 200,000-node / 262,144-cell work budgets, and preserve original 1-based sheet ordinals, names, `derived_preview` provenance, and partial coverage.
 use crate::{
     InspectOptions, InspectReport,
     archive::Archive,
@@ -10,12 +8,23 @@ use crate::{
     profile::{Budget, Grid, WorkBudget, accumulate},
     xml::{self, Node},
 };
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, fs::File};
 
 /// Highest valid worksheet row (the 1,048,576-row sheet grid limit).
 const MAX_ROWS: usize = 1_048_576;
 /// Hard ceiling on processed worksheets regardless of the requested page limit.
 pub(crate) const WORKBOOK_SHEET_CAP: usize = 4096;
+/// Uniform maximum non-empty preview rows retained per worksheet (1 header + up to 5 data rows).
+pub(crate) const MAX_PREVIEW_ROWS: usize = 6;
+/// Uniform maximum columns retained per worksheet preview row.
+#[allow(dead_code)]
+pub(crate) const MAX_PREVIEW_COLS: usize = crate::markdown::MAX_PREVIEW_COLS;
+
+const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const XLSX_MAIN_CT: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const XLSM_MAIN_CT: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+const ODS_MIMETYPE: &str = "application/vnd.oasis.opendocument.spreadsheet";
 
 /// Resolves one relationship through a pre-indexed workbook relationship map.
 /// Accepts the ID index, source part path, requested relationship ID, and
@@ -36,8 +45,14 @@ fn related_indexed(
     if rel
         .attr("TargetMode")
         .is_some_and(|mode| mode != "Internal")
-        || rel.attr("Type") != Some(&format!("{R}/{kind}"))
     {
+        return Err("external or mismatched package relationship".into());
+    }
+    let rel_type = rel.attr("Type");
+    if kind == "worksheet" && rel_type == Some(&format!("{R}/chartsheet")) {
+        return Err("chart sheet omitted from tabular preview".into());
+    }
+    if rel_type != Some(&format!("{R}/{kind}")) {
         return Err("external or mismatched package relationship".into());
     }
     office::resolve_part(
@@ -66,6 +81,10 @@ fn row_number(row: &Node, previous_row: usize) -> xml::Result<usize> {
     Ok(number)
 }
 
+/// Extracts plain text from an OOXML shared-string or inline-string XML node.
+///
+/// Accepts a parsed `<si>` or `<is>` element. Concatenates child `<t>` and `<r>` runs
+/// in document order without allocations outside the output buffer. Cannot fail.
 fn rich_text(node: &Node) -> String {
     let mut text = String::new();
     for child in node.children() {
@@ -78,13 +97,124 @@ fn rich_text(node: &Node) -> String {
     text
 }
 
-/// Profiles every worksheet of an OOXML workbook into the report. Accepts
-/// the open archive, the parsed workbook root, its part path, the report
-/// under construction, and the inspection options. Returns unit on success or
-/// an error when the workbook-level relationships or shared strings are
-/// invalid; per-sheet failures are recorded as `sheet` stage errors with the
-/// partial output flagged truncated instead of aborting the whole report.
+/// Profiles an OOXML workbook (`.xlsx` or `.xlsm`) directly from an already-opened pinned
+/// regular [`File`] descriptor without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], its verified physical byte length `file_len`, the
+/// mutable [`InspectReport`], and [`InspectOptions`]. Opens the ZIP via
+/// [`Archive::open_file`], verifies `[Content_Types].xml` identifies a supported XLSX/XLSM
+/// main workbook part, records identification and container metadata, and delegates to
+/// [`xlsx_from_archive`]. Returns `Ok(())` on success or an error on archive, content-type,
+/// or workbook-level structural failure.
+#[allow(dead_code)] // Wave 5 pinned-descriptor entry point
+pub(crate) fn xlsx_from_file(
+    file: File,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut archive = Archive::open_file(file, file_len, report)?;
+    let types = office::read_xml(&mut archive, "[Content_Types].xml")?;
+    if !types.is(CT_NS, "Types") {
+        return Err("invalid OOXML content types root".into());
+    }
+    let mut main = None;
+    for node in types.children().filter(|n| n.is(CT_NS, "Override")) {
+        let ext = match node.attr("ContentType").unwrap_or("") {
+            XLSX_MAIN_CT => Some("xlsx"),
+            XLSM_MAIN_CT => Some("xlsm"),
+            _ => None,
+        };
+        if let Some(ext) = ext {
+            if main.is_some() {
+                return Err("ambiguous OOXML main parts".into());
+            }
+            let part = node
+                .attr("PartName")
+                .ok_or("main part has no name")?
+                .trim_start_matches('/')
+                .to_string();
+            main = Some((ext, part));
+        }
+    }
+    let Some((ext, part)) = main else {
+        return Err("ZIP package does not declare an XLSX/XLSM workbook main part".into());
+    };
+    if part.split('/').any(|p| matches!(p, ".." | "." | "")) || part.contains('\\') {
+        return Err("unsafe OOXML main part name".into());
+    }
+    let root = office::read_xml(&mut archive, &part)?;
+    if !root.is(S, "workbook") {
+        return Err("OOXML main part namespace/root mismatch".into());
+    }
+    office::identify(
+        report,
+        ext,
+        if ext == "xlsx" {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        } else {
+            "application/vnd.ms-excel.sheet.macroEnabled.12"
+        },
+        "Excel workbook",
+    );
+    office::metadata(&mut archive, report);
+    xlsx_from_archive(&mut archive, &root, &part, report, options)
+}
+
+/// Profiles an OpenDocument Spreadsheet (`.ods`) directly from an already-opened pinned
+/// regular [`File`] descriptor without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], its verified physical byte length `file_len`, the
+/// mutable [`InspectReport`], and [`InspectOptions`]. Opens the ZIP via
+/// [`Archive::open_file`], verifies the `mimetype` member matches OpenDocument Spreadsheet,
+/// and delegates to the bounded native ODF spreadsheet reader. Returns `Ok(())` on success
+/// or an error when the archive or mimetype is invalid.
+#[allow(dead_code)] // Wave 5 pinned-descriptor entry point
+pub(crate) fn ods_from_file(
+    file: File,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut archive = Archive::open_file(file, file_len, report)?;
+    let bytes = archive
+        .read("mimetype")?
+        .ok_or("ODS package missing mimetype entry")?;
+    let mime = std::str::from_utf8(&bytes)?.trim();
+    if mime != ODS_MIMETYPE {
+        return Err("ZIP package mimetype is not OpenDocument spreadsheet".into());
+    }
+    let handled = crate::odf::inspect(&mut archive, report, options)?;
+    if !handled {
+        return Err("ODS reader did not accept OpenDocument spreadsheet".into());
+    }
+    Ok(())
+}
+
+/// Profiles every worksheet of an OOXML workbook into the report.
+///
+/// Accepts the open archive, the parsed workbook root, its part path, the report
+/// under construction, and the inspection options. Delegates to [`xlsx_from_archive`].
 pub(crate) fn xlsx(
+    archive: &mut Archive,
+    root: &Node,
+    part: &str,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    xlsx_from_archive(archive, root, part, report, options)
+}
+
+/// Profiles every worksheet of an OOXML workbook from an open [`Archive`] into the report.
+///
+/// Accepts the open archive, the parsed workbook root, its part path, the report
+/// under construction, and the inspection options. Enforces the uniform 6 non-empty row
+/// by 256-column preview ceiling, preserves original 1-based sheet ordinals and names,
+/// omits hidden/veryHidden and chart sheets with explicit diagnostics during canonical
+/// selection, and enforces the 262,144-cell work budget. Returns unit on success or an
+/// error when workbook-level relationships or shared strings are invalid; per-sheet
+/// failures are recorded as `sheet` stage errors with partial coverage flagged.
+pub(crate) fn xlsx_from_archive(
     archive: &mut Archive,
     root: &Node,
     part: &str,
@@ -165,6 +295,17 @@ pub(crate) fn xlsx(
         }
         attempted_sheets = index + 1;
         let result = (|| -> xml::Result<()> {
+            if selection_plan.is_some() {
+                match sheet.attr("state") {
+                    Some("hidden") => {
+                        return Err("hidden worksheet omitted from preview".into());
+                    }
+                    Some("veryHidden") => {
+                        return Err("veryHidden worksheet omitted from preview".into());
+                    }
+                    _ => {}
+                }
+            }
             let target = related_indexed(
                 &relationships,
                 part,
@@ -179,8 +320,9 @@ pub(crate) fn xlsx(
             let mut markdown = crate::markdown::SheetRows::default();
             let mut chars = 0;
             let mut previous_row = 0;
-            for (preview_index, row) in root.descendants(S, "row").into_iter().enumerate() {
-                let text_cap = if preview_index < 6 {
+            let mut non_empty_rows = 0usize;
+            for row in root.descendants(S, "row") {
+                let text_cap = if non_empty_rows < MAX_PREVIEW_ROWS {
                     options.max_chars
                 } else {
                     report.text.chars
@@ -273,8 +415,11 @@ pub(crate) fn xlsx(
                         row_values.push((col, value));
                     }
                 }
-                report.append_text("\n", text_cap);
+                if has_row_content || non_empty_rows < MAX_PREVIEW_ROWS {
+                    report.append_text("\n", text_cap);
+                }
                 if has_row_content {
+                    non_empty_rows = non_empty_rows.saturating_add(1);
                     // Always inform SheetRows: rows skipped past the six-row preview
                     // cutoff must mark more_rows so the sheet reports truncation.
                     markdown.push_bounded_row(row_number, &row_values, 1, options.max_chars);
@@ -300,12 +445,16 @@ pub(crate) fn xlsx(
             let row_numbers =
                 markdown.write(&mut sheet, report, options, &mut remaining_preview_cells);
             if selection_plan.is_some() {
-                report.native_units.push(crate::selection::worksheet_unit(
+                let mut unit = crate::selection::worksheet_unit(
                     index,
                     target.clone(),
                     &mut sheet,
                     row_numbers,
-                ));
+                );
+                if !sheet.name.is_empty() {
+                    unit.label = Some(sheet.name.clone());
+                }
+                report.native_units.push(unit);
             }
             report.sheets.push(sheet);
             Ok(())
@@ -345,6 +494,10 @@ pub(crate) fn xlsx(
     Ok(())
 }
 
+/// Marks the longest profiled worksheet and records any column/hash cardinality cap.
+///
+/// Accepts the mutable [`InspectReport`] and final [`Budget`]. Returns unit. Performs no I/O
+/// and cannot fail.
 pub(crate) fn finish(report: &mut InspectReport, budget: &Budget) {
     if let Some(index) = report
         .sheets
@@ -417,5 +570,84 @@ mod bounds_tests {
                 .to_string();
             assert!(error.contains(expected), "row {row:?}: {error}");
         }
+    }
+
+    #[test]
+    fn pinned_xlsx_and_ods_from_file_read_without_path_reopen() {
+        use std::io::Write;
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests/spreadsheet-pinned");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_zip = |name: &str, entries: &[(&str, &str)]| -> std::path::PathBuf {
+            let path = dir.join(name);
+            let file = File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (entry_name, body) in entries {
+                zip.start_file(*entry_name, opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+
+        let xlsx_path = make_zip(
+            "pinned.xlsx",
+            &[
+                (
+                    "[Content_Types].xml",
+                    &format!(
+                        "<Types xmlns=\"{CT_NS}\"><Override PartName=\"/xl/workbook.xml\" ContentType=\"{XLSX_MAIN_CT}\"/></Types>"
+                    ),
+                ),
+                (
+                    "xl/workbook.xml",
+                    &format!(
+                        "<workbook xmlns=\"{S}\" xmlns:r=\"{R}\"><sheets><sheet name=\"Summary\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+                    ),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    &format!(
+                        "<Relationships xmlns=\"{PKG}\"><Relationship Id=\"rId1\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+                    ),
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    &format!(
+                        "<worksheet xmlns=\"{S}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Header</t></is></c></row><row r=\"2\"><c r=\"A2\"><v>42</v></c></row></sheetData></worksheet>"
+                    ),
+                ),
+            ],
+        );
+        let file = File::open(&xlsx_path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut report = InspectReport::default();
+        let options = InspectOptions {
+            native_selection: Some(crate::reports::NativeSelection::All),
+            ..Default::default()
+        };
+        xlsx_from_file(file, len, &mut report, &options).unwrap();
+        assert_eq!(report.native_units.len(), 1);
+        assert_eq!(report.native_units[0].unit_index, 1);
+        assert_eq!(report.native_units[0].label.as_deref(), Some("Summary"));
+
+        let ods_path = make_zip(
+            "pinned.ods",
+            &[
+                ("mimetype", ODS_MIMETYPE),
+                (
+                    "content.xml",
+                    "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\"><office:body><office:spreadsheet><table:table table:name=\"OdsTab\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>Col</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type=\"float\" office:value=\"7\"><text:p>7</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>",
+                ),
+            ],
+        );
+        let file = File::open(&ods_path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut ods_report = InspectReport::default();
+        ods_from_file(file, len, &mut ods_report, &options).unwrap();
+        assert_eq!(ods_report.native_units.len(), 1);
+        assert_eq!(ods_report.native_units[0].unit_index, 1);
     }
 }

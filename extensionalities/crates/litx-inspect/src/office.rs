@@ -4,10 +4,13 @@
 //! extract native units with boundary-aware, budget-bounded text ownership.
 use crate::{
     Claim, InspectOptions, InspectReport, Preflight,
-    archive::Archive,
+    archive::{Archive, ArchiveError},
     detect,
+    office_plan::{PlanOmission, RecoveredUnit},
     xml::{self, Content, Node},
 };
+use std::collections::BTreeSet;
+use std::fs::File;
 
 pub(crate) const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 pub(crate) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -18,8 +21,25 @@ pub(crate) const PKG: &str = "http://schemas.openxmlformats.org/package/2006/rel
 const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const DC: &str = "http://purl.org/dc/elements/1.1/";
 
+const DOCX_MAIN_CONTENT_TYPES: &[&str] = &[
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    "application/vnd.ms-word.document.macroEnabled.main+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+];
+const PPTX_MAIN_CONTENT_TYPES: &[&str] = &[
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+    "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+    "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+    "application/vnd.ms-powerpoint.template.macroEnabled.main+xml",
+];
+const OFFICE_DOCUMENT_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+
 /// Maximum characters of one native unit's assembled text before clipping.
-const UNIT_TEXT_CHAR_CAP: usize = 65_536;
+pub(crate) const UNIT_TEXT_CHAR_CAP: usize = 65_536;
 /// Maximum nested Word table depth inside one unit's text assembly; deeper
 /// nested tables are skipped and the clip is reported.
 const WORD_TABLE_NESTING_CAP: usize = 16;
@@ -147,6 +167,19 @@ pub(crate) fn inspect(
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> bool {
+    inspect_from_archive(archive, report, options)
+}
+
+/// Inspects an OpenDocument or OOXML package from an already-opened [`Archive`].
+///
+/// Accepts an open archive, mutable destination report, and extraction options.
+/// Returns `true` when ODF or OOXML recognized the package (recording any
+/// package error under `"office"`), or `false` when neither matched.
+pub(crate) fn inspect_from_archive(
+    archive: &mut Archive,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> bool {
     match inspect_inner(archive, report, options) {
         Ok(handled) => handled,
         Err(error) => {
@@ -154,6 +187,24 @@ pub(crate) fn inspect(
             true
         }
     }
+}
+
+/// Inspects an OpenDocument or OOXML package directly from a pinned regular [`File`]
+/// descriptor without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], its verified byte length `file_len`, mutable
+/// destination report, and extraction options. Opens the central directory via
+/// [`Archive::open_file`] and delegates to [`inspect_from_archive`]. Returns
+/// `Ok(true)` when ODF or OOXML recognized the package, `Ok(false)` otherwise,
+/// or [`ArchiveError`] when ZIP admission fails.
+pub(crate) fn inspect_from_file(
+    file: File,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> Result<bool, ArchiveError> {
+    let mut archive = Archive::open_file(file, file_len, report)?;
+    Ok(inspect_from_archive(&mut archive, report, options))
 }
 
 /// Dispatches ODF (`mimetype`) and OOXML (`[Content_Types].xml`) package parsing.
@@ -168,7 +219,7 @@ fn inspect_inner(
     options: &InspectOptions,
 ) -> xml::Result<bool> {
     if archive.names.iter().any(|n| n == "mimetype")
-        && crate::odf::inspect(archive, report, options)?
+        && crate::odf::inspect_from_archive(archive, report, options)?
     {
         return Ok(true);
     }
@@ -181,18 +232,102 @@ fn inspect_inner(
     }
     let mut main = None;
     for node in types.children().filter(|n| n.is(CT, "Override")) {
-        let content_type = node.attr("ContentType").unwrap_or("");
-        let kind = match content_type {
+        let content_type = node.attr("ContentType").unwrap_or("").to_ascii_lowercase();
+        let kind = match content_type.as_str() {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
-                Some(("docx", W, "document"))
+                Some((
+                    "docx",
+                    W,
+                    "document",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "Word document",
+                ))
             }
+            "application/vnd.ms-word.document.macroenabled.main+xml" => Some((
+                "docm",
+                W,
+                "document",
+                "application/vnd.ms-word.document.macroEnabled.12",
+                "Word macro-enabled document",
+            )),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml" => {
+                Some((
+                    "dotx",
+                    W,
+                    "document",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+                    "Word template",
+                ))
+            }
+            "application/vnd.ms-word.template.macroenabledtemplate.main+xml" => Some((
+                "dotm",
+                W,
+                "document",
+                "application/vnd.ms-word.template.macroEnabled.12",
+                "Word macro-enabled template",
+            )),
             "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => {
-                Some(("pptx", P, "presentation"))
+                Some((
+                    "pptx",
+                    P,
+                    "presentation",
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    "PowerPoint presentation",
+                ))
             }
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => {
-                Some(("xlsx", S, "workbook"))
+            "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml" => Some((
+                "pptm",
+                P,
+                "presentation",
+                "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+                "PowerPoint macro-enabled presentation",
+            )),
+            "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml" => {
+                Some((
+                    "ppsx",
+                    P,
+                    "presentation",
+                    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+                    "PowerPoint slideshow",
+                ))
             }
-            "application/vnd.ms-excel.sheet.macroEnabled.main+xml" => Some(("xlsm", S, "workbook")),
+            "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml" => Some((
+                "ppsm",
+                P,
+                "presentation",
+                "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+                "PowerPoint macro-enabled slideshow",
+            )),
+            "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" => {
+                Some((
+                    "potx",
+                    P,
+                    "presentation",
+                    "application/vnd.openxmlformats-officedocument.presentationml.template",
+                    "PowerPoint template",
+                ))
+            }
+            "application/vnd.ms-powerpoint.template.macroenabled.main+xml" => Some((
+                "potm",
+                P,
+                "presentation",
+                "application/vnd.ms-powerpoint.template.macroEnabled.12",
+                "PowerPoint macro-enabled template",
+            )),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => Some((
+                "xlsx",
+                S,
+                "workbook",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Excel workbook",
+            )),
+            "application/vnd.ms-excel.sheet.macroenabled.main+xml" => Some((
+                "xlsm",
+                S,
+                "workbook",
+                "application/vnd.ms-excel.sheet.macroEnabled.12",
+                "Excel macro-enabled workbook",
+            )),
             _ => None,
         };
         if let Some(kind) = kind {
@@ -208,7 +343,7 @@ fn inspect_inner(
             ));
         }
     }
-    let Some(((ext, ns, root_name), part)) = main else {
+    let Some(((ext, ns, root_name, mime, display_name), part)) = main else {
         return Ok(false);
     };
     if part.split('/').any(|p| matches!(p, ".." | "." | "")) || part.contains('\\') {
@@ -219,13 +354,8 @@ fn inspect_inner(
         return Err("OOXML main part namespace/root mismatch".into());
     }
     match ext {
-        "docx" => {
-            identify(
-                report,
-                ext,
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "Word document",
-            );
+        "docx" | "docm" | "dotx" | "dotm" => {
+            identify(report, ext, mime, display_name);
             metadata(archive, report);
             let paragraphs = root.descendants(W, "p").len();
             if let Some(selection) = &options.native_selection {
@@ -240,27 +370,13 @@ fn inspect_inner(
             }
             report.counts.paragraphs = Some(paragraphs);
         }
-        "pptx" => {
-            identify(
-                report,
-                ext,
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                "PowerPoint presentation",
-            );
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => {
+            identify(report, ext, mime, display_name);
             metadata(archive, report);
             pptx(archive, &root, &part, report, options)?;
         }
         "xlsx" | "xlsm" => {
-            identify(
-                report,
-                ext,
-                if ext == "xlsx" {
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                } else {
-                    "application/vnd.ms-excel.sheet.macroEnabled.12"
-                },
-                "Excel workbook",
-            );
+            identify(report, ext, mime, display_name);
             metadata(archive, report);
             crate::spreadsheet::xlsx(archive, &root, &part, report, options)?;
         }
@@ -331,7 +447,7 @@ pub(crate) fn related(rels: &Node, part: &str, id: &str, kind: &str) -> xml::Res
     )
 }
 
-/// Assembles one slide's owned text under the unit budget.
+/// Assembles one slide's owned text under the default unit budget.
 ///
 /// Accepts a parsed `p:sld` root. Returns the bounded unit text (one line per
 /// paragraph, trailing newline included), the slide's total owned character
@@ -341,9 +457,17 @@ pub(crate) fn related(rels: &Node, part: &str, id: &str, kind: &str) -> xml::Res
 /// through the shared boundary-aware walker exactly once, so nesting never
 /// multiplies slide text and no full-size per-paragraph buffers exist.
 fn slide_text(slide: &Node) -> (String, usize, bool) {
+    slide_text_capped(slide, UNIT_TEXT_CHAR_CAP)
+}
+
+/// Assembles one slide's owned text under an explicit per-unit character cap.
+///
+/// Accepts a parsed `p:sld` root and `char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
+/// Returns `(text, total_chars, truncated)`. Performs no I/O and cannot fail.
+fn slide_text_capped(slide: &Node, char_cap: usize) -> (String, usize, bool) {
     let mut text = String::new();
     let mut chars = 0;
-    let mut budget = UnitTextBudget::new();
+    let mut budget = UnitTextBudget::with_cap(char_cap);
     for paragraph in slide.descendants(A, "p") {
         walk_owned_text(paragraph, TextFamily::Drawing, &mut |piece| {
             chars += piece.chars().count();
@@ -354,15 +478,118 @@ fn slide_text(slide: &Node) -> (String, usize, bool) {
     (text, chars, budget.truncated)
 }
 
+/// Extracts an optional title placeholder label from a parsed `p:sld` root.
+///
+/// Accepts a parsed `p:sld` root. Returns the first non-empty `title` or
+/// `ctrTitle` placeholder text, or `None` when absent. Performs no I/O.
+fn slide_title(slide: &Node) -> Option<String> {
+    for sp in slide.descendants(P, "sp") {
+        let is_title = sp
+            .descendants(P, "ph")
+            .into_iter()
+            .any(|ph| matches!(ph.attr("type"), Some("title" | "ctrTitle")));
+        if !is_title {
+            continue;
+        }
+        let mut text = String::new();
+        for p in sp.descendants(A, "p") {
+            walk_owned_text(p, TextFamily::Drawing, &mut |piece| text.push_str(piece));
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts bounded speaker-notes text from a parsed `p:notes` root, skipping
+/// slide-image and header/footer/slide-number chrome placeholders.
+///
+/// Accepts a parsed `p:notes` root and `char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
+/// Returns `(notes_text, truncated)`. Performs no I/O and cannot fail.
+fn notes_text_capped(notes_root: &Node, char_cap: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut budget = UnitTextBudget::with_cap(char_cap);
+    let mut first_line = true;
+    for sp in notes_root.descendants(P, "sp") {
+        let is_chrome = sp.descendants(P, "ph").into_iter().any(|ph| {
+            matches!(
+                ph.attr("type"),
+                Some("sldImg" | "sldNum" | "hdr" | "ftr" | "dt")
+            )
+        });
+        if is_chrome {
+            continue;
+        }
+        for paragraph in sp.descendants(A, "p") {
+            let mut line = String::new();
+            walk_owned_text(paragraph, TextFamily::Drawing, &mut |piece| {
+                line.push_str(piece)
+            });
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !first_line {
+                budget.push(&mut out, "\n");
+            }
+            first_line = false;
+            budget.push(&mut out, trimmed);
+        }
+    }
+    (out, budget.truncated)
+}
+
+/// Resolves and extracts owning speaker notes (`notesSlide` relationship) for one
+/// PresentationML slide part inside an open [`Archive`].
+///
+/// Accepts a mutable [`Archive`], the owning `slide_part` path, and `char_cap`.
+/// Returns `(notes_part, notes_text, truncated)`. Missing or malformed optional
+/// notes parts return `(None, None, false)` without failing the owning slide.
+fn extract_slide_notes(
+    archive: &mut Archive,
+    slide_part: &str,
+    char_cap: usize,
+) -> (Option<String>, Option<String>, bool) {
+    let Ok(rels) = relationships(archive, slide_part) else {
+        return (None, None, false);
+    };
+    let notes_rel_type = format!("{R}/notesSlide");
+    let target = rels
+        .children()
+        .filter(|n| n.is(PKG, "Relationship"))
+        .find(|n| {
+            n.attr("TargetMode").is_none_or(|m| m == "Internal")
+                && n.attr("Type") == Some(notes_rel_type.as_str())
+        })
+        .and_then(|n| n.attr("Target"))
+        .and_then(|t| resolve_part(slide_part, t).ok());
+    let Some(notes_part) = target else {
+        return (None, None, false);
+    };
+    let Ok(notes_root) = read_xml(archive, &notes_part) else {
+        return (Some(notes_part), None, false);
+    };
+    if !notes_root.is(P, "notes") {
+        return (Some(notes_part), None, false);
+    }
+    let (notes_text, truncated) = notes_text_capped(&notes_root, char_cap);
+    let non_empty = (!notes_text.is_empty()).then_some(notes_text);
+    (Some(notes_part), non_empty, truncated)
+}
+
 /// Extracts selected PPTX slides in presentation relationship order.
 ///
 /// Accepts an archive, presentation root and part, report, and controls. Returns
 /// unit after selected slide content. Invalid relationships and unsatisfiable
-/// selections fail; an individual slide failure remains a partial diagnostic.
-/// Every owned fragment of a slide is emitted exactly once in document order
-/// through the shared boundary-aware walker. Each slide unit's text assembly
-/// is bounded; a clip appends the explicit truncation marker and downgrades
-/// that unit's completeness to partial.
+/// selections fail; an individual slide failure remains a partial diagnostic
+/// while later slides preserve their original 1-based ordinal and `source_part`.
+/// Each slide keeps its owning `notesSlide` speaker notes attached. Every owned
+/// fragment of a slide is emitted exactly once in document order through the
+/// shared boundary-aware walker. Each slide unit's text assembly is bounded;
+/// a clip appends the explicit truncation marker and downgrades that unit's
+/// completeness to partial.
 fn pptx(
     archive: &mut Archive,
     root: &Node,
@@ -415,7 +642,20 @@ fn pptx(
                 );
                 crate::markdown::drawing(&slide, report, options, table_start);
             }
-            let (mut text, chars, truncated) = slide_text(&slide);
+            let (mut text, chars, mut truncated) = slide_text(&slide);
+            let (_, notes_text, notes_truncated) = extract_slide_notes(
+                archive,
+                &target,
+                UNIT_TEXT_CHAR_CAP.saturating_sub(text.chars().count()),
+            );
+            if let Some(notes) = notes_text {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&notes);
+                text.push('\n');
+            }
+            truncated |= notes_truncated;
             if truncated {
                 text.push_str(UNIT_TEXT_TRUNCATION_MARKER);
             }
@@ -427,6 +667,8 @@ fn pptx(
                     text,
                     crate::reports::ContentOrigin::Native,
                 );
+                unit.marker_index = Some(i as u64 + 1);
+                unit.label = slide_title(&slide);
                 if truncated {
                     unit.completeness = crate::reports::Completeness::Partial;
                 }
@@ -582,19 +824,38 @@ struct WordParagraphSplitter<'a> {
     planned: &'a mut Vec<DocxPlannedUnit>,
     text: String,
     budget: UnitTextBudget,
+    char_cap: usize,
+    append_marker: bool,
     saw_page_break: bool,
 }
 
 impl<'a> WordParagraphSplitter<'a> {
-    /// Creates a splitter targeting `planned` with a fresh per-unit character budget.
+    /// Creates a splitter targeting `planned` with the default per-unit cap and
+    /// truncation marker enabled.
     ///
     /// Accepts the mutable destination vector. Returns an empty splitter with
     /// no page breaks observed. Performs no I/O and cannot fail.
     fn new(planned: &'a mut Vec<DocxPlannedUnit>) -> Self {
+        Self::with_cap(planned, UNIT_TEXT_CHAR_CAP, true)
+    }
+
+    /// Creates a splitter targeting `planned` with an explicit per-unit character
+    /// cap (clamped to [`UNIT_TEXT_CHAR_CAP`]) and optional truncation-marker suffix.
+    ///
+    /// Accepts the destination vector, per-unit char cap, and whether to append
+    /// [`UNIT_TEXT_TRUNCATION_MARKER`] on clipping. Performs no I/O and cannot fail.
+    fn with_cap(
+        planned: &'a mut Vec<DocxPlannedUnit>,
+        char_cap: usize,
+        append_marker: bool,
+    ) -> Self {
+        let clamped = char_cap.min(UNIT_TEXT_CHAR_CAP);
         Self {
             planned,
             text: String::new(),
-            budget: UnitTextBudget::new(),
+            budget: UnitTextBudget::with_cap(clamped),
+            char_cap: clamped,
+            append_marker,
             saw_page_break: false,
         }
     }
@@ -646,7 +907,7 @@ impl<'a> WordParagraphSplitter<'a> {
         self.saw_page_break = true;
         if !self.text.trim().is_empty() || self.budget.truncated {
             let mut flushed = std::mem::take(&mut self.text);
-            if self.budget.truncated {
+            if self.budget.truncated && self.append_marker {
                 flushed.push_str(UNIT_TEXT_TRUNCATION_MARKER);
             }
             push_docx_unit(
@@ -660,7 +921,7 @@ impl<'a> WordParagraphSplitter<'a> {
         } else {
             self.text.clear();
         }
-        self.budget = UnitTextBudget::new();
+        self.budget = UnitTextBudget::with_cap(self.char_cap);
         push_docx_unit(
             self.planned,
             DocxPlannedUnit {
@@ -679,7 +940,7 @@ impl<'a> WordParagraphSplitter<'a> {
     /// trailing block unit only when non-empty or clipped. Performs no I/O.
     fn finish(mut self) -> xml::Result<()> {
         if !self.saw_page_break || !self.text.trim().is_empty() || self.budget.truncated {
-            if self.budget.truncated {
+            if self.budget.truncated && self.append_marker {
                 self.text.push_str(UNIT_TEXT_TRUNCATION_MARKER);
             }
             push_docx_unit(
@@ -903,8 +1164,16 @@ struct UnitTextBudget {
 impl UnitTextBudget {
     /// Production construction pins the per-unit cap at its design constant.
     fn new() -> Self {
+        Self::with_cap(UNIT_TEXT_CHAR_CAP)
+    }
+
+    /// Constructs a budget bounded by `cap` clamped to [`UNIT_TEXT_CHAR_CAP`].
+    ///
+    /// Accepts a requested character ceiling. Returns a [`UnitTextBudget`] that
+    /// never exceeds [`UNIT_TEXT_CHAR_CAP`]. Performs no I/O and cannot fail.
+    fn with_cap(cap: usize) -> Self {
         Self {
-            remaining: UNIT_TEXT_CHAR_CAP,
+            remaining: cap.min(UNIT_TEXT_CHAR_CAP),
             truncated: false,
         }
     }
@@ -1129,6 +1398,416 @@ pub(crate) fn language(report: &InspectReport) -> &'static str {
         language = Some(bucket);
     }
     language.unwrap_or("N/A")
+}
+
+/// Resolves an OOXML main part path inside an open [`Archive`], checking
+/// `[Content_Types].xml` case-insensitively, then `_rels/.rels`, then `fallback`.
+///
+/// Accepts a mutable [`Archive`], allowed content types, and fallback path.
+/// Returns the validated archive-internal part path or an error.
+fn resolve_ooxml_main_part_in_archive(
+    archive: &mut Archive,
+    allowed_types: &[&str],
+    fallback: &str,
+) -> Result<String, String> {
+    if archive.names.iter().any(|n| n == "[Content_Types].xml") {
+        let types = read_xml(archive, "[Content_Types].xml").map_err(|e| e.to_string())?;
+        if !types.is(CT, "Types") {
+            return Err("invalid OOXML content types root".into());
+        }
+        let mut found: Option<String> = None;
+        for node in types.children().filter(|n| n.is(CT, "Override")) {
+            let ct = node.attr("ContentType").unwrap_or("");
+            if allowed_types
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ct))
+            {
+                if found.is_some() {
+                    return Err("ambiguous OOXML main parts".into());
+                }
+                let part = node
+                    .attr("PartName")
+                    .ok_or_else(|| "main part override has no PartName".to_string())?
+                    .trim_start_matches('/')
+                    .to_string();
+                if part.split('/').any(|p| matches!(p, ".." | "." | "")) || part.contains('\\') {
+                    return Err("unsafe OOXML main part name".into());
+                }
+                found = Some(part);
+            }
+        }
+        if let Some(part) = found {
+            return Ok(part);
+        }
+    }
+    if archive.names.iter().any(|n| n == "_rels/.rels") {
+        let rels = read_xml(archive, "_rels/.rels").map_err(|e| e.to_string())?;
+        if rels.is(PKG, "Relationships") {
+            for rel in rels.children().filter(|n| n.is(PKG, "Relationship")) {
+                if rel.attr("Type") == Some(OFFICE_DOCUMENT_REL_TYPE)
+                    && rel.attr("TargetMode").is_none_or(|m| m == "Internal")
+                    && let Some(target) = rel.attr("Target")
+                    && let Ok(resolved) = resolve_part("", target)
+                {
+                    return Ok(resolved);
+                }
+            }
+        }
+    }
+    if archive.names.iter().any(|n| n == fallback) {
+        return Ok(fallback.to_string());
+    }
+    Err(format!("missing OOXML main part (expected {fallback})"))
+}
+
+/// Extracts bounded tabular rows from a WordprocessingML `<w:tbl>` node.
+///
+/// Accepts a `<w:tbl>` node and `char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
+/// Returns `(rows, truncated)` with cells collected across direct children and
+/// supported wrappers without crossing nested-table ownership boundaries.
+fn word_table_rows(table: &Node, char_cap: usize) -> (Vec<Vec<String>>, bool) {
+    let mut budget = UnitTextBudget::with_cap(char_cap);
+    let mut row_nodes = Vec::new();
+    collect_word_children(table, "tr", &mut row_nodes, 0, &mut budget.truncated);
+    let mut rows = Vec::with_capacity(row_nodes.len());
+    for row in row_nodes {
+        let mut cell_nodes = Vec::new();
+        collect_word_children(row, "tc", &mut cell_nodes, 0, &mut budget.truncated);
+        let mut row_vals = Vec::with_capacity(cell_nodes.len());
+        for cell in cell_nodes {
+            let mut text = String::new();
+            budget.word_cell(cell, &mut text, 1);
+            row_vals.push(text);
+        }
+        rows.push(row_vals);
+    }
+    (rows, budget.truncated)
+}
+
+/// Recovers selected DOCX/DOCM/DOTX/DOTM units directly from an already-admitted
+/// [`Archive`] without reopening any pathname.
+///
+/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` source
+/// ordinals, and `per_unit_char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
+/// Preserves independent 1-based table and explicit-page-break counters before
+/// slicing, splits mid-paragraph `<w:br w:type="page"/>` while ignoring
+/// `<w:lastRenderedPageBreak/>`, and honors [`DOCX_UNIT_CAP`]. Returns
+/// `(recovered_units, omissions)` or an error if the OOXML document root is invalid.
+pub(crate) fn recover_docx_from_archive(
+    archive: &mut Archive,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let main_part =
+        resolve_ooxml_main_part_in_archive(archive, DOCX_MAIN_CONTENT_TYPES, "word/document.xml")?;
+    let root = read_xml(archive, &main_part).map_err(|e| e.to_string())?;
+    if !root.is(W, "document") {
+        return Err("OOXML main part is not a WordprocessingML document".into());
+    }
+    let body = root
+        .children()
+        .find(|node| node.is(W, "body"))
+        .ok_or_else(|| "DOCX document has no body".to_string())?;
+
+    let mut blocks = Vec::new();
+    let mut skipped_content = false;
+    let mut capped = false;
+    fn collect_bounded<'a>(
+        node: &'a Node,
+        blocks: &mut Vec<&'a Node>,
+        depth: usize,
+        capped: &mut bool,
+        skipped_content: &mut bool,
+    ) {
+        for child in node.children() {
+            if *capped {
+                return;
+            }
+            if child.is(W, "p") || child.is(W, "tbl") {
+                if blocks.len() >= DOCX_UNIT_CAP {
+                    *capped = true;
+                    return;
+                }
+                blocks.push(child);
+            } else if is_word_skipped_metadata(child) {
+                // Excluded metadata and deleted markup.
+            } else if is_word_content_wrapper(child) {
+                if depth >= DOCX_WRAPPER_DEPTH_CAP {
+                    if contains_word_content(child) {
+                        *skipped_content = true;
+                    }
+                } else {
+                    collect_bounded(child, blocks, depth + 1, capped, skipped_content);
+                }
+            } else if contains_word_content(child) {
+                *skipped_content = true;
+            }
+        }
+    }
+    collect_bounded(body, &mut blocks, 0, &mut capped, &mut skipped_content);
+
+    let clamped_cap = per_unit_char_cap.min(UNIT_TEXT_CHAR_CAP);
+    let mut planned: Vec<DocxPlannedUnit> = Vec::with_capacity(blocks.len());
+    let mut table_nodes: Vec<Option<&Node>> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if planned.len() >= DOCX_UNIT_CAP {
+            capped = true;
+            break;
+        }
+        if block.is(W, "p") {
+            let before = planned.len();
+            let mut splitter = WordParagraphSplitter::with_cap(&mut planned, clamped_cap, false);
+            if splitter.walk(block, false).is_err() || splitter.finish().is_err() {
+                capped = true;
+                while table_nodes.len() < planned.len() {
+                    table_nodes.push(None);
+                }
+                break;
+            }
+            for _ in before..planned.len() {
+                table_nodes.push(None);
+            }
+        } else {
+            let mut text = String::new();
+            let mut budget = UnitTextBudget::with_cap(clamped_cap);
+            budget.word_table(block, &mut text, 1);
+            if push_docx_unit(
+                &mut planned,
+                DocxPlannedUnit {
+                    unit: crate::reports::NativeUnit::Table,
+                    text: Some(text),
+                    partial: budget.truncated,
+                },
+            )
+            .is_err()
+            {
+                capped = true;
+                break;
+            }
+            table_nodes.push(Some(block));
+        }
+    }
+
+    let mut recovered = Vec::new();
+    let mut omissions = Vec::new();
+    let mut table_ordinal = 0usize;
+    let mut page_break_ordinal = 0usize;
+
+    for (index, item) in planned.into_iter().enumerate() {
+        let unit_index = index + 1;
+        let marker_index = match item.unit {
+            crate::reports::NativeUnit::Table => {
+                table_ordinal += 1;
+                Some(table_ordinal)
+            }
+            crate::reports::NativeUnit::PageBreak => {
+                page_break_ordinal += 1;
+                Some(page_break_ordinal)
+            }
+            _ => None,
+        };
+        if !requested.contains(&unit_index) {
+            continue;
+        }
+        let (rows, rows_truncated) = match table_nodes.get(index).copied().flatten() {
+            Some(tbl) => {
+                let (r, trunc) = word_table_rows(tbl, clamped_cap);
+                (Some(r), trunc)
+            }
+            None => (None, false),
+        };
+        recovered.push(RecoveredUnit {
+            unit_index,
+            unit_kind: item.unit,
+            source_part: Some(format!("{main_part}#body/{unit_index}")),
+            marker_index,
+            label: None,
+            text: item.text.unwrap_or_default(),
+            notes_text: None,
+            rows,
+            truncated: item.partial || rows_truncated,
+        });
+    }
+
+    let enumerated = table_nodes.len();
+    for &unit_index in requested {
+        if unit_index == 0 || unit_index > enumerated {
+            let (code, reason) = if capped && unit_index > DOCX_UNIT_CAP {
+                (
+                    "docx_unit_cap_exceeded",
+                    format!("DOCX native recovery capped at {DOCX_UNIT_CAP} units"),
+                )
+            } else {
+                (
+                    "docx_unit_unavailable",
+                    format!("DOCX unit {unit_index} not present in native body"),
+                )
+            };
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some(main_part.clone()),
+                code: code.into(),
+                reason,
+            });
+        }
+    }
+    if skipped_content {
+        omissions.push(PlanOmission {
+            unit_index: enumerated + 1,
+            source_part: Some(main_part),
+            code: "docx_unsupported_wrapper".into(),
+            reason:
+                "DOCX body contains unsupported or deeply nested wrapper elements with unextracted content"
+                    .into(),
+        });
+    }
+
+    Ok((recovered, omissions))
+}
+
+/// Recovers selected DOCX/DOCM/DOTX/DOTM units directly from a pinned [`File`]
+/// descriptor via [`Archive::audit_file`] without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
+/// `requested` ordinals, and `per_unit_char_cap`. Returns `(recovered_units, omissions)`
+/// or an error if ZIP admission or WordprocessingML parsing fails.
+pub(crate) fn recover_docx_from_file(
+    file: File,
+    file_len: u64,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_file(file, file_len)
+        .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_docx_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected PPTX/PPTM/PPSX/PPSM/POTX/POTM slides directly from an
+/// already-admitted [`Archive`] without reopening any pathname.
+///
+/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` slide
+/// ordinals, and `per_unit_char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
+/// Enumerates slides in `ppt/presentation.xml` order, preserves original 1-based
+/// ordinals and `source_part` across missing or broken earlier slides, attaches
+/// each slide's owning `notesSlide` text in `notes_text`, and records explicit
+/// omissions for missing or unreadable slides. Returns `(recovered_units, omissions)`
+/// or an error if the presentation package root or relationships are invalid.
+pub(crate) fn recover_pptx_from_archive(
+    archive: &mut Archive,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let pres_part = resolve_ooxml_main_part_in_archive(
+        archive,
+        PPTX_MAIN_CONTENT_TYPES,
+        "ppt/presentation.xml",
+    )?;
+    let pres_root = read_xml(archive, &pres_part).map_err(|e| e.to_string())?;
+    if !pres_root.is(P, "presentation") {
+        return Err("OOXML main part is not a PresentationML presentation".into());
+    }
+    let rels = relationships(archive, &pres_part).map_err(|e| e.to_string())?;
+    let slides = pres_root.descendants(P, "sldId");
+    let clamped_cap = per_unit_char_cap.min(UNIT_TEXT_CHAR_CAP);
+
+    let mut recovered = Vec::new();
+    let mut omissions = Vec::new();
+
+    for &unit_index in requested {
+        if unit_index == 0 || unit_index > slides.len() {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: None,
+                code: "pptx_slide_out_of_range".into(),
+                reason: format!("slide {unit_index} is outside presentation slide count"),
+            });
+            continue;
+        }
+        let sld_id = slides[unit_index - 1];
+        let Some(rid) = sld_id.attr_ns(R, "id") else {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: None,
+                code: "pptx_missing_slide_rel_id".into(),
+                reason: format!("slide {unit_index} has no relationship id"),
+            });
+            continue;
+        };
+        let target = match related(&rels, &pres_part, rid, "slide") {
+            Ok(part) => part,
+            Err(error) => {
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: None,
+                    code: "pptx_invalid_slide_rel".into(),
+                    reason: format!("slide {unit_index}: {error}"),
+                });
+                continue;
+            }
+        };
+        let slide_node = match read_xml(archive, &target) {
+            Ok(node) if node.is(P, "sld") => node,
+            Ok(_) => {
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: Some(target),
+                    code: "pptx_malformed_slide".into(),
+                    reason: format!("slide {unit_index} has invalid p:sld root"),
+                });
+                continue;
+            }
+            Err(error) => {
+                let code = if !archive.names.iter().any(|n| n == &target) {
+                    "pptx_missing_slide_part"
+                } else {
+                    "pptx_unreadable_slide"
+                };
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: Some(target),
+                    code: code.into(),
+                    reason: format!("slide {unit_index}: {error}"),
+                });
+                continue;
+            }
+        };
+
+        let (text, _chars, body_truncated) = slide_text_capped(&slide_node, clamped_cap);
+        let label = slide_title(&slide_node);
+        let (_, notes_text, notes_truncated) = extract_slide_notes(archive, &target, clamped_cap);
+
+        recovered.push(RecoveredUnit {
+            unit_index,
+            unit_kind: crate::reports::NativeUnit::Slide,
+            source_part: Some(target),
+            marker_index: Some(unit_index),
+            label,
+            text,
+            notes_text,
+            rows: None,
+            truncated: body_truncated || notes_truncated,
+        });
+    }
+
+    Ok((recovered, omissions))
+}
+
+/// Recovers selected PPTX/PPTM/PPSX/PPSM/POTX/POTM slides directly from a pinned
+/// [`File`] descriptor via [`Archive::audit_file`] without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
+/// `requested` slide ordinals, and `per_unit_char_cap`. Returns
+/// `(recovered_units, omissions)` or an error if ZIP admission or presentation
+/// parsing fails.
+pub(crate) fn recover_pptx_from_file(
+    file: File,
+    file_len: u64,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_file(file, file_len)
+        .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_pptx_from_archive(&mut archive, requested, per_unit_char_cap)
 }
 
 #[cfg(test)]

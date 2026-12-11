@@ -577,6 +577,44 @@ pub(crate) fn is_supported_raster_format(mime: &str, extension: &str, basis: &st
     false
 }
 
+/// Checks whether an already-opened pinned file begins with the 8-byte OLE2 MS-CFB magic header.
+///
+/// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Rewinds to byte `0`,
+/// reads 8 bytes, rewinds back to byte `0`, and returns `true` iff the prefix equals
+/// [`crate::legacy_office::OLE_MAGIC`]. Returns `false` on short files or seek/read errors.
+fn is_ole_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
+    if file_len < crate::legacy_office::OLE_MAGIC.len() as u64 {
+        return false;
+    }
+    if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut magic = [0u8; 8];
+    let matched = file.read_exact(&mut magic).is_ok() && magic == crate::legacy_office::OLE_MAGIC;
+    let _ = file.seek(std::io::SeekFrom::Start(0));
+    matched
+}
+
+/// Reports whether a detected MIME string identifies a ZIP-backed archive or Office/ODF/EPUB/iWork package.
+///
+/// Accepts the lowercase or mixed-case detected MIME string. Returns `true` for
+/// generic ZIP, EPUB, OOXML (including macro-enabled and binary `.xlsb` `.12`
+/// media types), ODF, and iWork package media types. Performs no I/O and cannot fail.
+fn is_zip_package_mime(mime: &str) -> bool {
+    matches!(mime, "application/zip" | "application/epub+zip")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+        || mime.starts_with("application/vnd.oasis.opendocument.")
+        || mime.starts_with("application/vnd.apple.")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-word.document.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-word.template.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-powerpoint.presentation.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-powerpoint.slideshow.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-powerpoint.template.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.binary.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-excel.template.macroEnabled.12")
+}
+
 /// Checks whether an already-opened pinned file begins with the 16-byte SQLite3 magic header.
 ///
 /// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Rewinds to byte `0`,
@@ -609,36 +647,66 @@ fn dispatch(
 ) -> ReaderResult<()> {
     let extension = metadata.format.extension.clone();
     let mime = metadata.format.detected_mime.as_deref().unwrap_or("");
-    let zip = matches!(
+    let zip_mime = is_zip_package_mime(mime);
+    let ole_mime = matches!(
         mime,
-        "application/zip"
-            | "application/epub+zip"
-            | "application/vnd.ms-excel.sheet.macroEnabled.12"
-    ) || mime.starts_with("application/vnd.openxmlformats-officedocument.")
-        || mime.starts_with("application/vnd.oasis.opendocument.")
-        || mime.starts_with("application/vnd.apple.")
-        || (metadata.format.basis == "extension"
-            && matches!(
-                extension.as_str(),
-                "zip"
-                    | "cbz"
-                    | "epub"
-                    | "docx"
-                    | "xlsx"
-                    | "xlsm"
-                    | "pptx"
-                    | "odt"
-                    | "ods"
-                    | "odp"
-                    | "pages"
-                    | "numbers"
-                    | "key"
-            ));
+        "application/x-cfb"
+            | "application/msword"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.ms-excel"
+    );
+    let zip_ext = metadata.format.basis == "extension"
+        && matches!(
+            extension.as_str(),
+            "zip"
+                | "cbz"
+                | "epub"
+                | "docx"
+                | "docm"
+                | "dotx"
+                | "dotm"
+                | "xlsx"
+                | "xlsm"
+                | "xlsb"
+                | "xltx"
+                | "xltm"
+                | "pptx"
+                | "pptm"
+                | "ppsx"
+                | "ppsm"
+                | "potx"
+                | "potm"
+                | "odt"
+                | "ott"
+                | "ods"
+                | "ots"
+                | "odp"
+                | "otp"
+                | "pages"
+                | "numbers"
+                | "key"
+        );
+    let ole_ext = metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "doc" | "ppt" | "pps" | "pot" | "xls");
     if metadata.format.bucket == "AI Models" {
         inspect_model(path, Some(pinned_file), Some(file_len), options, metadata);
         Ok(())
-    } else if zip {
+    } else if zip_mime {
         inspect_archive(pinned_file, file_len, options, metadata)
+    } else if ole_mime {
+        inspect_ole(pinned_file, file_len, metadata)
+    } else if zip_ext {
+        if is_ole_header_from_file(pinned_file, file_len) {
+            inspect_ole(pinned_file, file_len, metadata)
+        } else {
+            inspect_archive(pinned_file, file_len, options, metadata)
+        }
+    } else if ole_ext {
+        inspect_ole(pinned_file, file_len, metadata)
+    } else if matches!(mime, "application/rtf" | "text/rtf")
+        || (metadata.format.basis == "extension" && extension == "rtf")
+    {
+        inspect_rtf(pinned_file, file_len, metadata)
     } else if mime.contains("mobipocket")
         || mime == "application/vnd.amazon.ebook"
         || (metadata.format.basis == "extension"
@@ -988,13 +1056,67 @@ fn office_properties(
     Ok(())
 }
 
+/// Classified OOXML main document part resolved from `[Content_Types].xml`.
+enum OoxmlMainKind {
+    /// Standard XML-based OOXML document, presentation, workbook, or out-of-scope template.
+    Xml {
+        extension: &'static str,
+        namespace: &'static str,
+        root_name: &'static str,
+        mime: &'static str,
+        name: &'static str,
+        bucket: &'static str,
+        supported: bool,
+    },
+    /// Binary Excel workbook (`xl/workbook.bin`) parsed via bounded BIFF12 `BrtBundleSh` records.
+    Xlsb {
+        mime: &'static str,
+        name: &'static str,
+    },
+}
+
+/// Inspects an ODF manifest for `<manifest:encryption-data>` without decrypting payloads.
+///
+/// Accepts an open ZIP archive. Returns `Ok(true)` when `META-INF/manifest.xml`
+/// declares encrypted entries, `Ok(false)` when absent or unencrypted, or a
+/// bounded XML/archive error on malformed manifest XML.
+fn odf_manifest_declares_encryption(archive: &mut crate::archive::Archive) -> ReaderResult<bool> {
+    const MANIFEST_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
+    if !archive
+        .names
+        .iter()
+        .any(|name| name == "META-INF/manifest.xml")
+    {
+        return Ok(false);
+    }
+    let manifest = crate::office::read_xml(archive, "META-INF/manifest.xml")?;
+    Ok(!manifest
+        .descendants(MANIFEST_NS, "encryption-data")
+        .is_empty())
+}
+
+/// Maps a bounded [`crate::legacy_office::EncryptionState`] into the report [`EncryptionStatus`].
+///
+/// Accepts an [`crate::legacy_office::EncryptionState`] reference. Returns the
+/// corresponding [`EncryptionStatus`]. Performs no I/O and cannot fail.
+fn map_legacy_encryption(state: &crate::legacy_office::EncryptionState) -> EncryptionStatus {
+    match state {
+        crate::legacy_office::EncryptionState::None => EncryptionStatus::NotEncrypted,
+        crate::legacy_office::EncryptionState::Locked(_) => EncryptionStatus::EncryptedInaccessible,
+        crate::legacy_office::EncryptionState::Unknown(_) => EncryptionStatus::Unknown,
+    }
+}
+
 /// Inspects OOXML and ODF package structure without extracting document text.
 ///
-/// Accepts the validated source `path`, open `archive`, `options`, and `metadata`.
-/// Returns `true` when a supported package was identified, `false` for another
-/// ZIP family, or a structural error. Counts come from elements and workbook/slide
-/// declarations, and XLSX/XLSM/ODS spreadsheets additionally attach a bounded
-/// zero-content `ShapeProfile::MultiTable` without extracting body cell values.
+/// Accepts the pinned source handle, open `archive`, `options`, and `metadata`.
+/// Returns `true` when an OOXML/ODF package (including macro variants, supported
+/// Word/presentation templates, binary `.xlsb` workbooks, or out-of-scope
+/// spreadsheet templates) was identified, `false` for another ZIP family, or a
+/// structural error. Counts come from elements and workbook/slide declarations,
+/// XLSX/XLSM/ODS spreadsheets attach a bounded zero-content `ShapeProfile::MultiTable`,
+/// and binary `.xlsb` exposes `BrtBundleSh` directory metadata while deferring
+/// legacy `MultiTable` classification.
 fn inspect_office_package(
     pinned_file: &mut std::fs::File,
     archive: &mut crate::archive::Archive,
@@ -1004,24 +1126,71 @@ fn inspect_office_package(
     if archive.names.iter().any(|name| name == "mimetype") {
         let bytes = archive.read("mimetype")?.ok_or("missing ODF mimetype")?;
         let mime = std::str::from_utf8(&bytes)?.trim();
-        let (extension, body_kind, name, bucket) = match mime {
+        let (extension, body_kind, name, bucket, supported) = match mime {
             "application/vnd.oasis.opendocument.text" => {
-                ("odt", "text", "OpenDocument text", "Office Docs")
+                ("odt", "text", "OpenDocument text", "Office Docs", true)
             }
+            "application/vnd.oasis.opendocument.text-template" => (
+                "ott",
+                "text",
+                "OpenDocument text template",
+                "Office Docs",
+                true,
+            ),
             "application/vnd.oasis.opendocument.presentation" => (
                 "odp",
                 "presentation",
                 "OpenDocument presentation",
                 "Presentations",
+                true,
+            ),
+            "application/vnd.oasis.opendocument.presentation-template" => (
+                "otp",
+                "presentation",
+                "OpenDocument presentation template",
+                "Presentations",
+                true,
             ),
             "application/vnd.oasis.opendocument.spreadsheet" => (
                 "ods",
                 "spreadsheet",
                 "OpenDocument spreadsheet",
                 "Spreadsheets",
+                true,
+            ),
+            "application/vnd.oasis.opendocument.spreadsheet-template" => (
+                "ots",
+                "spreadsheet",
+                "OpenDocument spreadsheet template",
+                "Spreadsheets",
+                false,
             ),
             _ => return Ok(false),
         };
+        if odf_manifest_declares_encryption(archive)? {
+            identify(metadata, extension, mime, name, bucket, "package-mimetype");
+            metadata.encryption = EncryptionStatus::EncryptedInaccessible;
+            metadata.extraction_support = if supported {
+                SupportStatus::Supported
+            } else {
+                SupportStatus::Unsupported
+            };
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Info,
+                "encrypted_document",
+                "ODF package declares encrypted content in manifest",
+                None,
+            );
+            add_provenance(
+                metadata,
+                "odf-manifest",
+                "encryption-check",
+                FactSource::NativeStructure,
+            );
+            return Ok(true);
+        }
         let root = crate::office::read_xml(archive, "content.xml")?;
         if !root.is(crate::odf::O, "document-content") {
             return Err("invalid ODF content namespace/root".into());
@@ -1036,8 +1205,27 @@ fn inspect_office_package(
             .ok_or("ODF body does not match mimetype")?;
         identify(metadata, extension, mime, name, bucket, "package-mimetype");
         office_properties(archive, metadata)?;
+        metadata.encryption = EncryptionStatus::NotEncrypted;
+        if !supported {
+            metadata.extraction_support = SupportStatus::Unsupported;
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Info,
+                "unsupported_spreadsheet_template",
+                "spreadsheet template extraction is outside supported scope",
+                None,
+            );
+            add_provenance(
+                metadata,
+                "odf-structure",
+                "template-boundary",
+                FactSource::NativeStructure,
+            );
+            return Ok(true);
+        }
         match extension {
-            "odt" => {
+            "odt" | "ott" => {
                 add_count(
                     metadata,
                     NativeUnit::Paragraph,
@@ -1057,7 +1245,7 @@ fn inspect_office_package(
                     Completeness::Exact,
                 );
             }
-            "odp" => add_count(
+            "odp" | "otp" => add_count(
                 metadata,
                 NativeUnit::Slide,
                 Some(
@@ -1125,43 +1313,162 @@ fn inspect_office_package(
     }
     let mut main = None;
     for node in types.children().filter(|node| node.is(CT, "Override")) {
-        let kind = match node.attr("ContentType").unwrap_or("") {
+        let content_type = node.attr("ContentType").unwrap_or("").to_ascii_lowercase();
+        let kind = match content_type.as_str() {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
-                Some((
-                    "docx",
-                    crate::office::W,
-                    "document",
-                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    "Word document",
-                    "Office Docs",
-                ))
+                Some(OoxmlMainKind::Xml {
+                    extension: "docx",
+                    namespace: crate::office::W,
+                    root_name: "document",
+                    mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    name: "Word document",
+                    bucket: "Office Docs",
+                    supported: true,
+                })
+            }
+            "application/vnd.ms-word.document.macroenabled.main+xml" => Some(OoxmlMainKind::Xml {
+                extension: "docm",
+                namespace: crate::office::W,
+                root_name: "document",
+                mime: "application/vnd.ms-word.document.macroEnabled.12",
+                name: "Word macro-enabled document",
+                bucket: "Office Docs",
+                supported: true,
+            }),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "dotx",
+                    namespace: crate::office::W,
+                    root_name: "document",
+                    mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+                    name: "Word template",
+                    bucket: "Office Docs",
+                    supported: true,
+                })
+            }
+            "application/vnd.ms-word.template.macroenabledtemplate.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "dotm",
+                    namespace: crate::office::W,
+                    root_name: "document",
+                    mime: "application/vnd.ms-word.template.macroEnabled.12",
+                    name: "Word macro-enabled template",
+                    bucket: "Office Docs",
+                    supported: true,
+                })
             }
             "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => {
-                Some((
-                    "pptx",
-                    crate::office::P,
-                    "presentation",
-                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                    "PowerPoint presentation",
-                    "Presentations",
-                ))
+                Some(OoxmlMainKind::Xml {
+                    extension: "pptx",
+                    namespace: crate::office::P,
+                    root_name: "presentation",
+                    mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    name: "PowerPoint presentation",
+                    bucket: "Presentations",
+                    supported: true,
+                })
             }
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => Some((
-                "xlsx",
-                crate::office::S,
-                "workbook",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                "Excel workbook",
-                "Spreadsheets",
-            )),
-            "application/vnd.ms-excel.sheet.macroEnabled.main+xml" => Some((
-                "xlsm",
-                crate::office::S,
-                "workbook",
-                "application/vnd.ms-excel.sheet.macroEnabled.12",
-                "Excel workbook",
-                "Spreadsheets",
-            )),
+            "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "pptm",
+                    namespace: crate::office::P,
+                    root_name: "presentation",
+                    mime: "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+                    name: "PowerPoint macro-enabled presentation",
+                    bucket: "Presentations",
+                    supported: true,
+                })
+            }
+            "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "ppsx",
+                    namespace: crate::office::P,
+                    root_name: "presentation",
+                    mime: "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+                    name: "PowerPoint slideshow",
+                    bucket: "Presentations",
+                    supported: true,
+                })
+            }
+            "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "ppsm",
+                    namespace: crate::office::P,
+                    root_name: "presentation",
+                    mime: "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+                    name: "PowerPoint macro-enabled slideshow",
+                    bucket: "Presentations",
+                    supported: true,
+                })
+            }
+            "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "potx",
+                    namespace: crate::office::P,
+                    root_name: "presentation",
+                    mime: "application/vnd.openxmlformats-officedocument.presentationml.template",
+                    name: "PowerPoint template",
+                    bucket: "Presentations",
+                    supported: true,
+                })
+            }
+            "application/vnd.ms-powerpoint.template.macroenabled.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "potm",
+                    namespace: crate::office::P,
+                    root_name: "presentation",
+                    mime: "application/vnd.ms-powerpoint.template.macroEnabled.12",
+                    name: "PowerPoint macro-enabled template",
+                    bucket: "Presentations",
+                    supported: true,
+                })
+            }
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "xlsx",
+                    namespace: crate::office::S,
+                    root_name: "workbook",
+                    mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    name: "Excel workbook",
+                    bucket: "Spreadsheets",
+                    supported: true,
+                })
+            }
+            "application/vnd.ms-excel.sheet.macroenabled.main+xml" => Some(OoxmlMainKind::Xml {
+                extension: "xlsm",
+                namespace: crate::office::S,
+                root_name: "workbook",
+                mime: "application/vnd.ms-excel.sheet.macroEnabled.12",
+                name: "Excel macro-enabled workbook",
+                bucket: "Spreadsheets",
+                supported: true,
+            }),
+            "application/vnd.ms-excel.sheet.binary.macroenabled.main" => {
+                Some(OoxmlMainKind::Xlsb {
+                    mime: "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+                    name: "Excel binary workbook",
+                })
+            }
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml" => {
+                Some(OoxmlMainKind::Xml {
+                    extension: "xltx",
+                    namespace: crate::office::S,
+                    root_name: "workbook",
+                    mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+                    name: "Excel template",
+                    bucket: "Spreadsheets",
+                    supported: false,
+                })
+            }
+            "application/vnd.ms-excel.template.macroenabled.main+xml" => Some(OoxmlMainKind::Xml {
+                extension: "xltm",
+                namespace: crate::office::S,
+                root_name: "workbook",
+                mime: "application/vnd.ms-excel.template.macroEnabled.12",
+                name: "Excel macro-enabled template",
+                bucket: "Spreadsheets",
+                supported: false,
+            }),
             _ => None,
         };
         if let Some(kind) = kind {
@@ -1176,7 +1483,7 @@ fn inspect_office_package(
             main = Some((kind, part));
         }
     }
-    let Some(((extension, namespace, root_name, mime, name, bucket), part)) = main else {
+    let Some((kind, part)) = main else {
         return Ok(false);
     };
     if part
@@ -1186,89 +1493,471 @@ fn inspect_office_package(
     {
         return Err("unsafe OOXML main part name".into());
     }
-    let root = crate::office::read_xml(archive, &part)?;
-    if !root.is(namespace, root_name) {
-        return Err("OOXML main part namespace/root mismatch".into());
-    }
-    identify(
-        metadata,
-        extension,
-        mime,
-        name,
-        bucket,
-        "package-content-types",
-    );
-    office_properties(archive, metadata)?;
-    match extension {
-        "docx" => {
-            add_count(
+
+    match kind {
+        OoxmlMainKind::Xlsb { mime, name } => {
+            let workbook_bin = archive.read(&part)?.ok_or("missing XLSB workbook part")?;
+            let directory = crate::legacy_office::parse_xlsb_workbook_directory(&workbook_bin)?;
+            identify(
                 metadata,
-                NativeUnit::Paragraph,
-                Some(root.descendants(crate::office::W, "p").len() as u64),
-                FactSource::NativeStructure,
-                Completeness::Exact,
+                "xlsb",
+                mime,
+                name,
+                "Spreadsheets",
+                "package-content-types",
             );
-            add_count(
-                metadata,
-                NativeUnit::Table,
-                Some(root.descendants(crate::office::W, "tbl").len() as u64),
-                FactSource::NativeStructure,
-                Completeness::Exact,
-            );
-        }
-        "pptx" => {
-            add_count(
-                metadata,
-                NativeUnit::Slide,
-                Some(root.descendants(crate::office::P, "sldId").len() as u64),
-                FactSource::NativeStructure,
-                Completeness::Exact,
-            );
-            add_count(
-                metadata,
-                NativeUnit::Table,
-                Some(root.descendants(crate::office::A, "tbl").len() as u64),
-                FactSource::NativeStructure,
-                Completeness::Exact,
-            );
-        }
-        "xlsx" | "xlsm" => {
-            let sheets = root.descendants(crate::office::S, "sheet");
+            office_properties(archive, metadata)?;
+            metadata.encryption = map_legacy_encryption(&directory.encrypted);
             add_count(
                 metadata,
                 NativeUnit::Worksheet,
-                Some(sheets.len() as u64),
+                Some(directory.entries.len() as u64),
                 FactSource::NativeStructure,
                 Completeness::Exact,
             );
-            for sheet in sheets {
-                if let Some(name) = sheet.attr("name") {
+            for entry in &directory.entries {
+                add_schema(
+                    metadata,
+                    SchemaKind::Worksheet,
+                    entry.name.clone(),
+                    FactSource::NativeStructure,
+                );
+            }
+            // Legacy XLSB MultiTable shape profiling is intentionally deferred per ADR-002.
+            metadata.extraction_support = SupportStatus::Supported;
+            add_provenance(
+                metadata,
+                "xlsb-directory",
+                "brt-bundle-sh",
+                FactSource::NativeStructure,
+            );
+            embedded_package_thumbnail(archive, options, metadata)?;
+            Ok(true)
+        }
+        OoxmlMainKind::Xml {
+            extension,
+            namespace,
+            root_name,
+            mime,
+            name,
+            bucket,
+            supported,
+        } => {
+            let root = crate::office::read_xml(archive, &part)?;
+            if !root.is(namespace, root_name) {
+                return Err("OOXML main part namespace/root mismatch".into());
+            }
+            identify(
+                metadata,
+                extension,
+                mime,
+                name,
+                bucket,
+                "package-content-types",
+            );
+            office_properties(archive, metadata)?;
+            metadata.encryption = EncryptionStatus::NotEncrypted;
+            if !supported {
+                metadata.extraction_support = SupportStatus::Unsupported;
+                add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Info,
+                    "unsupported_spreadsheet_template",
+                    "spreadsheet template extraction is outside supported scope",
+                    None,
+                );
+                add_provenance(
+                    metadata,
+                    "ooxml-structure",
+                    "template-boundary",
+                    FactSource::NativeStructure,
+                );
+                return Ok(true);
+            }
+            match extension {
+                "docx" | "docm" | "dotx" | "dotm" => {
+                    add_count(
+                        metadata,
+                        NativeUnit::Paragraph,
+                        Some(root.descendants(crate::office::W, "p").len() as u64),
+                        FactSource::NativeStructure,
+                        Completeness::Exact,
+                    );
+                    add_count(
+                        metadata,
+                        NativeUnit::Table,
+                        Some(root.descendants(crate::office::W, "tbl").len() as u64),
+                        FactSource::NativeStructure,
+                        Completeness::Exact,
+                    );
+                }
+                "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => {
+                    add_count(
+                        metadata,
+                        NativeUnit::Slide,
+                        Some(root.descendants(crate::office::P, "sldId").len() as u64),
+                        FactSource::NativeStructure,
+                        Completeness::Exact,
+                    );
+                    add_count(
+                        metadata,
+                        NativeUnit::Table,
+                        Some(root.descendants(crate::office::A, "tbl").len() as u64),
+                        FactSource::NativeStructure,
+                        Completeness::Exact,
+                    );
+                }
+                "xlsx" | "xlsm" => {
+                    let sheets = root.descendants(crate::office::S, "sheet");
+                    add_count(
+                        metadata,
+                        NativeUnit::Worksheet,
+                        Some(sheets.len() as u64),
+                        FactSource::NativeStructure,
+                        Completeness::Exact,
+                    );
+                    for sheet in sheets {
+                        if let Some(name) = sheet.attr("name") {
+                            add_schema(
+                                metadata,
+                                SchemaKind::Worksheet,
+                                name,
+                                FactSource::NativeStructure,
+                            );
+                        }
+                    }
+                    let mut xlsx_file = pinned_file.try_clone()?;
+                    xlsx_file.seek(std::io::SeekFrom::Start(0))?;
+                    attach_spreadsheet_shape(
+                        metadata,
+                        crate::shape::spreadsheet::profile_xlsx_reader(xlsx_file),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            metadata.extraction_support = SupportStatus::Supported;
+            add_provenance(
+                metadata,
+                "ooxml-structure",
+                "package-xml",
+                FactSource::NativeStructure,
+            );
+            embedded_package_thumbnail(archive, options, metadata)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Inspects an OLE2 compound file (`.doc`, `.ppt`/`.pps`/`.pot`, `.xls`, or encrypted OOXML)
+/// through bounded directory and control-header reads without invoking anydoc or leaking body content.
+///
+/// Accepts the pinned [`std::fs::File`] handle, its verified `file_len`, and mutable
+/// [`DocumentMetadata`]. Delegates container inspection to
+/// [`crate::legacy_office::inspect_ole_file`], reports confirmed or unknown encryption in
+/// `metadata.encryption` while preserving format capability in `metadata.extraction_support`,
+/// and publishes BIFF8 worksheet counts and permitted names without legacy `MultiTable`
+/// classification. Returns `Ok(())` or a bounded container error.
+fn inspect_ole(
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    use crate::legacy_office::{EncryptionState, OleDocumentKind};
+
+    let inspection = crate::legacy_office::inspect_ole_file(pinned_file, file_len)?;
+    metadata.encryption = map_legacy_encryption(&inspection.encrypted);
+    let literal_ext = metadata.format.extension.clone();
+
+    match inspection.kind {
+        OleDocumentKind::WordDoc => {
+            identify(
+                metadata,
+                "doc",
+                "application/msword",
+                "Microsoft Word document",
+                "Office Docs",
+                "ole-directory",
+            );
+            metadata.extraction_support = SupportStatus::Supported;
+            match &inspection.encrypted {
+                EncryptionState::None => {}
+                EncryptionState::Locked(reason) => add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Info,
+                    "encrypted_document",
+                    format!("OLE2 Word document is encrypted ({reason})"),
+                    None,
+                ),
+                EncryptionState::Unknown(reason) => add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Warning,
+                    "encryption_status_unknown",
+                    format!("unable to confirm OLE2 Word encryption state ({reason})"),
+                    None,
+                ),
+            }
+            add_provenance(
+                metadata,
+                "ole-word-fib",
+                "fib-header",
+                FactSource::NativeStructure,
+            );
+        }
+        OleDocumentKind::PowerPointPpt => {
+            let canonical_ext = match literal_ext.as_str() {
+                "pps" => "pps",
+                "pot" => "pot",
+                _ => "ppt",
+            };
+            identify(
+                metadata,
+                canonical_ext,
+                "application/vnd.ms-powerpoint",
+                "Microsoft PowerPoint presentation",
+                "Presentations",
+                "ole-directory",
+            );
+            add_count(
+                metadata,
+                NativeUnit::Document,
+                Some(1),
+                FactSource::NativeStructure,
+                Completeness::Exact,
+            );
+            metadata.extraction_support = SupportStatus::Supported;
+            match &inspection.encrypted {
+                EncryptionState::None => {}
+                EncryptionState::Locked(reason) => add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Info,
+                    "encrypted_document",
+                    format!("OLE2 PowerPoint presentation is encrypted ({reason})"),
+                    None,
+                ),
+                EncryptionState::Unknown(reason) => add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Warning,
+                    "encryption_status_unknown",
+                    format!("unable to confirm OLE2 PowerPoint encryption state ({reason})"),
+                    None,
+                ),
+            }
+            add_provenance(
+                metadata,
+                "ole-powerpoint",
+                "current-user-header",
+                FactSource::NativeStructure,
+            );
+        }
+        OleDocumentKind::ExcelXls => {
+            identify(
+                metadata,
+                "xls",
+                "application/vnd.ms-excel",
+                "Microsoft Excel workbook",
+                "Spreadsheets",
+                "ole-directory",
+            );
+            metadata.extraction_support = SupportStatus::Supported;
+            if let Some(directory) = &inspection.sheet_directory
+                && !matches!(inspection.encrypted, EncryptionState::Locked(_))
+            {
+                let completeness = if matches!(inspection.encrypted, EncryptionState::None) {
+                    Completeness::Exact
+                } else {
+                    Completeness::Partial
+                };
+                add_count(
+                    metadata,
+                    NativeUnit::Worksheet,
+                    Some(directory.entries.len() as u64),
+                    FactSource::NativeStructure,
+                    completeness,
+                );
+                for entry in &directory.entries {
                     add_schema(
                         metadata,
                         SchemaKind::Worksheet,
-                        name,
+                        entry.name.clone(),
                         FactSource::NativeStructure,
                     );
                 }
             }
-            let mut xlsx_file = pinned_file.try_clone()?;
-            xlsx_file.seek(std::io::SeekFrom::Start(0))?;
-            attach_spreadsheet_shape(
+            // Legacy XLS MultiTable shape profiling is intentionally deferred per ADR-002.
+            match &inspection.encrypted {
+                EncryptionState::None => {}
+                EncryptionState::Locked(reason) => add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Info,
+                    "encrypted_document",
+                    format!("OLE2 Excel workbook is encrypted ({reason})"),
+                    None,
+                ),
+                EncryptionState::Unknown(reason) => add_diagnostic(
+                    metadata,
+                    DiagnosticStage::Metadata,
+                    DiagnosticSeverity::Warning,
+                    "encryption_status_unknown",
+                    format!("unable to confirm OLE2 Excel encryption state ({reason})"),
+                    None,
+                ),
+            }
+            add_provenance(
                 metadata,
-                crate::shape::spreadsheet::profile_xlsx_reader(xlsx_file),
+                "ole-biff-directory",
+                "boundsheet8",
+                FactSource::NativeStructure,
             );
         }
-        _ => unreachable!(),
+        OleDocumentKind::EncryptedOoxml => {
+            match literal_ext.as_str() {
+                "docx" | "docm" | "dotx" | "dotm" => {
+                    identify(
+                        metadata,
+                        &literal_ext,
+                        "application/x-cfb",
+                        "Encrypted Office Open XML document",
+                        "Office Docs",
+                        "ole-encrypted-package",
+                    );
+                    metadata.extraction_support = SupportStatus::Supported;
+                }
+                "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => {
+                    identify(
+                        metadata,
+                        &literal_ext,
+                        "application/x-cfb",
+                        "Encrypted Office Open XML presentation",
+                        "Presentations",
+                        "ole-encrypted-package",
+                    );
+                    metadata.extraction_support = SupportStatus::Supported;
+                }
+                "xlsx" | "xlsm" | "xlsb" => {
+                    identify(
+                        metadata,
+                        &literal_ext,
+                        "application/x-cfb",
+                        "Encrypted Office Open XML workbook",
+                        "Spreadsheets",
+                        "ole-encrypted-package",
+                    );
+                    metadata.extraction_support = SupportStatus::Supported;
+                }
+                "xltx" | "xltm" => {
+                    identify(
+                        metadata,
+                        &literal_ext,
+                        "application/x-cfb",
+                        "Encrypted Office Open XML spreadsheet template",
+                        "Spreadsheets",
+                        "ole-encrypted-package",
+                    );
+                    metadata.extraction_support = SupportStatus::Unsupported;
+                }
+                _ => {
+                    let literal_type = crate::detect::format_type_for_extension(&literal_ext);
+                    metadata.format.detected_mime = Some("application/x-cfb".to_owned());
+                    metadata.format.detected_name =
+                        Some("Encrypted Office Open XML container".to_owned());
+                    metadata.format.bucket = "Other".to_owned();
+                    metadata.format.basis = "bytes".to_owned();
+                    metadata.format.disagreement =
+                        !literal_ext.is_empty() && literal_type != "other";
+                    metadata.format.detector = "ole-encrypted-package".to_owned();
+                    metadata.extraction_support = SupportStatus::IdentificationOnly;
+                }
+            }
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Info,
+                "encrypted_document",
+                "OLE2 EncryptedPackage container is password-protected",
+                None,
+            );
+            add_provenance(
+                metadata,
+                "ole-encrypted-package",
+                "encryption-info",
+                FactSource::NativeStructure,
+            );
+        }
+        OleDocumentKind::OtherOle => {
+            metadata.format.detected_mime = Some("application/x-cfb".to_owned());
+            metadata.format.detected_name = Some("Compound File Binary".to_owned());
+            metadata.format.detector = "ole-directory".to_owned();
+            if !matches!(literal_ext.as_str(), "msg" | "msi") {
+                let literal_type = crate::detect::format_type_for_extension(&literal_ext);
+                metadata.format.bucket = "Other".to_owned();
+                metadata.format.basis = "bytes".to_owned();
+                metadata.format.disagreement = !literal_ext.is_empty() && literal_type != "other";
+            }
+            metadata.extraction_support = SupportStatus::IdentificationOnly;
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Warning,
+                "encryption_status_unknown",
+                "OLE2 container lacks recognized Office streams; encryption status is unknown",
+                None,
+            );
+            add_provenance(
+                metadata,
+                "ole-directory",
+                "root-storage",
+                FactSource::ContainerIndex,
+            );
+        }
     }
+    Ok(())
+}
+
+/// Inspects an RTF file strictly via its leading `{\rtf` signature without reading body prose.
+///
+/// Accepts the pinned [`std::fs::File`] handle, its verified `file_len`, and mutable
+/// [`DocumentMetadata`]. Reads at most 16 bytes from offset `0` to confirm the
+/// `{\rtf` header signature, marks `Office Docs` / `NotEncrypted` / `Supported`,
+/// and never retains or inspects RTF body content. Returns `Ok(())` or an error
+/// when the required `{\rtf` signature is absent.
+fn inspect_rtf(
+    pinned_file: &mut std::fs::File,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    let take = file_len.min(16) as usize;
+    let mut header = vec![0u8; take];
+    pinned_file.read_exact(&mut header)?;
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    if !header.starts_with(b"{\\rtf") {
+        return Err("missing RTF header signature".into());
+    }
+    identify(
+        metadata,
+        "rtf",
+        "application/rtf",
+        "Rich Text Format",
+        "Office Docs",
+        "rtf-header",
+    );
+    metadata.encryption = EncryptionStatus::NotEncrypted;
     metadata.extraction_support = SupportStatus::Supported;
+    metadata.text_layer = TextLayerStatus::Present;
+    metadata.ocr_recommended = OcrRecommendation::NotRecommended;
     add_provenance(
         metadata,
-        "ooxml-structure",
-        "package-xml",
+        "rtf-header",
+        "signature-check",
         FactSource::NativeStructure,
     );
-    embedded_package_thumbnail(archive, options, metadata)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Writes an allowlisted embedded package thumbnail only when requested.
@@ -1410,6 +2099,13 @@ fn inspect_epub(
         FactSource::ContainerIndex,
         Completeness::Exact,
     );
+    if !archive
+        .names
+        .iter()
+        .any(|name| name == "META-INF/encryption.xml")
+    {
+        metadata.encryption = EncryptionStatus::NotEncrypted;
+    }
     metadata.extraction_support = SupportStatus::Supported;
     add_provenance(
         metadata,
@@ -1890,6 +2586,7 @@ fn inspect_image(
         width_pixels: width,
         height_pixels: height,
     });
+    metadata.encryption = EncryptionStatus::NotEncrypted;
     metadata.extraction_support = SupportStatus::Supported;
     add_provenance(
         metadata,

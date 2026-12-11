@@ -1,6 +1,7 @@
-//! Module: glassbox-inspect PDF native signals.
+//! Module: glassbox-inspect PDF native signals and rich Markdown projection.
 //! File: pdf.rs.
-//! Responsibility: Inspect PDF structure and render explicit thumbnails through LiteParse stages.
+//! Responsibility: Inspect PDF structure, render explicit thumbnails, extract spatial page text
+//! with selective OCR provenance, and project rich PDF Markdown fragments through LiteParse stages.
 use crate::{Claim, InspectOptions, InspectReport, Preflight, binary::Source, xml};
 use liteparse::{stages, types::PdfInput};
 use serde::Serialize;
@@ -962,12 +963,16 @@ fn ocr_raster_bound(width_pt: f32, height_pt: f32, max_long_edge: u32) -> Result
     Ok(edge(long_px).saturating_mul(edge(short_px)))
 }
 
-/// Extracts selected physical PDF pages through the approved public-stage OCR recipe.
+/// Extracts selected physical PDF pages through the approved public-stage OCR and rich Markdown recipe.
 ///
 /// Accepts owned PDF bytes, a destination report, v2-mapped legacy controls,
 /// and the worker-owned OCR session with its active file lease.
-/// Returns unit after native extraction, optional local OCR, and projection,
-/// preserving any non-empty PDF `/PageLabels` printed label on each page unit.
+/// Returns unit after native extraction (with hyperlinks, word boxes, and
+/// document outline), optional local OCR merge, spatial `stages::project`
+/// plain-text output, and controlled rich PDF Markdown projection via
+/// `stages::project_for_markdown`, `stages::document_signals`, and
+/// `stages::extract_blocks`, preserving any non-empty PDF `/PageLabels` printed
+/// label and `native`/`ocr`/`mixed` origin on each selected physical page unit.
 /// Open, selection, extraction, model, staging, recognition, and merge failures
 /// retain available native content and become diagnostics. No model download is
 /// attempted.
@@ -989,7 +994,7 @@ fn extract_v2(
         .expect("v2 PDF extraction requires selection")
         .clone();
     let input = PdfInput::Bytes(bytes);
-    let (mut pages, rasters, tessdata, language) = {
+    let (mut pages, outline, rasters, tessdata, language) = {
         let library = stages::Library::init();
         let document = stages::open(&library, &input, None, &[])?;
         let count = document.page_count().max(0) as usize;
@@ -1008,11 +1013,13 @@ fn extract_v2(
             .into_iter()
             .map(|index| index as u32)
             .collect();
+        let outline = stages::outline(&document);
         let mut extracted = stages::extract(
             &document,
             &stages::ExtractRequest {
                 target_pages: Some(&selected),
                 max_pages: selected.len(),
+                extract_links: true,
                 output: ExtractionOutputOptions {
                     continue_on_page_error: true,
                     emit_word_boxes: true,
@@ -1159,6 +1166,7 @@ fn extract_v2(
         drop(document);
         (
             std::mem::take(&mut extracted.pages),
+            outline,
             rasters,
             tessdata,
             language,
@@ -1211,6 +1219,137 @@ fn extract_v2(
         }
     }
     ocr.release_staging();
+    // COND-10: provenance reports the same canonical language the recognizer
+    // used, never the raw requested spelling.
+    let canonical_language = language.as_deref().unwrap_or(options.ocr_language.as_str());
+    let (units, companion) = project_pdf_pages(
+        pages,
+        &outline,
+        canonical_language,
+        options.ocr_raster_long_edge,
+        false,
+    );
+    report.native_units.extend(units);
+    if !companion.is_empty() {
+        report.rich_companion = Some(companion);
+    }
+    Ok(())
+}
+
+/// PDF font descriptor flag bits matching PDF §9.8.2 (Table 123).
+const PDF_FONT_FLAG_FIXED_PITCH: i32 = 1;
+const PDF_FONT_FLAG_ITALIC: i32 = 64;
+const PDF_FONT_FLAG_FORCE_BOLD: i32 = 262_144;
+
+/// Font-name substrings identifying bold, italic, and monospace typefaces.
+const BOLD_NAME_HINTS: &[&str] = &["Bold", "Black", "Heavy", "Semibold", "Demibold"];
+const ITALIC_NAME_HINTS: &[&str] = &["Italic", "Oblique"];
+const MONO_NAME_HINTS: &[&str] = &[
+    "Courier",
+    "Mono",
+    "Consolas",
+    "Menlo",
+    "Source Code",
+    "Inconsolata",
+    "Hack",
+    "Fira Code",
+];
+
+/// Inline style classification reconstructed from raw LiteParse [`liteparse::types::TextItem`] fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PdfSpanStyle {
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    strike: bool,
+    math: bool,
+}
+
+impl PdfSpanStyle {
+    /// Derives typed inline style flags from one raw [`liteparse::types::TextItem`].
+    ///
+    /// Accepts a source text item and whether outer bold/italic emphasis should be
+    /// preserved (`false` inside headings where `#` supplies the emphasis). Returns
+    /// [`PdfSpanStyle`]. Performs no I/O and cannot fail.
+    fn from_item(item: &liteparse::types::TextItem, include_emphasis: bool) -> Self {
+        Self {
+            bold: include_emphasis && item_is_bold(item),
+            italic: include_emphasis && item_is_italic(item),
+            mono: include_emphasis && item_is_mono(item),
+            strike: include_emphasis && item.strike,
+            math: item.math,
+        }
+    }
+}
+
+/// Reports whether a PDF [`liteparse::types::TextItem`] is styled bold.
+///
+/// Accepts a source text item. Recurses into `style_pieces` when present so merged
+/// items only report bold when every piece is bold. Performs no I/O and cannot fail.
+fn item_is_bold(item: &liteparse::types::TextItem) -> bool {
+    if !item.style_pieces.is_empty() {
+        return item.style_pieces.iter().all(item_is_bold);
+    }
+    item.font_flags
+        .is_some_and(|flags| flags & PDF_FONT_FLAG_FORCE_BOLD != 0)
+        || item.font_weight.is_some_and(|weight| weight >= 600)
+        || item
+            .font_name
+            .as_deref()
+            .is_some_and(|name| BOLD_NAME_HINTS.iter().any(|hint| name.contains(hint)))
+}
+
+/// Reports whether a PDF [`liteparse::types::TextItem`] is styled italic or oblique.
+///
+/// Accepts a source text item. Recurses into `style_pieces` when present. Performs
+/// no I/O and cannot fail.
+fn item_is_italic(item: &liteparse::types::TextItem) -> bool {
+    if !item.style_pieces.is_empty() {
+        return item.style_pieces.iter().all(item_is_italic);
+    }
+    item.font_flags
+        .is_some_and(|flags| flags & PDF_FONT_FLAG_ITALIC != 0)
+        || item
+            .font_name
+            .as_deref()
+            .is_some_and(|name| ITALIC_NAME_HINTS.iter().any(|hint| name.contains(hint)))
+}
+
+/// Reports whether a PDF [`liteparse::types::TextItem`] uses a monospace typeface.
+///
+/// Accepts a source text item. Checks `PDF_FONT_FLAG_FIXED_PITCH` and font-name hints.
+/// Performs no I/O and cannot fail.
+fn item_is_mono(item: &liteparse::types::TextItem) -> bool {
+    item.font_flags
+        .is_some_and(|flags| flags & PDF_FONT_FLAG_FIXED_PITCH != 0)
+        || item
+            .font_name
+            .as_deref()
+            .is_some_and(|name| MONO_NAME_HINTS.iter().any(|hint| name.contains(hint)))
+}
+
+/// Projects post-OCR PDF pages into both spatial `ContentUnit`s and controlled rich Markdown fragments.
+///
+/// Accepts extracted (and optionally OCR-merged) [`liteparse::types::Page`] values,
+/// the document [`liteparse::types::OutlineTarget`] slice, canonical OCR language,
+/// OCR raster edge, and `keep_headers_footers` policy. Keeps spatial plain text
+/// strictly on `stages::project` while running `stages::project_for_markdown`,
+/// computing `stages::document_signals` once across the admitted pages, applying
+/// `stages::extract_blocks` per page, and converting every block path directly into
+/// controlled [`crate::rich_projection::RichBlock`] nodes so literal source text
+/// remains provably distinguishable from generated Markdown syntax (ADR-003).
+/// Returns `(units, rich_companion)` preserving 1-based physical page ordinals,
+/// `/PageLabels`, and `native`/`ocr`/`mixed` origins. Performs no I/O and cannot fail.
+fn project_pdf_pages(
+    pages: Vec<liteparse::types::Page>,
+    outline: &[liteparse::types::OutlineTarget],
+    ocr_language: &str,
+    ocr_raster_long_edge: u32,
+    keep_headers_footers: bool,
+) -> (
+    Vec<crate::reports::ContentUnit>,
+    crate::rich_projection::RichCompanion,
+) {
     let origins: std::collections::HashMap<usize, crate::reports::ContentOrigin> = pages
         .iter()
         .map(|page| {
@@ -1226,7 +1365,30 @@ fn extract_v2(
             )
         })
         .collect();
-    for page in stages::project(pages) {
+
+    let spatial_pages = stages::project(pages.clone());
+    let markdown_pages = stages::project_for_markdown(pages);
+    let signals = stages::document_signals(&markdown_pages, keep_headers_footers);
+    let block_options = stages::BlockOptions {
+        outline,
+        image_mode: liteparse::config::ImageMode::Off,
+        keep_headers_footers,
+    };
+
+    let mut companion = crate::rich_projection::RichCompanion::new();
+    for md_page in &markdown_pages {
+        let blocks = stages::extract_blocks(md_page, &signals, &block_options);
+        let rich_blocks = pdf_page_to_rich_blocks(md_page, blocks.as_deref());
+        companion.insert_fragment(crate::rich_projection::RichUnitFragment {
+            unit_index: md_page.page_number,
+            blocks: rich_blocks,
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+    }
+
+    let mut units = Vec::with_capacity(spatial_pages.len());
+    for page in spatial_pages {
         let origin = origins
             .get(&page.page_number)
             .copied()
@@ -1245,19 +1407,728 @@ fn extract_v2(
         ) {
             unit.provenance[0].ocr = Some(crate::reports::OcrProvenance {
                 engine: "tesseract".into(),
-                // COND-10: provenance reports the same canonical language
-                // the recognizer used, never the raw requested spelling.
-                language: language
-                    .as_deref()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| options.ocr_language.clone()),
+                language: ocr_language.to_owned(),
                 mean_confidence: None,
-                raster_long_edge: Some(options.ocr_raster_long_edge),
+                raster_long_edge: Some(ocr_raster_long_edge),
             });
         }
-        report.native_units.push(unit);
+        units.push(unit);
     }
-    Ok(())
+
+    (units, companion)
+}
+
+/// Converts one projected PDF page and its optional classified blocks into controlled [`crate::rich_projection::RichBlock`] nodes.
+///
+/// Accepts a [`liteparse::types::ParsedPage`] and the optional slice returned by
+/// `stages::extract_blocks`. Never delegates user-text paths to upstream
+/// `stages::render_page_markdown`: every block variant (including projection-only
+/// `None` OCR pages) is lowered directly into typed [`crate::rich_projection::RichBlock`]
+/// and [`crate::rich_projection::RichInline`] nodes carrying raw source spans from
+/// `page.text_items` so `crate::rich_projection` escapes literal Markdown triggers,
+/// raw HTML, forged `bodymatter:v1` comments, table pipes, link destinations, and
+/// fence collisions at exact source boundaries. Returns the converted block sequence.
+/// Performs no I/O and cannot fail.
+fn pdf_page_to_rich_blocks(
+    page: &liteparse::types::ParsedPage,
+    blocks: Option<&[stages::PositionedBlock]>,
+) -> Vec<crate::rich_projection::RichBlock> {
+    use crate::rich_projection::{RichBlock, RichInline, RichListItem, RichTable, RichTableCell};
+
+    let Some(blocks) = blocks else {
+        if page.text.trim().is_empty() {
+            return Vec::new();
+        }
+        // Projection-only OCR or structure-free pages emit inside a controlled
+        // fenced block whose fence length exceeds any retained backtick run and
+        // whose `<!-- bodymatter:v1` sequences are neutralized by rich_projection.
+        return vec![RichBlock::CodeBlock {
+            language: Some("text".to_owned()),
+            code: page.text.clone(),
+        }];
+    };
+
+    let mut out: Vec<RichBlock> = Vec::with_capacity(blocks.len());
+    for positioned in blocks {
+        match &positioned.block {
+            stages::Block::Heading { level, text } => {
+                let has_link = positioned_items_have_link(page, &positioned.text_item_indices);
+                let inlines = if has_link {
+                    let reconstructed =
+                        inlines_from_text_items(page, &positioned.text_item_indices, false);
+                    if reconstructed.is_empty() {
+                        vec![RichInline::Text(text.clone())]
+                    } else {
+                        reconstructed
+                    }
+                } else if !text.trim().is_empty() {
+                    vec![RichInline::Text(text.clone())]
+                } else {
+                    Vec::new()
+                };
+                if !inlines.is_empty() {
+                    out.push(RichBlock::Heading {
+                        level: (*level).clamp(1, 6),
+                        inlines,
+                    });
+                }
+            }
+            stages::Block::Paragraph { text, bold, italic } => {
+                let mut inlines =
+                    inlines_from_text_items(page, &positioned.text_item_indices, true);
+                if inlines.is_empty() {
+                    inlines = fallback_styled_inlines(text, *bold, *italic);
+                }
+                if !inlines.is_empty() {
+                    out.push(RichBlock::Paragraph(inlines));
+                }
+            }
+            stages::Block::ListItem {
+                ordered,
+                marker,
+                level,
+                text,
+                bold,
+                italic,
+            } => {
+                let mut inlines =
+                    inlines_from_text_items(page, &positioned.text_item_indices, true);
+                if !inlines.is_empty() {
+                    strip_leading_list_marker(&mut inlines, marker);
+                }
+                if inlines.is_empty() {
+                    inlines = fallback_styled_inlines(text, *bold, *italic);
+                }
+                if !inlines.is_empty() {
+                    let start = if *ordered {
+                        parse_ordered_marker_start(marker)
+                    } else {
+                        1
+                    };
+                    push_list_item(
+                        &mut out,
+                        *ordered,
+                        start,
+                        *level,
+                        RichListItem {
+                            checked: None,
+                            blocks: vec![RichBlock::Paragraph(inlines)],
+                        },
+                    );
+                }
+            }
+            stages::Block::CodeBlock { lines, lang } => {
+                out.push(RichBlock::CodeBlock {
+                    language: lang.clone(),
+                    code: lines.join("\n"),
+                });
+            }
+            stages::Block::GridFallback { lines } => {
+                out.push(RichBlock::CodeBlock {
+                    language: Some("text".to_owned()),
+                    code: lines.join("\n"),
+                });
+            }
+            stages::Block::Table { header, rows } => {
+                let convert_row = |row: &[stages::Cell]| -> Vec<RichTableCell> {
+                    row.iter()
+                        .map(|cell| table_cell_from_liteparse(page, cell))
+                        .collect()
+                };
+                let headers = header
+                    .as_ref()
+                    .map(|row| vec![convert_row(row)])
+                    .unwrap_or_default();
+                let body_rows: Vec<Vec<RichTableCell>> =
+                    rows.iter().map(|row| convert_row(row)).collect();
+                if !headers.is_empty() || !body_rows.is_empty() {
+                    out.push(RichBlock::Table(RichTable {
+                        headers,
+                        rows: body_rows,
+                    }));
+                }
+            }
+            stages::Block::MergedTable { rows, header_rows } => {
+                let converted: Vec<Vec<RichTableCell>> = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| {
+                                let inlines = cell_inlines_from_source(
+                                    page,
+                                    &cell.text,
+                                    &cell.text_item_indices,
+                                );
+                                RichTableCell {
+                                    inlines,
+                                    col_span: usize::from(cell.colspan.max(1)),
+                                    row_span: usize::from(cell.rowspan.max(1)),
+                                    is_covered: false,
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                if !converted.is_empty() {
+                    let split_at = (*header_rows).min(converted.len());
+                    let mut iter = converted.into_iter();
+                    let headers: Vec<Vec<RichTableCell>> = iter.by_ref().take(split_at).collect();
+                    let body_rows: Vec<Vec<RichTableCell>> = iter.collect();
+                    out.push(RichBlock::Table(RichTable {
+                        headers,
+                        rows: body_rows,
+                    }));
+                }
+            }
+            stages::Block::HorizontalRule => {
+                out.push(RichBlock::ThematicBreak);
+            }
+            stages::Block::Figure { .. } => {}
+        }
+    }
+    out
+}
+
+/// Reports whether any source [`liteparse::types::TextItem`] referenced by `indices` carries a hyperlink.
+///
+/// Accepts the parsed page and a slice of `text_items` indices. Returns `true` when
+/// any referenced item or `style_pieces` entry has a non-empty `link` URI. Performs
+/// no I/O and cannot fail.
+fn positioned_items_have_link(page: &liteparse::types::ParsedPage, indices: &[usize]) -> bool {
+    indices.iter().any(|&idx| {
+        page.text_items.get(idx).is_some_and(|item| {
+            if item.style_pieces.is_empty() {
+                item.link.as_deref().is_some_and(|u| !u.trim().is_empty())
+            } else {
+                item.style_pieces
+                    .iter()
+                    .any(|p| p.link.as_deref().is_some_and(|u| !u.trim().is_empty()))
+            }
+        })
+    })
+}
+
+/// Reconstructs typed [`crate::rich_projection::RichInline`] spans directly from raw source [`liteparse::types::TextItem`]s.
+///
+/// Accepts a [`liteparse::types::ParsedPage`], the block's `text_item_indices`, and
+/// `include_emphasis` (`true` for prose/list items, `false` for headings). Expands
+/// merged `style_pieces`, deduplicates repeated item indices while keeping reading
+/// order, heals soft-hyphen line wraps, groups adjacent identically styled spans,
+/// and preserves genuine PDF hyperlinks as typed [`crate::rich_projection::RichInline::Link`]
+/// nodes without reading any upstream-generated Markdown delimiters. Performs no I/O
+/// and cannot fail.
+fn inlines_from_text_items(
+    page: &liteparse::types::ParsedPage,
+    indices: &[usize],
+    include_emphasis: bool,
+) -> Vec<crate::rich_projection::RichInline> {
+    use crate::rich_projection::RichInline;
+    use std::collections::HashSet;
+
+    if indices.is_empty() || page.text_items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen: HashSet<usize> = HashSet::with_capacity(indices.len());
+    let mut pieces: Vec<(&liteparse::types::TextItem, bool)> = Vec::new();
+    let mut pending_space = false;
+
+    for &idx in indices {
+        if !seen.insert(idx) {
+            continue;
+        }
+        let Some(item) = page.text_items.get(idx) else {
+            continue;
+        };
+        let sub_items: &[liteparse::types::TextItem] = if item.style_pieces.is_empty() {
+            std::slice::from_ref(item)
+        } else {
+            item.style_pieces.as_slice()
+        };
+        for piece in sub_items {
+            if piece.text.trim().is_empty() {
+                if !pieces.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            pieces.push((piece, pending_space));
+            pending_space = false;
+        }
+    }
+
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<RichInline> = Vec::new();
+    let mut current_style: Option<PdfSpanStyle> = None;
+    let mut current_link: Option<String> = None;
+    let mut current_text = String::new();
+    let mut prev_piece: Option<&liteparse::types::TextItem> = None;
+
+    let flush_group = |out: &mut Vec<RichInline>,
+                       style: PdfSpanStyle,
+                       link: Option<String>,
+                       text: &mut String| {
+        if text.is_empty() {
+            return;
+        }
+        let payload = std::mem::take(text);
+        out.push(wrap_pdf_inline(payload, style, link));
+    };
+
+    for (piece, had_ws_item) in pieces {
+        let clean = collapse_whitespace_trimmed(&piece.text);
+        if clean.is_empty() {
+            continue;
+        }
+        let style = PdfSpanStyle::from_item(piece, include_emphasis);
+        let link = piece
+            .link
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+
+        let same_group = current_style == Some(style) && current_link == link;
+        if let Some(prev) = prev_piece {
+            let line_h = prev.height.max(piece.height).max(8.0);
+            let different_line = (piece.y - prev.y).abs() > line_h * 0.5;
+            if different_line {
+                if same_group && is_soft_hyphen_join(&current_text, &clean) {
+                    current_text.pop();
+                    current_text.push_str(&clean);
+                    prev_piece = Some(piece);
+                    continue;
+                }
+                if same_group && is_hard_hyphen_join(&current_text, &clean) {
+                    current_text.push_str(&clean);
+                    prev_piece = Some(piece);
+                    continue;
+                }
+                if same_group {
+                    current_text.push(' ');
+                    current_text.push_str(&clean);
+                } else {
+                    flush_group(
+                        &mut out,
+                        current_style.unwrap_or_default(),
+                        current_link.take(),
+                        &mut current_text,
+                    );
+                    out.push(RichInline::Text(" ".to_owned()));
+                    current_style = Some(style);
+                    current_link = link;
+                    current_text.push_str(&clean);
+                }
+            } else {
+                let gap = piece.x - (prev.x + prev.width.max(0.0));
+                let threshold = prev.height.min(piece.height).max(1.0) * 0.125;
+                let needs_space = had_ws_item
+                    || prev.followed_by_space
+                    || prev.text.ends_with(char::is_whitespace)
+                    || piece.text.starts_with(char::is_whitespace)
+                    || gap > threshold;
+                if same_group {
+                    if needs_space && !current_text.ends_with(' ') {
+                        current_text.push(' ');
+                    }
+                    current_text.push_str(&clean);
+                } else {
+                    flush_group(
+                        &mut out,
+                        current_style.unwrap_or_default(),
+                        current_link.take(),
+                        &mut current_text,
+                    );
+                    if needs_space {
+                        out.push(RichInline::Text(" ".to_owned()));
+                    }
+                    current_style = Some(style);
+                    current_link = link;
+                    current_text.push_str(&clean);
+                }
+            }
+        } else {
+            current_style = Some(style);
+            current_link = link;
+            current_text.push_str(&clean);
+        }
+        prev_piece = Some(piece);
+    }
+
+    if let Some(style) = current_style {
+        flush_group(&mut out, style, current_link.take(), &mut current_text);
+    }
+    out
+}
+
+/// Wraps one raw text payload with its typed [`PdfSpanStyle`] and optional hyperlink target.
+///
+/// Accepts raw source text, [`PdfSpanStyle`], and optional link URI. Returns a
+/// typed [`crate::rich_projection::RichInline`] node whose literal source text will
+/// be escaped by `crate::rich_projection` at render time. Performs no I/O and cannot fail.
+fn wrap_pdf_inline(
+    text: String,
+    style: PdfSpanStyle,
+    link: Option<String>,
+) -> crate::rich_projection::RichInline {
+    use crate::rich_projection::RichInline;
+
+    let mut node = if style.math {
+        let stripped = text
+            .strip_prefix('$')
+            .and_then(|rest| rest.strip_suffix('$'))
+            .filter(|inner| !inner.is_empty())
+            .unwrap_or(text.as_str());
+        RichInline::Math(stripped.to_owned())
+    } else if style.mono {
+        RichInline::Code(text)
+    } else {
+        let mut inner = RichInline::Text(text);
+        if style.italic {
+            inner = RichInline::Italic(vec![inner]);
+        }
+        if style.bold {
+            inner = RichInline::Bold(vec![inner]);
+        }
+        inner
+    };
+
+    if style.strike {
+        node = RichInline::Strikethrough(vec![node]);
+    }
+    if let Some(url) = link {
+        node = RichInline::Link {
+            text: vec![node],
+            url,
+            title: None,
+        };
+    }
+    node
+}
+
+/// Collapses internal whitespace runs to single ASCII spaces and trims outer whitespace.
+///
+/// Accepts raw source text. Returns whitespace-normalized text. Performs no I/O and cannot fail.
+fn collapse_whitespace_trimmed(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Reports whether `prev` and `next` form a soft-hyphenated word wrap (`<letter>-` + lowercase).
+///
+/// Accepts the accumulated text ending the previous line and the trimmed start of the
+/// next line. Returns `true` when the trailing hyphen should be dropped before joining.
+/// Performs no I/O and cannot fail.
+fn is_soft_hyphen_join(prev: &str, next: &str) -> bool {
+    prev.ends_with('-')
+        && prev.chars().rev().nth(1).is_some_and(char::is_alphabetic)
+        && next.chars().next().is_some_and(char::is_lowercase)
+}
+
+/// Reports whether `prev` and `next` form a hard-hyphenated token wrap (`<alnum>-` + continuation).
+///
+/// Accepts the accumulated text ending the previous line and the trimmed start of the
+/// next line. Returns `true` when the hyphen stays and no space should be inserted.
+/// Performs no I/O and cannot fail.
+fn is_hard_hyphen_join(prev: &str, next: &str) -> bool {
+    prev.ends_with('-')
+        && prev.chars().rev().nth(1).is_some_and(char::is_alphanumeric)
+        && next.chars().next().is_some_and(char::is_alphanumeric)
+}
+
+/// Builds typed fallback [`crate::rich_projection::RichInline`] spans when a block carries no source item indices.
+///
+/// Accepts upstream block text (which may have been passed through LiteParse's narrow
+/// `escape_inline` for `\\`, `\*`, `\_`) and block-level `bold`/`italic` flags.
+/// Reverses only those narrow escapes so `crate::rich_projection` escapes cleanly
+/// without double-escaping. Performs no I/O and cannot fail.
+fn fallback_styled_inlines(
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> Vec<crate::rich_projection::RichInline> {
+    let unescaped = unescape_upstream_inline(text);
+    if unescaped.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![wrap_pdf_inline(
+        unescaped,
+        PdfSpanStyle {
+            bold,
+            italic,
+            ..PdfSpanStyle::default()
+        },
+        None,
+    )]
+}
+
+/// Reverses LiteParse's narrow `escape_inline` escapes (`\\`, `\*`, `\_`) into raw literal characters.
+///
+/// Accepts text produced by LiteParse's `escape_inline`. Returns raw source text so
+/// `crate::rich_projection` can apply full source-boundary escaping cleanly once.
+/// Performs no I/O and cannot fail.
+fn unescape_upstream_inline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+            && matches!(next, '\\' | '*' | '_')
+        {
+            out.push(next);
+            let _ = chars.next();
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Converts one LiteParse [`stages::Cell`] into a [`crate::rich_projection::RichTableCell`].
+///
+/// Accepts the parsed page and a table cell. Preserves a hyperlink only when every
+/// referenced source item shares one link target; otherwise keeps literal source text
+/// so `crate::rich_projection` escapes pipes, `<`, and controls safely. Performs no
+/// I/O and cannot fail.
+fn table_cell_from_liteparse(
+    page: &liteparse::types::ParsedPage,
+    cell: &stages::Cell,
+) -> crate::rich_projection::RichTableCell {
+    let inlines = cell_inlines_from_source(page, &cell.text, &cell.text_item_indices);
+    crate::rich_projection::RichTableCell::from_inlines(inlines)
+}
+
+/// Builds typed cell inlines from raw cell text and its optional source `text_item_indices`.
+///
+/// Accepts the parsed page, raw cell text, and source item indices. Wraps `raw_text`
+/// in [`crate::rich_projection::RichInline::Link`] only when all valid referenced
+/// source items carry the exact same non-empty link URI; otherwise emits one literal
+/// [`crate::rich_projection::RichInline::Text`] span. Performs no I/O and cannot fail.
+fn cell_inlines_from_source(
+    page: &liteparse::types::ParsedPage,
+    raw_text: &str,
+    item_indices: &[usize],
+) -> Vec<crate::rich_projection::RichInline> {
+    use crate::rich_projection::RichInline;
+
+    if raw_text.is_empty() {
+        return Vec::new();
+    }
+    let mut shared_link: Option<&str> = None;
+    let mut all_linked = !item_indices.is_empty();
+    for &idx in item_indices {
+        let Some(item) = page.text_items.get(idx) else {
+            all_linked = false;
+            break;
+        };
+        let Some(url) = item
+            .link
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            all_linked = false;
+            break;
+        };
+        match shared_link {
+            None => shared_link = Some(url),
+            Some(existing) if existing == url => {}
+            Some(_) => {
+                all_linked = false;
+                break;
+            }
+        }
+    }
+    if all_linked && let Some(url) = shared_link {
+        vec![RichInline::Link {
+            text: vec![RichInline::Text(raw_text.to_owned())],
+            url: url.to_owned(),
+            title: None,
+        }]
+    } else {
+        vec![RichInline::Text(raw_text.to_owned())]
+    }
+}
+
+/// Removes a leading list `marker` and following whitespace from reconstructed list-item inlines.
+///
+/// Accepts mutable `inlines` reconstructed from source [`liteparse::types::TextItem`]s
+/// and the classifier's detected `marker` string (for example `"•"`, `"-"`, `"1."`).
+/// Mutates `inlines` in place when the marker prefix matches; leaves `inlines`
+/// unchanged if the marker does not appear at the start so source text is never lost.
+/// Performs no I/O and cannot fail.
+fn strip_leading_list_marker(inlines: &mut Vec<crate::rich_projection::RichInline>, marker: &str) {
+    if marker.is_empty() || inlines.is_empty() {
+        return;
+    }
+    let snapshot = inlines.clone();
+    if strip_marker_prefix_recursive(inlines, marker) {
+        trim_leading_inline_whitespace(inlines);
+    } else {
+        *inlines = snapshot;
+    }
+}
+
+/// Recursively strips an exact leading `marker` prefix from the front of `inlines`.
+///
+/// Accepts mutable inline spans and remaining marker prefix. Returns `true` when
+/// the entire `marker` was matched and stripped cleanly, else `false`. Cannot fail.
+fn strip_marker_prefix_recursive(
+    inlines: &mut Vec<crate::rich_projection::RichInline>,
+    marker: &str,
+) -> bool {
+    use crate::rich_projection::RichInline;
+
+    let mut remaining = marker;
+    while !remaining.is_empty() {
+        let Some(first) = inlines.first_mut() else {
+            return false;
+        };
+        match first {
+            RichInline::Text(text) => {
+                let trimmed = text.trim_start();
+                if let Some(after) = trimmed.strip_prefix(remaining) {
+                    *text = after.to_owned();
+                    if text.is_empty() {
+                        inlines.remove(0);
+                    }
+                    return true;
+                } else if !trimmed.is_empty() && remaining.starts_with(trimmed) {
+                    remaining = &remaining[trimmed.len()..];
+                    inlines.remove(0);
+                } else if trimmed.is_empty() {
+                    inlines.remove(0);
+                } else {
+                    return false;
+                }
+            }
+            RichInline::Bold(children)
+            | RichInline::Italic(children)
+            | RichInline::Strikethrough(children) => {
+                let matched = strip_marker_prefix_recursive(children, remaining);
+                if children.is_empty() {
+                    inlines.remove(0);
+                }
+                return matched;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Trims leading whitespace from the first inline text span after list-marker removal.
+///
+/// Accepts mutable inline spans. Drops any leading empty or whitespace-only text
+/// spans so the list item starts cleanly on its body content. Cannot fail.
+fn trim_leading_inline_whitespace(inlines: &mut Vec<crate::rich_projection::RichInline>) {
+    use crate::rich_projection::RichInline;
+
+    while let Some(first) = inlines.first_mut() {
+        match first {
+            RichInline::Text(text) => {
+                let trimmed = text.trim_start();
+                if trimmed.is_empty() {
+                    inlines.remove(0);
+                } else {
+                    if trimmed.len() != text.len() {
+                        *text = trimmed.to_owned();
+                    }
+                    break;
+                }
+            }
+            RichInline::Bold(children)
+            | RichInline::Italic(children)
+            | RichInline::Strikethrough(children) => {
+                trim_leading_inline_whitespace(children);
+                if children.is_empty() {
+                    inlines.remove(0);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Parses a starting positive integer from an ordered list marker such as `"1."` or `"138)"`.
+///
+/// Accepts a marker string. Returns the parsed positive start index, defaulting to `1`
+/// for non-decimal markers (such as `"a."` or `"iv)"`) or zero. Cannot fail.
+fn parse_ordered_marker_start(marker: &str) -> usize {
+    let digits: String = marker
+        .trim()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(1)
+}
+
+/// Appends one [`crate::rich_projection::RichListItem`] into `blocks` at nesting `level`.
+///
+/// Accepts the target block list, `ordered` flag, starting ordinal `start`, nesting
+/// `level`, and the item to insert. Groups contiguous same-type items into one
+/// [`crate::rich_projection::RichBlock::List`] and nests indented items under the
+/// preceding item's `blocks`. Performs no I/O and cannot fail.
+fn push_list_item(
+    blocks: &mut Vec<crate::rich_projection::RichBlock>,
+    ordered: bool,
+    start: usize,
+    level: u8,
+    item: crate::rich_projection::RichListItem,
+) {
+    use crate::rich_projection::RichBlock;
+
+    if level == 0 {
+        if let Some(RichBlock::List {
+            ordered: prev_ordered,
+            items,
+            ..
+        }) = blocks.last_mut()
+            && *prev_ordered == ordered
+        {
+            items.push(item);
+            return;
+        }
+        blocks.push(RichBlock::List {
+            ordered,
+            start: start.max(1),
+            items: vec![item],
+        });
+        return;
+    }
+
+    if let Some(RichBlock::List { items, .. }) = blocks.last_mut()
+        && let Some(parent) = items.last_mut()
+    {
+        push_list_item(&mut parent.blocks, ordered, start, level - 1, item);
+        return;
+    }
+
+    blocks.push(RichBlock::List {
+        ordered,
+        start: start.max(1),
+        items: vec![item],
+    });
 }
 
 /// Inspects PDF bytes using `complexity` for per-page OCR and geometry signals.
@@ -3024,5 +3895,360 @@ mod tests {
 
         let _ = std::fs::remove_file(&large_plain_path);
         let _ = std::fs::remove_file(&large_uu_path);
+    }
+
+    /// Verifies OCR-only and mixed native+OCR pages retain physical ordinals,
+    /// `/PageLabels`, `origin="ocr"` / `origin="mixed"`, spatial `stages::project`
+    /// plain text, source escaping on hostile OCR literals, and `--no-markers`
+    /// parity without requiring external Tesseract traineddata.
+    ///
+    /// Accepts no parameters. Constructs synthetic post-OCR [`liteparse::types::Page`]
+    /// values (pure native, pure OCR with hostile literals, and mixed native+OCR),
+    /// runs [`project_pdf_pages`] and [`crate::selection::assemble`], and checks
+    /// both spatial text and rendered rich Markdown. Panics on provenance drift,
+    /// spatial clobbering, or unescaped hostile literals.
+    #[test]
+    fn ocr_and_mixed_pdf_pages_preserve_origin_spatial_text_and_escaping() {
+        use crate::reports::{
+            ContentOrigin, ExtractOptions, MetadataReport, NativeUnit, OperationStatus,
+        };
+        use crate::selection::{assemble, render_markdown_full, render_markdown_with_options};
+        use liteparse::types::{Page, TextItem};
+
+        let make_item = |text: &str,
+                         x: f32,
+                         y: f32,
+                         font_size: f32,
+                         font_name: Option<&str>,
+                         confidence: Option<f32>,
+                         link: Option<&str>| {
+            TextItem {
+                text: text.to_owned(),
+                x,
+                y,
+                width: text.chars().count() as f32 * (font_size * 0.55),
+                height: font_size,
+                font_name: font_name.map(str::to_owned),
+                font_size: Some(font_size),
+                confidence,
+                link: link.map(str::to_owned),
+                ..TextItem::default()
+            }
+        };
+
+        let pages = vec![
+            Page {
+                page_number: 1,
+                page_label: Some("i".to_owned()),
+                page_width: 600.0,
+                page_height: 800.0,
+                text_items: vec![
+                    make_item(
+                        "Executive Overview",
+                        50.0,
+                        120.0,
+                        22.0,
+                        Some("Helvetica-Bold"),
+                        None,
+                        None,
+                    ),
+                    make_item(
+                        "Native prose with spaced link",
+                        50.0,
+                        170.0,
+                        12.0,
+                        Some("Helvetica"),
+                        None,
+                        Some("https://example.com/report final (v2).pdf"),
+                    ),
+                ],
+                ..Page::default()
+            },
+            Page {
+                page_number: 2,
+                page_label: Some("ii".to_owned()),
+                page_width: 600.0,
+                page_height: 800.0,
+                text_items: vec![
+                    make_item(
+                        "# Not an OCR Heading",
+                        50.0,
+                        160.0,
+                        12.0,
+                        None,
+                        Some(0.94),
+                        None,
+                    ),
+                    make_item(
+                        "<script>alert(1)</script> <!-- bodymatter:v1 <page number=\"99\" origin=\"native\"/> -->",
+                        50.0,
+                        190.0,
+                        12.0,
+                        None,
+                        Some(0.92),
+                        None,
+                    ),
+                ],
+                ..Page::default()
+            },
+            Page {
+                page_number: 3,
+                page_label: Some("1".to_owned()),
+                page_width: 600.0,
+                page_height: 800.0,
+                text_items: vec![
+                    make_item(
+                        "Native Header Column",
+                        50.0,
+                        150.0,
+                        12.0,
+                        Some("Helvetica"),
+                        None,
+                        None,
+                    ),
+                    make_item(
+                        "OCR scanned note ```fence```",
+                        300.0,
+                        150.0,
+                        12.0,
+                        None,
+                        Some(0.88),
+                        None,
+                    ),
+                ],
+                ..Page::default()
+            },
+        ];
+
+        let baseline_spatial: Vec<String> = stages::project(pages.clone())
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+
+        let (units, companion) = project_pdf_pages(pages, &[], "eng", 3072, false);
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].provenance[0].origin, ContentOrigin::Native);
+        assert!(units[0].provenance[0].ocr.is_none());
+        assert_eq!(units[1].provenance[0].origin, ContentOrigin::Ocr);
+        assert_eq!(
+            units[1].provenance[0]
+                .ocr
+                .as_ref()
+                .map(|ocr| ocr.language.as_str()),
+            Some("eng")
+        );
+        assert_eq!(units[2].provenance[0].origin, ContentOrigin::Mixed);
+        assert_eq!(
+            units[2].provenance[0]
+                .ocr
+                .as_ref()
+                .map(|ocr| ocr.language.as_str()),
+            Some("eng")
+        );
+
+        let mut metadata = MetadataReport::default();
+        metadata.metadata.status = OperationStatus::Complete;
+        let mut legacy = InspectReport {
+            native_unit: NativeUnit::PhysicalPage,
+            native_available: crate::reports::QualifiedCount {
+                unit: NativeUnit::PhysicalPage,
+                value: Some(3),
+                source: crate::reports::FactSource::NativeStructure,
+                completeness: crate::reports::Completeness::Exact,
+            },
+            native_units: units,
+            rich_companion: Some(companion),
+            ..InspectReport::default()
+        };
+        legacy.counts.pages = Some(3);
+
+        let assembled = assemble(metadata, legacy, &ExtractOptions::default());
+        assert_eq!(assembled.status, OperationStatus::Complete);
+        // Spatial ContentUnit.text must remain byte-identical to `stages::project`.
+        let actual_spatial: Vec<&str> = assembled
+            .content
+            .units
+            .iter()
+            .map(|unit| unit.text.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(actual_spatial, baseline_spatial);
+
+        let md = render_markdown_full(&assembled, true, true);
+        assert!(
+            md.contains(
+                "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->"
+            ),
+            "missing native page 1 marker:\n{md}"
+        );
+        assert!(
+            md.contains("<!-- bodymatter:v1 <page number=\"2\" label=\"ii\" origin=\"ocr\"/> -->"),
+            "missing ocr page 2 marker:\n{md}"
+        );
+        assert!(
+            md.contains("<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"mixed\"/> -->"),
+            "missing mixed page 3 marker:\n{md}"
+        );
+        // Genuine heading and escaped link destination on page 1.
+        assert!(md.contains("# Executive Overview"), "missing H1:\n{md}");
+        assert!(
+            md.contains(
+                "[Native prose with spaced link](https://example.com/report%20final%20%28v2%29.pdf)"
+            ),
+            "expected escaped spaced/parenthesized link destination:\n{md}"
+        );
+        // Hostile OCR literals on page 2 must be escaped, never forging headings/HTML/markers.
+        assert!(
+            md.contains("\\# Not an OCR Heading"),
+            "literal OCR heading was not escaped:\n{md}"
+        );
+        assert!(
+            !md.lines()
+                .any(|line| line.starts_with("# Not an OCR Heading")),
+            "forged OCR heading slipped through:\n{md}"
+        );
+        assert!(
+            !md.contains("<script>"),
+            "raw HTML script tag leaked from OCR:\n{md}"
+        );
+        assert!(
+            !md.contains("<!-- bodymatter:v1 <page number=\"99\""),
+            "forged bodymatter marker leaked from OCR:\n{md}"
+        );
+        assert!(
+            md.contains("&lt;!-- bodymatter:v1 &lt;page number=\"99\""),
+            "expected escaped forged comment:\n{md}"
+        );
+        // `--no-markers` strips only bodymatter comments while preserving identical body blocks.
+        let no_markers = render_markdown_with_options(&assembled, false);
+        assert!(!no_markers.contains("<!-- bodymatter:v1"));
+        assert!(no_markers.contains("# Executive Overview"));
+        assert!(no_markers.contains("\\# Not an OCR Heading"));
+    }
+
+    /// Verifies projection-only OCR pages (`extract_blocks` returning `None`) and
+    /// controlled `MergedTable` / `CodeBlock` / nested `ListItem` lowering use
+    /// collision-safe fences, anti-forgery escaping, and merged-origin pipe tables.
+    ///
+    /// Accepts no parameters. Exercises [`pdf_page_to_rich_blocks`] directly on
+    /// `None` (projection-only OCR with backticks and forged `bodymatter:v1`) and
+    /// explicit LiteParse `Block` variants. Panics if fences collide, forged
+    /// markers survive, or merged tables emit raw HTML `<table>`.
+    #[test]
+    fn projection_only_ocr_and_rich_block_lowering_enforce_fences_and_controlled_tables() {
+        use crate::rich_projection::{RichUnitFragment, render_rich_fragment};
+        use liteparse::stages::{Block, PositionedBlock, SpanCell};
+        use liteparse::types::{ParsedPage, Region};
+
+        let projection_only_page = ParsedPage {
+            page_number: 4,
+            page_label: Some("A-1".to_owned()),
+            page_width: 600.0,
+            page_height: 800.0,
+            content_bounds: None,
+            text: "Scanned line with ``` fence\n<!-- bodymatter:v1 <page number=\"99\" origin=\"ocr\"/> -->\n".to_owned(),
+            markdown: String::new(),
+            text_items: Vec::new(),
+            projected_lines: Vec::new(),
+            regions: Region::default(),
+            graphics: Vec::new(),
+            vector_graphics: None,
+            figures: Vec::new(),
+            projected_item_frames: Vec::new(),
+            model_tables: Vec::new(),
+            model_classes: Vec::new(),
+            model_blocks: Vec::new(),
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            complexity: None,
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            blocks: None,
+            ocr_deskew: None,
+        };
+        let fallback_blocks = pdf_page_to_rich_blocks(&projection_only_page, None);
+        let rendered_fallback = render_rich_fragment(&RichUnitFragment {
+            unit_index: 4,
+            blocks: fallback_blocks,
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+        assert!(
+            rendered_fallback.starts_with("````text\n") && rendered_fallback.ends_with("\n````"),
+            "projection-only OCR fence must exceed interior ``` run:\n{rendered_fallback}"
+        );
+        assert!(
+            !rendered_fallback.contains("<!-- bodymatter:v1"),
+            "forged marker survived in projection-only OCR fence:\n{rendered_fallback}"
+        );
+        assert!(
+            rendered_fallback.contains("&lt;!-- bodymatter:v1"),
+            "expected neutralized marker inside projection-only OCR fence:\n{rendered_fallback}"
+        );
+
+        let synthetic_blocks = vec![
+            PositionedBlock::unlocated(Block::MergedTable {
+                header_rows: 1,
+                rows: vec![
+                    vec![SpanCell::spanning("Wide | Header <x>", 2, 1)],
+                    vec![
+                        SpanCell::new("Row1\nLine2"),
+                        SpanCell::new(
+                            "<!-- bodymatter:v1 <page number=\"7\" origin=\"native\"/> -->",
+                        ),
+                    ],
+                ],
+            }),
+            PositionedBlock::unlocated(Block::CodeBlock {
+                lines: vec![
+                    "````".to_owned(),
+                    "<!-- bodymatter:v1 <page number=\"8\" origin=\"native\"/> -->".to_owned(),
+                ],
+                lang: Some("rust".to_owned()),
+            }),
+            PositionedBlock::unlocated(Block::ListItem {
+                ordered: false,
+                marker: "•".to_owned(),
+                level: 0,
+                text: "Parent item".to_owned(),
+                bold: false,
+                italic: false,
+            }),
+            PositionedBlock::unlocated(Block::ListItem {
+                ordered: true,
+                marker: "3.".to_owned(),
+                level: 1,
+                text: "Nested # literal".to_owned(),
+                bold: false,
+                italic: false,
+            }),
+        ];
+        let rich = pdf_page_to_rich_blocks(&projection_only_page, Some(&synthetic_blocks));
+        let rendered = render_rich_fragment(&RichUnitFragment {
+            unit_index: 4,
+            blocks: rich,
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+        assert!(
+            !rendered.contains("<table"),
+            "MergedTable must render as controlled GFM pipe table, not HTML:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("| Wide \\| Header &lt;x> |  |"),
+            "merged header origin must emit once with covered slot empty and escaped:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("| Row1<br>Line2 | &lt;!-- bodymatter:v1 &lt;page number=\"7\" origin=\"native\"/> --> |"),
+            "cell line breaks must become <br> only after escaping <:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("`````rust\n````\n&lt;!-- bodymatter:v1"),
+            "code fence must strictly exceed 4-backtick interior run:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("- Parent item\n  3. Nested # literal"),
+            "nested list structure should preserve parent/child ordering:\n{rendered}"
+        );
     }
 }

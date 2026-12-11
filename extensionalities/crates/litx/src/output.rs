@@ -3589,4 +3589,144 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&parent_0755);
     }
+
+    /// Checks `persist_extract` writes identical rich GFM Markdown from a live
+    /// `RichCompanion`, respects `include_markers = false`, and excludes
+    /// `rich_companion` from the persisted schema v3 JSON artifact.
+    ///
+    /// Accepts no parameters. Returns unit after saving one synthetic report
+    /// carrying a live rich heading/bold fragment and verifying both `.md` and
+    /// `.json` files on disk. Panics on byte mismatch, leaked `rich_companion`
+    /// fields, or publication errors; removes its scratch directory afterward.
+    #[test]
+    fn persist_extract_shares_rich_companion_markdown_and_keeps_v3_json_clean() {
+        use glassbox_inspect::reports::{
+            ContentOrigin, ContentUnit, ExtractedContent, ExtractionProvenance, FactSource,
+            NativeUnit,
+        };
+        use glassbox_inspect::rich_projection::{
+            RichBlock, RichCompanion, RichInline, RichUnitFragment,
+        };
+
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/output-tests");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the UNIX epoch")
+            .as_nanos();
+        let dir_markers = root.join(format!("rich-persist-m-{}-{stamp}", std::process::id()));
+        let dir_no_markers = root.join(format!("rich-persist-nm-{}-{stamp}", std::process::id()));
+
+        let mut report = ExtractReport {
+            status: OperationStatus::Complete,
+            completeness: Completeness::Exact,
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![ContentUnit {
+                    unit_index: 1,
+                    unit: NativeUnit::Slide,
+                    source_part: Some("ppt/slides/slide1.xml".to_owned()),
+                    label: None,
+                    marker_index: None,
+                    start_ms: None,
+                    end_ms: None,
+                    text: Some("Executive Summary\nKey finding".to_owned()),
+                    rows: Vec::new(),
+                    provenance: vec![ExtractionProvenance {
+                        reader: "anydoc".to_owned(),
+                        stage: "rich-ast-extract".to_owned(),
+                        source: FactSource::NativeStructure,
+                        origin: ContentOrigin::Native,
+                        ocr: None,
+                    }],
+                    completeness: Completeness::Exact,
+                }],
+            },
+            ..ExtractReport::default()
+        };
+        report.metadata.identity.path = PathBuf::from("/tmp/briefing.pptx");
+        report.metadata.status = OperationStatus::Complete;
+
+        let mut companion = RichCompanion::new();
+        companion.insert_fragment(RichUnitFragment {
+            unit_index: 1,
+            blocks: vec![
+                RichBlock::Heading {
+                    level: 1,
+                    inlines: vec![RichInline::Text("Executive Summary".to_owned())],
+                },
+                RichBlock::Paragraph(vec![RichInline::Bold(vec![RichInline::Text(
+                    "Key finding".to_owned(),
+                )])]),
+            ],
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+        report.set_rich_companion(Some(companion));
+
+        let expected_with_markers =
+            glassbox_inspect::selection::render_markdown_full(&report, true, true);
+        let returned_with_markers =
+            persist_extract(&mut report, &dir_markers, 1, false, true, true);
+        assert_eq!(returned_with_markers, expected_with_markers);
+        assert!(
+            returned_with_markers.contains("<!-- bodymatter:v1 <slide number=\"1\"/> -->"),
+            "{returned_with_markers}"
+        );
+        assert!(
+            returned_with_markers.contains("# Executive Summary"),
+            "{returned_with_markers}"
+        );
+        assert!(
+            returned_with_markers.contains("**Key finding**"),
+            "{returned_with_markers}"
+        );
+
+        let md_artifact = report
+            .metadata
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ArtifactKind::MarkdownContent)
+            .expect("markdown artifact recorded");
+        let json_artifact = report
+            .metadata
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ArtifactKind::ExtractionJson)
+            .expect("json artifact recorded");
+        let saved_md = std::fs::read_to_string(&md_artifact.path).expect("read saved markdown");
+        assert_eq!(saved_md, returned_with_markers);
+        let saved_json_text =
+            std::fs::read_to_string(&json_artifact.path).expect("read saved json");
+        assert!(
+            !saved_json_text.contains("rich_companion"),
+            "v3 JSON must never serialize private rich_companion: {saved_json_text}"
+        );
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&saved_json_text).expect("valid v3 json");
+        assert_eq!(saved_json["schema_version"], 3);
+        assert_eq!(
+            saved_json["content"]["units"][0]["text"],
+            "Executive Summary\nKey finding"
+        );
+
+        let returned_no_markers =
+            persist_extract(&mut report, &dir_no_markers, 2, false, false, true);
+        assert!(!returned_no_markers.contains("<!-- bodymatter:v1"));
+        assert!(returned_no_markers.contains("# Executive Summary"));
+        assert!(returned_no_markers.contains("**Key finding**"));
+        let md_no_markers = report
+            .metadata
+            .artifacts
+            .iter()
+            .rfind(|a| a.kind == ArtifactKind::MarkdownContent)
+            .expect("no-markers markdown artifact recorded");
+        assert_eq!(
+            std::fs::read_to_string(&md_no_markers.path).expect("read no-markers md"),
+            returned_no_markers
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_markers);
+        let _ = std::fs::remove_dir_all(&dir_no_markers);
+    }
 }

@@ -70,9 +70,12 @@ pub fn format_type_for_extension(ext: &str) -> &'static str {
     let normalized = ext.trim_start_matches('.').to_ascii_lowercase();
     match normalized.as_str() {
         "pdf" => "pdf",
-        "doc" | "docx" | "odt" | "rtf" | "pages" => "office_docs",
-        "ppt" | "pptx" | "odp" | "key" => "presentations",
-        "xls" | "xlsx" | "xlsm" | "ods" | "numbers" => "spreadsheets",
+        "doc" | "docx" | "docm" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "pages" => {
+            "office_docs"
+        }
+        "ppt" | "pptx" | "pptm" | "ppsx" | "ppsm" | "pps" | "pot" | "potx" | "potm" | "odp"
+        | "otp" | "key" => "presentations",
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "numbers" => "spreadsheets",
         "txt" | "md" | "rst" | "tex" => "text",
         "csv" | "tsv" | "parquet" | "arrow" | "feather" | "arrows" | "ipc" => "tabular_data",
         "json" | "jsonl" | "ndjson" | "xml" | "yaml" | "yml" | "toml" => "structured_data",
@@ -113,6 +116,7 @@ pub fn format_type_for_file_format(format: FileFormat) -> &'static str {
         FileFormat::ArbitraryBinaryData | FileFormat::Empty => "other",
         FileFormat::PlainText => "text",
         FileFormat::PortableDocumentFormat => "pdf",
+        FileFormat::RichTextFormat => "office_docs",
         FileFormat::Djvu => "ebooks",
         FileFormat::ScalableVectorGraphics | FileFormat::EncapsulatedPostscript => {
             "vector_graphics"
@@ -222,12 +226,26 @@ fn is_zip_container_extension(ext: &str) -> bool {
     matches!(
         ext,
         "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
             | "xlsx"
             | "xlsm"
+            | "xlsb"
+            | "xltx"
+            | "xltm"
             | "pptx"
+            | "pptm"
+            | "ppsx"
+            | "ppsm"
+            | "potx"
+            | "potm"
             | "odt"
+            | "ott"
             | "ods"
+            | "ots"
             | "odp"
+            | "otp"
             | "epub"
             | "cbz"
             | "pages"
@@ -239,10 +257,35 @@ fn is_zip_container_extension(ext: &str) -> bool {
 
 /// Checks whether a normalized extension identifies a CFB-backed container family.
 ///
-/// Accepts a lowercase suffix without leading dot. Returns `true` for formats
-/// backed by Compound File Binary headers. Performs no I/O and cannot fail.
+/// Accepts a lowercase suffix without leading dot. Returns `true` for legacy OLE2
+/// Office/Windows suffixes and modern OOXML suffixes (which use OLE2 `EncryptedPackage`
+/// containers when password-protected). Performs no I/O and cannot fail.
 fn is_cfb_container_extension(ext: &str) -> bool {
-    matches!(ext, "doc" | "xls" | "ppt" | "msg" | "msi")
+    matches!(
+        ext,
+        "doc"
+            | "xls"
+            | "ppt"
+            | "pps"
+            | "pot"
+            | "msg"
+            | "msi"
+            | "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "xltx"
+            | "xltm"
+            | "pptx"
+            | "pptm"
+            | "ppsx"
+            | "ppsm"
+            | "potx"
+            | "potm"
+    )
 }
 
 /// Reports whether a byte-detected [`FileFormat`] is conclusive against `literal_ext`.
@@ -570,6 +613,11 @@ pub(crate) fn detect_from_reader<R: Read + Seek>(
         // Tier A-3 already validated exact 8-byte `ARROW1\0\0`; any 6-byte `ARROW1`
         // prefix that fell through has invalid padding and must not inherit Arrow MIME/name.
         FileFormat::ApacheArrowColumnar => FileFormat::ArbitraryBinaryData,
+        FileFormat::PlainText | FileFormat::ArbitraryBinaryData
+            if prefix.starts_with(b"{\\rtf") =>
+        {
+            FileFormat::RichTextFormat
+        }
         other => other,
     };
     let conclusive = is_conclusive_file_format(format, &ext);
@@ -1446,6 +1494,9 @@ pub(crate) fn identify_from_reader<R: Read + Seek>(
         // Tier A-3 already validated exact 8-byte `ARROW1\0\0`; any 6-byte `ARROW1`
         // prefix that fell through has invalid padding and must not inherit Arrow MIME/name.
         FileFormat::ApacheArrowColumnar => FileFormat::ArbitraryBinaryData,
+        FileFormat::PlainText | FileFormat::ArbitraryBinaryData if probe.starts_with(b"{\\rtf") => {
+            FileFormat::RichTextFormat
+        }
         other => other,
     };
     let conclusive = is_conclusive_file_format(format, extension);

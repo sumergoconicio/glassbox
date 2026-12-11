@@ -614,14 +614,32 @@ def run_fixtures_mode(
 
 
 def _ensure_corpus_map(run_dir: Path, corpus_dir: Path | None) -> tuple[Path, dict[str, dict]]:
-    """Ensure the synthetic corpus exists and matches `manifest.json`, returning `(dir, id->record)`."""
+    """Ensure the synthetic corpus exists and matches `manifest.json`, returning `(dir, id->record)`.
+
+    Parameters:
+      run_dir: Isolated per-run verification directory.
+      corpus_dir: Optional pre-built corpus directory override.
+
+    Returns:
+      Tuple `(corpus_dir, by_id)` where each fixture record merges `manifest.json`
+      contract expectations (`expected_exit_code`, `expected_status`, `expected_readiness`,
+      `expected_units`) with the verified generated file `path`.
+
+    Failure modes:
+      Raises DriverError (exit_code=1) if generated corpus digests mismatch `manifest.json`.
+    """
     target = corpus_dir.resolve() if corpus_dir is not None else (run_dir / "fixtures")
     builder = load_fixture_builder()
     records = builder.build_corpus(target)
     mismatches = builder.verify_against_manifest(records, MANIFEST_PATH)
     if mismatches:
         raise DriverError(f"Corpus verification failed: {'; '.join(mismatches)}", exit_code=1)
-    by_id = {r["id"]: {**r, "path": target / r["filename"]} for r in records}
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest_by_id = {entry["id"]: entry for entry in manifest.get("fixtures", [])}
+    by_id = {
+        r["id"]: {**r, **manifest_by_id.get(r["id"], {}), "path": target / r["filename"]}
+        for r in records
+    }
     return target, by_id
 
 
@@ -775,7 +793,19 @@ def _verify_v_aoe_02(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
 
 
 def _verify_v_aoe_03(binary: Path, fixtures: dict[str, dict]) -> dict[str, object]:
-    """Execute V-AOE-03 --pages slicing, XML 1.0 markers, ordinals, deck ranges, and --no-markers."""
+    """Execute V-AOE-03 --pages slicing, XML 1.0 markers, ordinals, deck ranges, and --no-markers.
+
+    Parameters:
+      binary: Resolved absolute path to the release `glassbox` executable.
+      fixtures: Mapping of fixture IDs to verified corpus metadata dicts including `path`.
+
+    Returns:
+      Structured V-AOE-03 verification dict with `id`, `status` (`PASS` or `FAIL`), and `checks`.
+
+    Failure modes:
+      Records non-matching exit codes, XML 1.0 marker errors, invalid JSON, or missing/leaked
+      substrings in `checks` and marks `status` as `FAIL`.
+    """
     checks: list[dict[str, object]] = []
     ok = True
 
@@ -808,11 +838,54 @@ def _verify_v_aoe_03(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
         ['<slide number="1"/>'],
     )
     check_case(
+        "epub_full_omits_empty_spine",
+        ["extract", str(fixtures["book_multi_epub"]["path"]), "--format", "markdown"],
+        [2],
+        [
+            '<chapter number="1" href="OEBPS/chapters/ch1.xhtml"/>',
+            '<chapter number="3" href="OEBPS/chapters/ch3.xhtml"/>',
+            '<chapter number="4" href="OEBPS/chapters/ch4.xhtml"/>',
+        ],
+        ['<chapter number="2"'],
+    )
+    epub_full_json = run_cli_scrubbed(
+        binary, ["extract", str(fixtures["book_multi_epub"]["path"]), "--format", "json"]
+    )
+    epub_status = None
+    epub_returned: object = None
+    epub_json_ok = False
+    try:
+        epub_payload = json.loads(epub_full_json["stdout"])
+        epub_status = epub_payload.get("status")
+        epub_returned = epub_payload.get("selection", {}).get("returned_indices")
+        epub_json_ok = (
+            epub_full_json["returncode"] == 2
+            and epub_status == "partial"
+            and epub_returned == [1, 3, 4]
+        )
+    except json.JSONDecodeError:
+        epub_json_ok = False
+    ok &= epub_json_ok
+    checks.append(
+        {
+            "name": "epub_full_partial_status_and_omission",
+            "returncode": epub_full_json["returncode"],
+            "status": epub_status,
+            "returned_indices": epub_returned,
+            "pass": epub_json_ok,
+        }
+    )
+    check_case(
         "epub_after_empty_spine",
         ["extract", str(fixtures["book_multi_epub"]["path"]), "--pages", "3-4", "--format", "markdown"],
         [0],
-        ['<chapter number="3" href="chapters/ch3.xhtml"/>', '<chapter number="4" href="chapters/ch4.xhtml"/>'],
-        [],
+        [
+            '<chapter number="3" href="OEBPS/chapters/ch3.xhtml"/>',
+            '<chapter number="4" href="OEBPS/chapters/ch4.xhtml"/>',
+            "Chapter Three Citations",
+            "Chapter Four Appendix",
+        ],
+        ['<chapter number="1"', '<chapter number="2"'],
     )
     check_case(
         "docx_explicit_vs_soft_break",
@@ -848,7 +921,20 @@ def _verify_v_aoe_03(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
 
 
 def _verify_v_aoe_04(binary: Path, fixtures: dict[str, dict], work_dir: Path) -> dict[str, object]:
-    """Execute V-AOE-04 JSON/text/Markdown parity, anti-forgery escaping, and --output-dir byte parity."""
+    """Execute V-AOE-04 JSON/text/Markdown parity, anti-forgery escaping, and --output-dir byte parity.
+
+    Parameters:
+      binary: Resolved absolute path to the release `glassbox` executable.
+      fixtures: Mapping of fixture IDs to verified corpus metadata dicts including `path`.
+      work_dir: Writable verification directory for temporary `--output-dir` artifacts.
+
+    Returns:
+      Structured V-AOE-04 verification dict with `id`, `status` (`PASS` or `FAIL`), and `checks`.
+
+    Failure modes:
+      Records unexpected exit codes, JSON schema mismatches, unescaped hostile literals,
+      XML marker errors, or saved-file parity failures and marks `status` as `FAIL`.
+    """
     checks: list[dict[str, object]] = []
     ok = True
 
@@ -877,7 +963,8 @@ def _verify_v_aoe_04(binary: Path, fixtures: dict[str, dict], work_dir: Path) ->
 
     antiforgery_ok = (
         "&lt;!-- bodymatter:v1" in r_md["stdout"]
-        and "&lt;script&gt;" in r_md["stdout"]
+        and "<script>" not in r_md["stdout"]
+        and "&lt;script" in r_md["stdout"]
         and '<!-- bodymatter:v1 <page number="99" origin="native"/> -->' not in r_md["stdout"]
         and not xml_errs
     )
@@ -939,7 +1026,19 @@ def _verify_v_aoe_05(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
 
 
 def _verify_v_aoe_06(binary: Path, fixtures: dict[str, dict]) -> dict[str, object]:
-    """Execute V-AOE-06 five-format workbook preview, ordinal, 6-row, and 256-column boundary checks."""
+    """Execute V-AOE-06 five-format workbook preview, ordinal, 6-row, and 256-column boundary checks.
+
+    Parameters:
+      binary: Resolved absolute path to the release `glassbox` executable.
+      fixtures: Mapping of fixture IDs to verified corpus metadata dicts including `path`.
+
+    Returns:
+      Structured V-AOE-06 verification dict with `id`, `status` (`PASS` or `FAIL`), and `checks`.
+
+    Failure modes:
+      Records exit-code, status, JSON decoding, or row/column ceiling violations in `checks`
+      and marks `status` as `FAIL`.
+    """
     checks: list[dict[str, object]] = []
     ok = True
     targets = [
@@ -957,17 +1056,31 @@ def _verify_v_aoe_06(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
         case_ok = res["returncode"] == expected_rc
         max_rows_seen = 0
         max_cols_seen = 0
+        expected_status = "partial" if expected_rc == 2 else "complete"
+        actual_status = None
         try:
             payload = json.loads(res["stdout"])
+            actual_status = payload.get("status")
             units = payload.get("content", {}).get("units", [])
             for unit in units:
                 rows = unit.get("rows") or []
                 max_rows_seen = max(max_rows_seen, len(rows))
                 for row in rows:
-                    cells = row.get("cells") if isinstance(row, dict) else row
-                    if isinstance(cells, list):
-                        max_cols_seen = max(max_cols_seen, len(cells))
-            case_ok = case_ok and max_rows_seen <= 6 and max_cols_seen <= 256
+                    if isinstance(row, dict):
+                        values = row.get("values")
+                        if values is None:
+                            values = row.get("cells")
+                    else:
+                        values = row
+                    if isinstance(values, list):
+                        max_cols_seen = max(max_cols_seen, len(values))
+            case_ok = (
+                case_ok
+                and actual_status == expected_status
+                and bool(units)
+                and 0 < max_rows_seen <= 6
+                and 0 < max_cols_seen <= 256
+            )
         except json.JSONDecodeError:
             case_ok = False
         ok &= case_ok
@@ -976,6 +1089,8 @@ def _verify_v_aoe_06(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
                 "fixture_id": fid,
                 "returncode": res["returncode"],
                 "expected_rc": expected_rc,
+                "status": actual_status,
+                "expected_status": expected_status,
                 "max_rows_seen": max_rows_seen,
                 "max_cols_seen": max_cols_seen,
                 "pass": case_ok,
@@ -985,7 +1100,19 @@ def _verify_v_aoe_06(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
 
 
 def _verify_v_aoe_07(binary: Path, fixtures: dict[str, dict]) -> dict[str, object]:
-    """Execute V-AOE-07 encryption lock honesty, sentinel leak scan, duplicate ZIP rejection, and omission recovery."""
+    """Execute V-AOE-07 encryption lock honesty, sentinel leak scan, duplicate ZIP rejection, and omission recovery.
+
+    Parameters:
+      binary: Resolved absolute path to the release `glassbox` executable.
+      fixtures: Mapping of fixture IDs to verified corpus metadata dicts including `path`.
+
+    Returns:
+      Structured V-AOE-07 verification dict with `id`, `status` (`PASS` or `FAIL`), and `checks`.
+
+    Failure modes:
+      Records unlocked/leaked encryption checks, unexpected admission-rejection exit/status/units,
+      or missing-slide recovery failures in `checks` and marks `status` as `FAIL`.
+    """
     checks: list[dict[str, object]] = []
     ok = True
 
@@ -1007,9 +1134,28 @@ def _verify_v_aoe_07(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
         checks.append({"fixture_id": fid, "locked": locked, "sentinel_leaked": leaked, "pass": case_ok})
 
     dup = run_cli_scrubbed(binary, ["extract", str(fixtures["rejected_duplicate_zip_docx"]["path"]), "--format", "json"])
-    dup_ok = dup["returncode"] == 2
+    dup_status = None
+    dup_unit_count = None
+    dup_ok = False
+    try:
+        dup_payload = json.loads(dup["stdout"])
+        dup_status = dup_payload.get("status")
+        dup_units = dup_payload.get("content", {}).get("units")
+        if isinstance(dup_units, list):
+            dup_unit_count = len(dup_units)
+        dup_ok = dup["returncode"] == 1 and dup_status == "failed" and dup_unit_count == 0
+    except json.JSONDecodeError:
+        dup_ok = False
     ok &= dup_ok
-    checks.append({"fixture_id": "rejected_duplicate_zip_docx", "returncode": dup["returncode"], "pass": dup_ok})
+    checks.append(
+        {
+            "fixture_id": "rejected_duplicate_zip_docx",
+            "returncode": dup["returncode"],
+            "status": dup_status,
+            "unit_count": dup_unit_count,
+            "pass": dup_ok,
+        }
+    )
 
     fb = run_cli_scrubbed(binary, ["extract", str(fixtures["fallback_missing_slide_pptx"]["path"]), "--format", "markdown"])
     fb_ok = fb["returncode"] in (0, 2) and '<slide number="2"/>' in fb["stdout"]
