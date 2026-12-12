@@ -1,0 +1,735 @@
+{
+  "schema": "glassbox.e2e.storyline/v1",
+  "storyline_id": "frank/anydoc-office-extract",
+  "prd": "20261211_anydoc-office-extract",
+  "verification_ids": [
+    "V-AOE-09"
+  ],
+  "personas": [
+    "Frank (local offline document analyst — zero-LibreOffice Office/ODF/RTF/EPUB/PDF extraction & custody audit)"
+  ],
+  "manifest": "extensionalities/fixtures/anydoc-office/manifest.json",
+  "driver": "extensionalities/scripts/verify-anydoc-office.py",
+  "overall_status": "PENDING",
+  "summary": {
+    "total_scenarios": 11,
+    "passed": 0,
+    "failed": 0,
+    "pending": 11
+  },
+  "scenarios": [
+    {
+      "id": "FRANK-AOE-01",
+      "title": "Zero-content inspect triage across legacy Office, templates, RTF, genuine mismatch, and locked encrypted files",
+      "gwt_links": [
+        "AOE-GWT-05",
+        "AOE-AC-07",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "inspect-legacy-doc",
+          "command_kind": "glassbox",
+          "args": ["inspect", "{fixture:word_legacy_doc}"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "json_equals": {
+              "schema_version": 3,
+              "kind": "inspect",
+              "format.type": "office_docs",
+              "readiness.extractable": "supported",
+              "readiness.encrypted": "none"
+            },
+            "stdout_not_contains": ["Legacy Contract Heading", "Bold clause text"]
+          }
+        },
+        {
+          "label": "inspect-rtf",
+          "command_kind": "glassbox",
+          "args": ["inspect", "{fixture:word_rich_rtf}"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "json_equals": {
+              "format.type": "office_docs",
+              "readiness.extractable": "supported"
+            },
+            "stdout_not_contains": ["Synthetic RTF Briefing"]
+          }
+        },
+        {
+          "label": "inspect-encrypted-ooxml",
+          "command_kind": "glassbox",
+          "args": ["inspect", "{fixture:encrypted_ooxml_ole}"],
+          "expected_exit_codes": [0, 2],
+          "assertions": {
+            "json_equals": {
+              "readiness.encrypted": "locked"
+            },
+            "stdout_not_contains": ["SECRET_OOXML_SENTINEL_4401"]
+          }
+        },
+        {
+          "label": "inspect-encrypted-biff-xls",
+          "command_kind": "glassbox",
+          "args": ["inspect", "{fixture:encrypted_biff_xls}"],
+          "expected_exit_codes": [0, 2],
+          "assertions": {
+            "json_equals": {
+              "format.type": "spreadsheets",
+              "readiness.encrypted": "locked"
+            },
+            "stdout_not_contains": ["SECRET_XLS_SENTINEL_7733"]
+          }
+        },
+        {
+          "label": "inspect-encrypted-word-doc",
+          "command_kind": "glassbox",
+          "args": ["inspect", "{fixture:encrypted_word_doc}"],
+          "expected_exit_codes": [0, 2],
+          "assertions": {
+            "json_equals": {
+              "format.type": "office_docs",
+              "readiness.encrypted": "locked"
+            },
+            "stdout_not_contains": ["SECRET_WORD_SENTINEL_9911"]
+          }
+        },
+        {
+          "label": "inspect-genuine-mismatch",
+          "command_kind": "glassbox",
+          "args": ["inspect", "{fixture:mismatch_png_as_docx}"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "json_equals": {
+              "format.extension_mismatch": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-02",
+      "title": "Offline rich GFM Markdown extraction on DOCX with merged tables, math, notes, explicit page break, and anti-forgery escaping",
+      "gwt_links": [
+        "AOE-GWT-02",
+        "AOE-AC-03",
+        "AOE-AC-04",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-rich-docx-markdown",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_rich_docx}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "Rich Office Extraction Title",
+              "- [x] Checked top-level item",
+              "  1. Nested ordered child item",
+              "<!-- bodymatter:v1 <table number=\"1\"/> -->",
+              "<!-- bodymatter:v1 <page-break number=\"1\"/> -->",
+              "<!-- bodymatter:v1 <table number=\"2\"/> -->",
+              "&lt;!-- bodymatter:v1",
+              "&lt;script"
+            ],
+            "stdout_not_contains": [
+              "\n1. Nested ordered child item",
+              "<!-- bodymatter:v1 <page number=\"99\" origin=\"native\"/> -->",
+              "<script>",
+              "<script>alert(1)</script>"
+            ]
+          }
+        },
+        {
+          "label": "extract-rich-docx-no-markers",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_rich_docx}", "--format", "markdown", "--no-markers"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "stdout_contains": ["Rich Office Extraction Title", "Second Section"],
+            "stdout_not_contains": ["<!-- bodymatter:v1 "]
+          }
+        },
+        {
+          "label": "extract-rich-docx-unit-4-list-ordinal",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_rich_docx}", "--pages", "4-4", "--format", "json"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "json_equals": {
+              "status": "complete",
+              "selection.available.value": 14,
+              "selection.returned_indices": [4]
+            },
+            "stdout_contains": ["Nested ordered child item"],
+            "stdout_not_contains": ["Quoted compliance statement."]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-03",
+      "title": "Offline legacy binary Word (.doc) and RTF (.rtf) extraction with PATH scrubbed",
+      "gwt_links": [
+        "AOE-GWT-01",
+        "AOE-AC-02",
+        "AOE-AC-04",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-legacy-doc-markdown",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_legacy_doc}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "Legacy Contract Heading",
+              "&lt;!-- bodymatter:v1",
+              "Second logical paragraph"
+            ]
+          }
+        },
+        {
+          "label": "extract-rich-rtf-markdown",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_rich_rtf}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "Synthetic RTF Briefing",
+              "<!-- bodymatter:v1 <table number=\"1\"/> -->",
+              "North",
+              "&lt;!-- bodymatter:v1"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-04",
+      "title": "All modern Word and ODF reflowable template and macro aliases (.docm, .dotx, .dotm, .odt, .ott)",
+      "gwt_links": [
+        "AOE-GWT-01",
+        "AOE-GWT-02",
+        "AOE-AC-02",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-docm",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_macro_docm}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Macro Document Heading"]
+          }
+        },
+        {
+          "label": "extract-dotx",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_template_dotx}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Word Template Heading"]
+          }
+        },
+        {
+          "label": "extract-dotm",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_macro_template_dotm}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Macro Word Template Heading"]
+          }
+        },
+        {
+          "label": "extract-odt",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_odf_odt}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["OpenDocument Heading", "<!-- bodymatter:v1 <table number=\"1\"/> -->"]
+          }
+        },
+        {
+          "label": "extract-ott",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:word_template_ott}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["OpenDocument Template"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-05",
+      "title": "Modern presentations and aliases (.pptx, .pptm, .ppsx, .ppsm, .potx, .potm, .odp, .otp) with --pages and speaker notes",
+      "gwt_links": [
+        "AOE-GWT-01",
+        "AOE-GWT-02",
+        "AOE-AC-03",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-pptx-subset-slides",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_modern_pptx}", "--pages", "2-3", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <slide number=\"2\"/> -->",
+              "<!-- bodymatter:v1 <slide number=\"3\"/> -->",
+              "Slide Two Findings",
+              "Speaker note owned by slide three."
+            ],
+            "stdout_not_contains": ["Slide One Agenda"]
+          }
+        },
+        {
+          "label": "extract-pptm",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_macro_pptm}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Macro Deck One", "Macro slide one note."]
+          }
+        },
+        {
+          "label": "extract-ppsx",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_show_ppsx}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Slideshow One", "PPSX speaker note."]
+          }
+        },
+        {
+          "label": "extract-ppsm",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_macro_show_ppsm}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Macro Show One", "PPSM slide two note."]
+          }
+        },
+        {
+          "label": "extract-potx",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_template_potx}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Template Deck One"]
+          }
+        },
+        {
+          "label": "extract-potm",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_macro_template_potm}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Macro Template One"]
+          }
+        },
+        {
+          "label": "extract-odp",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_odf_odp}", "--pages", "1,3", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <slide number=\"1\"/> -->",
+              "<!-- bodymatter:v1 <slide number=\"3\"/> -->",
+              "ODP Slide One",
+              "ODP Slide Three"
+            ]
+          }
+        },
+        {
+          "label": "extract-otp",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_template_otp}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["OTP Template Slide One"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-06",
+      "title": "Legacy binary PowerPoint decks (.ppt, .pps, .pot) single-document contract and range boundary",
+      "gwt_links": [
+        "AOE-GWT-01",
+        "AOE-AC-03",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-legacy-ppt-default",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_legacy_ppt}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["Legacy Deck Slide One", "Legacy Deck Slide Two"],
+            "stdout_not_contains": ["<slide number="]
+          }
+        },
+        {
+          "label": "extract-legacy-ppt-first-n-saturates",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_legacy_ppt}", "--pages", "3", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "stdout_contains": ["Legacy Deck Slide One"],
+            "stdout_not_contains": ["<slide number="]
+          }
+        },
+        {
+          "label": "extract-legacy-ppt-explicit-range-rejected",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_legacy_ppt}", "--pages", "2-3", "--format", "json"],
+          "expected_exit_codes": [1, 2],
+          "assertions": {}
+        },
+        {
+          "label": "extract-legacy-pps",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_legacy_pps}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "stdout_contains": ["Legacy Show Slide One"],
+            "stdout_not_contains": ["<slide number="]
+          }
+        },
+        {
+          "label": "extract-legacy-pot",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pres_legacy_pot}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "stdout_contains": ["Legacy Template Slide One"],
+            "stdout_not_contains": ["<slide number="]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-07",
+      "title": "Bounded 6-row workbook previews across all five spreadsheet formats (.xlsx, .xlsm, .ods, .xls, .xlsb)",
+      "gwt_links": [
+        "AOE-GWT-01",
+        "AOE-GWT-04",
+        "AOE-AC-06",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-xlsx-multi",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_multi_xlsx}", "--format", "markdown"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["<!-- bodymatter:v1 <sheet number=\"1\" name=\"Summary\"/> -->"]
+          }
+        },
+        {
+          "label": "extract-xlsm-complete",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_macro_xlsm}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["<!-- bodymatter:v1 <sheet number=\"1\" name=\"Budget\"/> -->"]
+          }
+        },
+        {
+          "label": "extract-ods-partial",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_odf_ods}", "--format", "markdown"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["<!-- bodymatter:v1 <sheet number=\"1\" name=\"Summary\"/> -->"]
+          }
+        },
+        {
+          "label": "extract-xls-multi-ordinals",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_multi_xls}", "--format", "markdown"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <sheet number=\"1\" name=\"Summary\"/> -->",
+              "<!-- bodymatter:v1 <sheet number=\"5\" name=\"Metrics\"/> -->"
+            ]
+          }
+        },
+        {
+          "label": "extract-xls-single-direct-bind",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_single_xls}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["<!-- bodymatter:v1 <sheet number=\"1\" name=\"SingleBudget\"/> -->"]
+          }
+        },
+        {
+          "label": "extract-xlsb-multi-ordinals",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_multi_xlsb}", "--format", "markdown"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <sheet number=\"1\" name=\"Summary\"/> -->",
+              "<!-- bodymatter:v1 <sheet number=\"4\" name=\"Details\"/> -->"
+            ]
+          }
+        },
+        {
+          "label": "extract-xlsb-single-direct-bind",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_single_xlsb}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": ["<!-- bodymatter:v1 <sheet number=\"1\" name=\"SingleBinary\"/> -->"]
+          }
+        },
+        {
+          "label": "extract-xls-max-chars-27-text-once",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_single_xls}", "--pages", "1-1", "--max-chars", "27", "--format", "text"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "stdout_contains_once": ["Key\tStatus\tScore"]
+          }
+        },
+        {
+          "label": "extract-xlsx-max-chars-27-text-once",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:sheet_multi_xlsx}", "--pages", "1-1", "--max-chars", "27", "--format", "text"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "stdout_contains_once": ["ID\tLabel\tAmount"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-08",
+      "title": "EPUB spine ordinal and href preservation across an empty spine item",
+      "gwt_links": [
+        "AOE-GWT-02",
+        "AOE-AC-03",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-epub-full-partial-json",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:book_multi_epub}", "--format", "json"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "json_equals": {
+              "status": "partial",
+              "selection.returned_indices": [1, 3, 4]
+            }
+          }
+        },
+        {
+          "label": "extract-epub-full-partial-markdown",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:book_multi_epub}", "--format", "markdown"],
+          "expected_exit_codes": [2],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <chapter number=\"1\" href=\"OEBPS/chapters/ch1.xhtml\"/> -->",
+              "<!-- bodymatter:v1 <chapter number=\"3\" href=\"OEBPS/chapters/ch3.xhtml\"/> -->",
+              "<!-- bodymatter:v1 <chapter number=\"4\" href=\"OEBPS/chapters/ch4.xhtml\"/> -->"
+            ],
+            "stdout_not_contains": [
+              "<chapter number=\"2\""
+            ]
+          }
+        },
+        {
+          "label": "extract-epub-later-chapters",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:book_multi_epub}", "--pages", "3-4", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <chapter number=\"3\" href=\"OEBPS/chapters/ch3.xhtml\"/> -->",
+              "<!-- bodymatter:v1 <chapter number=\"4\" href=\"OEBPS/chapters/ch4.xhtml\"/> -->",
+              "Chapter Three Citations",
+              "Chapter Four Appendix"
+            ],
+            "stdout_not_contains": [
+              "<chapter number=\"1\"",
+              "<chapter number=\"2\""
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-09",
+      "title": "Native and mixed OCR PDF rich Markdown plus spatial text and raster PNG control",
+      "gwt_links": [
+        "AOE-GWT-03",
+        "AOE-AC-05",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-native-pdf-markdown",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pdf_native_rich}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->",
+              "<!-- bodymatter:v1 <page number=\"2\" label=\"1\" origin=\"native\"/> -->",
+              "<!-- bodymatter:v1 <page number=\"3\" label=\"2\" origin=\"native\"/> -->",
+              "Annual Research Summary",
+              "&lt;!-- bodymatter:v1"
+            ]
+          }
+        },
+        {
+          "label": "extract-native-pdf-spatial-text",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pdf_native_rich}", "--format", "text"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "stdout_contains": ["Annual Research Summary", "Quarterly Metrics Table"]
+          }
+        },
+        {
+          "label": "extract-mixed-pdf-ocr",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:pdf_mixed_ocr}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "Mixed Document Native Page",
+              "<page number=\"2\""
+            ]
+          }
+        },
+        {
+          "label": "extract-raster-png-control",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:image_control_png}", "--format", "markdown"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "xml_markers_valid": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-10",
+      "title": "Automatic fallback/omission reporting, container rejection, and --output-dir save & reopen parity",
+      "gwt_links": [
+        "AOE-GWT-06",
+        "AOE-AC-04",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "extract-missing-slide-omission",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:fallback_missing_slide_pptx}", "--format", "markdown"],
+          "expected_exit_codes": [0, 2],
+          "assertions": {
+            "xml_markers_valid": true,
+            "stdout_contains": [
+              "<!-- bodymatter:v1 <slide number=\"2\"/> -->",
+              "Surviving Slide Two"
+            ]
+          }
+        },
+        {
+          "label": "extract-duplicate-zip-rejected",
+          "command_kind": "glassbox",
+          "args": ["extract", "{fixture:rejected_duplicate_zip_docx}", "--format", "json"],
+          "expected_exit_codes": [1],
+          "assertions": {
+            "json_equals": {
+              "status": "failed",
+              "content.units": []
+            }
+          }
+        },
+        {
+          "label": "extract-save-and-reopen-markdown",
+          "command_kind": "glassbox",
+          "args": [
+            "extract",
+            "{fixture:word_rich_docx}",
+            "--format",
+            "markdown",
+            "--output-dir",
+            "{output_dir}"
+          ],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "reopen_saved_markdown": true,
+            "xml_markers_valid": true,
+            "stdout_contains": ["Rich Office Extraction Title"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "FRANK-AOE-11",
+      "title": "Maintainer offline custody audit via sync_anydoc.py --check",
+      "gwt_links": [
+        "AOE-GWT-07",
+        "AOE-AC-01",
+        "V-AOE-09"
+      ],
+      "steps": [
+        {
+          "label": "sync-anydoc-offline-check",
+          "command_kind": "sync_anydoc",
+          "args": ["--check"],
+          "expected_exit_codes": [0],
+          "assertions": {
+            "stdout_contains": ["OK: verified"]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -52,9 +52,7 @@ DEFAULT_VERIFICATION_ROOT = EXT_DIR / "target" / "verification" / FEATURE_SLUG
 FIXTURES_DIR = EXT_DIR / "fixtures" / "anydoc-office"
 BUILDER_PATH = FIXTURES_DIR / "build_fixtures.py"
 MANIFEST_PATH = FIXTURES_DIR / "manifest.json"
-STORYLINE_PATH = (
-    EXT_DIR / "sandbox" / "tests" / "e2e" / "storylines" / "frank" / "anydoc-office-extract.json"
-)
+STORYLINE_PATH = FIXTURES_DIR / "storyline-frank.json"
 SYNC_SCRIPT_PATH = SCRIPTS_DIR / "sync_anydoc.py"
 UPSTREAM_RECEIPT_PATH = EXT_DIR / "UPSTREAM.json"
 

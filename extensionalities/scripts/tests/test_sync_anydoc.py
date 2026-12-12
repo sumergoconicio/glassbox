@@ -36,9 +36,7 @@ SYNC_SCRIPT = SCRIPTS_DIR / "sync_anydoc.py"
 VERIFY_DRIVER = SCRIPTS_DIR / "verify-anydoc-office.py"
 BUILDER_SCRIPT = EXT_DIR / "fixtures" / "anydoc-office" / "build_fixtures.py"
 MANIFEST_FILE = EXT_DIR / "fixtures" / "anydoc-office" / "manifest.json"
-STORYLINE_FILE = (
-    EXT_DIR / "sandbox" / "tests" / "e2e" / "storylines" / "frank" / "anydoc-office-extract.json"
-)
+STORYLINE_FILE = EXT_DIR / "fixtures" / "anydoc-office" / "storyline-frank.json"
 
 PINNED_COMMIT = "6feb6c2aedd69b97fa8af112ffeb187dcf79986e"
 
