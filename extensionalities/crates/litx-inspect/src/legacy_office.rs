@@ -1535,8 +1535,10 @@ fn read_xlsb_nullable_wide_string(
 /// Accepts an even-length byte slice. Returns the decoded `String`. Cannot fail.
 fn decode_utf16le(bytes: &[u8]) -> String {
     let units = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair));
     char::decode_utf16(units)
         .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect()

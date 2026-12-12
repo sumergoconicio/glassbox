@@ -1912,8 +1912,8 @@ fn is_biff_string_blank(
             };
             if !has_non_blank {
                 if wide {
-                    for pair in raw.chunks_exact(2) {
-                        let code = u16::from_le_bytes([pair[0], pair[1]]);
+                    for &pair in raw.as_chunks::<2>().0 {
+                        let code = u16::from_le_bytes(pair);
                         let ch =
                             char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER);
                         if !is_blank_cell_char(ch) {
@@ -2062,8 +2062,8 @@ fn scan_biff8_sst_blank_indices(segs: &[&[u8]]) -> (u32, HashSet<u32>) {
             };
             if !has_non_blank {
                 if wide {
-                    for pair in raw.chunks_exact(2) {
-                        let code = u16::from_le_bytes([pair[0], pair[1]]);
+                    for &pair in raw.as_chunks::<2>().0 {
+                        let code = u16::from_le_bytes(pair);
                         let ch =
                             char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER);
                         if !is_blank_cell_char(ch) {
@@ -3513,8 +3513,8 @@ fn is_xlsb_wide_string_blank(payload: &[u8], offset: usize) -> bool {
     else {
         return true;
     };
-    !raw.chunks_exact(2).any(|pair| {
-        let code = u16::from_le_bytes([pair[0], pair[1]]);
+    !raw.as_chunks::<2>().0.iter().any(|&pair| {
+        let code = u16::from_le_bytes(pair);
         let ch = char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER);
         !is_blank_cell_char(ch)
     })
@@ -3719,8 +3719,10 @@ fn extract_xlsb_bundle_rel_id(payload: &[u8]) -> Option<String> {
     let byte_len = cch.checked_mul(2)?;
     let raw = payload.get(12..12usize.checked_add(byte_len)?)?;
     let units = raw
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&p| u16::from_le_bytes(p));
     Some(
         char::decode_utf16(units)
             .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
