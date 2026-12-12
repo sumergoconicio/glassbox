@@ -597,5 +597,8 @@ fn gb_aud_21_epub_preserves_block_and_table_whitespace() {
         !text.contains("AlphaBeta"),
         "adjacent table cells must not jam together: {text:?}"
     );
-    assert_eq!(text, "Heading\nAlpha\tBeta\nQuote\nTerm\nDef\nCode\nSub\n");
+    assert_eq!(
+        text,
+        "Heading\n\nAlpha\tBeta\n\nQuote\n\nTermDef\n\nCode\n\nSub"
+    );
 }

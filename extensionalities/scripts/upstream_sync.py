@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Plan or automate the Glassbox upstream overlay. Python 3.10+, Git, gh.
+"""Module: Glassbox downstream automation.
+File: upstream_sync.py.
+Responsibility: Plan and automate verified upstream LiteParse syncs while preserving protected overlays.
+
+Plan or automate the Glassbox upstream overlay. Python 3.10+, Git, gh.
 
 plan writes Git objects and an isolated ignored index, never working files or
 refs. automate additionally creates a GitHub branch/PR and conditionally merges
@@ -23,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "sumergoconicio/glassbox"
 GATE = "Glassbox downstream gate"
 WORKFLOW = "Glassbox downstream CI"
-PROTECTED = ("extensionalities", ".github/workflows")
+PROTECTED = ("extensionalities", "firecrawl", ".github/workflows")
 PROTECTED_FILES = (".github/README.md", ".cargo/config.toml")
 IGNORE = b"/extensionalities/dev/"
 COAUTHOR = "Co-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>"
@@ -382,10 +386,11 @@ def automate(root, base, upstream):
         "base": "main", "head": branch,
         "body": (
             f"Upstream: `run-llama/liteparse@{candidate['upstream']}`.\n\n"
-            "Upstream-owned paths mirror that snapshot. extensionalities and "
-            ".github/workflows retain their exact base trees. The downstream "
-            "ignore rule is preserved. Automatic merge requires every check "
-            "to succeed, strict required CI, and unchanged base/head commits."
+            "Upstream-owned paths mirror that snapshot. extensionalities, "
+            "firecrawl, and .github/workflows retain their exact base trees. "
+            "The downstream ignore rule is preserved. Automatic merge requires "
+            "every check to succeed, strict required CI, and unchanged "
+            "base/head commits."
         ),
     }, method="POST")
     print(f"Created {pr['html_url']}", flush=True)

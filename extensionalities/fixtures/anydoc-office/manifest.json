@@ -1,0 +1,967 @@
+{
+  "schema": "glassbox.fixture-manifest/v1",
+  "feature": "20261211_anydoc-office-extract",
+  "provenance": "synthetic-offline",
+  "license": "Apache-2.0",
+  "generator": "extensionalities/fixtures/anydoc-office/build_fixtures.py",
+  "fixture_count": 39,
+  "covered_suffixes": [
+    ".doc",
+    ".docm",
+    ".docx",
+    ".dotm",
+    ".dotx",
+    ".epub",
+    ".odp",
+    ".ods",
+    ".odt",
+    ".otp",
+    ".ott",
+    ".pdf",
+    ".png",
+    ".pot",
+    ".potm",
+    ".potx",
+    ".pps",
+    ".ppsm",
+    ".ppsx",
+    ".ppt",
+    ".pptm",
+    ".pptx",
+    ".rtf",
+    ".xls",
+    ".xlsb",
+    ".xlsm",
+    ".xlsx"
+  ],
+  "fixtures": [
+    {
+      "id": "word_rich_docx",
+      "filename": "word_rich.docx",
+      "format_family": "office_docs",
+      "suffix": ".docx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-08",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "tables": 2,
+        "explicit_page_breaks": 1,
+        "soft_page_breaks_ignored": true,
+        "has_footnotes": true,
+        "has_endnotes": true,
+        "has_math": true,
+        "hostile_literals_neutralized": true
+      },
+      "size_bytes": 7018,
+      "sha256": "f118f19023da63be3e7e551d2b904cf8f10fbc83f3f72bdc664dc929dbfe1ef2"
+    },
+    {
+      "id": "word_macro_docm",
+      "filename": "macro_doc.docm",
+      "format_family": "office_docs",
+      "suffix": ".docm",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "min_units": 2
+      },
+      "size_bytes": 1579,
+      "sha256": "5a4b7cb856b44e314c42418166ae715e14f6506c4230acf4c3d5f481de6b3d2c"
+    },
+    {
+      "id": "word_template_dotx",
+      "filename": "template_doc.dotx",
+      "format_family": "office_docs",
+      "suffix": ".dotx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "min_units": 2
+      },
+      "size_bytes": 1607,
+      "sha256": "eb3c7c00c952d031a05539d21be390aeec5c6586b8f7e0e290a9871f9aaa07f7"
+    },
+    {
+      "id": "word_macro_template_dotm",
+      "filename": "macro_template_doc.dotm",
+      "format_family": "office_docs",
+      "suffix": ".dotm",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "min_units": 2
+      },
+      "size_bytes": 1606,
+      "sha256": "8046d73f158f049dd3a871e74d78c0c01b709b5852a15d34783089be65118845"
+    },
+    {
+      "id": "word_odf_odt",
+      "filename": "word_odf.odt",
+      "format_family": "office_docs",
+      "suffix": ".odt",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "tables": 1,
+        "min_units": 3
+      },
+      "size_bytes": 2639,
+      "sha256": "2d53913879c50036a35740b2b879bf5d1e5e8857cc1becb646fe7cf0c4b1e542"
+    },
+    {
+      "id": "word_template_ott",
+      "filename": "template_odf.ott",
+      "format_family": "office_docs",
+      "suffix": ".ott",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "min_units": 2
+      },
+      "size_bytes": 2058,
+      "sha256": "63ca9348094efcae306839d2d9d7a1dcb08b517430c244fc98d90d3c7e1ec90b"
+    },
+    {
+      "id": "word_legacy_doc",
+      "filename": "legacy_word.doc",
+      "format_family": "office_docs",
+      "suffix": ".doc",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-08",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "min_units": 3,
+        "hostile_literals_neutralized": true
+      },
+      "size_bytes": 9728,
+      "sha256": "bfa3a46c376858cc04f1031d78fd5681bbaeaaeed8a1854bec8f351b6dd6b0cd"
+    },
+    {
+      "id": "word_rich_rtf",
+      "filename": "rich_memo.rtf",
+      "format_family": "office_docs",
+      "suffix": ".rtf",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-08",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "tables": 1,
+        "min_units": 4,
+        "hostile_literals_neutralized": true
+      },
+      "size_bytes": 783,
+      "sha256": "299ac7b8c396d23acb4b21daa480724df1916fab46b37d7f73b8166cb1a78730"
+    },
+    {
+      "id": "pres_modern_pptx",
+      "filename": "deck_modern.pptx",
+      "format_family": "presentations",
+      "suffix": ".pptx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-08",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 3,
+        "notes_on_slides": [
+          1,
+          3
+        ]
+      },
+      "size_bytes": 6887,
+      "sha256": "7f48d0cdafd36f44675e0041b585cf0b40ee24d3e3f3f9ad48162454a10b2aca"
+    },
+    {
+      "id": "pres_macro_pptm",
+      "filename": "deck_macro.pptm",
+      "format_family": "presentations",
+      "suffix": ".pptm",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 2
+      },
+      "size_bytes": 4782,
+      "sha256": "d8a2e863eb1506ede99026eb6894570051875bb3d1f25ad9bf29dd7b14bd1531"
+    },
+    {
+      "id": "pres_show_ppsx",
+      "filename": "show_modern.ppsx",
+      "format_family": "presentations",
+      "suffix": ".ppsx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 2
+      },
+      "size_bytes": 4804,
+      "sha256": "80322019b8104deb9787eb18c6e4455dc8b3c350923583356ef6136c94c699cc"
+    },
+    {
+      "id": "pres_macro_show_ppsm",
+      "filename": "show_macro.ppsm",
+      "format_family": "presentations",
+      "suffix": ".ppsm",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 2
+      },
+      "size_bytes": 4777,
+      "sha256": "f28f2533f1c3c451347294b52c3f387e49159e5b1091b459614e9f7e3babcb7b"
+    },
+    {
+      "id": "pres_template_potx",
+      "filename": "template_deck.potx",
+      "format_family": "presentations",
+      "suffix": ".potx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 2
+      },
+      "size_bytes": 3733,
+      "sha256": "17d07207406eab3aab9492aa4ca1bbc6963b04d011980f1ed425b8b4da6b274d"
+    },
+    {
+      "id": "pres_macro_template_potm",
+      "filename": "template_macro_deck.potm",
+      "format_family": "presentations",
+      "suffix": ".potm",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 2
+      },
+      "size_bytes": 3718,
+      "sha256": "544e9868911ab80a91752412753e2af68ae1149f0fb1d94156ace5f649c728b3"
+    },
+    {
+      "id": "pres_odf_odp",
+      "filename": "deck_odf.odp",
+      "format_family": "presentations",
+      "suffix": ".odp",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 3
+      },
+      "size_bytes": 2471,
+      "sha256": "4b9b763401fa149fe3b254903b2055c85539e39b970c863a4f70fd3370bfd8c6"
+    },
+    {
+      "id": "pres_template_otp",
+      "filename": "template_odp.otp",
+      "format_family": "presentations",
+      "suffix": ".otp",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "slides": 2
+      },
+      "size_bytes": 2246,
+      "sha256": "568404c52b4976a4ede60975f3e19275a94bcd869a7e21449369d51793135310"
+    },
+    {
+      "id": "pres_legacy_ppt",
+      "filename": "legacy_deck.ppt",
+      "format_family": "presentations",
+      "suffix": ".ppt",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "unit_kind": "document",
+        "count": 1,
+        "slide_markers_omitted": true,
+        "rejects_explicit_range_beyond_one": true
+      },
+      "size_bytes": 9728,
+      "sha256": "c5fd3fe8c1a663e1f8c775f025bf15cb8e0152b2a272a360044d654751f9587c"
+    },
+    {
+      "id": "pres_legacy_pps",
+      "filename": "legacy_show.pps",
+      "format_family": "presentations",
+      "suffix": ".pps",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "unit_kind": "document",
+        "count": 1,
+        "slide_markers_omitted": true
+      },
+      "size_bytes": 9728,
+      "sha256": "2dcc23a2ea5056d6d4d399a15d99b7ce159d7377ed9ec12ecbf4353b9842f4ac"
+    },
+    {
+      "id": "pres_legacy_pot",
+      "filename": "legacy_template.pot",
+      "format_family": "presentations",
+      "suffix": ".pot",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "unit_kind": "document",
+        "count": 1,
+        "slide_markers_omitted": true
+      },
+      "size_bytes": 9728,
+      "sha256": "8be756a3825204030be909be6fb199a80cf49c2b4f3b5f2d3907c9c01fac8434"
+    },
+    {
+      "id": "sheet_multi_xlsx",
+      "filename": "workbook_multi.xlsx",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-06",
+        "V-AOE-08",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "sheets_total": 3,
+        "max_preview_rows": 6,
+        "max_preview_cols": 256,
+        "partial": true,
+        "origin": "derived_preview"
+      },
+      "size_bytes": 94816,
+      "sha256": "08156edb8e9231676c485ec286e3223959d2e8b6d11393a18ce48e084511bee2"
+    },
+    {
+      "id": "sheet_macro_xlsm",
+      "filename": "workbook_macro.xlsm",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsm",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-06",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "sheets_total": 2,
+        "max_preview_rows": 6,
+        "partial": false
+      },
+      "size_bytes": 3960,
+      "sha256": "fa9e3b9ccdc87fe5a211c9384a1e1a4df71198c8ef9098b4bb1945215aa6657a"
+    },
+    {
+      "id": "sheet_odf_ods",
+      "filename": "workbook_odf.ods",
+      "format_family": "spreadsheets",
+      "suffix": ".ods",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-06",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "sheets_total": 2,
+        "max_preview_rows": 6,
+        "partial": true
+      },
+      "size_bytes": 2878,
+      "sha256": "ae521ec8e4de3e5dd286561d8f0f8128201b2f8a3c18fc010ccfb3b8fd31d887"
+    },
+    {
+      "id": "sheet_multi_xls",
+      "filename": "workbook_multi.xls",
+      "format_family": "spreadsheets",
+      "suffix": ".xls",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-06",
+        "V-AOE-08",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "directory_entries": [
+          "Summary",
+          "HiddenSheet",
+          "ChartTab",
+          "EmptyTab",
+          "Metrics"
+        ],
+        "emitted_sheet_ordinals": [
+          1,
+          5
+        ],
+        "omitted_sheet_ordinals": [
+          2,
+          3,
+          4
+        ],
+        "max_preview_rows": 6,
+        "partial": true,
+        "origin": "derived_preview"
+      },
+      "size_bytes": 5632,
+      "sha256": "2293414ebd801ddb34724f3112df74ac935cd05c7010dc3261fb6e422696c207"
+    },
+    {
+      "id": "sheet_single_xls",
+      "filename": "workbook_single.xls",
+      "format_family": "spreadsheets",
+      "suffix": ".xls",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-06",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "directory_entries": [
+          "SingleBudget"
+        ],
+        "emitted_sheet_ordinals": [
+          1
+        ],
+        "max_preview_rows": 6,
+        "partial": false
+      },
+      "size_bytes": 5632,
+      "sha256": "120d4e9027ff74a93eca846f8de56d9471c4e3985e0121162e9b59eaef9dc2a0"
+    },
+    {
+      "id": "sheet_dense_xls",
+      "filename": "workbook_dense.xls",
+      "format_family": "spreadsheets",
+      "suffix": ".xls",
+      "verification_ids": [
+        "V-AOE-06",
+        "V-AOE-08"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "directory_entries": [
+          "DenseData",
+          "Wide256"
+        ],
+        "max_preview_rows": 6,
+        "max_preview_cols": 256,
+        "partial": true
+      },
+      "size_bytes": 68096,
+      "sha256": "8f7b2c3b46102055825abb42123c398da1305cdb71a53c3ebe10d3e88d1487fd"
+    },
+    {
+      "id": "sheet_multi_xlsb",
+      "filename": "workbook_multi.xlsb",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsb",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-06",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "directory_entries": [
+          "Summary",
+          "HiddenData",
+          "EmptyData",
+          "Details"
+        ],
+        "emitted_sheet_ordinals": [
+          1,
+          4
+        ],
+        "omitted_sheet_ordinals": [
+          2,
+          3
+        ],
+        "max_preview_rows": 6,
+        "partial": true,
+        "origin": "derived_preview"
+      },
+      "size_bytes": 4027,
+      "sha256": "0a3caad8bd2706e6e30bf53754e2d145b0da4fe56ea7758024694fd545695ad8"
+    },
+    {
+      "id": "sheet_single_xlsb",
+      "filename": "workbook_single.xlsb",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsb",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-06",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "directory_entries": [
+          "SingleBinary"
+        ],
+        "emitted_sheet_ordinals": [
+          1
+        ],
+        "partial": false
+      },
+      "size_bytes": 1922,
+      "sha256": "f8a2aacc3ee054f3c41d9bdd94194f95655f44cd6663f77012b2c25cde955a30"
+    },
+    {
+      "id": "sheet_wide_xlsb",
+      "filename": "workbook_wide.xlsb",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsb",
+      "verification_ids": [
+        "V-AOE-06"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "directory_entries": [
+          "Wide257"
+        ],
+        "max_preview_rows": 6,
+        "max_preview_cols": 256,
+        "partial": true
+      },
+      "size_bytes": 45962,
+      "sha256": "598c48f55f8fd8e00747eb67772aa95211d234879d1a7c7865f0eaba162da7aa"
+    },
+    {
+      "id": "book_multi_epub",
+      "filename": "book_multi.epub",
+      "format_family": "ebooks",
+      "suffix": ".epub",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_status": "partial",
+      "expected_units": {
+        "spine_total": 4,
+        "empty_spine_ordinals": [
+          2
+        ],
+        "preserved_hrefs": [
+          "OEBPS/chapters/ch1.xhtml",
+          "OEBPS/chapters/ch3.xhtml",
+          "OEBPS/chapters/ch4.xhtml"
+        ]
+      },
+      "size_bytes": 2568,
+      "sha256": "8ac78f88ebdcb1f1997f6dd76628bb6967c753666a859f20c2e55afa8b1474fb"
+    },
+    {
+      "id": "pdf_native_rich",
+      "filename": "native_rich.pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-03",
+        "V-AOE-04",
+        "V-AOE-05",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "pages": 3,
+        "labels": [
+          "i",
+          "1",
+          "2"
+        ],
+        "origin": "native",
+        "hostile_literals_neutralized": true
+      },
+      "size_bytes": 2853,
+      "sha256": "0345590164b8186128d966026e61fae0977b7ddb4b0d100b68db81f7df1b07bf"
+    },
+    {
+      "id": "pdf_mixed_ocr",
+      "filename": "mixed_ocr.pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "verification_ids": [
+        "V-AOE-05",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "pages": 2,
+        "page_origins": [
+          "native",
+          "ocr"
+        ]
+      },
+      "size_bytes": 71423,
+      "sha256": "1bd386b42b73edb85a1f28aef33c9739e2d5edabbe2a131ee180a56954cb139e"
+    },
+    {
+      "id": "image_control_png",
+      "filename": "control_raster.png",
+      "format_family": "images",
+      "suffix": ".png",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "pages": 1,
+        "raster_control": true
+      },
+      "size_bytes": 93406,
+      "sha256": "8dbcc6aaef1bbc2703b0ce99298a123ba100d8890181bcb8f9b080adfd5e7388"
+    },
+    {
+      "id": "mismatch_png_as_docx",
+      "filename": "mismatch_png_as_docx.docx",
+      "format_family": "images",
+      "suffix": ".docx",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-07",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extension_mismatch": true
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "boundary": "genuine_extension_mismatch"
+      },
+      "size_bytes": 64499,
+      "sha256": "6d2ed071ab97189aa0cd139961dfc0d4633a2a81c0988efc9bf0a241b61680fa"
+    },
+    {
+      "id": "mismatch_rtf_as_pdf",
+      "filename": "mismatch_rtf_as_pdf.pdf",
+      "format_family": "office_docs",
+      "suffix": ".pdf",
+      "verification_ids": [
+        "V-AOE-02",
+        "V-AOE-07"
+      ],
+      "expected_readiness": {
+        "extension_mismatch": true
+      },
+      "expected_exit_code": 0,
+      "expected_units": {
+        "boundary": "genuine_extension_mismatch"
+      },
+      "size_bytes": 783,
+      "sha256": "299ac7b8c396d23acb4b21daa480724df1916fab46b37d7f73b8166cb1a78730"
+    },
+    {
+      "id": "encrypted_ooxml_ole",
+      "filename": "encrypted_ooxml.docx",
+      "format_family": "office_docs",
+      "suffix": ".docx",
+      "verification_ids": [
+        "V-AOE-07",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "encrypted": "locked"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "sentinel": "SECRET_OOXML_SENTINEL_4401",
+        "zero_prose_leak": true
+      },
+      "size_bytes": 9728,
+      "sha256": "8b71772ccfad638f9a32ea20a464903d33fc6c21fa98de70773ca256db48f650"
+    },
+    {
+      "id": "encrypted_biff_xls",
+      "filename": "encrypted_biff.xls",
+      "format_family": "spreadsheets",
+      "suffix": ".xls",
+      "verification_ids": [
+        "V-AOE-07",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "encrypted": "locked"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "sentinel": "SECRET_XLS_SENTINEL_7733",
+        "zero_prose_leak": true
+      },
+      "size_bytes": 5632,
+      "sha256": "b0942849791b825429ae458436e24a385e745ee314f1e153e9dc3d02b6be8f04"
+    },
+    {
+      "id": "encrypted_word_doc",
+      "filename": "encrypted_word.doc",
+      "format_family": "office_docs",
+      "suffix": ".doc",
+      "verification_ids": [
+        "V-AOE-07",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "encrypted": "locked"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "sentinel": "SECRET_WORD_SENTINEL_9911",
+        "zero_prose_leak": true
+      },
+      "size_bytes": 9728,
+      "sha256": "a2ab87003655201daa81b6b5e424c0304caa833a00b7c4709002404313b29449"
+    },
+    {
+      "id": "fallback_missing_slide_pptx",
+      "filename": "fallback_missing_slide.pptx",
+      "format_family": "presentations",
+      "suffix": ".pptx",
+      "verification_ids": [
+        "V-AOE-03",
+        "V-AOE-07",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "extractable": "supported",
+        "encrypted": "none"
+      },
+      "expected_exit_code": 2,
+      "expected_units": {
+        "slides": 2,
+        "omitted_slide_ordinals": [
+          1
+        ],
+        "emitted_slide_ordinals": [
+          2
+        ]
+      },
+      "size_bytes": 4022,
+      "sha256": "ca397a03dee50aa8d37b0636d86e81fde754a32622f907fb15a6f5337b14029e"
+    },
+    {
+      "id": "rejected_duplicate_zip_docx",
+      "filename": "rejected_duplicate.docx",
+      "format_family": "office_docs",
+      "suffix": ".docx",
+      "verification_ids": [
+        "V-AOE-07",
+        "V-AOE-09"
+      ],
+      "expected_readiness": {
+        "admission_rejected": true
+      },
+      "expected_exit_code": 1,
+      "expected_status": "failed",
+      "expected_units": {
+        "boundary": "duplicate_zip_entry",
+        "units": 0
+      },
+      "size_bytes": 1248,
+      "sha256": "fc65d1da376acfe324bf2a876cc75680390d9cba8dc21fc386b81e11e6a66b08"
+    }
+  ]
+}

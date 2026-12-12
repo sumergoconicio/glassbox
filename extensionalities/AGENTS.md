@@ -141,16 +141,17 @@ Its SHA-256 is `86b0938998358314e21a3f21a0f06dc1086661c0cbab4695e3eff9f42340ff45
 
 ## Upstream-sync ignore guard
 
-User-authorized upstream-file exceptions cover the ignore rule, the shared Cargo config, and the GitHub entry files:
+User-authorized upstream-file exceptions cover the ignore rule, the shared Cargo config, the GitHub entry files, and the pinned MIT `anydoc` overlay:
 
 - `../.gitignore`: preserve `/extensionalities/dev/`.
 - `../.cargo/config.toml`: share Cargo intermediates for routine builds.
 - `../.github/README.md`: Glassbox GitHub landing page.
 - `../.github/workflows/glassbox-ci.yml`: downstream checks.
 - `../.github/workflows/glassbox-upstream-sync.yml`: checked upstream synchronization.
+- `../firecrawl/anydoc/`: exact byte-identical pinned MIT `anydoc` snapshot (no `TOOLS/firecrawl` code), protected in `scripts/upstream_sync.py` and verified offline via `python3 -B extensionalities/scripts/sync_anydoc.py --check` against `extensionalities/UPSTREAM.json`.
 
 Keep workflow implementation and tests under `scripts/`; keep the root README unchanged.
-The sync preserves exact downstream and workflow trees and the protected root files. It mirrors upstream-owned paths elsewhere.
+The sync preserves exact downstream, `firecrawl`, and workflow trees and the protected root files. It mirrors upstream-owned paths elsewhere.
 Automatic merging requires every reported check to succeed and enforced, strict required checks on `main`.
 Publication, live activation, credential installation, and billing changes require separate authorization.
 
@@ -159,6 +160,9 @@ Its SHA-256 is `7e7b23fea299cb8df936dfd96f66a87efc3755c0af8e96b74f2a9a646f0d005a
 
 The guide before the GitHub landing page is preserved in [`20261123-AGENTS.before-github-readme.md`](dev/instruction-history/20261123-AGENTS.before-github-readme.md).
 Its SHA-256 is `d7da2b7cd13da0d0e235b0c35509294431858658786c6d2bfcfb57372928f266`.
+
+The guide before the `firecrawl/anydoc` overlay exception is preserved in [`20261211-AGENTS.before-anydoc-overlay.md`](dev/instruction-history/20261211-AGENTS.before-anydoc-overlay.md).
+Its SHA-256 is `1d7a9ccf0400da04a8b32046fd4f2d0c8cb346250d797f2502f93af2bbff3f21`.
 
 - Check that exact rule after upstream pulls, merges, rebases, or other syncs, and before staging development records.
 - If a sync removes it, restore only that rule while preserving the other upstream ignore entries.

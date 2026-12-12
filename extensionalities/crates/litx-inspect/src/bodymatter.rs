@@ -1,6 +1,9 @@
 //! Module: glassbox-inspect `bodymatter:v1` structural Markdown formatting.
 //! File: bodymatter.rs.
-//! Responsibility: Format self-describing `bodymatter:v1` HTML comment markers,
+//! Responsibility: Format self-describing `bodymatter:v1` HTML comment markers
+//! matching the `^ *<!-- bodymatter:v1 (<.*/>) -->$` consumer line contract
+//! (top-level markers at column 0; explicit `<page-break/>` markers inside an
+//! open list item indented with ASCII spaces to the item's content column),
 //! escape XML attribute payloads safely, neutralize HTML comment injection in
 //! extracted text, apply minimal line-leading Markdown block escaping, and
 //! render GitHub Flavored Markdown (GFM) tables without performing any I/O.
@@ -100,11 +103,16 @@ pub fn format_time_ms(ms: u64) -> String {
 /// string metadata. Returns a single line in the form
 /// `<!-- bodymatter:v1 <ELEMENT ATTR="VALUE" .../> -->` with deterministic
 /// attribute order, no trailing newline, and XML-safe attributes guaranteed not
-/// to contain `--` or line breaks. Empty optional string attributes (`label`,
-/// `name`, `href`) are omitted. For [`BodymatterMarker::Time`], `end_ms > start_ms`
-/// is always enforced by clamping non-increasing intervals (`end_ms <= start_ms`)
-/// to `(start_ms, start_ms + 1)` (or `(u64::MAX - 1, u64::MAX)` at saturation)
-/// so formatting never panics or emits an empty/inverted interval. This function
+/// to contain `--` or line breaks. Top-level markers are emitted at column 0;
+/// when an explicit [`BodymatterMarker::PageBreak`] appears inside an open list
+/// item, the streaming Markdown renderer prefixes it with ASCII spaces to the
+/// open item's content column so CommonMark preserves list hierarchy. Consumers
+/// match marker lines against `^ *<!-- bodymatter:v1 (<.*/>) -->$`. Empty
+/// optional string attributes (`label`, `name`, `href`) are omitted. For
+/// [`BodymatterMarker::Time`], `end_ms > start_ms` is always enforced by
+/// clamping non-increasing intervals (`end_ms <= start_ms`) to
+/// `(start_ms, start_ms + 1)` (or `(u64::MAX - 1, u64::MAX)` at saturation) so
+/// formatting never panics or emits an empty/inverted interval. This function
 /// performs no I/O and cannot fail.
 pub fn format_marker(marker: &BodymatterMarker<'_>) -> String {
     let mut out = String::with_capacity(64);
@@ -174,6 +182,25 @@ pub fn format_marker(marker: &BodymatterMarker<'_>) -> String {
     }
     out.push_str("/> -->");
     out
+}
+
+/// Formats an optional structural marker unless globally disabled or suppressed by the unit.
+///
+/// Accepts an optional [`BodymatterMarker`], `include_markers` (`false` when
+/// `--no-markers` is set), and `suppress_marker` (`true` for units whose format
+/// contract omits structural markers, such as binary PPT/PPS/POT single-document
+/// decks). Returns `Some(formatted_comment)` only when markers are enabled, not
+/// suppressed, and `marker` is `Some`; otherwise returns `None`. Performs no
+/// I/O and cannot fail.
+pub fn format_marker_if_enabled(
+    marker: Option<&BodymatterMarker<'_>>,
+    include_markers: bool,
+    suppress_marker: bool,
+) -> Option<String> {
+    if !include_markers || suppress_marker {
+        return None;
+    }
+    marker.map(format_marker)
 }
 
 /// Escapes an arbitrary string for a double-quoted XML attribute inside an HTML comment.

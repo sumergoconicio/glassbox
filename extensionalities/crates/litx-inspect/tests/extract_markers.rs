@@ -149,12 +149,19 @@ fn build_labeled_pdf(pages: &[&str], page_labels_dict: Option<&str>) -> Vec<u8> 
     data
 }
 
-/// Extracts the inner XML element from one line matching `^<!-- bodymatter:v1 (<.*/>) -->$`.
+/// Extracts the inner XML element from one line matching `^ *<!-- bodymatter:v1 (<.*/>) -->$`.
 ///
-/// Accepts a single line. Returns `Some(xml_element)` when the line matches the
-/// `bodymatter:v1` consumer recipe, else `None`. Cannot fail.
+/// Accepts a single line, trimming leading ASCII spaces (`0x20`) used to keep
+/// in-list `<page-break/>` markers inside an open CommonMark list item while
+/// rejecting tabs, trailing spaces, and multi-line strings. Returns
+/// `Some(xml_element)` when the line matches the `bodymatter:v1` consumer
+/// recipe, else `None`. Cannot fail.
 fn match_marker_line(line: &str) -> Option<&str> {
-    let inner = line
+    if line.contains('\n') || line.contains('\r') {
+        return None;
+    }
+    let trimmed = line.trim_start_matches(' ');
+    let inner = trimmed
         .strip_prefix("<!-- ")?
         .strip_prefix(BODYMATTER_PREFIX)?
         .strip_prefix(' ')?
@@ -175,6 +182,7 @@ fn parse_all_markers(markdown: &str) -> Vec<(String, Vec<(String, String)>)> {
             continue;
         };
         let comment_body = line
+            .trim_start_matches(' ')
             .strip_prefix("<!-- ")
             .and_then(|rest| rest.strip_suffix(" -->"))
             .unwrap();
@@ -638,7 +646,9 @@ fn odt_markers_emit_table_numbers_and_keep_paragraphs_unmarked() {
         parse_all_markers(&md),
         vec![("table".into(), vec![("number".into(), "1".into())])]
     );
-    assert!(md.contains("A structured ODF table.\n\n<!-- bodymatter:v1 <table number=\"1\"/> -->\n\nName\tAnalysis\tStatus"));
+    assert!(md.contains(
+        "A structured ODF table.\n\n<!-- bodymatter:v1 <table number=\"1\"/> -->\n\nName\tAnalysis\tStatus"
+    ));
     assert_no_markers_parity(&report);
 
     // Multi-table ODT verifies sequential 1-based table numbering alongside unmarked prose.
@@ -1531,4 +1541,1598 @@ fn extracted_markdown_neutralizes_unicode_line_terminators_and_control_chars() {
     assert_no_markers_parity(&xlsx_report);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Builds a minimal synthetic `ExtractReport` carrying one `ContentUnit` for rich projection tests.
+///
+/// Accepts unit index, unit kind, optional label, optional source part, and plain text.
+/// Returns a complete `ExtractReport` with no external file I/O. Cannot fail.
+fn synthetic_rich_report(
+    unit_index: u64,
+    unit_kind: glassbox_inspect::reports::NativeUnit,
+    label: Option<&str>,
+    source_part: Option<&str>,
+    plain_text: &str,
+) -> ExtractReport {
+    use glassbox_inspect::reports::{
+        Completeness, ContentOrigin, ContentUnit, ExtractionProvenance, FactSource,
+    };
+
+    let mut report = ExtractReport {
+        status: OperationStatus::Complete,
+        completeness: Completeness::Exact,
+        ..ExtractReport::default()
+    };
+    report.metadata.status = OperationStatus::Complete;
+    report.content.units.push(ContentUnit {
+        unit_index,
+        unit: unit_kind,
+        source_part: source_part.map(str::to_owned),
+        label: label.map(str::to_owned),
+        marker_index: None,
+        start_ms: None,
+        end_ms: None,
+        text: Some(plain_text.to_owned()),
+        rows: Vec::new(),
+        provenance: vec![ExtractionProvenance {
+            reader: "rich-test".into(),
+            stage: "rich-projection".into(),
+            source: FactSource::NativeStructure,
+            origin: ContentOrigin::Native,
+            ocr: None,
+        }],
+        completeness: Completeness::Exact,
+    });
+    report
+}
+
+/// Verifies `ExtractionOutput` with a populated private `RichCompanion` keeps
+/// `ExtractReportV3` JSON byte-identical to plain v3 JSON with zero leaked
+/// companion keys, renders rich Markdown through explicit ownership, and falls
+/// back cleanly to plain-text rendering for report-only or deserialized reports
+/// (`V-AOE-04`, `AOE-08`).
+#[test]
+fn rich_companion_preserves_v3_json_schema_and_falls_back_after_deserialization() {
+    use glassbox_inspect::reports::{ExtractionOutput, NativeUnit};
+    use glassbox_inspect::reports_v3::ExtractReportV3;
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichCompanion, RichInline, RichUnitFragment,
+    };
+    use glassbox_inspect::selection::{render_markdown_full, render_markdown_with_companion};
+
+    let plain_report = synthetic_rich_report(
+        1,
+        NativeUnit::PhysicalPage,
+        Some("i"),
+        Some("page 1"),
+        "Quarterly Summary",
+    );
+    let plain_v3_json = serde_json::to_string(&plain_report.to_v3(false)).unwrap();
+
+    let mut companion = RichCompanion::new();
+    companion.insert_fragment(RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Heading {
+            level: 2,
+            inlines: vec![
+                RichInline::Text("Quarterly ".into()),
+                RichInline::Bold(vec![RichInline::Text("Summary".into())]),
+            ],
+        }],
+        notes: Vec::new(),
+        suppress_marker: false,
+    });
+
+    let output = ExtractionOutput::new(plain_report.clone(), Some(companion.clone()));
+    assert!(output.rich_companion().is_some());
+
+    let rich_v3 = output.to_v3(false);
+    let rich_v3_json = serde_json::to_string(&rich_v3).unwrap();
+    assert_eq!(
+        rich_v3_json, plain_v3_json,
+        "v3 JSON must stay byte-identical when rich_companion is owned by ExtractionOutput"
+    );
+    assert!(
+        !rich_v3_json.contains("rich_companion"),
+        "rich_companion key must never leak into serialized JSON"
+    );
+
+    let decoded_v3: ExtractReportV3 = serde_json::from_str(&rich_v3_json).unwrap();
+    assert_eq!(decoded_v3, rich_v3);
+
+    // Explicit `ExtractionOutput` and `render_markdown_with_companion` produce identical rich GFM.
+    let rich_md = output.render_markdown_full(true, true);
+    assert_eq!(
+        rich_md,
+        "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->\n\n## Quarterly **Summary**\n"
+    );
+    assert_eq!(
+        render_markdown_with_companion(&plain_report, Some(&companion), true, true),
+        rich_md
+    );
+    assert_eq!(
+        output.render_markdown_full(false, true),
+        "## Quarterly **Summary**\n"
+    );
+
+    // Report-only rendering and deserialized reports have zero global companion state
+    // and fall back cleanly to plain-text Markdown.
+    let raw_v2_json = serde_json::to_string(&output.into_report()).unwrap();
+    let decoded_report: ExtractReport = serde_json::from_str(&raw_v2_json).unwrap();
+    assert_eq!(
+        render_markdown_full(&decoded_report, true, true),
+        "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->\n\nQuarterly Summary\n"
+    );
+    assert_no_markers_parity(&decoded_report);
+}
+
+/// Verifies unified character and token budgeting across styled text and
+/// footnote/endnote references: plain text and rich Markdown retain the exact
+/// same source content, each referenced note is charged once, truncated-away
+/// references drop their definitions, and the 65,536-char unit ceiling holds (`V-AOE-04`).
+#[test]
+fn shared_source_budget_aligns_plain_and_rich_views_with_once_charged_notes() {
+    use glassbox_inspect::rich_projection::{
+        MAX_UNIT_CHARS, RichBlock, RichInline, RichNote, RichUnitFragment, SourceBudget,
+        budget_unit_fragment, render_rich_fragment,
+    };
+
+    let fragment = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Paragraph(vec![
+            RichInline::Text("Alpha ".into()),
+            RichInline::Bold(vec![RichInline::Text("beta".into())]),
+            RichInline::NoteRef {
+                id: "n1".into(),
+                label: "1".into(),
+            },
+            RichInline::Text(" gamma".into()),
+            RichInline::NoteRef {
+                id: "n1".into(),
+                label: "1".into(),
+            },
+            RichInline::Text(" delta".into()),
+            RichInline::NoteRef {
+                id: "n2".into(),
+                label: "2".into(),
+            },
+            RichInline::Text(" epsilon".into()),
+        ])],
+        notes: vec![
+            RichNote {
+                id: "n1".into(),
+                label: "1".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "First note".into(),
+                )])],
+            },
+            RichNote {
+                id: "n2".into(),
+                label: "2".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "Second note body".into(),
+                )])],
+            },
+        ],
+        suppress_marker: false,
+    };
+
+    // 1. Token budget of 5: "Alpha" (1) + "beta" (1) + note n1 "First note" (2) + "gamma" (1)
+    //    + second ref to n1 (0 extra tokens!). "delta", n2, and "epsilon" are truncated away.
+    let tok5 = budget_unit_fragment(&fragment, &[], SourceBudget::new(10_000, Some(5)));
+    assert!(tok5.telemetry.truncated);
+    assert_eq!(tok5.telemetry.retained_tokens, 5);
+    assert_eq!(tok5.telemetry.retained_note_ids, vec!["n1"]);
+    assert_eq!(tok5.plain_text, "Alpha beta[1] gamma[1]\n\n[1]: First note");
+    let tok5_md = render_rich_fragment(&tok5.fragment);
+    assert_eq!(tok5_md, "Alpha **beta**[^1] gamma[^1]\n\n[^1]: First note");
+    assert_eq!(tok5_md.matches("[^1]:").count(), 1);
+    assert!(!tok5_md.contains("[^2]"));
+    assert!(!tok5_md.contains("[^2]:"));
+    assert!(!tok5_md.contains("delta"));
+    assert!(!tok5.plain_text.contains("delta"));
+
+    // 2. Token budget of 2: "Alpha beta" fills budget before n1 can fit, so n1 ref AND
+    //    definition are both dropped (zero dangling refs, zero orphan definitions).
+    let tok2 = budget_unit_fragment(&fragment, &[], SourceBudget::new(10_000, Some(2)));
+    assert!(tok2.telemetry.truncated);
+    assert_eq!(tok2.telemetry.retained_tokens, 2);
+    assert!(tok2.telemetry.retained_note_ids.is_empty());
+    assert_eq!(tok2.plain_text, "Alpha beta");
+    assert_eq!(render_rich_fragment(&tok2.fragment), "Alpha **beta**");
+
+    // 3. Character budget truncating mid-styled-word closes emphasis cleanly and drops notes.
+    let ch8 = budget_unit_fragment(&fragment, &[], SourceBudget::new(8, None));
+    assert!(ch8.telemetry.truncated);
+    assert_eq!(ch8.telemetry.retained_chars, 8);
+    assert_eq!(ch8.plain_text, "Alpha be");
+    assert_eq!(render_rich_fragment(&ch8.fragment), "Alpha **be**");
+
+    // 4. Per-unit 65,536-character ceiling enforced even when caller `max_chars` is 64 MiB.
+    let huge = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+            "x".repeat(MAX_UNIT_CHARS + 500),
+        )])],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let capped = budget_unit_fragment(&huge, &[], SourceBudget::default());
+    assert!(capped.telemetry.truncated);
+    assert_eq!(capped.telemetry.retained_chars, MAX_UNIT_CHARS);
+    assert_eq!(capped.plain_text.chars().count(), MAX_UNIT_CHARS);
+    assert_eq!(
+        render_rich_fragment(&capped.fragment).chars().count(),
+        MAX_UNIT_CHARS
+    );
+}
+
+/// Verifies truncation inside code blocks, tables, and lists always emits
+/// syntactically complete, cleanly closed constructs (`V-AOE-04`).
+#[test]
+fn truncation_closes_code_fences_keeps_tables_complete_and_finishes_list_items() {
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichInline, RichListItem, RichTable, RichTableCell, RichUnitFragment,
+        SourceBudget, budget_unit_fragment, render_rich_fragment,
+    };
+
+    // 1. Code block truncated mid-body containing ``` closes with a 4-backtick fence.
+    let code_frag = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::CodeBlock {
+            language: Some("rust".into()),
+            code: "let fence = \"```\";\nlet dropped = true;".into(),
+        }],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let code_res = budget_unit_fragment(&code_frag, &[], SourceBudget::new(18, None));
+    assert!(code_res.telemetry.truncated);
+    assert_eq!(code_res.plain_text, "let fence = \"```\";");
+    let code_md = render_rich_fragment(&code_res.fragment);
+    assert_eq!(code_md, "````rust\nlet fence = \"```\";\n````");
+
+    // 2. Table truncated mid-second-body-row drops the incomplete row atomically,
+    //    keeping header + separator + Row 1 complete in both plain and rich views.
+    let table_frag = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Table(RichTable {
+            headers: vec![vec![
+                RichTableCell::plain("Item"),
+                RichTableCell::plain("Detail"),
+            ]],
+            rows: vec![
+                vec![
+                    RichTableCell::plain("Row1"),
+                    RichTableCell::plain("Complete"),
+                ],
+                vec![
+                    RichTableCell::plain("Row2"),
+                    RichTableCell::plain("Too long to fit completely"),
+                ],
+            ],
+        })],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    // "Item" (4) + "Detail" (6) + "Row1" (4) + "Complete" (8) = 22 chars;
+    // cap at 28 lets header + Row1 fit completely, while Row2 ("Row2" + "Too long..." = 30) rolls back!
+    let table_res = budget_unit_fragment(&table_frag, &[], SourceBudget::new(28, None));
+    assert!(table_res.telemetry.truncated);
+    assert_eq!(table_res.plain_text, "Item\tDetail\nRow1\tComplete");
+    let table_md = render_rich_fragment(&table_res.fragment);
+    assert_eq!(
+        table_md,
+        "| Item | Detail |\n| --- | --- |\n| Row1 | Complete |"
+    );
+    assert!(!table_md.contains("Row2"));
+
+    // 3. List truncated mid-second-item finishes the retained item with closed emphasis.
+    let list_frag = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::List {
+            ordered: false,
+            start: 1,
+            items: vec![
+                RichListItem {
+                    checked: Some(true),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text("Done".into())])],
+                },
+                RichListItem {
+                    checked: Some(false),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Italic(vec![
+                        RichInline::Text("Pending work".into()),
+                    ])])],
+                },
+                RichListItem {
+                    checked: Some(false),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        "Omitted".into(),
+                    )])],
+                },
+            ],
+        }],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    // "Done" (4) + "\n" (1) + "Pending" (7) = 12 chars; cap=11 clips cleanly to 11 chars.
+    let list_res_11 = budget_unit_fragment(&list_frag, &[], SourceBudget::new(11, None));
+    assert!(list_res_11.telemetry.truncated);
+    assert_eq!(list_res_11.plain_text, "Done\nPendin");
+    assert_eq!(list_res_11.plain_text.chars().count(), 11);
+    assert_eq!(
+        render_rich_fragment(&list_res_11.fragment),
+        "- [x] Done\n- [ ] *Pendin*"
+    );
+
+    let list_res = budget_unit_fragment(&list_frag, &[], SourceBudget::new(12, None));
+    assert!(list_res.telemetry.truncated);
+    assert_eq!(list_res.plain_text, "Done\nPending");
+    assert_eq!(list_res.plain_text.chars().count(), 12);
+    assert_eq!(
+        render_rich_fragment(&list_res.fragment),
+        "- [x] Done\n- [ ] *Pending*"
+    );
+}
+
+/// Verifies merged table cells (origin once, covered slots empty), nested lists,
+/// task checkboxes, blockquotes, inline/block math, and escaped links (`V-AOE-04`).
+#[test]
+fn rich_serializer_renders_merged_cells_nested_lists_math_quotes_and_escaped_links() {
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichInline, RichListItem, RichTable, RichTableCell, RichUnitFragment,
+        render_plain_fragment, render_rich_fragment,
+    };
+
+    let fragment = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![
+            RichBlock::Table(RichTable {
+                headers: vec![vec![
+                    RichTableCell {
+                        inlines: vec![RichInline::Text("MergedHeader".into())],
+                        col_span: 2,
+                        row_span: 1,
+                        is_covered: false,
+                    },
+                    RichTableCell::plain("Right"),
+                ]],
+                rows: vec![
+                    vec![
+                        RichTableCell {
+                            inlines: vec![RichInline::Text("Tall".into())],
+                            col_span: 1,
+                            row_span: 2,
+                            is_covered: false,
+                        },
+                        RichTableCell::plain("B1"),
+                        RichTableCell::plain("C1"),
+                    ],
+                    vec![RichTableCell::plain("B2"), RichTableCell::plain("C2")],
+                ],
+            }),
+            RichBlock::List {
+                ordered: true,
+                start: 1,
+                items: vec![RichListItem {
+                    checked: None,
+                    blocks: vec![
+                        RichBlock::Paragraph(vec![RichInline::Text("Parent item".into())]),
+                        RichBlock::List {
+                            ordered: false,
+                            start: 1,
+                            items: vec![
+                                RichListItem {
+                                    checked: Some(true),
+                                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                                        "Checked child".into(),
+                                    )])],
+                                },
+                                RichListItem {
+                                    checked: Some(false),
+                                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                                        "Open child".into(),
+                                    )])],
+                                },
+                            ],
+                        },
+                    ],
+                }],
+            },
+            RichBlock::BlockQuote(vec![RichBlock::Paragraph(vec![
+                RichInline::Text("Quoted ".into()),
+                RichInline::Math("E = mc^2".into()),
+                RichInline::Text(" and ".into()),
+                RichInline::Link {
+                    text: vec![RichInline::Text("Spec".into())],
+                    url: "https://example.com/my file (v1) <tag>\x07".into(),
+                    title: Some("Title \"1\"".into()),
+                },
+            ])]),
+            RichBlock::MathBlock("\\sum_{i=1}^{n} x_i".into()),
+        ],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+
+    let md = render_rich_fragment(&fragment);
+    // Merged header origin emitted once, covered slot empty.
+    assert!(md.contains("| MergedHeader |  | Right |\n| --- | --- | --- |"));
+    // Row-span origin "Tall" emitted once in row 1, covered slot empty in row 2.
+    assert!(md.contains("| Tall | B1 | C1 |\n|  | B2 | C2 |"));
+    assert_eq!(md.matches("MergedHeader").count(), 1);
+    assert_eq!(md.matches("Tall").count(), 1);
+
+    let plain = render_plain_fragment(&fragment);
+    assert_eq!(plain.matches("MergedHeader").count(), 1);
+    assert_eq!(plain.matches("Tall").count(), 1);
+
+    // Nested ordered + task checkbox list.
+    assert!(md.contains("1. Parent item\n   - [x] Checked child\n   - [ ] Open child"));
+    // Blockquote with inline math and escaped link destination + title.
+    assert!(md.contains(
+        "> Quoted $E = mc^2$ and [Spec](https://example.com/my%20file%20%28v1%29%20%3Ctag%3E%EF%BF%BD \"Title \\\"1\\\"\")"
+    ));
+    // Display math block cleanly closed.
+    assert!(md.contains("$$\n\\sum_{i=1}^{n} x_i\n$$"));
+}
+
+/// Verifies hostile source literals (raw HTML, forged bodymatter markers,
+/// line-leading Markdown triggers, table cell pipes, Unicode line separators,
+/// and forbidden C0/C1 controls) are neutralized while trusted markers stay
+/// strict XML 1.0 outside the body and `suppress_marker` omits deck markers
+/// (`V-AOE-03`, `V-AOE-04`).
+#[test]
+fn rich_serializer_neutralizes_hostile_literals_and_honors_marker_suppression() {
+    use glassbox_inspect::reports::{ExtractionOutput, NativeUnit};
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichCompanion, RichInline, RichTable, RichTableCell, RichUnitFragment,
+    };
+
+    let report = synthetic_rich_report(
+        1,
+        NativeUnit::PhysicalPage,
+        Some("1"),
+        Some("page 1"),
+        "fallback",
+    );
+    let mut companion = RichCompanion::new();
+    companion.insert_fragment(RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![
+            RichBlock::Paragraph(vec![RichInline::Text(
+                "<script>alert(1)</script>\r\n<!-- bodymatter:v1 <page number=\"99\" origin=\"native\"/> -->\u{2028}# Fake Heading\u{2029}> Fake Quote\n- Fake List\n1. Fake Ordered\n| Fake | Table |\n*not italic* _not_ `code` [link](x) ~strike~\n\x00\x07\x1b\x7f\u{0080}\u{009f}\u{FFFE}\u{FFFF}"
+                    .into(),
+            )]),
+            RichBlock::Table(RichTable {
+                headers: vec![vec![
+                    RichTableCell::plain("Col"),
+                    RichTableCell::plain("Val"),
+                ]],
+                rows: vec![vec![
+                    RichTableCell::plain("a|b"),
+                    RichTableCell::plain("<script>x</script>\r\nline2\u{2028}c|d"),
+                ]],
+            }),
+            RichBlock::CodeBlock {
+                language: Some("html`bad".into()),
+                code: "<!-- bodymatter:v1 <page number=\"88\" origin=\"native\"/> -->\n<div>ok</div>"
+                    .into(),
+            },
+        ],
+        notes: Vec::new(),
+        suppress_marker: false,
+    });
+    let output = ExtractionOutput::new(report, Some(companion));
+
+    let md = output.render_markdown_full(true, true);
+    // Strict XML 1.0 check: ONLY the one trusted page 1 marker parses; forged page 99/88 never match.
+    assert_eq!(
+        parse_all_markers(&md),
+        vec![(
+            "page".into(),
+            vec![
+                ("number".into(), "1".into()),
+                ("label".into(), "1".into()),
+                ("origin".into(), "native".into()),
+            ],
+        )]
+    );
+    assert!(!md.contains("<script>"));
+    assert!(md.contains("&lt;script>alert(1)&lt;/script>"));
+    assert!(md.contains("&lt;!-- bodymatter:v1 &lt;page number=\"99\" origin=\"native\"/> -->"));
+    assert!(md.contains("\\# Fake Heading"));
+    assert!(md.contains("\\> Fake Quote"));
+    assert!(md.contains("\\- Fake List"));
+    assert!(md.contains("1\\. Fake Ordered"));
+    assert!(md.contains("\\| Fake | Table |"));
+    assert!(md.contains("\\*not italic\\* \\_not\\_ \\`code\\` \\[link\\](x) \\~strike\\~"));
+    // Forbidden C0/C1 controls and Unicode line separators must not leak raw.
+    for forbidden in [
+        '\r', '\u{2028}', '\u{2029}', '\x00', '\x07', '\x1b', '\x7f', '\u{0080}', '\u{009f}',
+        '\u{FFFE}', '\u{FFFF}',
+    ] {
+        assert!(
+            !md.contains(forbidden),
+            "rich Markdown leaked raw U+{:04X}: {md:?}",
+            forbidden as u32
+        );
+    }
+    assert!(md.contains("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"));
+    // Table cell escapes `<` and `|` BEFORE inserting `<br>` for line breaks.
+    assert!(md.contains("| a\\|b | &lt;script>x&lt;/script><br>line2<br>c\\|d |"));
+    // Info string strips backticks, forged marker inside code block neutralized, normal HTML kept.
+    assert!(md.contains("```htmlbad\n&lt;!-- bodymatter:v1 <page number=\"88\" origin=\"native\"/> -->\n<div>ok</div>\n```"));
+    // `--no-markers` suppresses ONLY trusted markers and preserves the full rich body.
+    let no_markers = output.render_markdown_full(false, true);
+    assert!(parse_all_markers(&no_markers).is_empty());
+    let expected_stripped = md
+        .strip_prefix(
+            "<!-- bodymatter:v1 <page number=\"1\" label=\"1\" origin=\"native\"/> -->\n\n",
+        )
+        .expect("trusted page marker prefix");
+    assert_eq!(no_markers, expected_stripped);
+
+    // Binary deck `suppress_marker: true` omits `<slide number="1"/>` while keeping rich body.
+    let deck = synthetic_rich_report(1, NativeUnit::Slide, None, None, "Deck body");
+    let mut deck_companion = RichCompanion::new();
+    deck_companion.insert_fragment(RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Heading {
+            level: 1,
+            inlines: vec![RichInline::Text("Legacy Binary Deck".into())],
+        }],
+        notes: Vec::new(),
+        suppress_marker: true,
+    });
+    let deck_output = ExtractionOutput::new(deck, Some(deck_companion));
+    let deck_md = deck_output.render_markdown_full(true, true);
+    assert!(parse_all_markers(&deck_md).is_empty());
+    assert!(!deck_md.contains("bodymatter:v1"));
+    assert_eq!(deck_md, "# Legacy Binary Deck\n");
+}
+
+/// Verifies token-limited styled text never silently drops words across
+/// whitespace-only spans, breaks, or empty sibling containers (`AOE-01`).
+///
+/// Accepts no parameters. Exercises `Bold("Alpha") + Text(" ") + Italic("Beta")`
+/// and break-separated variants at `max_tokens = 1` and `max_tokens = 2`, plus
+/// `budget_companion` completeness propagation. Panics on silent truncation.
+#[test]
+fn token_limited_styled_text_records_truncation_across_whitespace_spans() {
+    use glassbox_inspect::reports::{Completeness, NativeUnit};
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichCompanion, RichInline, RichListItem, RichUnitFragment, SourceBudget,
+        budget_companion, budget_unit_fragment, render_rich_fragment,
+    };
+
+    let styled = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![RichBlock::Paragraph(vec![
+            RichInline::Bold(vec![RichInline::Text("Alpha".into())]),
+            RichInline::Text(" ".into()),
+            RichInline::Italic(vec![RichInline::Text("Beta".into())]),
+        ])],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+
+    let one_tok = budget_unit_fragment(&styled, &[], SourceBudget::new(10_000, Some(1)));
+    assert!(
+        one_tok.telemetry.truncated,
+        "dropping Italic(\"Beta\") after Text(\" \") must mark truncated"
+    );
+    assert_eq!(one_tok.plain_text, "Alpha");
+    assert_eq!(render_rich_fragment(&one_tok.fragment), "**Alpha**");
+    assert_eq!(one_tok.telemetry.retained_tokens, 1);
+
+    let two_tok = budget_unit_fragment(&styled, &[], SourceBudget::new(10_000, Some(2)));
+    assert!(
+        !two_tok.telemetry.truncated,
+        "2-token budget must keep both words without truncation"
+    );
+    assert_eq!(two_tok.plain_text, "Alpha Beta");
+    assert_eq!(render_rich_fragment(&two_tok.fragment), "**Alpha** *Beta*");
+    assert_eq!(two_tok.telemetry.retained_tokens, 2);
+
+    // Verify `budget_companion` marks unit Partial at 1 token and Exact at 2 tokens.
+    let mut report_one = synthetic_rich_report(1, NativeUnit::Paragraph, None, None, "Alpha Beta");
+    let mut comp_one = RichCompanion::new();
+    comp_one.insert_fragment(styled.clone());
+    assert!(budget_companion(
+        &mut report_one.content.units,
+        &mut comp_one,
+        10_000,
+        Some(1)
+    ));
+    assert_eq!(
+        report_one.content.units[0].completeness,
+        Completeness::Partial
+    );
+    assert_eq!(report_one.content.units[0].text.as_deref(), Some("Alpha"));
+
+    let mut report_two = synthetic_rich_report(1, NativeUnit::Paragraph, None, None, "Alpha Beta");
+    let mut comp_two = RichCompanion::new();
+    comp_two.insert_fragment(styled);
+    assert!(!budget_companion(
+        &mut report_two.content.units,
+        &mut comp_two,
+        10_000,
+        Some(2)
+    ));
+    assert_eq!(
+        report_two.content.units[0].completeness,
+        Completeness::Exact
+    );
+    assert_eq!(
+        report_two.content.units[0].text.as_deref(),
+        Some("Alpha Beta")
+    );
+
+    // SoftBreak, LineBreak, empty sibling block, and empty sibling list item must also scan ahead.
+    for separator in [RichInline::SoftBreak, RichInline::LineBreak] {
+        let with_break = RichUnitFragment {
+            unit_index: 1,
+            blocks: vec![RichBlock::Paragraph(vec![
+                RichInline::Bold(vec![RichInline::Text("Alpha".into())]),
+                separator,
+                RichInline::Italic(vec![RichInline::Text("Beta".into())]),
+            ])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        let res = budget_unit_fragment(&with_break, &[], SourceBudget::new(10_000, Some(1)));
+        assert!(res.telemetry.truncated);
+        assert_eq!(res.plain_text, "Alpha");
+    }
+
+    let with_empty_siblings = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![
+            RichBlock::List {
+                ordered: false,
+                start: 1,
+                items: vec![
+                    RichListItem {
+                        checked: None,
+                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text("First".into())])],
+                    },
+                    RichListItem {
+                        checked: None,
+                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text("   ".into())])],
+                    },
+                    RichListItem {
+                        checked: None,
+                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                            "Second".into(),
+                        )])],
+                    },
+                ],
+            },
+            RichBlock::Paragraph(vec![RichInline::Text("   ".into())]),
+            RichBlock::Paragraph(vec![RichInline::Text("Third".into())]),
+        ],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let list_tok1 = budget_unit_fragment(
+        &with_empty_siblings,
+        &[],
+        SourceBudget::new(10_000, Some(1)),
+    );
+    assert!(list_tok1.telemetry.truncated);
+    assert_eq!(list_tok1.plain_text, "First");
+}
+
+/// Sweeps `max_chars` across `0..=200` on multi-block slides, nested lists,
+/// tables, note-bearing units, and multi-unit documents, proving plain-text
+/// output never exceeds `max_chars` and telemetry stays exact (`AOE-02`).
+///
+/// Accepts no parameters. Specifically checks exact `24`-char and `40`-char
+/// slide caps from the audit report as well as every boundary in `0..=200`.
+/// Panics if any cap is exceeded or separator accounting drifts.
+#[test]
+fn block_list_table_and_note_separators_never_exceed_char_budget() {
+    use glassbox_inspect::rich_projection::{
+        DocumentBudgetState, RichBlock, RichInline, RichListItem, RichNote, RichTable,
+        RichTableCell, RichUnitFragment, SourceBudget, budget_unit_fragment,
+        budget_unit_fragment_shared,
+    };
+
+    let slide_fragment = RichUnitFragment {
+        unit_index: 1,
+        blocks: vec![
+            RichBlock::Heading {
+                level: 1,
+                inlines: vec![RichInline::Text("Quarterly Overview".into())],
+            },
+            RichBlock::Paragraph(vec![
+                RichInline::Text("Revenue rose ".into()),
+                RichInline::Bold(vec![RichInline::Text("14%".into())]),
+                RichInline::SoftBreak,
+                RichInline::Text("year over year.".into()),
+            ]),
+            RichBlock::List {
+                ordered: false,
+                start: 1,
+                items: vec![
+                    RichListItem {
+                        checked: Some(true),
+                        blocks: vec![
+                            RichBlock::Paragraph(vec![RichInline::Text("North region".into())]),
+                            RichBlock::List {
+                                ordered: true,
+                                start: 1,
+                                items: vec![
+                                    RichListItem {
+                                        checked: None,
+                                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                                            "Alpha".into(),
+                                        )])],
+                                    },
+                                    RichListItem {
+                                        checked: None,
+                                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                                            "Beta".into(),
+                                        )])],
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    RichListItem {
+                        checked: Some(false),
+                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                            "South region".into(),
+                        )])],
+                    },
+                ],
+            },
+            RichBlock::Table(RichTable {
+                headers: vec![vec![
+                    RichTableCell::plain("Metric"),
+                    RichTableCell::plain("Value"),
+                ]],
+                rows: vec![vec![
+                    RichTableCell::plain("Margin"),
+                    RichTableCell::plain("42%"),
+                ]],
+            }),
+            RichBlock::BlockQuote(vec![
+                RichBlock::Paragraph(vec![
+                    RichInline::Text("See note".into()),
+                    RichInline::NoteRef {
+                        id: "n1".into(),
+                        label: "1".into(),
+                    },
+                    RichInline::LineBreak,
+                    RichInline::Text("and second".into()),
+                    RichInline::NoteRef {
+                        id: "n2".into(),
+                        label: "2".into(),
+                    },
+                ]),
+                RichBlock::Paragraph(vec![RichInline::Text("Closing quote".into())]),
+            ]),
+        ],
+        notes: vec![
+            RichNote {
+                id: "n1".into(),
+                label: "1".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "Audited figures.".into(),
+                )])],
+            },
+            RichNote {
+                id: "n2".into(),
+                label: "2".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "Restated baseline.".into(),
+                )])],
+            },
+        ],
+        suppress_marker: false,
+    };
+
+    for cap in 0..=200 {
+        let res = budget_unit_fragment(&slide_fragment, &[], SourceBudget::new(cap, None));
+        let plain_len = res.plain_text.chars().count();
+        assert!(
+            plain_len <= cap,
+            "cap={cap} exceeded by plain_text len={plain_len}: {:?}",
+            res.plain_text
+        );
+        assert_eq!(
+            res.telemetry.retained_chars, plain_len,
+            "cap={cap}: retained_chars ({}) != plain_text len ({plain_len}) for {:?}",
+            res.telemetry.retained_chars, res.plain_text
+        );
+    }
+
+    // Explicit check on the exact 24-char and 40-char slide caps cited in AOE-02.
+    let cap24 = budget_unit_fragment(&slide_fragment, &[], SourceBudget::new(24, None));
+    assert!(cap24.plain_text.chars().count() <= 24);
+    assert!(cap24.telemetry.truncated);
+
+    let cap40 = budget_unit_fragment(&slide_fragment, &[], SourceBudget::new(40, None));
+    assert!(cap40.plain_text.chars().count() <= 40);
+    assert!(cap40.telemetry.truncated);
+
+    // Multi-unit document with shared `DocumentBudgetState` and cross-unit note reference.
+    let unit2 = RichUnitFragment {
+        unit_index: 2,
+        blocks: vec![
+            RichBlock::Paragraph(vec![
+                RichInline::Text("Follow-up".into()),
+                RichInline::NoteRef {
+                    id: "n1".into(),
+                    label: "1".into(),
+                },
+            ]),
+            RichBlock::Paragraph(vec![RichInline::Text("Summary line".into())]),
+        ],
+        notes: Vec::new(),
+        suppress_marker: false,
+    };
+    let doc_notes = slide_fragment.notes.clone();
+    for cap in 0..=200 {
+        let mut state = DocumentBudgetState::new(SourceBudget::new(cap, None));
+        let b1 = budget_unit_fragment_shared(&slide_fragment, &doc_notes, &mut state);
+        let b2 = budget_unit_fragment_shared(&unit2, &doc_notes, &mut state);
+        let total_plain = b1.plain_text.chars().count() + b2.plain_text.chars().count();
+        assert!(
+            total_plain <= cap,
+            "multi-unit cap={cap} exceeded by total_plain={total_plain}"
+        );
+        assert_eq!(
+            b1.telemetry.retained_chars + b2.telemetry.retained_chars,
+            total_plain,
+            "multi-unit cap={cap}: retained_chars mismatch"
+        );
+    }
+}
+
+/// Verifies concurrent multi-threaded batch rendering of >600 distinct
+/// `ExtractionOutput` bundles exhibits zero LRU eviction, zero cross-talk,
+/// clean drop semantics, and unchanged v3 JSON round-trip (`AOE-08`).
+///
+/// Accepts no parameters. Spawns 8 worker threads rendering 80 distinct outputs
+/// each (640 total, exceeding the removed 512-entry global cache cap) while
+/// holding earlier live outputs across the batch. Panics on any mismatch.
+#[test]
+fn concurrent_extraction_outputs_own_rich_companions_without_eviction_or_crosstalk() {
+    use glassbox_inspect::reports::{ExtractionOutput, NativeUnit};
+    use glassbox_inspect::reports_v3::ExtractReportV3;
+    use glassbox_inspect::rich_projection::{
+        RichBlock, RichCompanion, RichInline, RichUnitFragment,
+    };
+
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 80;
+
+    let make_output = |id: usize| -> ExtractionOutput {
+        let plain = format!("Document {id} heading");
+        let report = synthetic_rich_report(1, NativeUnit::Slide, None, None, &plain);
+        let mut companion = RichCompanion::new();
+        companion.insert_fragment(RichUnitFragment {
+            unit_index: 1,
+            blocks: vec![RichBlock::Heading {
+                level: 2,
+                inlines: vec![
+                    RichInline::Text(format!("Document {id} ")),
+                    RichInline::Bold(vec![RichInline::Text("heading".into())]),
+                ],
+            }],
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+        ExtractionOutput::new(report, Some(companion))
+    };
+
+    // Retain an early live output while >600 other outputs are created, rendered, and dropped.
+    let sentinel = make_output(999_999);
+
+    let handles: Vec<_> = (0..THREADS)
+        .map(|tid| {
+            std::thread::spawn(move || {
+                let mut live = Vec::with_capacity(PER_THREAD);
+                for offset in 0..PER_THREAD {
+                    let id = tid * PER_THREAD + offset;
+                    live.push((id, make_output(id)));
+                }
+                for (id, output) in &live {
+                    let md = output.render_markdown_full(true, true);
+                    let expected = format!(
+                        "<!-- bodymatter:v1 <slide number=\"1\"/> -->\n\n## Document {id} **heading**\n"
+                    );
+                    assert_eq!(md, expected, "cross-talk or eviction for id={id}");
+                    let v3 = output.to_v3(false);
+                    let json = serde_json::to_string(&v3).unwrap();
+                    assert!(!json.contains("rich_companion"));
+                    let decoded: ExtractReportV3 = serde_json::from_str(&json).unwrap();
+                    assert_eq!(decoded, v3);
+                }
+                // Drop all outputs cleanly on thread exit.
+                drop(live);
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    // Sentinel output held across all 640 concurrent allocations must retain its exact rich view.
+    assert_eq!(
+        sentinel.render_markdown_full(true, true),
+        "<!-- bodymatter:v1 <slide number=\"1\"/> -->\n\n## Document 999999 **heading**\n"
+    );
+    // Dropping companion via `into_report` falls back to plain text cleanly.
+    let plain_report = sentinel.into_report();
+    assert_eq!(
+        render_markdown(&plain_report),
+        "<!-- bodymatter:v1 <slide number=\"1\"/> -->\n\nDocument 999999 heading\n"
+    );
+}
+
+/// Verifies `AOE-06R`: `selection::render_text` emits a capped row-bearing `Worksheet`
+/// TSV payload strictly ONCE (from `unit.rows`) rather than printing both `unit.text`
+/// and `unit.rows` twice.
+#[test]
+fn render_text_emits_capped_worksheet_tsv_once_without_duplication() {
+    use glassbox_inspect::anydoc_bridge::project_budgeted_sheet_preview;
+    use glassbox_inspect::legacy_sheet::BoundedSheetPreview;
+    use glassbox_inspect::reports::{ExtractReport, ExtractedContent, NativeUnit};
+    use glassbox_inspect::rich_projection::{DocumentBudgetState, SourceBudget};
+    use glassbox_inspect::selection::render_text;
+
+    let preview = BoundedSheetPreview {
+        sheet_index: 1,
+        sheet_name: "Limits".into(),
+        source_part: "xl/workbook.bin#sheet/1".into(),
+        rows: vec![vec![
+            "a".repeat(60),
+            "col2".into(),
+            "col3".into(),
+            "col4".into(),
+        ]],
+        truncated_rows: false,
+        truncated_cols: false,
+        total_observed_rows: 1,
+        total_observed_cols: 4,
+    };
+    let mut state = DocumentBudgetState::new(SourceBudget::new(27, None));
+    let (unit, _fragment, truncated) = project_budgeted_sheet_preview(&preview, &mut state);
+    assert!(truncated);
+    assert_eq!(unit.unit, NativeUnit::Worksheet);
+    let expected_tsv = format!("{}\t\t\t", "a".repeat(24));
+    assert_eq!(expected_tsv.chars().count(), 27);
+    assert_eq!(unit.text.as_deref(), Some(expected_tsv.as_str()));
+    assert_eq!(unit.rows.len(), 1);
+    assert_eq!(unit.rows[0].values.join("\t"), expected_tsv);
+
+    let report = ExtractReport {
+        content: ExtractedContent {
+            headers: Vec::new(),
+            units: vec![unit],
+        },
+        ..ExtractReport::default()
+    };
+    let text_out = render_text(&report);
+    assert_eq!(
+        text_out.matches(&expected_tsv).count(),
+        1,
+        "render_text must emit 27-char worksheet TSV once, not twice:\n{text_out}"
+    );
+}
+
+/// Verifies `AOE-03R3` & `AOE-16` end-to-end through `extract_output` and
+/// `ExtractionOutput::render_markdown_full`:
+/// 1. Unordered parent + in-list `<w:br w:type="page"/>` + continuation + nested
+///    ordered child indents marker, continuation, and child by 2 spaces with full
+///    `--no-markers` parity.
+/// 2. Ordered single-digit (`1. `) parent indents nested children, continuations,
+///    and in-list `<page-break/>` markers by 3 spaces.
+/// 3. Ordered double-digit (`10. `) parent indents nested children by 4 spaces.
+///
+/// Accepts no parameters. Builds real DOCX ZIP archives, extracts through the
+/// public `extract_output` API, parses markers via `quick_xml`, and checks
+/// markers-on vs `--no-markers` block parity. Panics on any drift.
+#[test]
+fn docx_in_list_page_break_and_ordered_list_indentation_preserve_commonmark_parity() {
+    use glassbox_inspect::extract_output;
+    use glassbox_inspect::reports::ExtractionOutput;
+
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const DOCX_CT: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+    let assert_rich_no_markers_parity = |output: &ExtractionOutput| {
+        let with_markers = output.render_markdown_full(true, false);
+        let without_markers = output.render_markdown_full(false, false);
+        assert!(
+            parse_all_markers(&without_markers).is_empty()
+                && !without_markers.contains("<!-- bodymatter:v1"),
+            "--no-markers must emit zero bodymatter markers:\n{without_markers}"
+        );
+        let stripped_blocks: Vec<&str> = with_markers
+            .trim_end_matches('\n')
+            .split("\n\n")
+            .filter(|block| !block.is_empty() && match_marker_line(block).is_none())
+            .collect();
+        let no_marker_blocks: Vec<&str> = without_markers
+            .trim_end_matches('\n')
+            .split("\n\n")
+            .collect();
+        assert_eq!(
+            stripped_blocks, no_marker_blocks,
+            "stripping in-list markers must equal --no-markers:\nWITH:\n{with_markers}\nWITHOUT:\n{without_markers}"
+        );
+        assert_no_markers_parity(&output.report);
+    };
+
+    let dir = scratch("docx-list-cm");
+    let ct_xml = format!(
+        "<Types xmlns=\"{CT}\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/word/document.xml\" ContentType=\"{DOCX_CT}\"/>\
+         </Types>"
+    );
+    let root_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+         </Relationships>"
+    );
+    let doc_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rIdNum\" Type=\"{R}/numbering\" Target=\"numbering.xml\"/>\
+         </Relationships>"
+    );
+
+    // 1. Unordered parent + in-list explicit page break + continuation + nested ordered child (2 spaces).
+    let unord_numbering = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         </w:numbering>"
+    );
+    let unord_doc = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked top-level item</w:t><w:br w:type=\"page\"/><w:t>Continuation of checked item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Nested ordered child item</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let unord_path = write_zip_fixture(
+        &dir,
+        "unord_in_list_break.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &unord_numbering),
+            ("word/document.xml", &unord_doc),
+        ],
+    );
+    let unord_out = extract_output(&unord_path, &extract_options(NativeSelection::All));
+    let unord_md = unord_out.render_markdown_full(true, false);
+    assert_eq!(
+        unord_md,
+        concat!(
+            "- [x] Checked top-level item\n\n",
+            "  <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+            "  Continuation of checked item\n",
+            "  1. Nested ordered child item\n",
+        )
+    );
+    assert_eq!(
+        parse_all_markers(&unord_md),
+        vec![("page-break".into(), vec![("number".into(), "1".into())])]
+    );
+    assert_rich_no_markers_parity(&unord_out);
+
+    // 2. Ordered parent `1. ` + in-list break + continuation + nested ordered child (3 spaces)
+    //    AND ordered parent `10. ` + nested unordered child (4 spaces).
+    let ord_numbering = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:abstractNum w:abstractNumId=\"2\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"10\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         <w:num w:numId=\"2\"><w:abstractNumId w:val=\"2\"/></w:num>\
+         </w:numbering>"
+    );
+    let ord_doc = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked ordered item</w:t><w:br w:type=\"page\"/><w:t>Ordered continuation</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Nested ordered child</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>Separator paragraph</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Tenth ordered item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Nested bullet under ten</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let ord_path = write_zip_fixture(
+        &dir,
+        "ord_in_list_break.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &ord_numbering),
+            ("word/document.xml", &ord_doc),
+        ],
+    );
+    let ord_out = extract_output(&ord_path, &extract_options(NativeSelection::All));
+    let ord_md = ord_out.render_markdown_full(true, false);
+    assert_eq!(
+        ord_md,
+        concat!(
+            "1. [x] Checked ordered item\n\n",
+            "   <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+            "   Ordered continuation\n",
+            "   1. Nested ordered child\n\n",
+            "Separator paragraph\n\n",
+            "10. Tenth ordered item\n",
+            "    - Nested bullet under ten\n",
+        )
+    );
+    assert_eq!(
+        parse_all_markers(&ord_md),
+        vec![("page-break".into(), vec![("number".into(), "1".into())])]
+    );
+    assert_rich_no_markers_parity(&ord_out);
+}
+
+/// Verifies `AOE-17`: when an earlier worksheet slot was unreadable and compacted
+/// out of `metadata.schema_identifiers`, `render_markdown` emits the surviving
+/// unit's authoritative `unit.label` (`name="Second"`) rather than indexing into
+/// the compacted metadata slice (`name="Third"`).
+///
+/// Accepts no parameters. Constructs an [`ExtractReport`] for `--pages 2-2`
+/// with `schema_identifiers = ["Second", "Third"]` and `unit_index = 2,
+/// label = Some("Second")`, parses markers via `quick_xml`, and verifies
+/// `--no-markers` parity. Panics on mislabeled markers.
+#[test]
+fn worksheet_marker_uses_unit_label_when_earlier_slot_compacted() {
+    use glassbox_inspect::reports::{
+        Completeness, ContentRow, ContentUnit, ExtractedContent, FactSource, NativeUnit,
+        SchemaIdentifier, SchemaKind,
+    };
+
+    let mut report = ExtractReport {
+        content: ExtractedContent {
+            headers: Vec::new(),
+            units: vec![ContentUnit {
+                unit_index: 2,
+                unit: NativeUnit::Worksheet,
+                source_part: Some("xl/workbook.bin#sheet/2".into()),
+                marker_index: None,
+                label: Some("Second".into()),
+                start_ms: None,
+                end_ms: None,
+                completeness: Completeness::Exact,
+                provenance: Vec::new(),
+                text: Some("Col1\tCol2\n1\t2".into()),
+                rows: vec![
+                    ContentRow {
+                        row_index: 1,
+                        values: vec!["Col1".into(), "Col2".into()],
+                    },
+                    ContentRow {
+                        row_index: 2,
+                        values: vec!["1".into(), "2".into()],
+                    },
+                ],
+            }],
+        },
+        ..ExtractReport::default()
+    };
+    report.metadata.schema_identifiers = vec![
+        SchemaIdentifier {
+            kind: SchemaKind::Worksheet,
+            name: "Second".into(),
+            source: FactSource::NativeStructure,
+        },
+        SchemaIdentifier {
+            kind: SchemaKind::Worksheet,
+            name: "Third".into(),
+            source: FactSource::NativeStructure,
+        },
+    ];
+
+    let md = render_markdown(&report);
+    assert_eq!(
+        parse_all_markers(&md),
+        vec![(
+            "sheet".into(),
+            vec![
+                ("number".into(), "2".into()),
+                ("name".into(), "Second".into()),
+            ],
+        )]
+    );
+    assert!(
+        md.contains("<!-- bodymatter:v1 <sheet number=\"2\" name=\"Second\"/> -->"),
+        "expected sheet 2 marker to preserve unit.label `Second`:\n{md}"
+    );
+    assert!(
+        !md.contains("name=\"Third\""),
+        "sheet 2 marker must not shift to compacted metadata slot `Third`:\n{md}"
+    );
+    assert_no_markers_parity(&report);
+}
+
+/// Verifies `match_marker_line` enforces the exact `^ *<!-- bodymatter:v1 (<.*/>) -->$`
+/// consumer contract: column-0 and ASCII-space-indented lines match, while
+/// tab-indented, trailing-space, forged `&lt;!--`, and multi-line inputs are rejected.
+///
+/// Accepts no parameters. Panics if any positive or negative contract case diverges.
+#[test]
+fn match_marker_line_enforces_exact_space_indented_contract() {
+    assert_eq!(
+        match_marker_line("<!-- bodymatter:v1 <page-break number=\"1\"/> -->"),
+        Some("<page-break number=\"1\"/>")
+    );
+    assert_eq!(
+        match_marker_line("  <!-- bodymatter:v1 <page-break number=\"1\"/> -->"),
+        Some("<page-break number=\"1\"/>")
+    );
+    assert_eq!(
+        match_marker_line("   <!-- bodymatter:v1 <page-break number=\"2\"/> -->"),
+        Some("<page-break number=\"2\"/>")
+    );
+    assert_eq!(
+        match_marker_line("    <!-- bodymatter:v1 <page-break number=\"3\"/> -->"),
+        Some("<page-break number=\"3\"/>")
+    );
+
+    // Reject tabs, mixed space+tab, trailing whitespace, forged comments, and multi-line strings.
+    assert_eq!(
+        match_marker_line("\t<!-- bodymatter:v1 <page-break number=\"1\"/> -->"),
+        None
+    );
+    assert_eq!(
+        match_marker_line(" \t<!-- bodymatter:v1 <page-break number=\"1\"/> -->"),
+        None
+    );
+    assert_eq!(
+        match_marker_line("  <!-- bodymatter:v1 <page-break number=\"1\"/> --> "),
+        None
+    );
+    assert_eq!(
+        match_marker_line("<!-- bodymatter:v1 <page-break number=\"1\"/> -->\t"),
+        None
+    );
+    assert_eq!(
+        match_marker_line("  &lt;!-- bodymatter:v1 <page-break number=\"1\"/> -->"),
+        None
+    );
+    assert_eq!(
+        match_marker_line(
+            "<!-- bodymatter:v1 <page-break number=\"1\"/> -->\n<!-- bodymatter:v1 <page-break number=\"2\"/> -->"
+        ),
+        None
+    );
+}
+
+/// Verifies a real DOCX whose checked parent list item carries a footnote
+/// reference (`<w:footnoteReference w:id="1"/>`) defers `[^fn1]: ...` until
+/// after the nested ordered child and after the list closes (before a following
+/// blockquote), both standalone and with an intervening in-list `<w:br w:type="page"/>`
+/// preserving full `--no-markers` parity.
+///
+/// Accepts no parameters. Builds real DOCX ZIP archives, extracts through
+/// `extract_output`, asserts exact rendered Markdown, verifies `quick_xml`
+/// marker parsing, and checks markers-on vs `--no-markers` parity. Panics on
+/// mid-list footnote emission or nesting drift.
+#[test]
+fn docx_parent_list_footnote_defers_until_list_close_with_markers_parity() {
+    use glassbox_inspect::extract_output;
+
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const DOCX_CT: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+    let dir = scratch("docx-list-footnote");
+    let ct_xml = format!(
+        "<Types xmlns=\"{CT}\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/word/document.xml\" ContentType=\"{DOCX_CT}\"/>\
+         </Types>"
+    );
+    let root_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+         </Relationships>"
+    );
+    let doc_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rIdStyles\" Type=\"{R}/styles\" Target=\"styles.xml\"/>\
+         <Relationship Id=\"rIdNum\" Type=\"{R}/numbering\" Target=\"numbering.xml\"/>\
+         <Relationship Id=\"rIdFn\" Type=\"{R}/footnotes\" Target=\"footnotes.xml\"/>\
+         </Relationships>"
+    );
+    let styles_xml = format!(
+        "<w:styles xmlns:w=\"{W}\">\
+         <w:style w:type=\"paragraph\" w:styleId=\"Quote\"><w:name w:val=\"Quote\"/></w:style>\
+         </w:styles>"
+    );
+    let numbering_xml = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         </w:numbering>"
+    );
+    let footnotes_xml = format!(
+        "<w:footnotes xmlns:w=\"{W}\">\
+         <w:footnote w:id=\"1\"><w:p><w:r><w:t>Verified footnote on checked list parent.</w:t></w:r></w:p></w:footnote>\
+         </w:footnotes>"
+    );
+
+    // 1. Checked parent with footnote -> nested ordered child -> following blockquote.
+    let doc_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked top-level item</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Nested ordered child item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:pStyle w:val=\"Quote\"/></w:pPr>\
+           <w:r><w:t>Quoted compliance statement.</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let path = write_zip_fixture(
+        &dir,
+        "list_parent_footnote.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/styles.xml", &styles_xml),
+            ("word/numbering.xml", &numbering_xml),
+            ("word/footnotes.xml", &footnotes_xml),
+            ("word/document.xml", &doc_xml),
+        ],
+    );
+    let out = extract_output(&path, &extract_options(NativeSelection::All));
+    assert_eq!(out.report.metadata.status, OperationStatus::Complete);
+    let expected = concat!(
+        "- [x] Checked top-level item[^fn1]\n",
+        "  1. Nested ordered child item\n\n",
+        "[^fn1]: Verified footnote on checked list parent.\n\n",
+        "> Quoted compliance statement.\n",
+    );
+    assert_eq!(out.render_markdown_full(true, false), expected);
+    assert_eq!(out.render_markdown_full(false, false), expected);
+    assert_no_markers_parity(&out.report);
+
+    // 2. Checked parent with footnote + in-list explicit page break + continuation + nested child + blockquote.
+    let doc_break_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked top-level item</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r>\
+           <w:r><w:br w:type=\"page\"/><w:t>Continuation after break</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Nested ordered child item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:pStyle w:val=\"Quote\"/></w:pPr>\
+           <w:r><w:t>Quoted compliance statement.</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let break_path = write_zip_fixture(
+        &dir,
+        "list_parent_footnote_with_break.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/styles.xml", &styles_xml),
+            ("word/numbering.xml", &numbering_xml),
+            ("word/footnotes.xml", &footnotes_xml),
+            ("word/document.xml", &doc_break_xml),
+        ],
+    );
+    let break_out = extract_output(&break_path, &extract_options(NativeSelection::All));
+    assert_eq!(break_out.report.metadata.status, OperationStatus::Complete);
+    let break_md = break_out.render_markdown_full(true, false);
+    assert_eq!(
+        break_md,
+        concat!(
+            "- [x] Checked top-level item[^fn1]\n\n",
+            "  <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+            "  Continuation after break\n",
+            "  1. Nested ordered child item\n\n",
+            "[^fn1]: Verified footnote on checked list parent.\n\n",
+            "> Quoted compliance statement.\n",
+        )
+    );
+    assert_eq!(
+        parse_all_markers(&break_md),
+        vec![("page-break".into(), vec![("number".into(), "1".into())])]
+    );
+    assert_eq!(
+        break_out.render_markdown_full(false, false),
+        concat!(
+            "- [x] Checked top-level item[^fn1]\n\n",
+            "  Continuation after break\n",
+            "  1. Nested ordered child item\n\n",
+            "[^fn1]: Verified footnote on checked list parent.\n\n",
+            "> Quoted compliance statement.\n",
+        )
+    );
+    assert_no_markers_parity(&break_out.report);
+}
+
+/// Verifies CommonMark §5.2 preservation for nested ordered DOCX lists starting
+/// above `1` via both `<w:start w:val="2"/>` and `<w:lvlOverride>` /
+/// `<w:startOverride w:val="7"/>` (plus `<w:start w:val="7"/>` after an in-list
+/// page break), while keeping `start="1"`, same-list siblings, and returns from
+/// nested grandchildren tight with exact `--no-markers` parity.
+///
+/// Accepts no parameters. Builds real DOCX ZIP archives, extracts through
+/// `extract_output`, validates markers via `quick_xml`, and asserts exact
+/// rendered Markdown for both default markers and `--no-markers`. Panics on any
+/// blank-line, numbering, indentation, or parity regression.
+#[test]
+fn docx_nested_ordered_lists_starting_above_one_preserve_commonmark_and_parity() {
+    use glassbox_inspect::extract_output;
+
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const DOCX_CT: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+    let dir = scratch("docx-ordered-start-gt1");
+    let ct_xml = format!(
+        "<Types xmlns=\"{CT}\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/word/document.xml\" ContentType=\"{DOCX_CT}\"/>\
+         </Types>"
+    );
+    let root_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+         </Relationships>"
+    );
+    let doc_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rIdNum\" Type=\"{R}/numbering\" Target=\"numbering.xml\"/>\
+         </Relationships>"
+    );
+
+    // numId 1: bullet parent -> decimal child `<w:start w:val="2"/>` -> bullet grandchild.
+    // numId 2: ordered parent (`1.`) -> decimal child overridden via `<w:lvlOverride>` / `<w:startOverride w:val="7"/>`.
+    // numId 3: bullet parent + in-list `<w:br w:type="page"/>` + continuation -> decimal child `<w:start w:val="7"/>`.
+    let numbering_xml = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"2\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+           <w:lvl w:ilvl=\"2\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:abstractNum w:abstractNumId=\"2\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:abstractNum w:abstractNumId=\"3\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"7\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         <w:num w:numId=\"2\"><w:abstractNumId w:val=\"2\"/>\
+           <w:lvlOverride w:ilvl=\"1\"><w:startOverride w:val=\"7\"/></w:lvlOverride>\
+         </w:num>\
+         <w:num w:numId=\"3\"><w:abstractNumId w:val=\"3\"/></w:num>\
+         </w:numbering>"
+    );
+    let doc_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Bullet parent</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Child starting at two</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Child three</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"2\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Grandchild bullet</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Child four after grandchild</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>Divider paragraph</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Ordered parent</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Overridden child seven</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Overridden child eight</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>Second divider</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"3\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked parent</w:t><w:br w:type=\"page\"/><w:t>Parent continuation</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"3\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Child seven after break</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let path = write_zip_fixture(
+        &dir,
+        "nested_ordered_start_gt1.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &numbering_xml),
+            ("word/document.xml", &doc_xml),
+        ],
+    );
+
+    let out = extract_output(&path, &extract_options(NativeSelection::All));
+    assert_eq!(out.report.metadata.status, OperationStatus::Complete);
+    let md_with = out.render_markdown_full(true, false);
+    assert_eq!(
+        md_with,
+        concat!(
+            "- Bullet parent\n\n",
+            "  2. Child starting at two\n",
+            "  3. Child three\n",
+            "     - Grandchild bullet\n",
+            "  4. Child four after grandchild\n\n",
+            "Divider paragraph\n\n",
+            "1. Ordered parent\n\n",
+            "   7. Overridden child seven\n",
+            "   8. Overridden child eight\n\n",
+            "Second divider\n\n",
+            "- [x] Checked parent\n\n",
+            "  <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+            "  Parent continuation\n\n",
+            "  7. Child seven after break\n",
+        )
+    );
+    assert_eq!(
+        parse_all_markers(&md_with),
+        vec![("page-break".into(), vec![("number".into(), "1".into())])]
+    );
+    let md_without = out.render_markdown_full(false, false);
+    assert_eq!(
+        md_without,
+        concat!(
+            "- Bullet parent\n\n",
+            "  2. Child starting at two\n",
+            "  3. Child three\n",
+            "     - Grandchild bullet\n",
+            "  4. Child four after grandchild\n\n",
+            "Divider paragraph\n\n",
+            "1. Ordered parent\n\n",
+            "   7. Overridden child seven\n",
+            "   8. Overridden child eight\n\n",
+            "Second divider\n\n",
+            "- [x] Checked parent\n\n",
+            "  Parent continuation\n\n",
+            "  7. Child seven after break\n",
+        )
+    );
+    assert!(parse_all_markers(&md_without).is_empty());
+    assert_no_markers_parity(&out.report);
 }

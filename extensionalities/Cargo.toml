@@ -6,6 +6,9 @@ members = ["crates/litx", "crates/litx-inspect", "crates/litx-calc"]
 edition = "2024"
 license = "Apache-2.0"
 
+[patch.crates-io]
+pdf-inspector = { path = "crates/pdf-inspector-stub" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

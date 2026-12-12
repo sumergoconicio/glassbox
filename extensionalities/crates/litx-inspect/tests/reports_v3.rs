@@ -2116,3 +2116,44 @@ fn tier_a_magic_detection_and_extract_early_stop_on_models_and_arrow() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Verifies external callers can construct `ExtractReportV3` using both full
+/// struct literals and struct update syntax with zero private fields and
+/// unchanged schema v3 JSON (`AOE-09`).
+///
+/// Accepts no parameters. Constructs `ExtractReportV3` directly from this
+/// external integration test crate via full literal and `..base` update syntax
+/// and asserts byte-identical JSON round-trip. Panics on schema drift.
+#[test]
+fn extract_report_v3_allows_external_struct_literal_and_update_construction() {
+    use glassbox_inspect::reports::{ExtractedContent, SelectionReport};
+
+    let base_meta = inspect_to_v3(&MetadataReport::default(), false);
+    let constructed = ExtractReportV3 {
+        schema_version: REPORT_SCHEMA_VERSION_V3,
+        kind: "extract".to_owned(),
+        status: OperationStatus::Complete,
+        completeness: Completeness::Exact,
+        metadata: base_meta,
+        selection: SelectionReport::default(),
+        content: ExtractedContent::default(),
+        diagnostics: Vec::new(),
+        artifacts: Vec::new(),
+        provenance: None,
+        media: None,
+    };
+    let updated = ExtractReportV3 {
+        status: OperationStatus::Partial,
+        completeness: Completeness::Partial,
+        ..constructed.clone()
+    };
+    assert_eq!(constructed.status, OperationStatus::Complete);
+    assert_eq!(updated.status, OperationStatus::Partial);
+    assert_eq!(updated.completeness, Completeness::Partial);
+    assert_eq!(updated.schema_version, REPORT_SCHEMA_VERSION_V3);
+
+    let json = serde_json::to_string(&updated).unwrap();
+    assert!(!json.contains("rich_companion"));
+    let decoded: ExtractReportV3 = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, updated);
+}

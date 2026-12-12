@@ -1,6 +1,7 @@
 //! Module: glassbox-inspect integration tests.
 //! File: pdf.rs.
-//! Responsibility: Exercise PDF inspection and extraction behavior, including `/PageLabels` propagation.
+//! Responsibility: Exercise PDF inspection, extraction, `/PageLabels` propagation, spatial text parity,
+//! and rich PDF Markdown projection with OCR provenance and anti-forgery escaping (V-AOE-05).
 use glassbox_inspect::reports::{ExtractOptions, OcrOptions, OperationStatus};
 use glassbox_inspect::{InspectOptions, extract, extract_transitional as inspect};
 use std::path::PathBuf;
@@ -775,4 +776,682 @@ fn pdf_extract_populates_page_labels_from_catalog() {
         },
     );
     assert!(unlabeled.content.units.iter().all(|u| u.label.is_none()));
+}
+
+/// Escapes parentheses and backslashes inside a PDF literal string `(...)`.
+///
+/// Accepts raw ASCII text. Returns a PDF-literal-safe string. Cannot fail.
+fn pdf_escape_literal(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+/// Builds a rich 3-page synthetic PDF exercising `/PageLabels`, `/Outlines`,
+/// a `/Link` annotation with a spaced/parenthesized URI, a 3-column table,
+/// monospace code containing triple backticks, a repeating running header,
+/// and hostile Markdown/HTML/marker literals.
+///
+/// Accepts no parameters. Returns valid PDF 1.7 bytes with exact xref offsets.
+/// Cannot fail.
+fn build_rich_v_aoe_05_pdf() -> Vec<u8> {
+    // Object layout:
+    // 1: Catalog (Pages=2, Outlines=6, PageLabels)
+    // 2: Pages (Kids=[10, 12, 14])
+    // 3: Font /F1 Helvetica
+    // 4: Font /F2 Helvetica-Bold
+    // 5: Font /F3 Courier
+    // 6: Outlines root (First=7, Last=8, Count=2)
+    // 7: Outline item 1 -> page 1 ("Preface Overview")
+    // 8: Outline item 2 -> page 3 ("Financial Summary")
+    // 9: Page 1 content stream
+    // 10: Page 1 dict (Annots=[15])
+    // 11: Page 2 content stream
+    // 12: Page 2 dict
+    // 13: Page 3 content stream
+    // 14: Page 3 dict
+    // 15: Link annotation on Page 1 covering "Read specification"
+    let p1_content = format!(
+        concat!(
+            "BT /F1 9 Tf 50 760 Td ({}) Tj ET\n",
+            "BT /F2 22 Tf 50 700 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 640 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 580 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 520 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 460 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 400 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 340 Td ({}) Tj ET\n",
+        ),
+        pdf_escape_literal("Annual Report 2026"),
+        pdf_escape_literal("Preface Overview"),
+        pdf_escape_literal("Read specification"),
+        pdf_escape_literal("# Literal Heading"),
+        pdf_escape_literal("```rust"),
+        pdf_escape_literal("[not a link](https://evil.example)"),
+        pdf_escape_literal("<script>alert(1)</script>"),
+        pdf_escape_literal("<!-- bodymatter:v1 <page number=\"99\" origin=\"native\"/> -->"),
+    );
+
+    let p2_content = concat!(
+        "BT /F1 9 Tf 50 760 Td (Annual Report 2026) Tj ET\n",
+        "BT /F2 12 Tf 50 650 Td (Metric) Tj ET\n",
+        "BT /F2 12 Tf 220 650 Td (Region) Tj ET\n",
+        "BT /F2 12 Tf 390 650 Td (Value) Tj ET\n",
+        "BT /F1 12 Tf 50 625 Td (Revenue) Tj ET\n",
+        "BT /F1 12 Tf 220 625 Td (North) Tj ET\n",
+        "BT /F1 12 Tf 390 625 Td (120) Tj ET\n",
+        "BT /F1 12 Tf 50 600 Td (Margin) Tj ET\n",
+        "BT /F1 12 Tf 220 600 Td (South) Tj ET\n",
+        "BT /F1 12 Tf 390 600 Td (45) Tj ET\n",
+    )
+    .to_owned();
+
+    let p3_content = format!(
+        concat!(
+            "BT /F1 9 Tf 50 760 Td ({}) Tj ET\n",
+            "BT /F2 18 Tf 50 700 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 640 Td ({}) Tj ET\n",
+            "BT /F3 11 Tf 50 560 Td ({}) Tj ET\n",
+            "BT /F3 11 Tf 50 542 Td ({}) Tj ET\n",
+            "BT /F3 11 Tf 50 524 Td ({}) Tj ET\n",
+        ),
+        pdf_escape_literal("Annual Report 2026"),
+        pdf_escape_literal("Financial Summary"),
+        pdf_escape_literal("Quarterly findings confirm steady expansion across all regions."),
+        pdf_escape_literal("fn ok() -> i32 {"),
+        pdf_escape_literal("    // ``` fence inside code"),
+        pdf_escape_literal("    42 }"),
+    );
+
+    let resources = "<< /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >>";
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /PageLabels << /Nums [ 0 << /S /r /St 1 >> 2 << /S /D /St 1 >> ] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [10 0 R 12 0 R 14 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec(),
+        b"<< /Type /Outlines /First 7 0 R /Last 8 0 R /Count 2 >>".to_vec(),
+        b"<< /Title (Preface Overview) /Parent 6 0 R /Next 8 0 R /Dest [10 0 R /XYZ 0 720 0] >>".to_vec(),
+        b"<< /Title (Financial Summary) /Parent 6 0 R /Prev 7 0 R /Dest [14 0 R /XYZ 0 720 0] >>".to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{p1_content}endstream",
+            p1_content.len()
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 9 0 R /Annots [15 0 R] >>"
+        )
+        .into_bytes(),
+        format!(
+            "<< /Length {} >>\nstream\n{p2_content}endstream",
+            p2_content.len()
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 11 0 R >>"
+        )
+        .into_bytes(),
+        format!(
+            "<< /Length {} >>\nstream\n{p3_content}endstream",
+            p3_content.len()
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 13 0 R >>"
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Annot /Subtype /Link /Rect [45 635 210 658] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+            pdf_escape_literal("https://example.com/spec v1 (draft).pdf")
+        )
+        .into_bytes(),
+    ];
+
+    let mut raw = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (idx, obj) in objects.iter().enumerate() {
+        offsets.push(raw.len());
+        raw.extend(format!("{} 0 obj\n", idx + 1).into_bytes());
+        raw.extend(obj);
+        raw.extend(b"\nendobj\n");
+    }
+    let xref = raw.len();
+    raw.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
+    for offset in &offsets[1..] {
+        raw.extend(format!("{offset:010} 00000 n \n").into_bytes());
+    }
+    raw.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        )
+        .into_bytes(),
+    );
+    raw
+}
+
+/// Computes the exact upstream `liteparse::stages::project` baseline spatial text
+/// for `target_pages` of `pdf_bytes`.
+///
+/// Accepts raw PDF bytes and optional 1-based target page slice. Returns
+/// `(page_number, spatial_text)` pairs in source order. Panics on PDFium open
+/// or extraction failure.
+fn liteparse_spatial_baseline(
+    pdf_bytes: &[u8],
+    target_pages: Option<&[u32]>,
+) -> Vec<(usize, String)> {
+    use liteparse::{extract::ExtractionOutputOptions, stages, types::PdfInput};
+
+    let input = PdfInput::Bytes(pdf_bytes.to_vec());
+    let library = stages::Library::init();
+    let document = stages::open(&library, &input, None, &[]).expect("open baseline pdf");
+    let max_pages = target_pages.map_or(usize::MAX, <[u32]>::len);
+    let extracted = stages::extract(
+        &document,
+        &stages::ExtractRequest {
+            target_pages,
+            max_pages,
+            extract_links: true,
+            output: ExtractionOutputOptions {
+                continue_on_page_error: true,
+                emit_word_boxes: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("extract baseline pdf");
+    drop(document);
+    stages::project(extracted.pages)
+        .into_iter()
+        .map(|page| (page.page_number, page.text))
+        .collect()
+}
+
+/// Verifies V-AOE-05 full-document native rich PDF Markdown projection:
+/// - spatial `ContentUnit.text` matches `stages::project` baseline verbatim;
+/// - `/PageLabels`, physical page ordinals, and `origin="native"` survive;
+/// - authentic headings (including outline-backed), context-escaped spaced/parenthesized
+///   hyperlinks, GFM pipe tables, and collision-safe code fences are emitted;
+/// - hostile literals (`#`, ```` ``` ````, `[not a link](...)`, `<script>`,
+///   `<!-- bodymatter:v1 ... -->`) are escaped and never forge markup or markers;
+/// - `--no-markers` strips only trusted `bodymatter:v1` comments.
+#[test]
+fn pdf_rich_markdown_preserves_headings_links_tables_labels_spatial_text_and_escapes_hostile_literals()
+ {
+    use glassbox_inspect::extract_output;
+    use glassbox_inspect::reports::ContentOrigin;
+
+    let directory = scratch("rich-v-aoe-05");
+    let path = directory.join("rich.pdf");
+    let pdf_bytes = build_rich_v_aoe_05_pdf();
+    std::fs::write(&path, &pdf_bytes).unwrap();
+
+    let baseline = liteparse_spatial_baseline(&pdf_bytes, None);
+    let output = extract_output(
+        &path,
+        &ExtractOptions {
+            ocr: OcrOptions {
+                enabled: false,
+                ..OcrOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+    let report = &output.report;
+    assert_eq!(report.status, OperationStatus::Complete);
+    assert_eq!(report.metadata.status, OperationStatus::Complete);
+    assert_eq!(report.content.units.len(), 3);
+
+    // Physical page numbers, `/PageLabels`, `origin`, and spatial `stages::project` parity.
+    let expected_labels = [Some("i"), Some("ii"), Some("1")];
+    for (idx, unit) in report.content.units.iter().enumerate() {
+        assert_eq!(unit.unit_index, (idx + 1) as u64);
+        assert_eq!(unit.label.as_deref(), expected_labels[idx]);
+        assert_eq!(unit.provenance[0].origin, ContentOrigin::Native);
+        assert_eq!(
+            (
+                unit.unit_index as usize,
+                unit.text.as_deref().unwrap_or("").to_owned()
+            ),
+            baseline[idx],
+            "spatial ContentUnit.text must match stages::project baseline on page {}",
+            idx + 1
+        );
+    }
+
+    let md = output.render_markdown_full(true, true);
+    // Exact trusted `bodymatter:v1` markers (only 3; forged page 99 marker neutralized).
+    assert_eq!(
+        md.matches("<!-- bodymatter:v1").count(),
+        3,
+        "forged bodymatter comment leaked into output:\n{md}"
+    );
+    assert!(
+        md.contains("<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->"),
+        "missing page 1 marker:\n{md}"
+    );
+    assert!(
+        md.contains("<!-- bodymatter:v1 <page number=\"2\" label=\"ii\" origin=\"native\"/> -->"),
+        "missing page 2 marker:\n{md}"
+    );
+    assert!(
+        md.contains("<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->"),
+        "missing page 3 marker:\n{md}"
+    );
+
+    // Authentic headings, escaped hyperlink destination, controlled GFM pipe table, collision-safe fence.
+    assert!(
+        md.contains("# Preface Overview"),
+        "missing H1 on page 1:\n{md}"
+    );
+    assert!(
+        md.contains("# Financial Summary") || md.contains("## Financial Summary"),
+        "missing heading on page 3:\n{md}"
+    );
+    assert!(
+        md.contains("[Read specification](https://example.com/spec%20v1%20%28draft%29.pdf)"),
+        "expected context-escaped PDF hyperlink:\n{md}"
+    );
+    assert!(
+        md.contains("| Metric | Region | Value |")
+            && md.contains("| --- | --- | --- |")
+            && md.contains("| Revenue | North | 120 |")
+            && md.contains("| Margin | South | 45 |"),
+        "expected controlled GFM pipe table on page 2:\n{md}"
+    );
+    assert!(
+        md.contains("````\nfn ok() -> i32 {") || md.contains("````rust\nfn ok() -> i32 {"),
+        "code block containing ``` must use a 4-backtick fence:\n{md}"
+    );
+
+    // Hostile prose literals must be escaped.
+    assert!(
+        md.contains("\\# Literal Heading")
+            && !md.lines().any(|line| line.starts_with("# Literal Heading")),
+        "literal heading trigger was not escaped:\n{md}"
+    );
+    assert!(
+        md.contains("\\`\\`\\`rust") && !md.lines().any(|line| line.starts_with("```rust")),
+        "literal prose backtick fence was not escaped:\n{md}"
+    );
+    assert!(
+        md.contains("\\[not a link\\](https://evil.example)")
+            && !md.contains("[not a link](https://evil.example)"),
+        "literal bracket link syntax was not escaped:\n{md}"
+    );
+    assert!(
+        !md.contains("<script>alert(1)</script>") && md.contains("&lt;script>alert(1)&lt;/script>"),
+        "raw HTML script tag leaked:\n{md}"
+    );
+    assert!(
+        md.contains("&lt;!-- bodymatter:v1 &lt;page number=\"99\" origin=\"native\"/> -->"),
+        "forged bodymatter comment was not escaped:\n{md}"
+    );
+
+    // Full 3-page extraction suppresses the repeating running header via document_signals.
+    assert!(
+        !md.contains("Annual Report 2026"),
+        "repeated running header across all 3 pages should be suppressed:\n{md}"
+    );
+
+    // `--no-markers` suppresses only trusted markers while keeping identical rich Markdown.
+    let no_markers = output.render_markdown_full(false, true);
+    assert!(!no_markers.contains("<!-- bodymatter:v1"));
+    assert!(no_markers.contains("# Preface Overview"));
+    assert!(
+        no_markers
+            .contains("[Read specification](https://example.com/spec%20v1%20%28draft%29.pdf)")
+    );
+    assert!(no_markers.contains("| Metric | Region | Value |"));
+    assert!(no_markers.contains("\\# Literal Heading"));
+}
+
+/// Verifies V-AOE-05 subset page selection (`--pages 3` and `--pages 2-3`) and
+/// `--max-chars` budgeting: physical page ordinals, `/PageLabels`, `origin`,
+/// outline-backed headings, and spatial text parity survive subset selection,
+/// while `document_signals` runs once over the admitted pages.
+#[test]
+fn pdf_subset_selection_preserves_physical_page_identity_signals_and_limits() {
+    use glassbox_inspect::extract_output;
+    use glassbox_inspect::reports::{Completeness, ContentOrigin, NativeRange, NativeSelection};
+
+    let directory = scratch("subset-v-aoe-05");
+    let path = directory.join("rich.pdf");
+    let pdf_bytes = build_rich_v_aoe_05_pdf();
+    std::fs::write(&path, &pdf_bytes).unwrap();
+
+    // Single-page subset `--pages 3`: physical ordinal 3, label "1", outline heading intact.
+    let page3_baseline = liteparse_spatial_baseline(&pdf_bytes, Some(&[3]));
+    let page3_out = extract_output(
+        &path,
+        &ExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 3, end: 3 }],
+            },
+            ocr: OcrOptions {
+                enabled: false,
+                ..OcrOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+    let page3 = &page3_out.report;
+    assert_eq!(page3.status, OperationStatus::Complete);
+    assert_eq!(page3.content.units.len(), 1);
+    assert_eq!(page3.content.units[0].unit_index, 3);
+    assert_eq!(page3.content.units[0].label.as_deref(), Some("1"));
+    assert_eq!(
+        page3.content.units[0].provenance[0].origin,
+        ContentOrigin::Native
+    );
+    assert_eq!(
+        page3.content.units[0].text.as_deref(),
+        Some(page3_baseline[0].1.as_str())
+    );
+    let page3_md = page3_out.render_markdown_full(true, true);
+    assert!(
+        page3_md
+            .contains("<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->"),
+        "subset page 3 marker drifted:\n{page3_md}"
+    );
+    assert!(
+        page3_md.contains("# Financial Summary") || page3_md.contains("## Financial Summary"),
+        "outline heading missing on subset page 3:\n{page3_md}"
+    );
+    // On a 1-page admitted subset, cross-page repetition does not trigger, confirming
+    // document_signals runs over the admitted pages while physical identity stays stable.
+    assert!(
+        page3_md.contains("Annual Report 2026"),
+        "expected single-page subset signals to retain non-repeating header line:\n{page3_md}"
+    );
+
+    // Multi-page subset `--pages 2-3`: document_signals runs once across pages 2..=3.
+    let subset23_baseline = liteparse_spatial_baseline(&pdf_bytes, Some(&[2, 3]));
+    let subset23_out = extract_output(
+        &path,
+        &ExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 2, end: 3 }],
+            },
+            ocr: OcrOptions {
+                enabled: false,
+                ..OcrOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+    let subset23 = &subset23_out.report;
+    assert_eq!(subset23.status, OperationStatus::Complete);
+    assert_eq!(subset23.content.units.len(), 2);
+    assert_eq!(subset23.content.units[0].unit_index, 2);
+    assert_eq!(subset23.content.units[0].label.as_deref(), Some("ii"));
+    assert_eq!(subset23.content.units[1].unit_index, 3);
+    assert_eq!(subset23.content.units[1].label.as_deref(), Some("1"));
+    assert_eq!(
+        subset23.content.units[0].text.as_deref(),
+        Some(subset23_baseline[0].1.as_str())
+    );
+    assert_eq!(
+        subset23.content.units[1].text.as_deref(),
+        Some(subset23_baseline[1].1.as_str())
+    );
+    let subset23_md = subset23_out.render_markdown_full(true, true);
+    assert!(
+        subset23_md
+            .contains("<!-- bodymatter:v1 <page number=\"2\" label=\"ii\" origin=\"native\"/> -->")
+            && subset23_md.contains(
+                "<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->"
+            ),
+        "subset 2-3 markers drifted:\n{subset23_md}"
+    );
+    assert!(
+        subset23_md.contains("| Metric | Region | Value |"),
+        "table missing in subset 2-3:\n{subset23_md}"
+    );
+    assert!(
+        !subset23_md.contains("Annual Report 2026"),
+        "2-page admitted subset should suppress repeated header via single document_signals pass:\n{subset23_md}"
+    );
+
+    // Tight `--max-chars` truncates both spatial text and rich Markdown cleanly with partial marker.
+    let capped_out = extract_output(
+        &path,
+        &ExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 3, end: 3 }],
+            },
+            max_chars: 20,
+            ocr: OcrOptions {
+                enabled: false,
+                ..OcrOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+    let capped = &capped_out.report;
+    assert_eq!(capped.status, OperationStatus::Partial);
+    assert_eq!(capped.content.units[0].completeness, Completeness::Partial);
+    assert!(
+        capped.content.units[0]
+            .text
+            .as_deref()
+            .is_some_and(|text| text.chars().count() <= 20)
+    );
+    let capped_md = capped_out.render_markdown_full(true, true);
+    assert!(
+        capped_md.contains(
+            "<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\" completeness=\"partial\"/> -->"
+        ),
+        "expected partial completeness flag on capped page 3 marker:\n{capped_md}"
+    );
+}
+
+/// Verifies live Tesseract OCR rich PDF Markdown preserves `origin="native"` and
+/// `origin="ocr"` markers alongside spatial text when local `eng.traineddata` is installed.
+#[test]
+#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
+fn pdf_live_ocr_rich_markdown_preserves_native_and_ocr_origins() {
+    use glassbox_inspect::extract_output;
+    use glassbox_inspect::reports::ContentOrigin;
+
+    let directory = scratch("live-ocr-rich");
+    let path = directory.join("mixed-rich.pdf");
+    let dense =
+        "Native digital page content proving native origin survives alongside OCR. ".repeat(6);
+    synthetic_pdf(&path, &[Some(dense), None], Some(&text_jpeg(&directory)));
+
+    let output = extract_output(
+        &path,
+        &ExtractOptions {
+            ocr: OcrOptions {
+                enabled: true,
+                language: "eng".to_owned(),
+                ..OcrOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+    let report = &output.report;
+    assert_eq!(report.status, OperationStatus::Complete);
+    assert_eq!(report.content.units.len(), 2);
+    assert_eq!(
+        report.content.units[0].provenance[0].origin,
+        ContentOrigin::Native
+    );
+    assert_eq!(
+        report.content.units[1].provenance[0].origin,
+        ContentOrigin::Ocr
+    );
+
+    let md = output.render_markdown_full(true, true);
+    assert!(md.contains("<!-- bodymatter:v1 <page number=\"1\" origin=\"native\"/> -->"));
+    assert!(md.contains("<!-- bodymatter:v1 <page number=\"2\" origin=\"ocr\"/> -->"));
+    assert!(md.contains("Native PDF"));
+}
+
+/// Builds a single-page synthetic PDF containing a 3-column table whose cells carry:
+/// - mixed unlinked prefix + linked span + unlinked suffix (`"See Docs for details"`),
+/// - two distinct link destinations in the same cell (`"Alpha"` and `"Beta"`), and
+/// - pipe/`<` cell literals alongside a link whose URI requires contextual escaping.
+///
+/// Accepts no parameters. Returns valid PDF 1.7 bytes with exact xref offsets.
+/// Cannot fail.
+fn build_mixed_link_table_pdf() -> Vec<u8> {
+    let page_content = format!(
+        concat!(
+            "BT /F2 12 Tf 50 650 Td ({}) Tj ET\n",
+            "BT /F2 12 Tf 200 650 Td ({}) Tj ET\n",
+            "BT /F2 12 Tf 420 650 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 625 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 200 625 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 226 625 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 258 625 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 420 625 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 600 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 200 600 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 236 600 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 420 600 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 50 575 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 200 575 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 259 575 Td ({}) Tj ET\n",
+            "BT /F1 12 Tf 420 575 Td ({}) Tj ET\n",
+        ),
+        pdf_escape_literal("Kind"),
+        pdf_escape_literal("Reference"),
+        pdf_escape_literal("Status"),
+        pdf_escape_literal("Mixed"),
+        pdf_escape_literal("See"),
+        pdf_escape_literal("Docs"),
+        pdf_escape_literal("for details"),
+        pdf_escape_literal("Active"),
+        pdf_escape_literal("Dual"),
+        pdf_escape_literal("Alpha"),
+        pdf_escape_literal("Beta"),
+        pdf_escape_literal("OK"),
+        pdf_escape_literal("Escaped"),
+        pdf_escape_literal("Note | <x>"),
+        pdf_escape_literal("Ref"),
+        pdf_escape_literal("Safe"),
+    );
+
+    let resources = "<< /Font << /F1 3 0 R /F2 4 0 R >> >>";
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{page_content}endstream",
+            page_content.len()
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 5 0 R /Annots [7 0 R 8 0 R 9 0 R 10 0 R] >>"
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Annot /Subtype /Link /Rect [224 622 255 638] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+            pdf_escape_literal("https://example.invalid/docs")
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Annot /Subtype /Link /Rect [198 597 233 613] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+            pdf_escape_literal("https://example.invalid/a")
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Annot /Subtype /Link /Rect [234 597 263 613] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+            pdf_escape_literal("https://example.invalid/b")
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Annot /Subtype /Link /Rect [257 572 281 588] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+            pdf_escape_literal("https://example.invalid/ref (1)|x")
+        )
+        .into_bytes(),
+    ];
+
+    let mut raw = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (idx, obj) in objects.iter().enumerate() {
+        offsets.push(raw.len());
+        raw.extend(format!("{} 0 obj\n", idx + 1).into_bytes());
+        raw.extend(obj);
+        raw.extend(b"\nendobj\n");
+    }
+    let xref = raw.len();
+    raw.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
+    for offset in &offsets[1..] {
+        raw.extend(format!("{offset:010} 00000 n \n").into_bytes());
+    }
+    raw.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        )
+        .into_bytes(),
+    );
+    raw
+}
+
+/// Verifies PDF table cells preserve mixed unlinked/linked spans and multiple distinct
+/// hyperlink destinations in the same cell while escaping pipes, `<`, and link URIs.
+///
+/// Accepts no parameters. Extracts [`build_mixed_link_table_pdf`] through the public
+/// `extract_output` API and renders rich Markdown via `ExtractionOutput::render_markdown_full`.
+/// Panics if any cell link is dropped, unlinked prose is wrapped in a link, or table-cell
+/// escaping fails.
+#[test]
+fn pdf_table_cells_preserve_mixed_linked_spans_and_multiple_distinct_urls() {
+    use glassbox_inspect::extract_output;
+
+    let directory = scratch("mixed-link-table");
+    let path = directory.join("mixed-link-table.pdf");
+    let pdf_bytes = build_mixed_link_table_pdf();
+    std::fs::write(&path, &pdf_bytes).unwrap();
+
+    let output = extract_output(
+        &path,
+        &ExtractOptions {
+            ocr: OcrOptions {
+                enabled: false,
+                ..OcrOptions::default()
+            },
+            ..ExtractOptions::default()
+        },
+    );
+    let report = &output.report;
+    assert_eq!(report.status, OperationStatus::Complete);
+    assert_eq!(report.metadata.status, OperationStatus::Complete);
+    assert_eq!(report.content.units.len(), 1);
+
+    let md = output.render_markdown_full(true, true);
+    assert!(
+        md.contains("| Kind | Reference | Status |") && md.contains("| --- | --- | --- |"),
+        "expected GFM pipe table header:\n{md}"
+    );
+    assert!(
+        md.contains("| Mixed | See [Docs](https://example.invalid/docs) for details | Active |"),
+        "mixed unlinked + linked + unlinked cell failed:\n{md}"
+    );
+    assert!(
+        !md.contains("[See Docs for details]("),
+        "plain prefix/suffix around linked span must stay unlinked:\n{md}"
+    );
+    assert!(
+        md.contains(
+            "| Dual | [Alpha](https://example.invalid/a) [Beta](https://example.invalid/b) | OK |"
+        ),
+        "multi-link cell with two distinct destinations failed:\n{md}"
+    );
+    assert!(
+        md.contains(
+            "| Escaped | Note \\| &lt;x> [Ref](https://example.invalid/ref%20%281%29%7Cx) | Safe |"
+        ),
+        "table-cell pipe, angle-bracket, and destination escaping failed:\n{md}"
+    );
 }

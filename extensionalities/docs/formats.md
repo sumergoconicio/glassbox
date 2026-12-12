@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Guide"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH859QZ4H83EXA9HRA7"
-tags: ["formats", "limits", "identifies", "implies", "lists", "classifies", "overrides", "signatures", "ollama", "runs"]
+tags: ["formats", "limits", "identifies", "implies", "classifies", "overrides", "signatures", "ollama", "runs", "root"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -32,9 +32,9 @@ When byte detection is inconclusive, the longest known suffix decides (`tar.gz`,
 Unknown or missing suffixes map to `other`.
 
 - `pdf` (`pdf`)
-- `office_docs` (`doc`, `docx`, `odt`, `rtf`, `pages`)
-- `presentations` (`ppt`, `pptx`, `odp`, `key`)
-- `spreadsheets` (`xls`, `xlsx`, `xlsm`, `ods`, `numbers`)
+- `office_docs` (`doc`, `docx`, `docm`, `dotx`, `dotm`, `odt`, `ott`, `rtf`, `pages`)
+- `presentations` (`ppt`, `pptx`, `pptm`, `ppsx`, `ppsm`, `pps`, `pot`, `potx`, `potm`, `odp`, `otp`, `key`)
+- `spreadsheets` (`xls`, `xlsx`, `xlsm`, `xlsb`, `ods`, `numbers`)
 - `text` (`txt`, `md`, `rst`, `tex`)
 - `tabular_data` (`csv`, `tsv`, `parquet`, `arrow`, `feather`, `arrows`, `ipc`)
 - `structured_data` (`json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml`)
@@ -64,16 +64,19 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 
 | Input | Inspection | Extraction | Native unit | Boundaries |
 | --- | --- | --- | --- | --- |
-| PDF | Pages, geometry, security, text-layer and OCR readiness | Yes | Physical page (`<page>` with `/PageLabels`) | 4096 pages; 64 MiB text; 128 MiB OCR raster budget |
-| Raster images | Image count, header check, pixel dimensions | Yes | One image unit | 16384 x 16384 decode bound; 128 MiB decode allocation |
-| Plain text, Markdown, source code | Exact line count | Yes | Logical line | UTF-8 only; 16 MiB read window; 65536 emitted units |
-| DOCX | Package parts, properties, counts | Yes | Top-level paragraph, table (`<table>`), or explicit `<w:br w:type="page"/>` (`<page-break>`) | 4096 blocks; 65536 chars/unit; ignores `<w:lastRenderedPageBreak/>` |
-| PPTX | Slides, properties, counts | Yes | Slide (`<slide>`) | Relationship order; 65536 characters per slide |
-| XLSX, XLSM | Streaming sheet visibility, dimensions, headers, and canonical column types in `structure.shape` | Yes | Worksheet (`<sheet name="...">` + GFM table) | 262,144 profiled cells; 64 MiB XML stream; 16,384 columns; 4,096 sheets |
-| ODT | Properties, counts | Yes | Top-level paragraph or table (`<table>`) | Same atomic block rules as DOCX; no page-break inference |
-| ODP | Slides, properties | Yes | Slide (`<slide>`) | Document order |
-| ODS | Streaming sheet visibility, dimensions, headers, and canonical column types in `structure.shape` | Yes | Worksheet (`<sheet name="...">` + GFM table) | Same streaming spreadsheet caps as XLSX |
-| EPUB | Spine, manifest, OPF properties | Yes | Spine item (`<chapter href="...">`) | 4096 manifest and spine entries; XHTML parts only |
+| PDF | Pages, geometry, security, text-layer, and OCR readiness | Yes (in-process LiteParse + selective OCR) | Physical page (`<page>` with `/PageLabels` and `native`\|`ocr`\|`mixed` origin) | 4,096 pages; 64 MiB text; 128 MiB OCR raster budget; preserves spatial `--format text` and adds rich GFM Markdown with headings, links, lists, and tables |
+| Raster images | Image count, header check, pixel dimensions | Yes (in-process OCR) | One image unit | 16,384 x 16,384 decode bound; 128 MiB decode allocation |
+| Plain text, Markdown, source code | Exact line count | Yes | Logical line | UTF-8 only; 16 MiB read window; 65,536 emitted units |
+| DOCX, DOCM, DOTX, DOTM | `[Content_Types].xml` check, properties, counts | Yes (offline, zero LibreOffice) | Top-level paragraph, table (`<table>`), or explicit `<w:br w:type="page"/>` (`<page-break>`) | 4,096-unit cap; 65,536 chars/unit; splits mid-paragraph explicit breaks; ignores `<w:lastRenderedPageBreak/>` soft breaks; counts tables and breaks independently |
+| ODT, OTT | ODF `mimetype` check, properties, counts | Yes (offline, zero LibreOffice) | Top-level paragraph or table (`<table>`) | 4,096-unit cap; 65,536 chars/unit; counts tables independently; no page-break inference |
+| DOC, RTF | OLE2 stream or `{\rtf` signature check, encryption check | Yes (offline, zero LibreOffice) | Logical top-level block or data table (`<table>`) | Independent one-based data table counters; 65,536 chars/unit |
+| PPTX, PPTM, PPSX, PPSM, POTX, POTM | `[Content_Types].xml` check, slides, properties, counts | Yes (offline, zero LibreOffice) | Slide (`<slide>`) | Source slide order; speaker notes attached to owning slide; skipped or unreadable slides leave ordinal holes; 65,536 chars/slide |
+| ODP, OTP | ODF `mimetype` check, slides, properties | Yes (offline, zero LibreOffice) | Slide (`<slide>`) | Source slide order; speaker notes attached to owning slide; skipped slides leave ordinal holes |
+| PPT, PPS, POT | OLE2 compound stream check, encryption check | Yes (offline, zero LibreOffice) | Single `document` unit (no `<slide>` markers) | Bare `--pages N` saturates at 1 (exit 0); explicit ranges above 1 fail with exit 1 (`unsupported_binary_deck_selection`) |
+| XLSX, XLSM, ODS | Streaming sheet visibility, dimensions, headers, and `structure.shape` (`multi_table`) | Bounded preview (native reader) | Worksheet (`<sheet name="...">` + GFM table) | Bounded native readers: 200,000 XML nodes, 262,144 cells, 64 MiB XML stream, 16,384 columns, 4,096 sheets; preview capped at 6 non-empty rows x 256 columns |
+| XLS, XLSB | BIFF8 `BoundSheet8` / XLSB `BrtBundleSh` directory metadata (names, visibility, type) and encryption check | Bounded preview (offline, zero LibreOffice) | Worksheet (`<sheet name="...">` + GFM table) | Monotonic case-insensitive directory pairing; single-entry-only direct bind; legacy `MultiTable` shape deferred; preview capped at 6 non-empty rows x 256 columns |
+| XLTX, XLTM, OTS | Identified as unsupported spreadsheet templates | Not supported (`readiness.extractable: "unsupported"`) | None | Out of scope; `inspect` and `extract` exit 2 (`status: "unsupported"`) |
+| EPUB | Spine, manifest, OPF properties | Yes (offline, zero LibreOffice) | Spine item (`<chapter number="..." href="...">`) | 4,096 manifest and spine entries; XHTML parts only; preserves original spine ordinal and `href` through omissions and recovery |
 | MOBI, AZW, AZW3, PRC | Headers, EXTH properties | Yes | Decoded text record | Uncompressed or PalmDOC only; 64 KiB/record; 32 MiB expanded |
 | CSV, TSV | Streaming 256 MiB scan with headers, canonical column types, and byte telemetry | Preview only | Dataset row (`<sheet>` + GFM table) | 256 MiB inspect scan; 16,384 columns; 1 MiB header; 1 MiB extract preview |
 | JSON | Streaming 256 MiB scan with `structure.shape`, wildcard `json_pointers`, and scalar counts | Preview only | Dataset preview | 256 MiB scan; >64-key map collapse; 1,024 heterogeneous keys; 16,384 AST nodes; 1 MiB key/path budget |
@@ -108,11 +111,23 @@ Plain text reads stop at a 16 MiB window and cut cleanly on whole UTF-8 lines.
 A file past 16 MiB reports partial availability rather than a fabricated total.
 One extraction emits at most 65,536 selected units; withheld units are disclosed as truncated coverage.
 
-## Dataset outputs stay previews
+## Dataset and workbook outputs stay previews
 
-CSV, TSV, JSON, XML, spreadsheets, and iWork outputs are bounded previews.
+CSV, TSV, JSON, XML, workbooks (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`), and iWork outputs are bounded previews.
 No flag converts them into full exports.
-Extraction reports mark preview units with `origin: "derived_preview"` and `completeness: "partial"`.
+
+All five workbook formats enforce the same preview ceiling:
+
+- At most **6 non-empty rows** per worksheet (1 header row plus up to 5 data rows).
+- At most **256 columns** per row.
+- Original one-based sheet numbers and names preserved in `<sheet number="..." name="..."/>`.
+- Provenance tagged with `origin: "derived_preview"`.
+- Truncated rows, truncated columns, or omitted worksheets (hidden, empty, chart, unreadable, or ambiguous) set `status: "partial"` and exit 2.
+
+For `.xls` and `.xlsb`, Glassbox reads `BoundSheet8` or `BrtBundleSh` directory entries and pairs named tables monotonically against unique case-insensitive directory names.
+A bare table binds directly only when the workbook directory contains exactly one entry.
+Ambiguous, duplicate, or out-of-order matches are omitted rather than guessed, and legacy `MultiTable` inspection shape classification remains deferred.
+Spreadsheet templates (`.xltx`, `.xltm`, `.ots`) are out of scope and report `readiness.extractable: "unsupported"` with exit 2.
 See [Content extraction](extract.md) for GFM table rendering.
 
 ## Schema-path budgets
@@ -128,9 +143,17 @@ Cap hits record a `shape_scan_cap_exceeded` or `metadata_cap_exceeded` warning d
 
 PDF security state appears in `structure.pdf` (`security_handler_revision` and `permissions`) and `readiness.encrypted`.
 Accessible encrypted PDFs open with PDFium and report `readiness.encrypted: "accessible"`.
-Locked encrypted files report `readiness.encrypted: "locked"`.
+Confirmed encrypted Office, ODF, and binary workbook files report `readiness.encrypted: "locked"` while keeping format capability in `readiness.extractable`:
+
+- OOXML `EncryptedPackage` OLE wrappers (for example, password-protected `.docx`, `.xlsx`, `.pptx`)
+- BIFF8 `FILEPASS` records in `.xls`
+- Word FIB `fEncrypted` flags in `.doc`
+- Encrypted ODF manifests
+
+When file headers cannot rule out encryption, Glassbox reports `readiness.encrypted: "unknown"`.
 Encrypted Parquet files using `PARE` footer magic fail inspection cleanly and report `readiness.encrypted: "locked"`.
 Encrypted MOBI text stays unavailable while embedded metadata is retained.
+Confirmed locked files stop extraction immediately with `status: "failed"` and exit 1 without leaking prose.
 Glassbox never bypasses passwords or DRM.
 
 ## Unsupported and identification-only inputs
@@ -156,9 +179,9 @@ All reader caps are fixed; no flag raises them.
 Zero-payload guarantees apply to detection and structural parsing; see [Digest and sampled fingerprint](inspect.md#digest-and-sampled-fingerprint) for hashing reads.
 
 - PDF: 4,096 pages, 64 MiB decoded text, 128 MiB shared OCR staging. Bundled Glassbox PDFium uses native `FPDFPage_GetUserUnit` and inspects PDFs above 256 MiB in constant memory. Legacy `PDFIUM_LIB_PATH` builds without `FPDFPage_GetUserUnit` buffer up to 256 MiB and fail closed above that cap.
-- Container reader: 256 MiB physical input, 16 MiB per range, 64 MiB cumulative.
-- Archives: 4,096 entries, 16 MiB per entry, 256 MiB total; zero per-entry local-header seeks during ZIP listing.
-- Spreadsheets: 1,048,576 rows, 262,144 profiled cells, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers.
+- Container reader: 256 MiB physical input, separate 256 MiB declared ZIP expansion cap, 16 MiB per range, 64 MiB cumulative.
+- Archives: 4,096 entries, duplicate-name checks, 16 MiB per entry, 256 MiB total; zero per-entry local-header seeks during ZIP listing.
+- Spreadsheets: native `.xlsx`, `.xlsm`, and `.ods` readers bound work at 200,000 XML nodes, 262,144 cells, 1,048,576 rows, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers. Binary `.xls` and `.xlsb` isolation enforces an 8 MiB aggregate retained preview-character cap, a 64 MiB cumulative isolation copy cap, and a 16-part VML drawing quota per XLSB sheet. Extraction across all five formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) caps previews at 6 non-empty rows and 256 columns per sheet.
 - Streaming shape scans (CSV, TSV, JSON, JSONL, NDJSON, YAML): 256 MiB scanned bytes per file. JSONL buffers up to 16 MiB per line.
 - CSV and TSV records: 16,384 columns, 1 MiB header cap, and 2 MiB per data row.
 - TOML slice reader: 16 MiB UTF-8 input.
@@ -176,7 +199,8 @@ Zero-payload guarantees apply to detection and structural parsing; see [Digest a
 - YAML stream limits: 1,024 anchors (4 KiB max name), 4,096 alias expansions, and 64 distinct multi-document shapes.
 - Images: 16,384 x 16,384 pixels, 128 MiB allocation.
 - Plain text: 16 MiB read window, 65,536 emitted selected units.
-- DOCX and PPTX: 65,536 characters per unit; Word tables nest at most 16 levels.
+- Office, ODF, RTF, and EPUB: 4,096-unit cap for DOCX and ODT; 65,536 characters per unit; Word tables nest at most 16 levels.
+- Platform coverage: offline Office extraction and rich PDF Markdown are verified on Linux ARM64 (`glytchbot-1`), covered by the blocking Linux x86-64 CI matrix (`.github/workflows/glassbox-ci.yml`), and remain non-blocking `UNTESTED` on macOS and Windows.
 - Media extraction: 250-tile custom `--imagegrid` cap and 600-second lead-in VAD scan cap for `--asr short`. FFmpeg subprocess timeouts cap at 15 s or 30 s per call.
 
 Every cap hit discloses the omission through a diagnostic, truncation marker, or partial status.

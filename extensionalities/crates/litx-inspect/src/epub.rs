@@ -3,24 +3,42 @@
 //! Responsibility: Parse EPUB container/OPF metadata, resolve spine XHTML parts, and extract readable text with block/table whitespace boundaries.
 use crate::{
     Claim, InspectOptions, InspectReport,
-    archive::Archive,
+    archive::{Archive, ArchiveError},
     office,
+    office_plan::{PlanOmission, RecoveredUnit},
     xml::{self, Content, Node},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 
 const CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 const OPF: &str = "http://www.idpf.org/2007/opf";
 const DC: &str = "http://purl.org/dc/elements/1.1/";
+const XHTML: &str = "http://www.w3.org/1999/xhtml";
+const EPUB_SPINE_CAP: usize = 4096;
+const EPUB_RECOVERY_UNIT_CHAR_CAP: usize = 65_536;
 
 /// Inspects an EPUB archive if `META-INF/container.xml` is present.
 ///
 /// Accepts an open ZIP archive, destination report, and extraction options.
-/// Returns `true` when `META-INF/container.xml` is present (including when
-/// container or OPF failures are recorded under stage `"epub"` so downstream
-/// archive readers do not run), and `false` when `META-INF/container.xml` is
-/// absent.
+/// Delegates to [`inspect_from_archive`]. Returns `true` when
+/// `META-INF/container.xml` is present (including when container or OPF
+/// failures are recorded under stage `"epub"` so downstream archive readers
+/// do not run), and `false` when `META-INF/container.xml` is absent.
 pub(crate) fn inspect(
+    archive: &mut Archive,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> bool {
+    inspect_from_archive(archive, report, options)
+}
+
+/// Inspects an EPUB package directly from an already-opened [`Archive`].
+///
+/// Accepts an open ZIP archive, mutable destination report, and extraction
+/// options. Returns `true` when `META-INF/container.xml` is present (recording
+/// package failures under `"epub"`), or `false` when absent.
+pub(crate) fn inspect_from_archive(
     archive: &mut Archive,
     report: &mut InspectReport,
     options: &InspectOptions,
@@ -32,6 +50,23 @@ pub(crate) fn inspect(
         report.error("epub", error);
     }
     true
+}
+
+/// Inspects an EPUB package directly from a pinned regular [`File`] descriptor
+/// without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified byte length `file_len`, mutable
+/// report, and extraction options. Opens the archive via [`Archive::open_file`]
+/// and delegates to [`inspect_from_archive`]. Returns `Ok(true)` when EPUB
+/// matched, `Ok(false)` when absent, or [`ArchiveError`] on ZIP admission failure.
+pub(crate) fn inspect_from_file(
+    file: File,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> Result<bool, ArchiveError> {
+    let mut archive = Archive::open_file(file, file_len, report)?;
+    Ok(inspect_from_archive(&mut archive, report, options))
 }
 
 /// Parses EPUB package structure and extracts selected native spine items.
@@ -122,37 +157,53 @@ fn inner(
             if !plan.contains(number) {
                 continue;
             }
+            let mut href_for_diag: Option<String> = None;
             let result = (|| -> xml::Result<()> {
                 let item = items
                     .get(reference.attr("idref").ok_or("spine item has no idref")?)
                     .ok_or("spine references missing manifest item")?;
-                if item.attr("media-type") != Some("application/xhtml+xml") {
+                let href = item.attr("href").ok_or("missing spine href")?;
+                href_for_diag = Some(href.to_string());
+                if !matches!(
+                    item.attr("media-type"),
+                    Some("application/xhtml+xml" | "text/html")
+                ) {
                     return Err(
                         "unsupported EPUB spine media type; only XHTML text is extracted".into(),
                     );
                 }
-                let part = resolve(&path, item.attr("href").ok_or("missing spine href")?)?;
+                let part = resolve(&path, href)?;
                 let content = xml::parse_xhtml(
                     &archive
                         .read(&part)?
                         .ok_or_else(|| format!("missing EPUB spine part {part}"))?,
                 )?;
-                if !content.is("http://www.w3.org/1999/xhtml", "html") {
+                if !(content.is(XHTML, "html") || content.name == "html") {
                     return Err("invalid EPUB XHTML root".into());
                 }
                 let mut text = String::new();
                 visible(&content, &mut text);
-                report.native_units.push(crate::selection::text_unit(
+                if text.trim().is_empty() {
+                    return Err("empty EPUB spine item".into());
+                }
+                let mut unit = crate::selection::text_unit(
                     number,
                     crate::reports::NativeUnit::SpineItem,
                     Some(part),
                     text,
                     crate::reports::ContentOrigin::Native,
-                ));
+                );
+                unit.marker_index = Some(number);
+                unit.label = (!href.is_empty()).then(|| href.to_string());
+                report.native_units.push(unit);
                 Ok(())
             })();
             if let Err(error) = result {
-                report.error("epub_text", format!("spine item {number}: {error}"));
+                let detail = match href_for_diag {
+                    Some(href) => format!("spine item {number} ({href}): {error}"),
+                    None => format!("spine item {number}: {error}"),
+                };
+                report.error("epub_text", detail);
             }
         }
     } else {
@@ -280,4 +331,231 @@ fn visible(node: &Node, out: &mut String) {
     {
         out.push('\t');
     }
+}
+
+/// Recovers selected EPUB spine chapters directly from an already-admitted
+/// [`Archive`] without reopening any pathname.
+///
+/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` spine
+/// ordinals, and `per_unit_char_cap` (clamped to [`EPUB_RECOVERY_UNIT_CHAR_CAP`]).
+/// Enumerates OPF `<manifest>` and `<spine>` in exact spine order, preserves
+/// original 1-based chapter ordinals, resolved `source_part`, and raw `href`
+/// labels across empty/missing/unreadable earlier spine items, and records
+/// explicit omissions with original ordinal and href for any unrecoverable item.
+/// Returns `(recovered_units, omissions)` or an error if container/OPF XML is invalid.
+pub(crate) fn recover_epub_from_archive(
+    archive: &mut Archive,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let container = office::read_xml(archive, "META-INF/container.xml")
+        .map_err(|error| format!("invalid EPUB container.xml: {error}"))?;
+    if !container.is(CONTAINER, "container") {
+        return Err("invalid EPUB container namespace/root".into());
+    }
+    let package = container
+        .descendants(CONTAINER, "rootfile")
+        .into_iter()
+        .find(|n| n.attr("media-type") == Some("application/oebps-package+xml"))
+        .ok_or_else(|| "EPUB has no OPF rootfile".to_string())?;
+    let opf_path = resolve(
+        "",
+        package
+            .attr("full-path")
+            .ok_or_else(|| "missing EPUB rootfile path".to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let root = office::read_xml(archive, &opf_path)
+        .map_err(|error| format!("invalid EPUB OPF package: {error}"))?;
+    if !root.is(OPF, "package") {
+        return Err("invalid OPF namespace/root".into());
+    }
+    let manifest = root
+        .children()
+        .find(|n| n.is(OPF, "manifest"))
+        .ok_or_else(|| "missing EPUB manifest".to_string())?;
+    let mut items = BTreeMap::new();
+    for item in manifest.children().filter(|n| n.is(OPF, "item")) {
+        if items.len() >= EPUB_SPINE_CAP {
+            return Err("EPUB manifest item cap exceeded".into());
+        }
+        let id = item
+            .attr("id")
+            .ok_or_else(|| "manifest item has no id".to_string())?;
+        if items.insert(id, item).is_some() {
+            return Err("duplicate EPUB manifest id".into());
+        }
+    }
+    let spine = root
+        .children()
+        .find(|n| n.is(OPF, "spine"))
+        .ok_or_else(|| "missing EPUB spine".to_string())?;
+    let references: Vec<_> = spine.children().filter(|n| n.is(OPF, "itemref")).collect();
+    let total_spine = references.len().min(EPUB_SPINE_CAP);
+    let capped_spine = references.len() > EPUB_SPINE_CAP;
+    let clamped_cap = per_unit_char_cap.min(EPUB_RECOVERY_UNIT_CHAR_CAP);
+
+    let mut recovered = Vec::new();
+    let mut omissions = Vec::new();
+
+    for &unit_index in requested {
+        if unit_index == 0 || unit_index > total_spine {
+            let (code, reason) = if capped_spine && unit_index > EPUB_SPINE_CAP {
+                (
+                    "epub_spine_cap_exceeded",
+                    format!("EPUB spine recovery capped at {EPUB_SPINE_CAP} items"),
+                )
+            } else {
+                (
+                    "epub_spine_ordinal_out_of_range",
+                    format!("EPUB spine item {unit_index} is outside spine length"),
+                )
+            };
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some(opf_path.clone()),
+                code: code.into(),
+                reason,
+            });
+            continue;
+        }
+        let reference = references[unit_index - 1];
+        let Some(idref) = reference.attr("idref") else {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: None,
+                code: "epub_missing_idref".into(),
+                reason: format!("spine item {unit_index} has no idref"),
+            });
+            continue;
+        };
+        let Some(item) = items.get(idref) else {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: None,
+                code: "epub_missing_manifest_item".into(),
+                reason: format!("spine item {unit_index} references missing manifest id {idref}"),
+            });
+            continue;
+        };
+        let raw_href = item.attr("href").unwrap_or("");
+        let label = (!raw_href.is_empty()).then(|| raw_href.to_string());
+        let resolved_part = if raw_href.is_empty() {
+            None
+        } else {
+            resolve(&opf_path, raw_href).ok()
+        };
+        let media_type = item.attr("media-type").unwrap_or("");
+        if !matches!(media_type, "application/xhtml+xml" | "text/html") {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: resolved_part,
+                code: "epub_unsupported_media_type".into(),
+                reason: format!(
+                    "spine item {unit_index} ({raw_href}) has unsupported media type {media_type}"
+                ),
+            });
+            continue;
+        }
+        let Some(part) = resolved_part else {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: None,
+                code: "epub_invalid_href".into(),
+                reason: format!("spine item {unit_index} has invalid href {raw_href:?}"),
+            });
+            continue;
+        };
+        let bytes = match archive.read(&part) {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: Some(part.clone()),
+                    code: "epub_missing_spine_part".into(),
+                    reason: format!("missing EPUB spine part {part} ({raw_href})"),
+                });
+                continue;
+            }
+            Err(error) => {
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: Some(part.clone()),
+                    code: "epub_unreadable_spine_part".into(),
+                    reason: format!("failed to read EPUB spine part {part} ({raw_href}): {error}"),
+                });
+                continue;
+            }
+        };
+        let content = match xml::parse_xhtml(&bytes) {
+            Ok(node) => node,
+            Err(error) => {
+                omissions.push(PlanOmission {
+                    unit_index,
+                    source_part: Some(part.clone()),
+                    code: "epub_unreadable_spine_part".into(),
+                    reason: format!("unreadable EPUB spine part {part} ({raw_href}): {error}"),
+                });
+                continue;
+            }
+        };
+        if !(content.is(XHTML, "html") || content.name == "html") {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some(part.clone()),
+                code: "epub_invalid_xhtml_root".into(),
+                reason: format!("EPUB spine part {part} ({raw_href}) has invalid XHTML root"),
+            });
+            continue;
+        }
+        let mut raw_text = String::new();
+        visible(&content, &mut raw_text);
+        if raw_text.trim().is_empty() {
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some(part.clone()),
+                code: "epub_empty_spine_item".into(),
+                reason: format!("EPUB spine item {unit_index} ({raw_href}) has empty body"),
+            });
+            continue;
+        }
+        let total_chars = raw_text.chars().count();
+        let truncated = total_chars > clamped_cap;
+        let text = if truncated {
+            raw_text.chars().take(clamped_cap).collect()
+        } else {
+            raw_text
+        };
+        recovered.push(RecoveredUnit {
+            unit_index,
+            unit_kind: crate::reports::NativeUnit::SpineItem,
+            source_part: Some(part),
+            marker_index: Some(unit_index),
+            label,
+            text,
+            notes_text: None,
+            rows: None,
+            truncated,
+        });
+    }
+
+    Ok((recovered, omissions))
+}
+
+/// Recovers selected EPUB spine chapters directly from a pinned [`File`]
+/// descriptor via [`Archive::audit_file`] without reopening any pathname.
+///
+/// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
+/// `requested` spine ordinals, and `per_unit_char_cap`. Returns
+/// `(recovered_units, omissions)` or an error if ZIP admission or container/OPF
+/// parsing fails.
+pub(crate) fn recover_epub_from_file(
+    file: File,
+    file_len: u64,
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_file(file, file_len)
+        .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_epub_from_archive(&mut archive, requested, per_unit_char_cap)
 }

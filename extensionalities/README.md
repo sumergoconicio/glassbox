@@ -51,7 +51,7 @@ Glassbox handles four tasks:
 | --- | --- | --- |
 | Parse like upstream LiteParse | `glassbox parse FILE [ARGS]` | Full upstream behavior: commands, options, exit codes, and files. |
 | Triage a file without reading content | `glassbox inspect PATH` | Schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness. Inspects documents, datasets, Apache Arrow/Feather, and AI models (`GGUF`, `Safetensors`, `ONNX`) with zero body, row, weight, or OCR output. |
-| Extract document content | `glassbox extract PATH [--pages ...]` | Full document or selected units as `bodymatter:v1` Markdown, plain text, or v3 JSON. Local OCR runs only where needed. |
+| Extract document content | `glassbox extract PATH [--pages ...]` | Full document or selected units offline (zero LibreOffice) as rich GFM `bodymatter:v1` Markdown, spatial/plain text, or v3 JSON. Local OCR runs only where needed. |
 | Estimate local LLM fit | `glassbox calc modelfit TARGET` | 6-column memory fit, chat length, and speed table (or schema v1 JSON) for Hugging Face or local models. Requires no local inference runtime. |
 
 Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
@@ -90,16 +90,28 @@ These older README sections live in the user guides:
 
 Read [Formats and limits](docs/formats.md) for the 24 canonical format types, support matrix, and fixed caps.
 Format identification never implies extraction support.
-AI models (`ai_models`) and Apache Arrow or Feather files (`tabular_data`) remain metadata-only (`identification_only`).
-Dataset outputs stay bounded previews.
-Glassbox is not a malware scanner or a security sandbox.
+
+- **Offline Office, ODF, RTF, and EPUB extraction**: Glassbox extracts `.docx`, `.docm`, `.dotx`, `.dotm`, `.odt`, `.ott`, `.doc`, `.rtf`, `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.odp`, `.otp`, `.ppt`, `.pps`, `.pot`, and `.epub` locally with zero LibreOffice dependency.
+- **Rich Markdown and spatial text**: `--format markdown` emits rich GFM Markdown with `bodymatter:v1` source markers for Office, EPUB, and PDF. `--format text` preserves plain text, including spatial layout for PDF.
+- **Bounded workbook previews**: All five spreadsheet formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) emit bounded previews capped at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet. Spreadsheet templates (`.xltx`, `.xltm`, `.ots`) remain unsupported.
+- **Metadata-only formats**: AI models (`ai_models`) and Apache Arrow or Feather files (`tabular_data`) remain metadata-only (`identification_only`).
+- **Safety boundary**: Glassbox is not a malware scanner or a security sandbox.
+
+### Pinned upstream custody and platform coverage
+
+- **Offline `anydoc` custody**: Glassbox vendors a byte-identical pinned MIT core of [`anydoc`](../firecrawl/anydoc/LICENSE) under `firecrawl/anydoc/` with its receipt in [`UPSTREAM.json`](UPSTREAM.json). Verify all tracked paths and SHA-256 digests offline with `python3 -B extensionalities/scripts/sync_anydoc.py --check`.
+- **Platform coverage**:
+  - **Linux ARM64**: verified locally on `glytchbot-1` across the release verification and dogfood suites.
+  - **Linux x86-64**: covered by the blocking GitHub Actions CI matrix (`.github/workflows/glassbox-ci.yml`, verified when CI runs on the branch).
+  - **macOS and Windows**: non-blocking and `UNTESTED` for the offline Office extraction release gates.
 
 ### Development checks
 
 Run downstream checks from the repository root:
 
 ```sh
-cargo fmt --manifest-path extensionalities/Cargo.toml -p glassbox-cli -p glassbox-inspect --check
+python3 -B extensionalities/scripts/sync_anydoc.py --check
+cargo fmt --manifest-path extensionalities/Cargo.toml -p glassbox-cli -p glassbox-inspect -p glassbox-calc --check
 cargo test --locked --manifest-path extensionalities/Cargo.toml --workspace
 python3 -B extensionalities/scripts/ci.py check
 ```
@@ -138,5 +150,6 @@ Never upload private documents, credentials, or raw extraction reports.
 
 Glassbox uses the [Apache License 2.0](../LICENSE).
 It retains LiteParse's upstream code, license, and attribution.
+It vendors a pinned MIT core of `anydoc` ([license](../firecrawl/anydoc/LICENSE), receipt in [`UPSTREAM.json`](UPSTREAM.json)) for offline Office and EPUB parsing.
 PDFium and Tesseract provide inherited PDF and OCR capabilities.
 The [original LiteParse documentation](../README.md) remains unchanged in the repository root.

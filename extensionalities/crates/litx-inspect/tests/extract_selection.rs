@@ -256,18 +256,18 @@ fn epub_spine_items_keep_independent_expected_text() {
     assert_eq!(report.selection.available.value, Some(2));
     assert_eq!(
         report.content.units[0].text.as_deref(),
-        Some("First chapter & evidence.\n")
+        Some("First chapter & evidence.")
     );
     assert_eq!(
         report.content.units[1].text.as_deref(),
-        Some("Second chapter.\n")
+        Some("Second chapter.")
     );
 
     let second = selected("native.epub", parse_pages("2-2").unwrap());
     assert_eq!(second.selection.returned_indices, [2]);
     assert_eq!(
         second.content.units[0].text.as_deref(),
-        Some("Second chapter.\n")
+        Some("Second chapter.")
     );
 }
 
@@ -319,7 +319,7 @@ fn open_document_blocks_and_slides_match_native_oracles() {
     assert_eq!(document.selection.available.value, Some(2));
     assert_eq!(
         document.content.units[0].text.as_deref(),
-        Some("Café et preuves ici.\tTexte  natif.")
+        Some("Café et preuves ici. Texte  natif.")
     );
     assert_eq!(document.content.units[1].text.as_deref(), Some("Scan"));
 

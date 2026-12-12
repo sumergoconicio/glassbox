@@ -871,6 +871,88 @@ impl ExtractReport {
     }
 }
 
+/// Owned pairing of a public [`ExtractReport`] and its private rich Markdown companion.
+///
+/// Gives extraction and publication pipelines explicit, lifetime-bound ownership of
+/// retained rich fragments without adding serialized fields to [`ExtractReport`] or
+/// relying on process-global mutable state. When an [`ExtractionOutput`] is dropped,
+/// its private rich companion is dropped automatically.
+#[derive(Debug, Clone)]
+pub struct ExtractionOutput {
+    /// Canonical extraction report carrying plain text, rows, selection, and v3-projectable metadata.
+    pub report: ExtractReport,
+    /// Optional private rich companion keyed by retained one-based `unit_index`.
+    rich_companion: Option<crate::rich_projection::RichCompanion>,
+}
+
+impl ExtractionOutput {
+    /// Creates an [`ExtractionOutput`] from an [`ExtractReport`] and optional [`crate::rich_projection::RichCompanion`].
+    ///
+    /// Accepts a report and optional companion. Normalizes empty companions to
+    /// `None` and stores the companion with explicit ownership on `self`.
+    /// Performs no I/O and cannot fail.
+    pub fn new(
+        report: ExtractReport,
+        rich_companion: Option<crate::rich_projection::RichCompanion>,
+    ) -> Self {
+        Self {
+            report,
+            rich_companion: rich_companion.filter(|companion| !companion.is_empty()),
+        }
+    }
+
+    /// Creates an [`ExtractionOutput`] carrying only a plain [`ExtractReport`] with no rich companion.
+    ///
+    /// Accepts an [`ExtractReport`]. Returns an [`ExtractionOutput`] whose
+    /// companion is `None`. Performs no I/O and cannot fail.
+    pub fn from_report(report: ExtractReport) -> Self {
+        Self {
+            report,
+            rich_companion: None,
+        }
+    }
+
+    /// Consumes this bundle and returns its owned [`ExtractReport`], dropping any private companion.
+    ///
+    /// Accepts `self` by value. Returns the inner [`ExtractReport`]. Performs
+    /// no I/O and cannot fail.
+    pub fn into_report(self) -> ExtractReport {
+        self.report
+    }
+
+    /// Returns a shared reference to the owned private rich Markdown companion, if present.
+    ///
+    /// Accepts `&self`. Returns `Some(&RichCompanion)` when retained from live
+    /// extraction, or `None` when absent. Performs no I/O and cannot fail.
+    #[doc(hidden)]
+    pub fn rich_companion(&self) -> Option<&crate::rich_projection::RichCompanion> {
+        self.rich_companion.as_ref()
+    }
+
+    /// Renders Markdown using this bundle's explicit companion, markers, and frontmatter controls.
+    ///
+    /// Accepts `&self`, `include_markers`, and `include_frontmatter`. Returns
+    /// rendered GFM Markdown via [`crate::selection::render_markdown_with_companion`].
+    /// Performs no I/O and cannot fail.
+    pub fn render_markdown_full(&self, include_markers: bool, include_frontmatter: bool) -> String {
+        crate::selection::render_markdown_with_companion(
+            &self.report,
+            self.rich_companion.as_ref(),
+            include_markers,
+            include_frontmatter,
+        )
+    }
+
+    /// Projects the inner extraction report into the canonical schema v3 wire envelope.
+    ///
+    /// Accepts `&self` and `verbose` (`true` includes reader and extraction
+    /// provenance). Returns [`crate::reports_v3::ExtractReportV3`] without
+    /// leaking any private rich companion fields. Performs no I/O and cannot fail.
+    pub fn to_v3(&self, verbose: bool) -> crate::reports_v3::ExtractReportV3 {
+        self.report.to_v3(verbose)
+    }
+}
+
 impl Default for ExtractReport {
     /// Creates an extract-marked legacy-envelope report with empty content and unavailable facts.
     ///

@@ -4,7 +4,8 @@
 
 use glassbox_inspect::reports::{
     Artifact, ArtifactKind, Completeness, Diagnostic, DiagnosticSeverity, DiagnosticStage,
-    DigestReport, DocumentMetadata, ExtractReport, MetadataReport, OperationStatus,
+    DigestReport, DocumentMetadata, ExtractReport, ExtractionOutput, MetadataReport,
+    OperationStatus,
 };
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -1653,27 +1654,19 @@ fn finish_extract_publication(
     }
 }
 
-/// Persists selected Markdown content and identical canonical v3 extraction JSON.
+/// Persists pre-rendered Markdown content and canonical v3 extraction JSON for `report`.
 ///
-/// Accepts a mutable extraction report, output directory, deterministic item
-/// sequence, `verbose` flag (controlling provenance in the saved `.json`),
-/// `include_markers` (`true` to emit `bodymatter:v1` structure comments in the
-/// saved `.md`, `false` for `--no-markers`), and `include_frontmatter` (`true`
-/// to emit `schema: "glassbox:v1"` YAML frontmatter on ASR transcript `.md`
-/// artifacts, `false` for `--no-frontmatter`). Returns the exact rendered
-/// Markdown `String` written to the `.md` artifact so callers combining
-/// `--output-dir` with `--format markdown` can print the identical bytes
-/// (including the same generated `id` ULID and `updated_at` timestamp).
-/// Collisions, unsafe directories, serialization, and I/O failures become
-/// top-level extraction artifact errors without mutating the nested inspection
-/// status; existing paths and prior successful artifacts are never truncated.
-pub(crate) fn persist_extract(
+/// Accepts a mutable [`ExtractReport`], its already-rendered Markdown string, output
+/// directory, deterministic item sequence, and `verbose` flag (controlling provenance in
+/// the saved `.json`). Records only published artifacts on `report.metadata.artifacts` and
+/// converts publication failures into top-level extraction artifact errors without mutating
+/// nested inspection status. Returns the exact rendered Markdown `String`.
+fn persist_extract_with_markdown(
     report: &mut ExtractReport,
+    rendered_markdown: String,
     directory: &Path,
     sequence: usize,
     verbose: bool,
-    include_markers: bool,
-    include_frontmatter: bool,
 ) -> String {
     let stem = artifact_stem(&report.metadata.identity, sequence);
     let stem = format!("{}-{}", stem, digest_prefix(&report.metadata.digest));
@@ -1701,11 +1694,6 @@ pub(crate) fn persist_extract(
         .metadata
         .artifacts
         .extend([markdown_artifact.clone(), json_artifact.clone()]);
-    let rendered_markdown = glassbox_inspect::selection::render_markdown_full(
-        report,
-        include_markers,
-        include_frontmatter,
-    );
     let v3_report = report.to_v3(verbose);
     let result = serde_json::to_vec(&v3_report)
         .map_err(|error| failure("serialize extraction report", vec![], error))
@@ -1726,6 +1714,64 @@ pub(crate) fn persist_extract(
         });
     finish_extract_publication(report, inserted_at, result, "extraction_output_failed");
     rendered_markdown
+}
+
+/// Persists selected Markdown content (using explicit [`ExtractionOutput`] rich-companion
+/// ownership) and identical canonical v3 extraction JSON without leaking private rich state.
+///
+/// Accepts a mutable [`ExtractionOutput`], output directory, deterministic item sequence,
+/// `verbose` flag, `include_markers`, and `include_frontmatter`. Renders Markdown via
+/// [`ExtractionOutput::render_markdown_full`], serializes JSON via `to_v3(verbose)`, and
+/// returns the exact rendered Markdown written to disk so `--output-dir` + `--format markdown`
+/// callers emit byte-identical stdout. Collisions, unsafe directories, serialization, and I/O
+/// failures become top-level extraction artifact errors on `output.report`.
+pub(crate) fn persist_extract_output(
+    output: &mut ExtractionOutput,
+    directory: &Path,
+    sequence: usize,
+    verbose: bool,
+    include_markers: bool,
+    include_frontmatter: bool,
+) -> String {
+    let rendered_markdown = output.render_markdown_full(include_markers, include_frontmatter);
+    persist_extract_with_markdown(
+        &mut output.report,
+        rendered_markdown,
+        directory,
+        sequence,
+        verbose,
+    )
+}
+
+/// Persists selected Markdown content and identical canonical v3 extraction JSON for a plain
+/// [`ExtractReport`] (such as media contact-sheet or ASR transcript pipelines).
+///
+/// Accepts a mutable extraction report, output directory, deterministic item
+/// sequence, `verbose` flag (controlling provenance in the saved `.json`),
+/// `include_markers` (`true` to emit `bodymatter:v1` structure comments in the
+/// saved `.md`, `false` for `--no-markers`), and `include_frontmatter` (`true`
+/// to emit `schema: "glassbox:v1"` YAML frontmatter on ASR transcript `.md`
+/// artifacts, `false` for `--no-frontmatter`). Returns the exact rendered
+/// Markdown `String` written to the `.md` artifact so callers combining
+/// `--output-dir` with `--format markdown` can print the identical bytes
+/// (including the same generated `id` ULID and `updated_at` timestamp).
+/// Collisions, unsafe directories, serialization, and I/O failures become
+/// top-level extraction artifact errors without mutating the nested inspection
+/// status; existing paths and prior successful artifacts are never truncated.
+pub(crate) fn persist_extract(
+    report: &mut ExtractReport,
+    directory: &Path,
+    sequence: usize,
+    verbose: bool,
+    include_markers: bool,
+    include_frontmatter: bool,
+) -> String {
+    let rendered_markdown = glassbox_inspect::selection::render_markdown_full(
+        report,
+        include_markers,
+        include_frontmatter,
+    );
+    persist_extract_with_markdown(report, rendered_markdown, directory, sequence, verbose)
 }
 
 #[cfg(test)]
@@ -3588,5 +3634,147 @@ mod tests {
         assert_no_staged_temps(&private_dir);
 
         let _ = std::fs::remove_dir_all(&parent_0755);
+    }
+
+    /// Checks `persist_extract` writes identical rich GFM Markdown from a live
+    /// `RichCompanion`, respects `include_markers = false`, and excludes
+    /// `rich_companion` from the persisted schema v3 JSON artifact.
+    ///
+    /// Accepts no parameters. Returns unit after saving one synthetic report
+    /// carrying a live rich heading/bold fragment and verifying both `.md` and
+    /// `.json` files on disk. Panics on byte mismatch, leaked `rich_companion`
+    /// fields, or publication errors; removes its scratch directory afterward.
+    #[test]
+    fn persist_extract_shares_rich_companion_markdown_and_keeps_v3_json_clean() {
+        use glassbox_inspect::reports::{
+            ContentOrigin, ContentUnit, ExtractedContent, ExtractionProvenance, FactSource,
+            NativeUnit,
+        };
+        use glassbox_inspect::rich_projection::{
+            RichBlock, RichCompanion, RichInline, RichUnitFragment,
+        };
+
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/output-tests");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the UNIX epoch")
+            .as_nanos();
+        let dir_markers = root.join(format!("rich-persist-m-{}-{stamp}", std::process::id()));
+        let dir_no_markers = root.join(format!("rich-persist-nm-{}-{stamp}", std::process::id()));
+
+        let mut report = ExtractReport {
+            status: OperationStatus::Complete,
+            completeness: Completeness::Exact,
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![ContentUnit {
+                    unit_index: 1,
+                    unit: NativeUnit::Slide,
+                    source_part: Some("ppt/slides/slide1.xml".to_owned()),
+                    label: None,
+                    marker_index: None,
+                    start_ms: None,
+                    end_ms: None,
+                    text: Some("Executive Summary\nKey finding".to_owned()),
+                    rows: Vec::new(),
+                    provenance: vec![ExtractionProvenance {
+                        reader: "anydoc".to_owned(),
+                        stage: "rich-ast-extract".to_owned(),
+                        source: FactSource::NativeStructure,
+                        origin: ContentOrigin::Native,
+                        ocr: None,
+                    }],
+                    completeness: Completeness::Exact,
+                }],
+            },
+            ..ExtractReport::default()
+        };
+        report.metadata.identity.path = PathBuf::from("/tmp/briefing.pptx");
+        report.metadata.status = OperationStatus::Complete;
+
+        let mut companion = RichCompanion::new();
+        companion.insert_fragment(RichUnitFragment {
+            unit_index: 1,
+            blocks: vec![
+                RichBlock::Heading {
+                    level: 1,
+                    inlines: vec![RichInline::Text("Executive Summary".to_owned())],
+                },
+                RichBlock::Paragraph(vec![RichInline::Bold(vec![RichInline::Text(
+                    "Key finding".to_owned(),
+                )])]),
+            ],
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+        let mut output = ExtractionOutput::new(report, Some(companion));
+
+        let expected_with_markers = output.render_markdown_full(true, true);
+        let returned_with_markers =
+            persist_extract_output(&mut output, &dir_markers, 1, false, true, true);
+        assert_eq!(returned_with_markers, expected_with_markers);
+        assert!(
+            returned_with_markers.contains("<!-- bodymatter:v1 <slide number=\"1\"/> -->"),
+            "{returned_with_markers}"
+        );
+        assert!(
+            returned_with_markers.contains("# Executive Summary"),
+            "{returned_with_markers}"
+        );
+        assert!(
+            returned_with_markers.contains("**Key finding**"),
+            "{returned_with_markers}"
+        );
+
+        let md_artifact = output
+            .report
+            .metadata
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ArtifactKind::MarkdownContent)
+            .expect("markdown artifact recorded");
+        let json_artifact = output
+            .report
+            .metadata
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ArtifactKind::ExtractionJson)
+            .expect("json artifact recorded");
+        let saved_md = std::fs::read_to_string(&md_artifact.path).expect("read saved markdown");
+        assert_eq!(saved_md, returned_with_markers);
+        let saved_json_text =
+            std::fs::read_to_string(&json_artifact.path).expect("read saved json");
+        assert!(
+            !saved_json_text.contains("rich_companion"),
+            "v3 JSON must never serialize private rich_companion: {saved_json_text}"
+        );
+        let saved_json: serde_json::Value =
+            serde_json::from_str(&saved_json_text).expect("valid v3 json");
+        assert_eq!(saved_json["schema_version"], 3);
+        assert_eq!(
+            saved_json["content"]["units"][0]["text"],
+            "Executive Summary\nKey finding"
+        );
+
+        let returned_no_markers =
+            persist_extract_output(&mut output, &dir_no_markers, 2, false, false, true);
+        assert!(!returned_no_markers.contains("<!-- bodymatter:v1"));
+        assert!(returned_no_markers.contains("# Executive Summary"));
+        assert!(returned_no_markers.contains("**Key finding**"));
+        let md_no_markers = output
+            .report
+            .metadata
+            .artifacts
+            .iter()
+            .rfind(|a| a.kind == ArtifactKind::MarkdownContent)
+            .expect("no-markers markdown artifact recorded");
+        assert_eq!(
+            std::fs::read_to_string(&md_no_markers.path).expect("read no-markers md"),
+            returned_no_markers
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_markers);
+        let _ = std::fs::remove_dir_all(&dir_no_markers);
     }
 }

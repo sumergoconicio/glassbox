@@ -6,11 +6,11 @@ use glassbox_inspect::hashing::HashPolicy;
 use glassbox_inspect::reports::{
     Artifact, ArtifactKind, Completeness, ContactSheetReceipt, Diagnostic, DiagnosticSeverity,
     DiagnosticStage, EmbeddedMetadataField, ExtractOptions, ExtractReport, ExtractedContent,
-    FactSource, InspectOptions, LEGACY_REPORT_SCHEMA_VERSION, MediaReceipt, MetadataReport,
-    NativeSelection, NativeUnit, OmissionStatus, OperationStatus, QualifiedCount, ReportKind,
-    SelectionReport, SessionBudget, SourcedMetadata, ThumbnailOptions,
+    ExtractionOutput, FactSource, InspectOptions, LEGACY_REPORT_SCHEMA_VERSION, MediaReceipt,
+    MetadataReport, NativeSelection, NativeUnit, OmissionStatus, OperationStatus, QualifiedCount,
+    ReportKind, SelectionReport, SessionBudget, SourcedMetadata, ThumbnailOptions,
 };
-use glassbox_inspect::{Inspector, extract_with_policy, inspect_with_policy};
+use glassbox_inspect::{Inspector, extract_output_with_policy, inspect_with_policy};
 use liteparse::LiteParseConfig;
 use serde_json::Value;
 use std::io::{BufRead, Read, Write};
@@ -841,14 +841,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 finish_batch(outcome)?;
             } else {
-                let mut report = extract_with_policy(
+                let mut extracted = extract_output_with_policy(
                     args.path.as_ref().unwrap(),
                     &options,
                     hash_policy(args.full_hash),
                 );
                 let rendered_markdown = args.output_dir.as_deref().map(|directory| {
-                    output::persist_extract(
-                        &mut report,
+                    output::persist_extract_output(
+                        &mut extracted,
                         directory,
                         1,
                         args.verbose,
@@ -856,8 +856,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         include_frontmatter,
                     )
                 });
-                print_extract(
-                    &report,
+                print_extract_output(
+                    &extracted,
                     args.format,
                     args.pretty,
                     args.verbose,
@@ -865,7 +865,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     include_frontmatter,
                     rendered_markdown.as_deref(),
                 )?;
-                finish_inspect(report.extraction_status())?;
+                if args.format != Format::Json
+                    && extracted.report.extraction_status() == OperationStatus::Failed
+                {
+                    for diagnostic in extracted
+                        .report
+                        .diagnostics
+                        .iter()
+                        .filter(|item| item.severity == DiagnosticSeverity::Error)
+                    {
+                        eprintln!("error: {}", diagnostic.message);
+                    }
+                }
+                finish_inspect(extracted.report.extraction_status())?;
             }
         }
         Commands::Models(args) => {
@@ -994,6 +1006,46 @@ fn hash_policy(full_hash: bool) -> HashPolicy {
     } else {
         HashPolicy::SampledAboveThreshold
     }
+}
+
+/// Prints selected content or its canonical schema v3 JSON report using an owned
+/// [`ExtractionOutput`] with explicit rich-companion ownership.
+///
+/// Accepts an [`ExtractionOutput`], output format, JSON pretty flag, `verbose` provenance flag,
+/// `include_markers`, `include_frontmatter`, and an optional `pre_rendered_markdown` string
+/// returned by [`output::persist_extract_output`]. Renders Markdown through
+/// [`ExtractionOutput::render_markdown_full`] and JSON through [`ExtractionOutput::to_v3`]
+/// without leaking private rich companion state. Serialization and stdout failures are returned.
+fn print_extract_output(
+    output: &ExtractionOutput,
+    format: Format,
+    pretty: bool,
+    verbose: bool,
+    include_markers: bool,
+    include_frontmatter: bool,
+    pre_rendered_markdown: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rendered: std::borrow::Cow<'_, str> = match format {
+        Format::Markdown => match pre_rendered_markdown {
+            Some(markdown) => std::borrow::Cow::Borrowed(markdown),
+            None => std::borrow::Cow::Owned(
+                output.render_markdown_full(include_markers, include_frontmatter),
+            ),
+        },
+        Format::Text => {
+            std::borrow::Cow::Owned(glassbox_inspect::selection::render_text(&output.report))
+        }
+        Format::Json if pretty => {
+            std::borrow::Cow::Owned(serde_json::to_string_pretty(&output.to_v3(verbose))?)
+        }
+        Format::Json => std::borrow::Cow::Owned(serde_json::to_string(&output.to_v3(verbose))?),
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(rendered.as_bytes())?;
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 /// Prints selected content or its canonical schema v3 JSON report.
@@ -1330,10 +1382,10 @@ fn run_extract_batch(
             let mut inspector = Inspector::with_shared_budget(budget).with_full_hash(full_hash);
             move |request| {
                 let sequence = request.sequence;
-                let mut report = inspector.extract(&request.path, options);
+                let mut extracted = inspector.extract_output(&request.path, options);
                 if let Some(directory) = output_dir {
-                    crate::output::persist_extract(
-                        &mut report,
+                    crate::output::persist_extract_output(
+                        &mut extracted,
                         directory,
                         sequence as usize,
                         verbose,
@@ -1341,11 +1393,11 @@ fn run_extract_batch(
                         include_frontmatter,
                     );
                 }
-                let status = report.extraction_status();
+                let status = extracted.report.extraction_status();
                 batch::BatchCompletion::report(
                     request,
                     status,
-                    serde_json::to_value(report.to_v3(verbose)),
+                    serde_json::to_value(extracted.to_v3(verbose)),
                 )
             }
         },

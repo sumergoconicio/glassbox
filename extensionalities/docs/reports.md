@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "API Reference"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH9J3719VX2989Q1VKD"
-tags: ["reports", "programmatic", "separates", "downstream", "separate", "liteparse", "upstream", "examples", "placeholders", "larger"]
+tags: ["reports", "programmatic", "separates", "liteparse", "upstream", "examples", "placeholders", "larger", "accessible", "identification"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -72,7 +72,7 @@ Key v3 inspect rules:
 
 - **Content-free**: an inspect report never contains body text, row values, or OCR output.
 - **Digest versus fingerprint**: files up to 128 MiB (or with `--full-hash`) emit `file.sha256`. Larger files omit `file.sha256`, emit `file.fingerprint` (`{"scheme": "glassbox-sampled-sha256/v1", "value": "..."}`), and add `fingerprint_sampled`. See [Metadata inspection](inspect.md#digest-and-sampled-fingerprint) for the byte framing.
-- **Format fields**: `format.type` uses one of the 24 lowercase identifiers in [Metadata inspection](inspect.md#format-classification). `format.extension` is omitted when a filename has no suffix. `format.extension_mismatch: true` appears only on family disagreement.
+- **Format and readiness separation**: `format.type` uses one of the 24 lowercase identifiers in [Metadata inspection](inspect.md#format-classification). `format.extension` is omitted when a filename has no suffix. `format.extension_mismatch: true` appears only on family disagreement. `readiness.encrypted` (`none`, `accessible`, `locked`, `unknown`) stays separate from `readiness.extractable` (`supported`, `identification_only`, `unsupported`) — confirmed locked Office or workbook files retain `extractable: "supported"` alongside `encrypted: "locked"`. Out-of-scope templates (`.xltx`, `.xltm`, `.ots`) report `extractable: "unsupported"`.
 - **Conditional top-level keys**: `diagnostics` and `artifacts` are omitted when empty. `provenance` is omitted unless you pass `--verbose`. No `next_step` or `advice` block exists.
 - **Geometry**: PDFs add optional `structure.pdf`; raster images add optional `structure.image` (`{"width_pixels": 640, "height_pixels": 400}`) with no inferred DPI.
 - **Structural shape**: structured formats add optional `structure.shape`. This covers JSON, JSONL/NDJSON, CSV/TSV, XLSX/XLSM/ODS, Parquet, Arrow IPC, Feather v1, SQLite, XML, YAML, and TOML. Non-structured formats omit `structure.shape`.
@@ -292,18 +292,40 @@ An extract report embeds the v3 inspect report under `metadata` and adds `select
 }
 ```
 
-Key extract fields:
+Key extract fields and v3 stability rules:
 
+- **Schema v3 stability**: `content.units[].text` holds plain text, `content.units[].rows[].values` holds bounded tabular cells (up to 6 non-empty rows x 256 columns for workbooks), `content.units[].label` holds optional printed PDF page labels from `/PageLabels` or verified worksheet names, `provenance` carries `origin` (`native`, `ocr`, `mixed`, or `derived_preview`), and `completeness` distinguishes `exact` vs `partial`.
+- **Private rich Markdown projection**: Rich GFM Markdown fragments stay internal to the extraction pipeline and are never serialized into v3 JSON. Reconstructing rich formatting from serialized JSON is outside scope.
 - `selection.omitted`: `none`, `selection`, `safety_limit`, `partial_failure`, or `unsupported`.
-- `selection.returned_indices`: exact one-based source positions of returned units.
+- `selection.returned_indices`: exact one-based source positions of returned units (preserving ordinal holes when earlier source parts are skipped or omitted).
 - `completeness`: source coverage of the report (`partial` for a subset even when `status` is `complete`).
-- `content.units[].label`: optional printed PDF page label from `/PageLabels`, omitted when absent.
+- `content.units[].marker_index`: optional one-based source ordinal for independent DOCX `page-break` and Word/ODT/RTF `table` markers.
 - `content.units[].start_ms`, `content.units[].end_ms`: optional inclusive start and exclusive end milliseconds for `time_interval` (`NativeUnit::TimeInterval`) ASR units, omitted for non-media units. `content.units` holds stitched display text paired with each window's raw `start_ms` and `end_ms` timestamps.
 - Top-level `diagnostics` and `artifacts` are omitted when empty; top-level `provenance` is omitted unless `--verbose` is set.
 - `artifacts[].kind`: `thumbnail`, `metadata_json`, `metadata_summary`, `extraction_json`, `markdown_content`, `contact_sheet`, or `audio_extract`.
 
 Every diagnostic record contains `stage`, `severity`, `code`, `message`, and optional `unit_index`.
 Media-pipeline failures and warnings use `stage: "media"` (`DiagnosticStage::Media`).
+
+### Office, workbook, and recovery diagnostics
+
+Offline Office, workbook, and recovery flows emit typed diagnostics without leaking protected body prose:
+
+| Area | Diagnostic codes | Meaning |
+| --- | --- | --- |
+| Bounded native recovery | `native_fallback`, `native_fallback_failed`, `native_fallback_cap_exceeded`, `recovery_budget_cap` | Records at most one bounded native recovery attempt on an admitted modern package (initial reason, engine, recovered units, omissions) using remaining budgets. |
+| Binary deck selection | `unsupported_binary_deck_selection` | Explicit `--pages` range reaching beyond unit 1 on binary `.ppt`, `.pps`, or `.pot` decks (`status: "failed"`, exit 1). |
+| Caps and omissions | `modern_unit_cap_exceeded`, `plan_resource_cap_exceeded`, `correspondence_resource_cap`, `anydoc_resource_cap`, `anydoc_resource_limit`, `resource_cap_no_fallback`, `legacy_workbook_resource_cap`, `legacy_workbook_retention_cap`, `legacy_workbook_isolation_cap`, `legacy_workbook_vml_cap`, `legacy_workbook_cell_cap`, `legacy_workbook_record_cap` | Terminal cap hit or unmapped part omission (`status: "partial"`, exit 2) with verified units retained and no looser retry. |
+| Encryption and admission | `confirmed_encrypted_package`, `confirmed_encrypted_workbook`, `confirmed_encrypted_odf`, `xlsb_invalid_container`, `legacy_workbook_admission_rejected`, `input_symlink_rejected` | Confirmed lock or admission rejection (`status: "failed"`, exit 1) before conversion with zero prose output. |
+
+### Downstream exit codes (`inspect` and `extract`)
+
+| Exit code | Report status | Typical causes |
+| ---: | --- | --- |
+| `0` | `complete` | Full document or requested subset succeeded cleanly (including bare `--pages N` saturating at 1 on binary decks). |
+| `2` | `partial` or `unsupported` | Truncated 6x256 workbook preview, omitted sheets/slides/chapters, unit or resource cap hit, `native_fallback` with omissions, or unsupported format/template (`.xltx`, `.xltm`, `.ots`). |
+| `1` | `failed` | Admission rejection, duplicate ZIP entries, confirmed encryption lock, invalid out-of-range or binary-deck selection (`unsupported_binary_deck_selection`), or fatal reader/I/O failure. |
+| `64` | Invalid invocation | Malformed flags, conflicting options, or invalid `--pages` syntax (checked before opening files). |
 
 ### Media extraction receipts (`media`)
 
@@ -514,7 +536,7 @@ Main public modules and symbols:
 - `hashing` module: `HashPolicy`, `DEFAULT_FULL_HASH_MAX_BYTES`, `SAMPLED_FINGERPRINT_SCHEME`, `hash_file_with_policy`, `NoMaterializeGuard`, `PinnedInspectSource`, `HfSnapshotLinkBinding`, `HfLeafAdmission`, `is_dataless_descriptor`, `admit_hf_snapshot_leaf`, and `open_admitted_hf_snapshot_leaf`.
 - `bodymatter` module: `BodymatterMarker` (including `Time`), `format_marker`, `escape_attr`, `sanitize_body`, `escape_table_cell`, and `render_gfm_table`.
 - `transcript_markdown` module: `GLASSBOX_TRANSCRIPT_SCHEMA` (`"glassbox:v1"`), `TranscriptRenderOptions`, `render_transcript_markdown`, and `generate_ulid`.
-- `selection` module: `parse_pages`, `render_text`, `render_markdown`, `render_markdown_with_options(report, include_markers)`, and `render_markdown_full(report, include_markers, include_frontmatter)`.
+- `selection` module: `parse_pages`, `render_text`, `render_markdown`, `render_markdown_with_options(report, include_markers)`, `render_markdown_full(report, include_markers, include_frontmatter)`, and `render_markdown_with_companion`. Existing report-only calls stay compatible; rich Markdown projection is carried internally and never serialized into v3 JSON.
 - `metadata` module: `summary`, `summary_markdown(report, verbose)`, and `summary_text(report, verbose)`.
 
 ## Build from source

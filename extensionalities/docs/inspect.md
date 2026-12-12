@@ -48,16 +48,23 @@ Unknown or absent suffixes map to `other`.
 `format.extension` keeps the literal normalized lowercase suffix without a leading dot.
 Glassbox omits `format.extension` when a filename has no suffix.
 `format.extension_mismatch: true` appears only when conclusive byte detection disagrees with a known suffix family.
-A generic ZIP with a container suffix such as `.docx` needs valid Office structure to match that family.
-Without that structure, Glassbox classifies it as `archives` and sets `extension_mismatch: true`.
+Valid macro and template variants within the same family (such as `.docm`, `.dotx`, `.potm`, `.ott`, or `.otp`) do not trigger a false mismatch.
+Before granting Office, OpenDocument, or RTF capability, metadata-only inspection verifies structural evidence without invoking `anydoc` or reading body prose or cell values:
+
+- **OOXML packages**: verifies `[Content_Types].xml` entries for Word (`.docx`, `.docm`, `.dotx`, `.dotm`), presentations (`.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`), and workbooks (`.xlsx`, `.xlsm`, `.xlsb`).
+- **OpenDocument packages**: verifies ODF document and template `mimetype` declarations (`.odt`, `.ott`, `.odp`, `.otp`, `.ods`).
+- **OLE2 compound files**: verifies compound directory streams for `.doc`, `.ppt`, `.pps`, `.pot`, `.xls`, and `EncryptedPackage` wrappers.
+- **RTF files**: verifies the `{\rtf` header signature.
+
+A generic ZIP with a container suffix such as `.docx` without valid Office structure classifies as `archives` and sets `extension_mismatch: true`.
 Unsupported raster formats such as PSD classify as `images` and return `unsupported` status instead of failing inspection.
 
 | `format.type` | Extensions (longest suffix first) |
 | --- | --- |
 | `pdf` | `pdf` |
-| `office_docs` | `doc`, `docx`, `odt`, `rtf`, `pages` |
-| `presentations` | `ppt`, `pptx`, `odp`, `key` |
-| `spreadsheets` | `xls`, `xlsx`, `xlsm`, `ods`, `numbers` |
+| `office_docs` | `doc`, `docx`, `docm`, `dotx`, `dotm`, `odt`, `ott`, `rtf`, `pages` |
+| `presentations` | `ppt`, `pptx`, `pptm`, `ppsx`, `ppsm`, `pps`, `pot`, `potx`, `potm`, `odp`, `otp`, `key` |
+| `spreadsheets` | `xls`, `xlsx`, `xlsm`, `xlsb`, `ods`, `numbers` |
 | `text` | `txt`, `md`, `rst`, `tex` |
 | `tabular_data` | `csv`, `tsv`, `parquet`, `arrow`, `feather`, `arrows`, `ipc` |
 | `structured_data` | `json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml` |
@@ -121,6 +128,9 @@ Five `kind` values organize structured profiles:
 - `multi_doc`: multi-document YAML (`document_count`, `uniform`, and `documents`).
 - `table`: CSV, TSV, Parquet, Arrow IPC, and Feather v1 (`table`, plus optional nested `root` for nested schemas).
 - `multi_table`: XLSX, XLSM, ODS, and SQLite (`tables`).
+
+For binary workbooks (`.xls` and `.xlsb`), inspection reads only bounded BIFF8 `BoundSheet8` or XLSB `BrtBundleSh` sheet directory metadata (original sheet order, visibility, sheet type, and qualified sheet names).
+It never reads cell values and leaves legacy `multi_table` shape classification deferred.
 
 Arrow IPC File (`ARROW1\0\0`) counts exact `rows` for `0..=5` record batches under 8 seeks and 4 MiB + 18 B framing.
 That budget covers the full framed scan: embedded `Schema`, dictionary frames, and record batches.
@@ -212,6 +222,14 @@ Pass `--verbose` to include `structure.model.sources` when tracked provenance ex
 Non-textual containers (`audio`, `video`, `archives`, `databases`, `fonts`, `3d_cad`, `applications`) report `text_layer: "not_applicable"` and `ocr: "not_needed"`.
 Clean AI models (`ai_models`) and Arrow/Feather files report `extractable: "identification_only"` and `encrypted: "none"`.
 They also report `text_layer: "unknown"` and `ocr: "not_needed"`.
+
+Encryption state (`readiness.encrypted`) stays independent from format capability (`readiness.extractable`):
+
+- **`locked`**: confirmed encryption from bounded headers — OOXML `EncryptedPackage` wrappers, BIFF8 `FILEPASS` records in `.xls`, Word FIB `fEncrypted` flags in `.doc`, encrypted ODF manifests, locked PDFs, or `PARE` Parquet footers. Format capability stays intact (for example, a locked `.docx`, `.doc`, or `.xls` reports `extractable: "supported"` alongside `encrypted: "locked"`).
+- **`accessible`**: encrypted PDFs that open without a user password.
+- **`none`**: formats verified unencrypted by their structural header or container check.
+- **`unknown`**: formats where bounded header checks cannot rule out encryption.
+- Out-of-scope spreadsheet templates (`.xltx`, `.xltm`, `.ots`) report `extractable: "unsupported"` and exit 2 (`status: "unsupported"`).
 
 ## Digest and sampled fingerprint
 

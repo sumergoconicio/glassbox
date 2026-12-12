@@ -27,9 +27,10 @@ def relevant(path):
     """Determine whether a changed repository path requires downstream CI checks.
 
     Accepts path (str): repository-relative POSIX path reported by Git diff.
-    Returns bool: True when the path affects downstream Rust crates, fixtures,
-    automation scripts, Cargo or toolchain configuration, or Glassbox workflows;
-    False for documentation-only or unrelated files.
+    Returns bool: True when the path affects downstream Rust crates, pinned
+    vendored libraries or their upstream receipt, fixtures, automation scripts,
+    Cargo or toolchain configuration, or Glassbox workflows; False for
+    documentation-only or unrelated files.
     Raises AttributeError or TypeError if path is not a str.
     """
     return (
@@ -38,12 +39,14 @@ def relevant(path):
             "extensionalities/fixtures/",
             "extensionalities/scripts/",
             "extensionalities/.cargo/",
+            "firecrawl/",
             "crates/",
             ".cargo/",
         ))
         or path in {
             "extensionalities/Cargo.toml",
             "extensionalities/Cargo.lock",
+            "extensionalities/UPSTREAM.json",
             "Cargo.toml",
             "Cargo.lock",
         }
@@ -279,10 +282,12 @@ def main():
     elif args.command == "workflows":
         workflows()
     elif args.command == "check":
+        run("python3", "-B", "extensionalities/scripts/sync_anydoc.py", "--check")
         run(
             "python3", "-B", "-m", "unittest",
             "extensionalities/scripts/tests/test_automation.py",
             "extensionalities/scripts/tests/test_inspect_extract_outputs_driver.py",
+            "extensionalities/scripts/tests/test_sync_anydoc.py",
             "-v",
         )
         run(
