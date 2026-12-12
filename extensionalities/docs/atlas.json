@@ -19,7 +19,6 @@
       "content_types": [
         "API Reference",
         "Guide",
-        "Other",
         "Runbook",
         "documentation"
       ]
@@ -387,9 +386,9 @@
       },
       "filename": "cli.md",
       "url": "./cli.md",
-      "sha256": "d75f0a7e8d1395203568ee2fbb0ba45807fd7000cec8a134dff0a9acd45f4d4d",
-      "size": 20564,
-      "body_sha256": "d9fb1f00214776f99355e9ae7f5b10ae996153e800b5e1c146a9cf0c1413bfdc",
+      "sha256": "c8390a6f5606301dede29444705c78389f3dc87cb6582ded5cc844fdc692fa7d",
+      "size": 22904,
+      "body_sha256": "9abe432c7f9a32521f024ed9fa3ad31bc6be599851e05040ccab9995f1c76553",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -418,7 +417,7 @@
               "anchor": "cli-reference-and-parsing",
               "title": "CLI reference and parsing",
               "start_line": 8,
-              "end_line": 268,
+              "end_line": 288,
               "parent": null
             },
             {
@@ -446,56 +445,63 @@
               "anchor": "extraction-extract",
               "title": "Extraction: extract",
               "start_line": 79,
-              "end_line": 132,
+              "end_line": 152,
               "parent": "cli-reference-and-parsing"
+            },
+            {
+              "anchor": "common-extraction-examples",
+              "title": "Common extraction examples",
+              "start_line": 133,
+              "end_line": 152,
+              "parent": "extraction-extract"
             },
             {
               "anchor": "model-configuration-models",
               "title": "Model configuration: models",
-              "start_line": 133,
-              "end_line": 172,
+              "start_line": 153,
+              "end_line": 192,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "media-and-asr-environment-variables",
               "title": "Media and ASR environment variables",
-              "start_line": 153,
-              "end_line": 172,
+              "start_line": 173,
+              "end_line": 192,
               "parent": "model-configuration-models"
             },
             {
               "anchor": "inference-calculator-calc-modelfit",
               "title": "Inference calculator: calc modelfit",
-              "start_line": 173,
-              "end_line": 230,
+              "start_line": 193,
+              "end_line": 250,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "calc-modelfit-exit-codes-and-recovery",
               "title": "calc modelfit exit codes and recovery",
-              "start_line": 220,
-              "end_line": 230,
+              "start_line": 240,
+              "end_line": 250,
               "parent": "inference-calculator-calc-modelfit"
             },
             {
               "anchor": "exit-statuses",
               "title": "Exit statuses",
-              "start_line": 231,
-              "end_line": 249,
+              "start_line": 251,
+              "end_line": 269,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "command-and-file-collisions",
               "title": "Command and file collisions",
-              "start_line": 250,
-              "end_line": 254,
+              "start_line": 270,
+              "end_line": 274,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "migrations",
               "title": "Migrations",
-              "start_line": 255,
-              "end_line": 268,
+              "start_line": 275,
+              "end_line": 288,
               "parent": "cli-reference-and-parsing"
             }
           ],
@@ -526,14 +532,14 @@
       "tags": [
         "content",
         "extraction",
-        "requests",
-        "ascend",
-        "overlapping",
-        "ranges",
-        "merge",
-        "sorted",
-        "count",
-        "wholly"
+        "libreoffice",
+        "dependency",
+        "synchronized",
+        "github",
+        "flavored",
+        "opendocument",
+        "emphasis",
+        "checkboxes"
       ],
       "domains": [],
       "systems": [],
@@ -555,21 +561,21 @@
         "generated_tags": [
           "content",
           "extraction",
-          "requests",
-          "ascend",
-          "overlapping",
-          "ranges",
-          "merge",
-          "sorted",
-          "count",
-          "wholly"
+          "libreoffice",
+          "dependency",
+          "synchronized",
+          "github",
+          "flavored",
+          "opendocument",
+          "emphasis",
+          "checkboxes"
         ]
       },
       "filename": "extract.md",
       "url": "./extract.md",
-      "sha256": "e52b107bf602374b1fe78a6b63b74b1ecd0759625a7c5cf6f5c31cf299164b73",
-      "size": 15152,
-      "body_sha256": "45d9dbf1787a0021c6accd0f67beb8dd599adb3fec24adab8cfce3ee29c86e78",
+      "sha256": "ea9a37cc3baade51ca5be221953585f09aaf24040da92af66a37fa17778ccdd4",
+      "size": 20040,
+      "body_sha256": "c5048e6c2bae5ef6f8128c0a59dd7564624595026d1cd1fa9e9ceca6ce28baf7",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -591,191 +597,192 @@
           ],
           "canonical_tags": [],
           "primary_feature": null,
-          "parent_doc": "docs/README.md",
+          "parent_doc": null,
           "section_tags": {},
           "anchors": [
             {
               "anchor": "content-extraction",
               "title": "Content extraction",
               "start_line": 11,
-              "end_line": 251,
+              "end_line": 271,
               "parent": null
+            },
+            {
+              "anchor": "choose-an-output-view",
+              "title": "Choose an output view",
+              "start_line": 18,
+              "end_line": 25,
+              "parent": "content-extraction"
             },
             {
               "anchor": "select-units-with---pages",
               "title": "Select units with --pages",
-              "start_line": 18,
-              "end_line": 41,
+              "start_line": 26,
+              "end_line": 52,
               "parent": "content-extraction"
             },
             {
               "anchor": "coverage-is-disclosed-never-guessed",
               "title": "Coverage is disclosed, never guessed",
-              "start_line": 42,
-              "end_line": 52,
+              "start_line": 53,
+              "end_line": 63,
               "parent": "content-extraction"
             },
             {
               "anchor": "bodymatterv1-markdown-structure-markers",
               "title": "bodymatter:v1 Markdown structure markers",
-              "start_line": 53,
-              "end_line": 113,
+              "start_line": 64,
+              "end_line": 124,
               "parent": "content-extraction"
             },
             {
               "anchor": "marker-syntax",
               "title": "Marker syntax",
-              "start_line": 58,
-              "end_line": 65,
+              "start_line": 69,
+              "end_line": 76,
               "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "elements",
               "title": "Elements",
-              "start_line": 66,
-              "end_line": 78,
+              "start_line": 77,
+              "end_line": 89,
               "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "placement-escaping-and-anti-forgery-rules",
               "title": "Placement, escaping, and anti-forgery rules",
-              "start_line": 79,
-              "end_line": 88,
+              "start_line": 90,
+              "end_line": 99,
               "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "example-markdown-output",
               "title": "Example Markdown output",
-              "start_line": 89,
-              "end_line": 100,
+              "start_line": 100,
+              "end_line": 111,
               "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "consumer-recipe",
               "title": "Consumer recipe",
-              "start_line": 101,
-              "end_line": 108,
+              "start_line": 112,
+              "end_line": 119,
               "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "suppressing-markers-with---no-markers",
               "title": "Suppressing markers with --no-markers",
-              "start_line": 109,
-              "end_line": 113,
+              "start_line": 120,
+              "end_line": 124,
               "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "shared-metadata-consumers",
               "title": "Shared metadata consumers",
-              "start_line": 114,
-              "end_line": 148,
+              "start_line": 125,
+              "end_line": 159,
               "parent": "content-extraction"
             },
             {
               "anchor": "registered-chai-bodymatter-extensions",
               "title": "Registered ChAI bodymatter extensions",
-              "start_line": 130,
-              "end_line": 148,
+              "start_line": 141,
+              "end_line": 159,
               "parent": "shared-metadata-consumers"
             },
             {
-              "anchor": "safety-caps",
-              "title": "Safety caps",
-              "start_line": 149,
-              "end_line": 164,
+              "anchor": "shared-budgeting-safety-caps-and-recovery",
+              "title": "Shared budgeting, safety caps, and recovery",
+              "start_line": 160,
+              "end_line": 181,
               "parent": "content-extraction"
             },
             {
-              "anchor": "ocr",
-              "title": "OCR",
-              "start_line": 165,
-              "end_line": 173,
+              "anchor": "terminal-locks-caps-and-bounded-recovery",
+              "title": "Terminal locks, caps, and bounded recovery",
+              "start_line": 173,
+              "end_line": 181,
+              "parent": "shared-budgeting-safety-caps-and-recovery"
+            },
+            {
+              "anchor": "pdf-rich-markdown-and-ocr",
+              "title": "PDF rich Markdown and OCR",
+              "start_line": 182,
+              "end_line": 193,
               "parent": "content-extraction"
             },
             {
               "anchor": "media-extraction",
               "title": "Media extraction",
-              "start_line": 174,
-              "end_line": 204,
+              "start_line": 194,
+              "end_line": 224,
               "parent": "content-extraction"
             },
             {
               "anchor": "video-contact-sheets---imagegrid",
               "title": "Video contact sheets (--imagegrid)",
-              "start_line": 179,
-              "end_line": 187,
+              "start_line": 199,
+              "end_line": 207,
               "parent": "media-extraction"
             },
             {
               "anchor": "piped-asr---asr-and-audio-export---extract-audio",
               "title": "Piped ASR (--asr) and audio export (--extract-audio)",
-              "start_line": 188,
-              "end_line": 199,
+              "start_line": 208,
+              "end_line": 219,
               "parent": "media-extraction"
             },
             {
               "anchor": "combined-triage",
               "title": "Combined triage",
-              "start_line": 200,
-              "end_line": 204,
+              "start_line": 220,
+              "end_line": 224,
               "parent": "media-extraction"
             },
             {
               "anchor": "output-forms-and-hashing",
               "title": "Output forms and hashing",
-              "start_line": 205,
-              "end_line": 214,
+              "start_line": 225,
+              "end_line": 234,
               "parent": "content-extraction"
             },
             {
               "anchor": "provenance-per-unit",
               "title": "Provenance per unit",
-              "start_line": 215,
-              "end_line": 231,
+              "start_line": 235,
+              "end_line": 251,
               "parent": "content-extraction"
             },
             {
               "anchor": "example",
               "title": "Example",
-              "start_line": 232,
-              "end_line": 245,
+              "start_line": 252,
+              "end_line": 265,
               "parent": "content-extraction"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 246,
-              "end_line": 251,
+              "start_line": 266,
+              "end_line": 271,
               "parent": "content-extraction"
             }
           ],
           "path_base": "collection-root",
-          "bodymatter": [
-            {
-              "element": "page",
-              "attributes": {
-                "number": "2",
-                "label": "1",
-                "origin": "ocr",
-                "completeness": "partial"
-              },
-              "start": 5356,
-              "content_start": 5444,
-              "end": 14846
-            }
-          ],
+          "bodymatter": [],
           "keyword_policy": "document-only/v1",
           "keywords": [
             "content",
             "extraction",
-            "requests",
-            "ascend",
-            "overlapping",
-            "ranges",
-            "merge",
-            "sorted",
-            "count",
-            "wholly"
+            "libreoffice",
+            "dependency",
+            "synchronized",
+            "github",
+            "flavored",
+            "opendocument",
+            "emphasis",
+            "checkboxes"
           ],
           "collection_root": ".."
         }
@@ -791,12 +798,12 @@
         "limits",
         "identifies",
         "implies",
-        "lists",
         "classifies",
         "overrides",
         "signatures",
         "ollama",
-        "runs"
+        "runs",
+        "root"
       ],
       "domains": [],
       "systems": [],
@@ -820,19 +827,19 @@
           "limits",
           "identifies",
           "implies",
-          "lists",
           "classifies",
           "overrides",
           "signatures",
           "ollama",
-          "runs"
+          "runs",
+          "root"
         ]
       },
       "filename": "formats.md",
       "url": "./formats.md",
-      "sha256": "32e15a85a8bafd77c3324d29f38293534994a72c6786c6e210c6922839c7d11a",
-      "size": 18677,
-      "body_sha256": "561e414e181648b7bb6f20858137af01c380acc1358a87d3cb424867d192760f",
+      "sha256": "70323301947fd6d4c01c7186301ab500cba693bba6122850c21d38b5a2da91d3",
+      "size": 22676,
+      "body_sha256": "904207166b8ed9e62c2ec619db9df7af32966d0bf809828e439f402f6d4036e5",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -854,14 +861,14 @@
           ],
           "canonical_tags": [],
           "primary_feature": null,
-          "parent_doc": "docs/README.md",
+          "parent_doc": null,
           "section_tags": {},
           "anchors": [
             {
               "anchor": "formats-and-limits",
               "title": "Formats and limits",
               "start_line": 11,
-              "end_line": 189,
+              "end_line": 213,
               "parent": null
             },
             {
@@ -875,49 +882,49 @@
               "anchor": "support-matrix",
               "title": "Support matrix",
               "start_line": 63,
-              "end_line": 110,
+              "end_line": 113,
               "parent": "formats-and-limits"
             },
             {
-              "anchor": "dataset-outputs-stay-previews",
-              "title": "Dataset outputs stay previews",
-              "start_line": 111,
-              "end_line": 117,
+              "anchor": "dataset-and-workbook-outputs-stay-previews",
+              "title": "Dataset and workbook outputs stay previews",
+              "start_line": 114,
+              "end_line": 132,
               "parent": "formats-and-limits"
             },
             {
               "anchor": "schema-path-budgets",
               "title": "Schema-path budgets",
-              "start_line": 118,
-              "end_line": 126,
+              "start_line": 133,
+              "end_line": 141,
               "parent": "formats-and-limits"
             },
             {
               "anchor": "encryption",
               "title": "Encryption",
-              "start_line": 127,
-              "end_line": 135,
+              "start_line": 142,
+              "end_line": 158,
               "parent": "formats-and-limits"
             },
             {
               "anchor": "unsupported-and-identification-only-inputs",
               "title": "Unsupported and identification-only inputs",
-              "start_line": 136,
-              "end_line": 152,
+              "start_line": 159,
+              "end_line": 175,
               "parent": "formats-and-limits"
             },
             {
               "anchor": "safety-cap-inventory",
               "title": "Safety cap inventory",
-              "start_line": 153,
-              "end_line": 183,
+              "start_line": 176,
+              "end_line": 207,
               "parent": "formats-and-limits"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 184,
-              "end_line": 189,
+              "start_line": 208,
+              "end_line": 213,
               "parent": "formats-and-limits"
             }
           ],
@@ -929,12 +936,12 @@
             "limits",
             "identifies",
             "implies",
-            "lists",
             "classifies",
             "overrides",
             "signatures",
             "ollama",
-            "runs"
+            "runs",
+            "root"
           ],
           "collection_root": ".."
         }
@@ -989,9 +996,9 @@
       },
       "filename": "inspect.md",
       "url": "./inspect.md",
-      "sha256": "7e85caf853e897a102f22c3d708658ce7602d498120f40b4cc56fb7616276927",
-      "size": 21123,
-      "body_sha256": "effe2d4cfdcdb8c774629da0e484dfc559fef78770b8181f0ad98ec11f15a764",
+      "sha256": "3b384b121e2106f1f84f88c21d75173d17da51d7752a55ba839327f128fbbfc2",
+      "size": 23219,
+      "body_sha256": "980a22ff6a41eee7140baedb768fbfd96fe7de840829b2cc00a499888683bb16",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1013,14 +1020,14 @@
           ],
           "canonical_tags": [],
           "primary_feature": null,
-          "parent_doc": "docs/README.md",
+          "parent_doc": null,
           "section_tags": {},
           "anchors": [
             {
               "anchor": "metadata-inspection",
               "title": "Metadata inspection",
               "start_line": 11,
-              "end_line": 308,
+              "end_line": 326,
               "parent": null
             },
             {
@@ -1034,98 +1041,98 @@
               "anchor": "format-classification",
               "title": "Format classification",
               "start_line": 33,
-              "end_line": 81,
+              "end_line": 88,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "description-and-date-normalization",
               "title": "Description and date normalization",
-              "start_line": 82,
-              "end_line": 93,
+              "start_line": 89,
+              "end_line": 100,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "structure-and-readiness",
               "title": "Structure and readiness",
-              "start_line": 94,
-              "end_line": 215,
+              "start_line": 101,
+              "end_line": 233,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "structural-shape-structureshape",
               "title": "Structural shape (structure.shape)",
-              "start_line": 112,
-              "end_line": 153,
+              "start_line": 119,
+              "end_line": 163,
               "parent": "structure-and-readiness"
             },
             {
               "anchor": "ai-model-metadata-structuremodel",
               "title": "AI model metadata (structure.model)",
-              "start_line": 154,
-              "end_line": 200,
+              "start_line": 164,
+              "end_line": 210,
               "parent": "structure-and-readiness"
             },
             {
               "anchor": "extraction-readiness-readiness",
               "title": "Extraction readiness (readiness)",
-              "start_line": 201,
-              "end_line": 215,
+              "start_line": 211,
+              "end_line": 233,
               "parent": "structure-and-readiness"
             },
             {
               "anchor": "digest-and-sampled-fingerprint",
               "title": "Digest and sampled fingerprint",
-              "start_line": 216,
-              "end_line": 233,
+              "start_line": 234,
+              "end_line": 251,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "status-and-exit-codes",
               "title": "Status and exit codes",
-              "start_line": 234,
-              "end_line": 263,
+              "start_line": 252,
+              "end_line": 281,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "model-and-arrow-diagnostic-codes",
               "title": "Model and Arrow diagnostic codes",
-              "start_line": 253,
-              "end_line": 263,
+              "start_line": 271,
+              "end_line": 281,
               "parent": "status-and-exit-codes"
             },
             {
               "anchor": "read-a-report",
               "title": "Read a report",
-              "start_line": 264,
-              "end_line": 280,
+              "start_line": 282,
+              "end_line": 298,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "thumbnails-are-opt-in",
               "title": "Thumbnails are opt-in",
-              "start_line": 281,
-              "end_line": 287,
+              "start_line": 299,
+              "end_line": 305,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "privacy",
               "title": "Privacy",
-              "start_line": 288,
-              "end_line": 293,
+              "start_line": 306,
+              "end_line": 311,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "content-flags-are-rejected",
               "title": "Content flags are rejected",
-              "start_line": 294,
-              "end_line": 301,
+              "start_line": 312,
+              "end_line": 319,
               "parent": "metadata-inspection"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 302,
-              "end_line": 308,
+              "start_line": 320,
+              "end_line": 326,
               "parent": "metadata-inspection"
             }
           ],
@@ -1475,13 +1482,13 @@
         "reports",
         "programmatic",
         "separates",
-        "downstream",
-        "separate",
         "liteparse",
         "upstream",
         "examples",
         "placeholders",
-        "larger"
+        "larger",
+        "accessible",
+        "identification"
       ],
       "domains": [],
       "systems": [],
@@ -1504,20 +1511,20 @@
           "reports",
           "programmatic",
           "separates",
-          "downstream",
-          "separate",
           "liteparse",
           "upstream",
           "examples",
           "placeholders",
-          "larger"
+          "larger",
+          "accessible",
+          "identification"
         ]
       },
       "filename": "reports.md",
       "url": "./reports.md",
-      "sha256": "b6806838ec71d7f6a03e6b91f0890f2b7c72bb054bfd3cc86ae981e7c57807ec",
-      "size": 28192,
-      "body_sha256": "7900f87e6586af65618aeeb052ea0db4f2f04b34cc4575ccd693826a6be8f736",
+      "sha256": "f6489443968e3312b2ca906853ce206e12e810e3659e01ea806cda4d0a8e3601",
+      "size": 31668,
+      "body_sha256": "9621e86eec53eb1e4251046d629ff67c8009f497a0998c6ceb91366856675bc9",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1539,14 +1546,14 @@
           ],
           "canonical_tags": [],
           "primary_feature": null,
-          "parent_doc": "docs/README.md",
+          "parent_doc": null,
           "section_tags": {},
           "anchors": [
             {
               "anchor": "reports-and-programmatic-use",
               "title": "Reports and programmatic use",
               "start_line": 11,
-              "end_line": 537,
+              "end_line": 559,
               "parent": null
             },
             {
@@ -1574,63 +1581,77 @@
               "anchor": "extract-report-schema-v3",
               "title": "Extract report (schema v3)",
               "start_line": 250,
-              "end_line": 316,
+              "end_line": 338,
               "parent": "reports-and-programmatic-use"
+            },
+            {
+              "anchor": "office-workbook-and-recovery-diagnostics",
+              "title": "Office, workbook, and recovery diagnostics",
+              "start_line": 310,
+              "end_line": 320,
+              "parent": "extract-report-schema-v3"
+            },
+            {
+              "anchor": "downstream-exit-codes-inspect-and-extract",
+              "title": "Downstream exit codes (inspect and extract)",
+              "start_line": 321,
+              "end_line": 329,
+              "parent": "extract-report-schema-v3"
             },
             {
               "anchor": "media-extraction-receipts-media",
               "title": "Media extraction receipts (media)",
-              "start_line": 308,
-              "end_line": 316,
+              "start_line": 330,
+              "end_line": 338,
               "parent": "extract-report-schema-v3"
             },
             {
               "anchor": "inference-calculator-reports-calc-modelfit",
               "title": "Inference calculator reports (calc modelfit)",
-              "start_line": 317,
-              "end_line": 461,
+              "start_line": 339,
+              "end_line": 483,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "default-text-layout-99-column-jargon-firewall",
               "title": "Default text layout (99-column Jargon Firewall)",
-              "start_line": 323,
-              "end_line": 366,
+              "start_line": 345,
+              "end_line": 388,
               "parent": "inference-calculator-reports-calc-modelfit"
             },
             {
               "anchor": "projectionreport-json-schema_version-1",
               "title": "ProjectionReport JSON (schema_version: 1)",
-              "start_line": 367,
-              "end_line": 461,
+              "start_line": 389,
+              "end_line": 483,
               "parent": "inference-calculator-reports-calc-modelfit"
             },
             {
               "anchor": "migration-from-v2-and-legacy-shapes",
               "title": "Migration from v2 and legacy shapes",
-              "start_line": 462,
-              "end_line": 472,
+              "start_line": 484,
+              "end_line": 494,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "rust-api",
               "title": "Rust API",
-              "start_line": 473,
-              "end_line": 519,
+              "start_line": 495,
+              "end_line": 541,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "build-from-source",
               "title": "Build from source",
-              "start_line": 520,
-              "end_line": 532,
+              "start_line": 542,
+              "end_line": 554,
               "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "where-to-go-next",
               "title": "Where to go next",
-              "start_line": 533,
-              "end_line": 537,
+              "start_line": 555,
+              "end_line": 559,
               "parent": "reports-and-programmatic-use"
             }
           ],
@@ -1641,13 +1662,13 @@
             "reports",
             "programmatic",
             "separates",
-            "downstream",
-            "separate",
             "liteparse",
             "upstream",
             "examples",
             "placeholders",
-            "larger"
+            "larger",
+            "accessible",
+            "identification"
           ],
           "collection_root": ".."
         }

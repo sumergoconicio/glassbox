@@ -4,10 +4,10 @@
 
 use anydoc::model::{Block, CellSlot, Inline, inlines_to_plain_text};
 use glassbox_inspect::office_plan::{
-    CorrespondenceOutcome, CorrespondenceStrategy, DOCX_UNIT_CAP, PlannedOfficeFormat,
-    PlannedUnitStatus, correspond_doc_or_rtf, correspond_docx, correspond_docx_whole_model,
-    correspond_epub, correspond_odp, correspond_odt, correspond_ppt, correspond_pptx,
-    plan_binary_ppt, plan_docx, plan_epub, plan_odp, plan_odt, plan_pptx,
+    CorrespondenceOutcome, CorrespondenceStrategy, DOCX_UNIT_CAP, MAX_CUMULATIVE_ISOLATION_BYTES,
+    PlannedOfficeFormat, PlannedUnitStatus, correspond_doc_or_rtf, correspond_docx,
+    correspond_docx_whole_model, correspond_epub, correspond_odp, correspond_odt, correspond_ppt,
+    correspond_pptx, plan_binary_ppt, plan_docx, plan_epub, plan_odp, plan_odt, plan_pptx,
     validate_binary_deck_selection,
 };
 use glassbox_inspect::reports::{NativeRange, NativeSelection, NativeUnit};
@@ -28,6 +28,9 @@ const NS_ODF_OFFICE: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 const NS_ODF_TEXT: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 const NS_ODF_DRAW: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const NS_ODF_PRES: &str = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0";
+const NS_ODF_TABLE: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const NS_ODF_STYLE: &str = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
+const NS_ODF_FO: &str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
 const NS_OPF: &str = "http://www.idpf.org/2007/opf";
 const NS_CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 
@@ -388,10 +391,51 @@ fn docx_mid_paragraph_explicit_break_and_independent_counters() {
 }
 
 /// Verifies ambiguous DOCX whole-model correspondence detection when `anydoc`
-/// collapses consecutive list paragraphs into one `Block::List`, and verifies
-/// clean 1:1 `WholeModel` binding when no grouping or breaks occur.
+/// coalesces consecutive `Quote`-styled paragraphs into one `Block::BlockQuote`,
+/// and verifies clean 1:1 `WholeModel` binding for grouped list runs and simple blocks.
 #[test]
 fn docx_ambiguous_grouped_list_rejected_and_simple_whole_model_accepted() {
+    // 1. Consecutive `Quote`-styled paragraphs coalesce in `anydoc` into a single
+    //    `Block::BlockQuote` (3 planned units -> 2 emitted blocks), so strict whole-model
+    //    correspondence MUST reject rather than shift unit 3's ordinal!
+    let styles = format!(
+        r#"<w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/></w:style></w:styles>"#
+    );
+    let styles_rels = format!(
+        r#"<Relationships xmlns="{NS_PKG_REL}"><Relationship Id="rIdStyles" Type="{NS_R}/styles" Target="styles.xml"/></Relationships>"#
+    );
+    let coalesced_quote_body = r#"
+        <w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t>Quote line one</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t>Quote line two</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Trailing paragraph</w:t></w:r></w:p>
+    "#;
+    let coalesced_bytes = make_docx(
+        coalesced_quote_body,
+        &[
+            ("word/_rels/document.xml.rels", &styles_rels),
+            ("word/styles.xml", &styles),
+        ],
+    );
+
+    let report = correspond_docx_whole_model(&coalesced_bytes, &NativeSelection::All).unwrap();
+    assert!(
+        matches!(
+            report.strategy,
+            CorrespondenceStrategy::NativeFallbackRequired { .. }
+        ),
+        "coalesced quote paragraphs must fail strict whole-model check rather than shift ordinals"
+    );
+    assert_eq!(report.anydoc_calls, 1);
+    assert_eq!(report.plan.total_source_units, 3);
+    assert_eq!(report.bindings[2].unit_index, 3);
+    assert!(matches!(
+        report.bindings[2].outcome,
+        CorrespondenceOutcome::Ambiguous { .. }
+    ));
+
+    // 2. Contiguous list paragraphs preserve exact 1:1 paragraph source identity
+    //    (3 planned units -> 2 whole-model blocks), so strict whole-model rejects
+    //    coalescing while `correspond_docx` isolates every item 1:1 with `list_context`.
     let numbering = format!(
         r#"<w:numbering xmlns:w="{NS_W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
     );
@@ -410,23 +454,46 @@ fn docx_ambiguous_grouped_list_rejected_and_simple_whole_model_accepted() {
             ("word/numbering.xml", &numbering),
         ],
     );
-
-    let report = correspond_docx_whole_model(&grouped_bytes, &NativeSelection::All).unwrap();
+    let grouped_whole = correspond_docx_whole_model(&grouped_bytes, &NativeSelection::All).unwrap();
     assert!(
         matches!(
-            report.strategy,
+            grouped_whole.strategy,
             CorrespondenceStrategy::NativeFallbackRequired { .. }
         ),
-        "grouped list paragraphs must fail strict whole-model check rather than shift ordinals"
+        "coalesced list paragraphs must fail strict whole-model check rather than shift unit 3"
     );
-    assert_eq!(report.plan.total_source_units, 3);
-    assert_eq!(report.bindings[2].unit_index, 3);
-    assert!(matches!(
-        report.bindings[2].outcome,
-        CorrespondenceOutcome::Ambiguous { .. }
-    ));
+    assert_eq!(grouped_whole.anydoc_calls, 1);
+    assert_eq!(grouped_whole.plan.total_source_units, 3);
+    assert_eq!(grouped_whole.bindings[2].unit_index, 3);
 
-    // Simple 1:1 DOCX succeeds directly via WholeModel.
+    let grouped_rep = correspond_docx(&grouped_bytes, &NativeSelection::All).unwrap();
+    assert_eq!(
+        grouped_rep.strategy,
+        CorrespondenceStrategy::BoundedPartIsolation
+    );
+    assert_eq!(grouped_rep.plan.total_source_units, 3);
+    assert_eq!(grouped_rep.bindings.len(), 3);
+    assert_eq!(
+        grouped_rep.bindings[0].list_context.as_ref().map(|c| (
+            c.depth,
+            c.ordered,
+            c.item_number,
+            c.is_continuation
+        )),
+        Some((0, false, 1, false))
+    );
+    assert_eq!(
+        grouped_rep.bindings[1].list_context.as_ref().map(|c| (
+            c.depth,
+            c.ordered,
+            c.item_number,
+            c.is_continuation
+        )),
+        Some((0, false, 2, false))
+    );
+    assert!(grouped_rep.bindings[2].list_context.is_none());
+
+    // 3. Simple 1:1 DOCX succeeds directly via WholeModel.
     let simple_body = r#"
         <w:p><w:r><w:t>First plain paragraph</w:t></w:r></w:p>
         <w:tbl><w:tr><w:tc><w:p><w:r><w:t>CellA</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
@@ -435,6 +502,7 @@ fn docx_ambiguous_grouped_list_rejected_and_simple_whole_model_accepted() {
     let simple_bytes = make_docx(simple_body, &[]);
     let simple_report = correspond_docx(&simple_bytes, &parse_pages("2,3").unwrap()).unwrap();
     assert_eq!(simple_report.strategy, CorrespondenceStrategy::WholeModel);
+    assert_eq!(simple_report.anydoc_calls, 1);
     assert_eq!(simple_report.bindings.len(), 2);
     assert_eq!(simple_report.bindings[0].unit_index, 2);
     assert_eq!(simple_report.bindings[0].marker_index, Some(1));
@@ -801,16 +869,17 @@ fn rtf_logical_blocks_number_data_tables_independently() {
 fn synthetic_corpus_correspondence_gate_all_required_journeys() {
     let dir = ensure_synthetic_corpus_dir();
 
-    // 1. Rich DOCX (tables=2, explicit_page_breaks=1, soft break ignored, footnotes + endnotes + math)
+    // 1. Rich DOCX (14 1:1 units, tables=2, explicit_page_breaks=1, soft break ignored, footnotes + endnotes + math)
     let word_rich = std::fs::read(dir.join("word_rich.docx")).expect("read word_rich.docx");
     let docx_report =
         correspond_docx(&word_rich, &NativeSelection::All).expect("correspond word_rich");
+    assert_eq!(docx_report.plan.total_source_units, 14);
     assert_eq!(docx_report.plan.table_count(), 2);
     assert_eq!(docx_report.plan.explicit_page_break_count(), 1);
     assert_eq!(
         docx_report.strategy,
         CorrespondenceStrategy::BoundedPartIsolation,
-        "word_rich.docx has grouped list + explicit mid-paragraph break and resolves cleanly via bounded isolation"
+        "word_rich.docx has nested list items + explicit mid-paragraph break and resolves 1:1 via bounded isolation"
     );
     let mut saw_fn = false;
     let mut saw_en = false;
@@ -845,6 +914,30 @@ fn synthetic_corpus_correspondence_gate_all_required_journeys() {
     assert!(saw_fn, "word_rich.docx must bind footnote fn1");
     assert!(saw_en, "word_rich.docx must bind endnote en1");
     assert!(saw_math, "word_rich.docx must bind OMML math");
+    let u3_ctx = docx_report.bindings[2]
+        .list_context
+        .as_ref()
+        .expect("unit 3 must carry parent RichListContext");
+    assert_eq!(u3_ctx.depth, 0);
+    assert!(!u3_ctx.ordered);
+    assert!(!u3_ctx.is_continuation);
+    let u4_ctx = docx_report.bindings[3]
+        .list_context
+        .as_ref()
+        .expect("unit 4 must carry nested child RichListContext");
+    assert_eq!(u4_ctx.depth, 1);
+    assert!(u4_ctx.ordered);
+    assert_eq!(u4_ctx.item_number, 1);
+    assert!(!u4_ctx.is_continuation);
+    assert_eq!(u3_ctx.list_group_id, u4_ctx.list_group_id);
+    assert!(
+        docx_report.bindings[4].list_context.is_none(),
+        "unit 5 quote must not carry list context"
+    );
+    assert_eq!(
+        docx_report.anydoc_calls, 13,
+        "word_rich.docx must invoke anydoc once per non-PageBreak unit (13 of 14)"
+    );
 
     // 2. Word OOXML variants (.docm, .dotx, .dotm)
     for variant in [
@@ -1037,4 +1130,580 @@ fn synthetic_corpus_correspondence_gate_all_required_journeys() {
             panic!("book_multi.epub item {} not bound", idx + 1);
         }
     }
+}
+
+/// Verifies `AOE-03` & `AOE-03R`: DOCX preserves exact 1:1 paragraph/table/page-break
+/// source identity matching `main` (`word_rich.docx` has 14 units; `--pages 4-4` selects
+/// `"Nested ordered child item"`) while carrying authoritative `RichListContext` across
+/// normal adjacent items, subset selections, 3-level hierarchies, and explicit
+/// `<w:br w:type="page"/>` breaks inside a list item (where continuation segments strip
+/// `<w:numPr>` and parse as `Block::Paragraph`, never a fabricated bullet).
+#[test]
+fn docx_nested_list_hierarchy_preserved_across_whole_subset_and_explicit_breaks() {
+    let dir = ensure_synthetic_corpus_dir();
+    let word_rich = std::fs::read(dir.join("word_rich.docx")).expect("read word_rich.docx");
+
+    // 1. Whole-document extraction on word_rich.docx preserves exact 14-unit 1:1 identity
+    //    AND independent table (1, 2) and explicit page-break (1) markers.
+    let full = correspond_docx(&word_rich, &NativeSelection::All).expect("full word_rich");
+    assert_eq!(full.strategy, CorrespondenceStrategy::BoundedPartIsolation);
+    assert_eq!(full.plan.total_source_units, 14);
+    assert_eq!(full.plan.table_count(), 2);
+    assert_eq!(full.plan.explicit_page_break_count(), 1);
+
+    let tables: Vec<_> = full
+        .bindings
+        .iter()
+        .filter(|b| b.unit_kind == NativeUnit::Table)
+        .collect();
+    assert_eq!(tables.len(), 2);
+    assert_eq!(tables[0].unit_index, 8);
+    assert_eq!(tables[0].marker_index, Some(1));
+    assert_eq!(tables[1].unit_index, 13);
+    assert_eq!(tables[1].marker_index, Some(2));
+    let breaks: Vec<_> = full
+        .bindings
+        .iter()
+        .filter(|b| b.unit_kind == NativeUnit::PageBreak)
+        .collect();
+    assert_eq!(breaks.len(), 1);
+    assert_eq!(breaks[0].unit_index, 10);
+    assert_eq!(breaks[0].marker_index, Some(1));
+
+    // Unit 3 = "Checked top-level item" (depth=0, bullet),
+    // Unit 4 = "Nested ordered child item" (depth=1, ordered, item_number=1),
+    // Unit 5 = "Quoted compliance statement." (no list context).
+    assert_eq!(full.bindings[2].unit_index, 3);
+    assert_eq!(full.bindings[3].unit_index, 4);
+    assert_eq!(full.bindings[4].unit_index, 5);
+    let u3_ctx = full.bindings[2].list_context.as_ref().expect("unit 3 ctx");
+    assert_eq!(u3_ctx.depth, 0);
+    assert!(!u3_ctx.ordered);
+    assert!(!u3_ctx.is_continuation);
+    let u4_ctx = full.bindings[3].list_context.as_ref().expect("unit 4 ctx");
+    assert_eq!(u4_ctx.depth, 1);
+    assert!(u4_ctx.ordered);
+    assert_eq!(u4_ctx.item_number, 1);
+    assert!(!u4_ctx.is_continuation);
+    assert_eq!(u3_ctx.list_group_id, u4_ctx.list_group_id);
+    assert!(full.bindings[4].list_context.is_none());
+
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &full.bindings[2].outcome {
+        assert!(flatten_blocks(blocks).contains("Checked top-level item"));
+    } else {
+        panic!("expected unit 3 Bound");
+    }
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &full.bindings[3].outcome {
+        assert!(flatten_blocks(blocks).contains("Nested ordered child item"));
+    } else {
+        panic!("expected unit 4 Bound");
+    }
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &full.bindings[4].outcome {
+        assert!(flatten_blocks(blocks).contains("Quoted compliance statement."));
+    } else {
+        panic!("expected unit 5 Bound");
+    }
+
+    // 2. `--pages 4-4` selects unit 4 ("Nested ordered child item", available == 14) in 1 call,
+    //    and `--pages 3-4` renders `- [x] Checked top-level item\n  1. Nested ordered child item`!
+    let subset_4 = correspond_docx(&word_rich, &parse_pages("4-4").unwrap()).expect("subset 4-4");
+    assert_eq!(subset_4.plan.total_source_units, 14);
+    assert_eq!(subset_4.anydoc_calls, 1);
+    assert_eq!(subset_4.bindings.len(), 1);
+    assert_eq!(subset_4.bindings[0].unit_index, 4);
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &subset_4.bindings[0].outcome {
+        assert!(flatten_blocks(blocks).contains("Nested ordered child item"));
+    } else {
+        panic!("expected subset unit 4 Bound");
+    }
+
+    let pinned_word_rich =
+        glassbox_inspect::office_admission::PinnedSource::open(&dir.join("word_rich.docx"))
+            .expect("pin word_rich.docx");
+    let render_rich = |outcome: &glassbox_inspect::anydoc_bridge::AnydocExtractOutcome| {
+        let rep = glassbox_inspect::reports::ExtractReport {
+            content: glassbox_inspect::reports::ExtractedContent {
+                headers: Vec::new(),
+                units: outcome.units.clone(),
+            },
+            ..glassbox_inspect::reports::ExtractReport::default()
+        };
+        glassbox_inspect::selection::render_markdown_with_companion(
+            &rep,
+            Some(&outcome.companion),
+            true,
+            false,
+        )
+    };
+    let word_rich_4 = glassbox_inspect::anydoc_bridge::extract_anydoc(
+        &glassbox_inspect::anydoc_bridge::AnydocExtractRequest {
+            source: &pinned_word_rich,
+            format: glassbox_inspect::anydoc_bridge::AssignedAnydocFormat::Docx,
+            selection: parse_pages("4-4").unwrap(),
+            max_chars: 64 << 20,
+            max_tokens: None,
+            encryption_status: glassbox_inspect::reports::EncryptionStatus::NotEncrypted,
+        },
+    );
+    assert_eq!(word_rich_4.available.value, Some(14));
+    assert_eq!(word_rich_4.units.len(), 1);
+    assert_eq!(word_rich_4.units[0].unit_index, 4);
+    assert_eq!(
+        word_rich_4.units[0].text.as_deref(),
+        Some("Nested ordered child item")
+    );
+    assert_eq!(render_rich(&word_rich_4), "1. Nested ordered child item\n");
+
+    let word_rich_3_4 = glassbox_inspect::anydoc_bridge::extract_anydoc(
+        &glassbox_inspect::anydoc_bridge::AnydocExtractRequest {
+            source: &pinned_word_rich,
+            format: glassbox_inspect::anydoc_bridge::AssignedAnydocFormat::Docx,
+            selection: parse_pages("3-4").unwrap(),
+            max_chars: 64 << 20,
+            max_tokens: None,
+            encryption_status: glassbox_inspect::reports::EncryptionStatus::NotEncrypted,
+        },
+    );
+    assert_eq!(word_rich_3_4.available.value, Some(14));
+    assert_eq!(
+        render_rich(&word_rich_3_4),
+        "- [x] Checked top-level item\n  1. Nested ordered child item\n"
+    );
+
+    // 3. Explicit `<w:br w:type="page"/>` INSIDE the checked parent list item produces:
+    //    Unit 3: "Checked top-level item" (depth=0, is_continuation=false)
+    //    Unit 4: PageBreak (marker_index=1)
+    //    Unit 5: "Continuation of checked item" (depth=0, is_continuation=true, Block::Paragraph!)
+    //    Unit 6: "Nested ordered child item" (depth=1, ordered=true, is_continuation=false)
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{NS_W}"><w:abstractNum w:abstractNumId="1">
+            <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl>
+            <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/></w:lvl>
+            <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl>
+        </w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+    );
+    let doc_rels = format!(
+        r#"<Relationships xmlns="{NS_PKG_REL}"><Relationship Id="rIdNum" Type="{NS_R}/numbering" Target="numbering.xml"/></Relationships>"#
+    );
+    let in_list_break_body = r#"
+        <w:p><w:r><w:t>Title paragraph</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Intro paragraph</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>[x] Checked top-level item</w:t><w:br w:type="page"/><w:t>Continuation of checked item</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Nested ordered child item</w:t></w:r></w:p>
+    "#;
+    let in_list_break_docx = make_docx(
+        in_list_break_body,
+        &[
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &numbering),
+        ],
+    );
+    let split_list_rep = correspond_docx(&in_list_break_docx, &NativeSelection::All)
+        .expect("in-list break correspondence");
+    assert_eq!(split_list_rep.plan.total_source_units, 6);
+    assert_eq!(split_list_rep.bindings[2].unit_index, 3);
+    assert_eq!(
+        split_list_rep.bindings[2].list_context.as_ref().map(|c| (
+            c.depth,
+            c.ordered,
+            c.is_continuation
+        )),
+        Some((0, false, false))
+    );
+    assert_eq!(split_list_rep.bindings[3].unit_index, 4);
+    assert_eq!(split_list_rep.bindings[3].unit_kind, NativeUnit::PageBreak);
+    assert_eq!(split_list_rep.bindings[3].marker_index, Some(1));
+    assert!(split_list_rep.bindings[3].list_context.is_none());
+
+    assert_eq!(split_list_rep.bindings[4].unit_index, 5);
+    assert_eq!(
+        split_list_rep.bindings[4].list_context.as_ref().map(|c| (
+            c.depth,
+            c.ordered,
+            c.is_continuation
+        )),
+        Some((0, false, true))
+    );
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &split_list_rep.bindings[4].outcome {
+        assert!(
+            matches!(blocks.as_slice(), [Block::Paragraph(_)]),
+            "continuation segment must strip <w:numPr> and parse as Block::Paragraph, got {blocks:?}"
+        );
+        assert!(flatten_blocks(blocks).contains("Continuation of checked item"));
+    } else {
+        panic!("expected continuation unit 5 Bound");
+    }
+
+    assert_eq!(split_list_rep.bindings[5].unit_index, 6);
+    assert_eq!(
+        split_list_rep.bindings[5].list_context.as_ref().map(|c| (
+            c.depth,
+            c.ordered,
+            c.item_number,
+            c.is_continuation
+        )),
+        Some((1, true, 1, false))
+    );
+    assert_eq!(
+        split_list_rep.bindings[2]
+            .list_context
+            .as_ref()
+            .and_then(|c| c.list_group_id.as_deref()),
+        split_list_rep.bindings[5]
+            .list_context
+            .as_ref()
+            .and_then(|c| c.list_group_id.as_deref())
+    );
+
+    // 4. Synthetic DOCX WITHOUT explicit page breaks containing a 3-level nested list + table
+    //    preserves 4 exact 1:1 source units (depths 0, 1, 2 + Table 1).
+    let body = r#"
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Level zero root</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Level one child</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Level two grandchild</w:t></w:r></w:p>
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>AfterListCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    "#;
+    let no_break_docx = make_docx(
+        body,
+        &[
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &numbering),
+        ],
+    );
+    let no_break_rep =
+        correspond_docx(&no_break_docx, &NativeSelection::All).expect("no-break nested DOCX");
+    assert_eq!(
+        no_break_rep.strategy,
+        CorrespondenceStrategy::BoundedPartIsolation
+    );
+    assert_eq!(no_break_rep.plan.total_source_units, 4);
+    assert_eq!(
+        no_break_rep.bindings[0]
+            .list_context
+            .as_ref()
+            .map(|c| (c.depth, c.ordered)),
+        Some((0, false))
+    );
+    assert_eq!(
+        no_break_rep.bindings[1]
+            .list_context
+            .as_ref()
+            .map(|c| (c.depth, c.ordered)),
+        Some((1, true))
+    );
+    assert_eq!(
+        no_break_rep.bindings[2]
+            .list_context
+            .as_ref()
+            .map(|c| (c.depth, c.ordered)),
+        Some((2, false))
+    );
+    assert_eq!(no_break_rep.bindings[3].unit_kind, NativeUnit::Table);
+    assert_eq!(no_break_rep.bindings[3].marker_index, Some(1));
+}
+
+/// Verifies `AOE-13`: `CorrespondenceReport.anydoc_calls` reflects the exact measured
+/// `anydoc::to_document` invocation count across omitted, pre-rejected, whole-model,
+/// and isolated multi-unit sequences.
+#[test]
+fn observed_anydoc_calls_reports_exact_runtime_invocations() {
+    // 1. PPTX selecting ONLY a missing (omitted) slide makes ZERO anydoc calls.
+    let pptx = make_pptx(&[
+        (1, "Slide 1", "Body 1", None, true),
+        (2, "Missing 2", "Missing", None, false),
+        (3, "Slide 3", "Body 3", None, true),
+    ]);
+    let omitted_only = correspond_pptx(&pptx, &parse_pages("2-2").unwrap()).unwrap();
+    assert_eq!(
+        omitted_only.anydoc_calls, 0,
+        "omitted-only PPTX selection must record 0 anydoc calls"
+    );
+    assert!(matches!(
+        omitted_only.bindings[0].outcome,
+        CorrespondenceOutcome::Omitted { .. }
+    ));
+
+    // Selecting all 3 slides parses only the 2 ready slides -> exactly 2 calls.
+    let all_slides = correspond_pptx(&pptx, &NativeSelection::All).unwrap();
+    assert_eq!(all_slides.anydoc_calls, 2);
+
+    // 2. EPUB selecting ONLY omitted empty/missing spine items makes ZERO anydoc calls.
+    let container = format!(
+        r#"<container version="1.0" xmlns="{NS_CONTAINER}"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#
+    );
+    let opf = format!(
+        r#"<package xmlns="{NS_OPF}" version="3.0"><metadata/>
+        <manifest>
+          <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+          <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+          <item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>"#
+    );
+    let c1 =
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Ready chapter</p></body></html>"#;
+    let c2 = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>  </body></html>"#;
+    let epub = build_zip(&[
+        ("mimetype", b"application/epub+zip", true),
+        ("META-INF/container.xml", container.as_bytes(), false),
+        ("OEBPS/content.opf", opf.as_bytes(), false),
+        ("OEBPS/c1.xhtml", c1.as_bytes(), false),
+        ("OEBPS/c2.xhtml", c2.as_bytes(), false),
+    ]);
+    let epub_omitted = correspond_epub(&epub, &parse_pages("2-3").unwrap()).unwrap();
+    assert_eq!(
+        epub_omitted.anydoc_calls, 0,
+        "omitted-only EPUB selection must record 0 anydoc calls"
+    );
+    let epub_all = correspond_epub(&epub, &NativeSelection::All).unwrap();
+    assert_eq!(epub_all.anydoc_calls, 1);
+
+    // 3. DOCX selecting ONLY an explicit PageBreak unit makes ZERO anydoc calls;
+    //    whole-model pre-rejection on explicit page breaks also makes ZERO calls.
+    let break_docx = make_docx(
+        r#"<w:p><w:r><w:t>Before</w:t><w:br w:type="page"/><w:t>After</w:t></w:r></w:p>"#,
+        &[],
+    );
+    let break_only = correspond_docx(&break_docx, &parse_pages("2-2").unwrap()).unwrap();
+    assert_eq!(break_only.bindings[0].unit_kind, NativeUnit::PageBreak);
+    assert_eq!(
+        break_only.anydoc_calls, 0,
+        "PageBreak-only selection must record 0 anydoc calls"
+    );
+    let whole_rejected = correspond_docx_whole_model(&break_docx, &NativeSelection::All).unwrap();
+    assert_eq!(
+        whole_rejected.anydoc_calls, 0,
+        "pre-rejected whole-model DOCX with explicit breaks must record 0 anydoc calls"
+    );
+
+    // 4. Simple 1:1 DOCX via WholeModel makes exactly 1 call.
+    let simple_docx = make_docx(
+        r#"<w:p><w:r><w:t>One</w:t></w:r></w:p><w:p><w:r><w:t>Two</w:t></w:r></w:p>"#,
+        &[],
+    );
+    let simple_rep = correspond_docx(&simple_docx, &NativeSelection::All).unwrap();
+    assert_eq!(simple_rep.strategy, CorrespondenceStrategy::WholeModel);
+    assert_eq!(simple_rep.anydoc_calls, 1);
+}
+
+/// Verifies Audit Follow-up #1: ODP and ODT documents using non-default XML namespace
+/// prefix aliases (`o:`, `t:`, `d:`, `p:`, `tbl:`, `st:`, `f:`) isolate cleanly via
+/// `NsReader` URI resolution with ZERO native fallback and preserved speaker-note blocks.
+#[test]
+fn odp_and_odt_xml_namespace_aliases_isolate_without_fallback() {
+    // 1. ODP using non-default `o:`, `t:`, `d:`, `p:` namespace prefixes.
+    let odp_content = format!(
+        r#"<o:document-content xmlns:o="{NS_ODF_OFFICE}" xmlns:t="{NS_ODF_TEXT}" xmlns:d="{NS_ODF_DRAW}" xmlns:p="{NS_ODF_PRES}">
+        <o:body><o:presentation>
+          <d:page d:name="aliasSlide1">
+            <d:frame><d:text-box><t:p>Alias Slide One Body</t:p></d:text-box></d:frame>
+            <p:notes><d:frame><d:text-box><t:p>Alias note one</t:p></d:text-box></d:frame></p:notes>
+          </d:page>
+          <d:page d:name="aliasSlide2">
+            <d:frame><d:text-box><t:p>Alias Slide Two Body</t:p></d:text-box></d:frame>
+            <p:notes><d:frame><d:text-box><t:p>Alias note two preserved as blockquote</t:p></d:text-box></d:frame></p:notes>
+          </d:page>
+        </o:presentation></o:body></o:document-content>"#
+    );
+    let odp_bytes = build_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.presentation",
+            true,
+        ),
+        ("content.xml", odp_content.as_bytes(), false),
+    ]);
+
+    let odp_plan = plan_odp(&odp_bytes).expect("plan aliased ODP");
+    assert_eq!(odp_plan.total_source_units, 2);
+    assert_eq!(
+        odp_plan.unit(2).unwrap().notes_part.as_deref(),
+        Some("content.xml#slide/2/notes")
+    );
+
+    let odp_rep = correspond_odp(&odp_bytes, &parse_pages("2-2").unwrap()).expect("correspond ODP");
+    assert_eq!(
+        odp_rep.strategy,
+        CorrespondenceStrategy::BoundedPartIsolation,
+        "aliased ODP must isolate without native fallback"
+    );
+    assert_eq!(odp_rep.anydoc_calls, 1);
+    assert_eq!(odp_rep.bindings.len(), 1);
+    assert_eq!(odp_rep.bindings[0].unit_index, 2);
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &odp_rep.bindings[0].outcome {
+        assert_no_synthetic_anchors(blocks);
+        let text = flatten_blocks(blocks);
+        assert!(text.contains("Alias Slide Two Body"), "text={text}");
+        assert!(
+            text.contains("Alias note two preserved as blockquote"),
+            "text={text}"
+        );
+        assert!(!text.contains("Alias Slide One Body"));
+        assert!(!text.contains("Alias note one"));
+        assert!(
+            blocks.iter().any(|b| matches!(b, Block::BlockQuote(_))),
+            "ODP speaker notes must retain BlockQuote formatting: {blocks:?}"
+        );
+    } else {
+        panic!("expected aliased ODP slide 2 Bound");
+    }
+
+    // 2. ODT using non-default `o:`, `t:`, `tbl:`, `st:`, `f:` namespace prefixes with an
+    //    explicit `f:break-before="page"` forcing BoundedPartIsolation.
+    let odt_content = format!(
+        r#"<o:document-content xmlns:o="{NS_ODF_OFFICE}" xmlns:t="{NS_ODF_TEXT}" xmlns:tbl="{NS_ODF_TABLE}" xmlns:st="{NS_ODF_STYLE}" xmlns:f="{NS_ODF_FO}">
+        <o:automatic-styles>
+          <st:style st:name="BreakStyle" st:family="paragraph">
+            <st:paragraph-properties f:break-before="page"/>
+          </st:style>
+        </o:automatic-styles>
+        <o:body><o:text>
+          <t:p>Aliased intro paragraph</t:p>
+          <t:p t:style-name="BreakStyle">Aliased paragraph after break</t:p>
+          <t:section>
+            <tbl:table tbl:name="AliasedTable">
+              <tbl:table-row>
+                <tbl:table-cell><t:p>ColA</t:p></tbl:table-cell>
+                <tbl:table-cell><t:p>ColB</t:p></tbl:table-cell>
+              </tbl:table-row>
+            </tbl:table>
+          </t:section>
+        </o:text></o:body></o:document-content>"#
+    );
+    let odt_bytes = build_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text", true),
+        ("content.xml", odt_content.as_bytes(), false),
+    ]);
+
+    let odt_plan = plan_odt(&odt_bytes).expect("plan aliased ODT");
+    assert_eq!(odt_plan.total_source_units, 4);
+    assert_eq!(odt_plan.explicit_page_break_count(), 1);
+    assert_eq!(odt_plan.table_count(), 1);
+
+    let odt_rep = correspond_odt(&odt_bytes, &NativeSelection::All).expect("correspond ODT");
+    assert_eq!(
+        odt_rep.strategy,
+        CorrespondenceStrategy::BoundedPartIsolation,
+        "aliased ODT with explicit break must isolate without native fallback"
+    );
+    assert_eq!(
+        odt_rep.anydoc_calls, 3,
+        "3 non-break blocks parsed; 1 PageBreak skipped"
+    );
+    assert_eq!(odt_rep.bindings[1].unit_kind, NativeUnit::PageBreak);
+    assert_eq!(odt_rep.bindings[1].marker_index, Some(1));
+    assert_eq!(odt_rep.bindings[3].unit_kind, NativeUnit::Table);
+    assert_eq!(odt_rep.bindings[3].marker_index, Some(1));
+    if let CorrespondenceOutcome::Bound { blocks, .. } = &odt_rep.bindings[3].outcome {
+        assert!(matches!(blocks.as_slice(), [Block::Table(_)]));
+        let text = flatten_blocks(blocks);
+        assert!(text.contains("ColA") && text.contains("ColB"));
+    } else {
+        panic!("expected aliased ODT table Bound");
+    }
+}
+
+/// Verifies Audit Follow-up #3: isolating a multi-slide PPTX sharing a large reused asset
+/// enforces `MAX_CUMULATIVE_ISOLATION_BYTES` (256 MiB) before copying/allocating beyond the cap
+/// and stops invoking `anydoc` on capped slides.
+#[test]
+fn cumulative_isolation_byte_cap_stops_shared_asset_amplification() {
+    assert_eq!(MAX_CUMULATIVE_ISOLATION_BYTES, 256 << 20);
+
+    // 15 MiB shared media asset (under 16 MiB per-entry cap and 32 MiB per-isolate cap).
+    // 20 slides referencing the same asset -> 17 * 15 MiB = 255 MiB <= 256 MiB,
+    // slide 18 would reach 270 MiB > 256 MiB and MUST stop cleanly before copying/parsing!
+    let shared_asset = vec![0u8; 15 << 20];
+    let mut sld_ids = String::new();
+    let mut pres_rels = String::new();
+    let mut overrides = String::new();
+    let mut owned_parts: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for ordinal in 1..=20usize {
+        let rid = format!("rIdSlide{ordinal}");
+        let target = format!("slides/slide{ordinal}.xml");
+        sld_ids.push_str(&format!(
+            r#"<p:sldId id="{}" r:id="{rid}"/>"#,
+            255 + ordinal
+        ));
+        pres_rels.push_str(&format!(
+            r#"<Relationship Id="{rid}" Type="{NS_R}/slide" Target="{target}"/>"#
+        ));
+        overrides.push_str(&format!(
+            r#"<Override PartName="/ppt/{target}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#
+        ));
+        let slide_xml = format!(
+            r#"<p:sld xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>Shared asset slide {ordinal}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let slide_rels = format!(
+            r#"<Relationships xmlns="{NS_PKG_REL}"><Relationship Id="rIdAsset" Type="{NS_R}/image" Target="../media/shared.bin"/></Relationships>"#
+        );
+        owned_parts.push((format!("ppt/{target}"), slide_xml.into_bytes()));
+        owned_parts.push((
+            format!("ppt/slides/_rels/slide{ordinal}.xml.rels"),
+            slide_rels.into_bytes(),
+        ));
+    }
+
+    let ct = format!(
+        r#"<Types xmlns="{NS_CT}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>{overrides}</Types>"#
+    );
+    let root_rels = format!(
+        r#"<Relationships xmlns="{NS_PKG_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#
+    );
+    let pres_xml = format!(
+        r#"<p:presentation xmlns:p="{NS_P}" xmlns:r="{NS_R}"><p:sldIdLst>{sld_ids}</p:sldIdLst></p:presentation>"#
+    );
+    let pres_rels_xml =
+        format!(r#"<Relationships xmlns="{NS_PKG_REL}">{pres_rels}</Relationships>"#);
+
+    let mut entries: Vec<(&str, &[u8], bool)> = vec![
+        ("[Content_Types].xml", ct.as_bytes(), false),
+        ("_rels/.rels", root_rels.as_bytes(), false),
+        ("ppt/presentation.xml", pres_xml.as_bytes(), false),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            pres_rels_xml.as_bytes(),
+            false,
+        ),
+        ("ppt/media/shared.bin", shared_asset.as_slice(), false),
+    ];
+    for (name, data) in &owned_parts {
+        entries.push((name.as_str(), data.as_slice(), false));
+    }
+    let pptx_bytes = build_zip(&entries);
+
+    let report = correspond_pptx(&pptx_bytes, &NativeSelection::All).expect("correspond capped");
+    assert_eq!(report.plan.total_source_units, 20);
+    assert_eq!(
+        report.anydoc_calls, 17,
+        "17 slides fit in 256 MiB (255 MiB); slides 18..20 must stop before anydoc"
+    );
+    for idx in 0..17 {
+        assert!(
+            matches!(
+                report.bindings[idx].outcome,
+                CorrespondenceOutcome::Bound { .. }
+            ),
+            "slide {} should bind before cumulative cap",
+            idx + 1
+        );
+    }
+    for idx in 17..20 {
+        match &report.bindings[idx].outcome {
+            CorrespondenceOutcome::Ambiguous { reason } => {
+                assert!(
+                    reason.contains("cumulative isolation byte cap exceeded"),
+                    "slide {} expected cumulative cap error, got {reason}",
+                    idx + 1
+                );
+            }
+            other => panic!("slide {} expected Ambiguous cap, got {other:?}", idx + 1),
+        }
+    }
+    assert!(matches!(
+        report.strategy,
+        CorrespondenceStrategy::NativeFallbackRequired { ref reason }
+            if reason.contains("cumulative isolation byte cap exceeded")
+    ));
 }

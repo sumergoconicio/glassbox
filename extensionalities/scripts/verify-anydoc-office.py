@@ -26,6 +26,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -33,12 +34,14 @@ import platform
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
+import zipfile
 
 SCRIPT_PATH = Path(__file__).resolve()
 SCRIPTS_DIR = SCRIPT_PATH.parent
@@ -108,13 +111,14 @@ PUBLIC_GUIDE_PATHS: tuple[Path, ...] = (
 DOCS_ATLAS_PATH = EXT_DIR / "docs" / "atlas.json"
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-MARKER_LINE_RE = re.compile(r"^<!-- bodymatter:v1 (<.*/>) -->$")
+MARKER_LINE_RE = re.compile(r"^ *<!-- bodymatter:v1 (<.*/>) -->$")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 
 WARMUP_RUNS = 5
 TIMED_RUNS = 21
 WARM_MEDIAN_BUDGET_MS = 25.0
 STRIPPED_DELTA_BUDGET_BYTES = int(1.5 * 1024 * 1024)
+GNU_TIME_PATH = Path("/usr/bin/time")
 
 
 class DriverError(RuntimeError):
@@ -318,16 +322,15 @@ def parse_bodymatter_markers(markdown: str) -> tuple[list[dict[str, object]], li
     markers: list[dict[str, object]] = []
     errors: list[str] = []
     for line_no, raw_line in enumerate(markdown.splitlines(), start=1):
-        line = raw_line.strip()
-        if "<!-- bodymatter:v1" not in line:
+        if "<!-- bodymatter:v1" not in raw_line:
             continue
-        match = MARKER_LINE_RE.match(line)
+        match = MARKER_LINE_RE.match(raw_line)
         if not match:
-            errors.append(f"line {line_no}: malformed bodymatter comment syntax: {line!r}")
+            errors.append(f"line {line_no}: malformed bodymatter comment syntax: {raw_line!r}")
             continue
         inner = match.group(1)
         if "--" in inner:
-            errors.append(f"line {line_no}: forbidden '--' inside XML comment marker: {line!r}")
+            errors.append(f"line {line_no}: forbidden '--' inside XML comment marker: {raw_line!r}")
             continue
         try:
             elem = ET.fromstring(inner)
@@ -336,6 +339,105 @@ def parse_bodymatter_markers(markdown: str) -> tuple[list[dict[str, object]], li
             continue
         markers.append({"line": line_no, "tag": elem.tag, "attrib": dict(elem.attrib)})
     return markers, errors
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    """Create a directory with mode `0o700` and enforce `0o700` permissions regardless of umask.
+
+    Parameters:
+      path: Target directory path to create or tighten.
+
+    Returns:
+      The ensured `Path` with permissions set to `0o700`.
+
+    Failure modes:
+      Raises OSError if directory creation or `os.chmod` fails.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _measure_peak_rss_kib(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path = REPO_ROOT,
+    timeout: int = 60,
+    time_bin: Path = GNU_TIME_PATH,
+    temp_dir: Path | None = None,
+) -> int:
+    """Measure an isolated child process's peak resident set size in KiB.
+
+    Prefers `/usr/bin/time -o <file> -f %M` so peak RSS reflects only the child binary
+    instead of inheriting the parent Python process's RSS high-water mark after `fork()`.
+    Falls back to `subprocess.Popen` + `os.wait4` when `/usr/bin/time` is unavailable or
+    does not emit a parseable integer KiB reading.
+
+    Parameters:
+      argv: Absolute executable path and CLI arguments to execute.
+      env: Subprocess environment mapping (such as `scrubbed_env()` with `PATH=""`).
+      cwd: Working directory for the child process (defaults to `REPO_ROOT`).
+      timeout: Maximum execution duration in seconds.
+      time_bin: Path to GNU `time` executable (defaults to `/usr/bin/time`).
+      temp_dir: Optional parent directory for the temporary RSS output file.
+
+    Returns:
+      Non-negative integer peak RSS in KiB (`%M` / Linux `ru_maxrss`).
+
+    Failure modes:
+      Raises DriverError (exit_code=2) if the child exceeds `timeout` or cannot be spawned.
+    """
+    if time_bin.is_file() and os.access(time_bin, os.X_OK):
+        with tempfile.TemporaryDirectory(
+            prefix="glassbox-rss-",
+            dir=str(temp_dir) if temp_dir is not None else None,
+        ) as td:
+            rss_file = Path(td) / "peak_rss_kib.txt"
+            try:
+                subprocess.run(
+                    [str(time_bin), "-o", str(rss_file), "-f", "%M", *argv],
+                    cwd=cwd,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as err:
+                raise DriverError(f"RSS measurement timed out after {timeout}s: {argv}", exit_code=2) from err
+            except OSError:
+                pass
+            else:
+                if rss_file.is_file():
+                    for line in reversed(rss_file.read_text(encoding="utf-8", errors="replace").splitlines()):
+                        stripped = line.strip()
+                        if stripped.isdigit():
+                            return int(stripped)
+
+    try:
+        p2 = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as err:
+        raise DriverError(f"Failed to spawn command for RSS measurement: {argv}: {err}", exit_code=2) from err
+
+    deadline = time.monotonic() + timeout
+    while True:
+        pid, status, rusage = os.wait4(p2.pid, os.WNOHANG)
+        if pid != 0:
+            p2.returncode = os.waitstatus_to_exitcode(status)
+            return int(rusage.ru_maxrss)
+        if time.monotonic() >= deadline:
+            p2.kill()
+            _, kill_status, _ = os.wait4(p2.pid, 0)
+            p2.returncode = os.waitstatus_to_exitcode(kill_status)
+            raise DriverError(f"RSS measurement timed out after {timeout}s: {argv}", exit_code=2)
+        time.sleep(0.01)
 
 
 def run_cli_scrubbed(
@@ -351,74 +453,48 @@ def run_cli_scrubbed(
       binary: Absolute path to the release `glassbox` executable.
       args: CLI arguments passed after the binary path.
       timeout: Maximum execution duration in seconds.
-      measure_rss: When True, measures child peak RSS (`ru_maxrss` KiB) via `os.wait4`.
+      measure_rss: When True, measures isolated child peak RSS (KiB) via `_measure_peak_rss_kib`.
 
     Returns:
       Dict with `argv`, `returncode`, `stdout`, `stderr`, `elapsed_ms`, and optional `peak_rss_kib`.
 
     Failure modes:
-      Raises DriverError if `binary` is not absolute or cannot be executed.
+      Raises DriverError if `binary` is not absolute, times out, or cannot be executed.
     """
     if not binary.is_absolute():
         raise DriverError(f"Release binary path must be absolute before PATH scrub: {binary}", exit_code=2)
     argv = [str(binary), *args]
     env = scrubbed_env()
     t0 = time.perf_counter()
-    if measure_rss:
-        proc = subprocess.Popen(
+    try:
+        proc = subprocess.run(
             argv,
             cwd=REPO_ROOT,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
         )
-        stdout_b, stderr_b = b"", b""
-        peak_rss_kib = None
-        try:
-            # Read pipes while process runs, then wait4 for rusage.
-            stdout_b, stderr_b = proc.communicate(timeout=timeout)
-            # Note: communicate() reaps the child; measure peak RSS via /usr/bin/time if available
-            # or a dedicated Popen+wait4 pass below.
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise DriverError(f"Command timed out after {timeout}s: {argv}", exit_code=2)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        # Dedicated isolated fork+wait4 measurement for exact child ru_maxrss (Linux KiB).
-        p2 = subprocess.Popen(
-            argv,
-            cwd=REPO_ROOT,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        _, _status, rusage = os.wait4(p2.pid, 0)
-        peak_rss_kib = int(rusage.ru_maxrss)
-        return {
-            "argv": argv,
-            "returncode": proc.returncode,
-            "stdout": stdout_b.decode("utf-8", errors="replace"),
-            "stderr": stderr_b.decode("utf-8", errors="replace"),
-            "elapsed_ms": round(elapsed_ms, 3),
-            "peak_rss_kib": peak_rss_kib,
-        }
-
-    proc = subprocess.run(
-        argv,
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+    except subprocess.TimeoutExpired as err:
+        raise DriverError(f"Command timed out after {timeout}s: {argv}", exit_code=2) from err
+    except OSError as err:
+        raise DriverError(f"Failed to execute command: {argv}: {err}", exit_code=2) from err
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return {
+    result: dict[str, object] = {
         "argv": argv,
         "returncode": proc.returncode,
         "stdout": proc.stdout.decode("utf-8", errors="replace"),
         "stderr": proc.stderr.decode("utf-8", errors="replace"),
         "elapsed_ms": round(elapsed_ms, 3),
     }
+    if measure_rss:
+        result["peak_rss_kib"] = _measure_peak_rss_kib(
+            argv,
+            env=env,
+            cwd=REPO_ROOT,
+            timeout=timeout,
+        )
+    return result
 
 
 def detect_tessdata_prefix() -> str | None:
@@ -654,6 +730,946 @@ def _json_get_path(obj: object, dotted: str) -> tuple[bool, object]:
     return True, cur
 
 
+def _build_in_list_break_docx_bytes() -> bytes:
+    """Build a synthetic DOCX with an in-list `<w:br w:type="page"/>` and a top-level second break.
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic DOCX ZIP bytes containing a checked top-level list item split by
+      an explicit page break (`Continuation of checked item`), followed by an indented ordered
+      child item (`Nested ordered child item`), followed by a second top-level explicit page break
+      and `Post-list paragraph`.
+
+    Failure modes:
+      Raises OSError or zipfile.BadZipFile only on unexpected in-memory ZIP serialization error.
+    """
+    ct = (
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    doc_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rIdNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+        "</Relationships>"
+    )
+    numbering = (
+        '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:abstractNum w:abstractNumId="1">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl>'
+        '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/></w:lvl>'
+        '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>'
+    )
+    doc_xml = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+        "<w:p><w:r><w:t>Title paragraph</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Intro paragraph</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        '<w:r><w:t>[x] Checked top-level item</w:t><w:br w:type="page"/><w:t>Continuation of checked item</w:t></w:r></w:p>'
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Nested ordered child item</w:t></w:r></w:p>"
+        '<w:p><w:r><w:t>Post-list paragraph</w:t><w:br w:type="page"/><w:t>After second break</w:t></w:r></w:p>'
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        zf.writestr("word/numbering.xml", numbering)
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+
+def _build_list_parent_footnote_docx_bytes() -> bytes:
+    """Build a synthetic DOCX with a footnote reference on a checked list parent above a nested ordered child.
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic DOCX ZIP bytes for Audit-4 Finding 2 CommonMark list-footnote checks.
+
+    Failure modes:
+      Raises OSError or zipfile.BadZipFile only on unexpected in-memory ZIP serialization error.
+    """
+    ct = (
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+        '<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    doc_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rIdNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+        '<Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>'
+        "</Relationships>"
+    )
+    numbering = (
+        '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:abstractNum w:abstractNumId="1">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl>'
+        '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/></w:lvl>'
+        '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>'
+    )
+    footnotes = (
+        '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:footnote w:id="1"><w:p><w:r><w:t>Footnote on checked parent.</w:t></w:r></w:p></w:footnote>'
+        "</w:footnotes>"
+    )
+    doc_xml = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        '<w:r><w:t>[x] Checked top-level item</w:t><w:footnoteReference w:id="1"/></w:r></w:p>'
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Nested ordered child item</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Trailing paragraph.</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        zf.writestr("word/numbering.xml", numbering)
+        zf.writestr("word/footnotes.xml", footnotes)
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+
+def _biff_rec(rec_type: int, body: bytes) -> bytes:
+    """Pack one BIFF8 record `(type, len, body)`.
+
+    Parameters:
+      rec_type: 16-bit BIFF record identifier.
+      body: Raw record payload bytes.
+
+    Returns:
+      Encoded BIFF8 record bytes.
+
+    Failure modes:
+      Raises struct.error if `rec_type` or `len(body)` exceeds unsigned 16-bit bounds.
+    """
+    return struct.pack("<HH", rec_type, len(body)) + body
+
+
+def _wrap_biff_worksheet(body_records: list[bytes]) -> bytes:
+    """Wrap BIFF8 worksheet records with a worksheet `BOF` and closing `EOF`.
+
+    Parameters:
+      body_records: Ordered list of encoded BIFF8 records.
+
+    Returns:
+      Complete BIFF8 worksheet substream bytes.
+
+    Failure modes:
+      None.
+    """
+    bof = struct.pack("<HH", 0x0600, 0x0010) + b"\x00" * 12
+    return _biff_rec(0x0809, bof) + b"".join(body_records) + _biff_rec(0x000A, b"")
+
+
+def _build_minimal_ole_workbook(stream: bytes) -> bytes:
+    """Wrap one `Workbook` stream into a valid MS-CFB v3 OLE2 compound file (up to 109 FAT sectors).
+
+    Parameters:
+      stream: Raw BIFF8 `Workbook` stream bytes.
+
+    Returns:
+      Deterministic OLE2 container bytes readable by `glassbox`.
+
+    Failure modes:
+      Raises ValueError if `stream` requires more than 109 header-DIFAT FAT sectors (~7 MiB).
+    """
+    sector = 512
+    endofchain = 0xFFFFFFFE
+    freesect = 0xFFFFFFFF
+    fatsect = 0xFFFFFFFD
+
+    logical_len = max(len(stream), 4096)
+    stream_sectors = (logical_len + sector - 1) // sector
+    num_fat_sectors = (stream_sectors + 1 + 126) // 127
+    if num_fat_sectors > 109:
+        raise ValueError(f"OLE workbook stream too large for header DIFAT: {num_fat_sectors} FAT sectors")
+    dir_sector = num_fat_sectors
+    data_start = num_fat_sectors + 1
+
+    header = bytearray(sector)
+    header[0:8] = bytes([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+    struct.pack_into("<HHHHH", header, 24, 0x003E, 0x0003, 0xFFFE, 0x0009, 0x0006)
+    struct.pack_into("<II", header, 44, num_fat_sectors, dir_sector)
+    struct.pack_into("<IIIII", header, 56, 4096, endofchain, 0, endofchain, 0)
+    for slot in range(109):
+        val = slot if slot < num_fat_sectors else freesect
+        struct.pack_into("<I", header, 76 + slot * 4, val)
+
+    fat_entries = [freesect] * (num_fat_sectors * 128)
+    for idx in range(num_fat_sectors):
+        fat_entries[idx] = fatsect
+    fat_entries[dir_sector] = endofchain
+    for idx in range(stream_sectors):
+        sec = data_start + idx
+        fat_entries[sec] = (sec + 1) if (idx + 1 < stream_sectors) else endofchain
+    fat = struct.pack(f"<{len(fat_entries)}I", *fat_entries)
+
+    directory = bytearray(sector)
+
+    def write_dir_entry(slot: int, name: str, obj_type: int, child: int, start: int, size: int) -> None:
+        base = slot * 128
+        raw_name = (name + "\x00").encode("utf-16le")
+        directory[base : base + len(raw_name)] = raw_name
+        struct.pack_into("<HBB", directory, base + 64, len(raw_name), obj_type, 1)
+        struct.pack_into("<III", directory, base + 68, freesect, freesect, child)
+        struct.pack_into("<II", directory, base + 116, start, size)
+
+    write_dir_entry(0, "Root Entry", 5, 1, endofchain, 0)
+    write_dir_entry(1, "Workbook", 2, freesect, data_start, logical_len)
+
+    data = bytearray(stream_sectors * sector)
+    data[: len(stream)] = stream
+    return bytes(header) + fat + bytes(directory) + bytes(data)
+
+
+def _build_xls_from_raw_sheets(sheets: list[tuple[str, int, bytes]], sst: list[str]) -> bytes:
+    """Build a synthetic BIFF8 `.xls` OLE2 container from raw worksheet substreams and shared strings.
+
+    Parameters:
+      sheets: Ordered `(sheet_name, visibility_state, substream_bytes)` tuples.
+      sst: Ordered ASCII shared strings referenced by `LABELSST` records.
+
+    Returns:
+      Deterministic `.xls` OLE2 bytes.
+
+    Failure modes:
+      Raises ValueError if the resulting stream exceeds minimal OLE builder capacity.
+    """
+    sst_body = bytearray(struct.pack("<II", len(sst), len(sst)))
+    for text in sst:
+        raw = text.encode("latin-1")
+        sst_body.extend(struct.pack("<HB", len(raw), 0))
+        sst_body.extend(raw)
+    sst_rec = _biff_rec(0x00FC, bytes(sst_body))
+
+    wb_bof = struct.pack("<HH", 0x0600, 0x0005) + b"\x00" * 12
+    prefix = _biff_rec(0x0809, wb_bof) + _biff_rec(0x0042, struct.pack("<H", 1252))
+
+    def pack_bs(offset: int, name: str, state: int) -> bytes:
+        raw = name.encode("latin-1")
+        return _biff_rec(0x0085, struct.pack("<IBBBB", offset, state & 0x03, 0x00, len(raw), 0) + raw)
+
+    bs_len = sum(len(pack_bs(0, name, state)) for name, state, _ in sheets)
+    eof_rec = _biff_rec(0x000A, b"")
+    globals_len = len(prefix) + bs_len + len(sst_rec) + len(eof_rec)
+
+    stream = bytearray(prefix)
+    cursor = globals_len
+    for name, state, blob in sheets:
+        stream.extend(pack_bs(cursor, name, state))
+        cursor += len(blob)
+    stream.extend(sst_rec)
+    stream.extend(eof_rec)
+    for _, _, blob in sheets:
+        stream.extend(blob)
+    return _build_minimal_ole_workbook(bytes(stream))
+
+
+def _xlsb_rec(rec_id: int, payload: bytes) -> bytes:
+    """Pack one MS-XLSB binary record (`rec_id`, VLQ payload length, payload bytes).
+
+    Parameters:
+      rec_id: XLSB BIFF12 record identifier.
+      payload: Raw payload bytes.
+
+    Returns:
+      Encoded XLSB record bytes.
+
+    Failure modes:
+      None.
+    """
+    out = bytearray()
+    if rec_id < 0x80:
+        out.append(rec_id)
+    else:
+        out.append((rec_id & 0x7F) | 0x80)
+        out.append(rec_id >> 7)
+    size = len(payload)
+    while True:
+        low = size & 0x7F
+        size >>= 7
+        if size == 0:
+            out.append(low)
+            break
+        out.append(low | 0x80)
+    out.extend(payload)
+    return bytes(out)
+
+
+def _xlsb_wstr(value: str) -> bytes:
+    """Encode one MS-XLSB `XLWideString` (`u32` UTF-16 code-unit count + UTF-16LE bytes).
+
+    Parameters:
+      value: Unicode string value.
+
+    Returns:
+      Encoded `XLWideString` bytes.
+
+    Failure modes:
+      None.
+    """
+    raw = value.encode("utf-16le")
+    return struct.pack("<I", len(raw) // 2) + raw
+
+
+def _build_xlsb_from_raw_sheets(sheets: list[tuple[str, int, bytes]]) -> bytes:
+    """Build a synthetic `.xlsb` OPC ZIP workbook from raw BIFF12 worksheet streams.
+
+    Parameters:
+      sheets: Ordered `(sheet_name, visibility_state, sheet_bytes)` tuples.
+
+    Returns:
+      Valid deterministic `.xlsb` ZIP bytes.
+
+    Failure modes:
+      None.
+    """
+    ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+    ns_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    wb_recs = bytearray(_xlsb_rec(153, struct.pack("<II", 0, 0) + _xlsb_wstr("")))
+    rels: list[str] = []
+    overrides = [
+        '<Override PartName="/xl/workbook.bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/>'
+    ]
+    sheet_parts: list[tuple[str, bytes]] = []
+    for idx, (name, state, body) in enumerate(sheets, start=1):
+        rid = f"rId{idx}"
+        decl = struct.pack("<II", state, idx) + _xlsb_wstr(rid) + _xlsb_wstr(name)
+        wb_recs.extend(_xlsb_rec(156, decl))
+        rels.append(f'<Relationship Id="{rid}" Type="{ns_r}/worksheet" Target="worksheets/sheet{idx}.bin"/>')
+        overrides.append(
+            f'<Override PartName="/xl/worksheets/sheet{idx}.bin" ContentType="application/vnd.ms-excel.worksheet"/>'
+        )
+        sheet_parts.append((f"xl/worksheets/sheet{idx}.bin", body))
+
+    ct_xml = (
+        f'<Types xmlns="{ns_ct}">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Default Extension="bin" ContentType="application/octet-stream"/>'
+        + "".join(overrides)
+        + "</Types>"
+    )
+    root_rels = (
+        f'<Relationships xmlns="{ns_pkg}">'
+        f'<Relationship Id="rId1" Type="{ns_r}/officeDocument" Target="xl/workbook.bin"/>'
+        "</Relationships>"
+    )
+    wb_rels = f'<Relationships xmlns="{ns_pkg}">{"".join(rels)}</Relationships>'
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/_rels/workbook.bin.rels", wb_rels)
+        zf.writestr("xl/workbook.bin", bytes(wb_recs))
+        for part_name, payload in sheet_parts:
+            zf.writestr(part_name, payload)
+    return buf.getvalue()
+
+
+def _build_hidden_col_7_legacy_workbooks() -> tuple[bytes, bytes]:
+    """Build synthetic XLS and XLSB workbooks with 7 leading hidden-column rows before visible `"Inventory"`.
+
+    Parameters:
+      None.
+
+    Returns:
+      Tuple `(xls_bytes, xlsb_bytes)` for `AOE-04R` verification.
+
+    Failure modes:
+      None.
+    """
+    # XLS: col 0 hidden via COLINFO; rows 0..6 have hidden-col-only values; row 7 has visible "Inventory" in col 1.
+    colinfo = _biff_rec(0x007D, struct.pack("<HHHHHH", 0, 0, 0, 0, 0x0001, 0))
+    xls_recs = [colinfo]
+    for r in range(7):
+        xls_recs.append(_biff_rec(0x00FD, struct.pack("<HHHI", r, 0, 0, 0)))
+    xls_recs.append(_biff_rec(0x00FD, struct.pack("<HHHI", 7, 0, 0, 0)))
+    xls_recs.append(_biff_rec(0x00FD, struct.pack("<HHHI", 7, 1, 0, 1)))
+    xls_bytes = _build_xls_from_raw_sheets(
+        [("Inventory", 0, _wrap_biff_worksheet(xls_recs))],
+        ["HiddenId", "Inventory"],
+    )
+
+    # XLSB: col 0 hidden via BrtColInfo; rows 0..6 have hidden-col-only values; row 7 has visible "Inventory" in col 1.
+    xlsb_recs = bytearray(_xlsb_rec(60, struct.pack("<II8sH", 0, 0, b"\x00" * 8, 1)))
+    for r in range(7):
+        xlsb_recs.extend(_xlsb_rec(0, struct.pack("<I", r) + b"\x00" * 13))
+        xlsb_recs.extend(_xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("HiddenId")))
+    xlsb_recs.extend(_xlsb_rec(0, struct.pack("<I", 7) + b"\x00" * 13))
+    xlsb_recs.extend(_xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("HiddenId")))
+    xlsb_recs.extend(_xlsb_rec(6, struct.pack("<II", 1, 0) + _xlsb_wstr("Inventory")))
+    xlsb_bytes = _build_xlsb_from_raw_sheets([("Inventory", 0, bytes(xlsb_recs))])
+    return xls_bytes, xlsb_bytes
+
+
+def _build_later_sheet_cap_legacy_workbooks() -> tuple[bytes, bytes]:
+    """Build 2-sheet synthetic XLS and XLSB workbooks where Sheet 1 succeeds and Sheet 2 exceeds 262,144 cells.
+
+    Parameters:
+      None.
+
+    Returns:
+      Tuple `(xls_bytes, xlsb_bytes)` for `AOE-07R` verification.
+
+    Failure modes:
+      None.
+    """
+    # XLS: Sheet 1 "Summary" valid; Sheet 2 "Archive Grid" has 1,350 hidden rows x 200 MULRK cells = 270,000 cells.
+    xls_summary = _wrap_biff_worksheet([_biff_rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0))])
+    rk_one = (1 << 2) | 0x02
+    mulrk_cells = struct.pack("<HI", 0, rk_one) * 200 + struct.pack("<H", 199)
+    xls_bomb_recs: list[bytes] = []
+    for r in range(1350):
+        row_body = bytearray(16)
+        struct.pack_into("<H", row_body, 0, r)
+        row_body[12] = 0x20  # hidden row
+        xls_bomb_recs.append(_biff_rec(0x0208, bytes(row_body)))
+        xls_bomb_recs.append(_biff_rec(0x00BD, struct.pack("<HH", r, 0) + mulrk_cells))
+    xls_bytes = _build_xls_from_raw_sheets(
+        [("Summary", 0, xls_summary), ("Archive Grid", 0, _wrap_biff_worksheet(xls_bomb_recs))],
+        ["Verified summary"],
+    )
+
+    # XLSB: Sheet 1 "Summary" valid; Sheet 2 "Archive Grid" has 27 hidden rows x 10,000 RK cells = 270,000 cells.
+    xlsb_summary = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13) + _xlsb_rec(
+        6, struct.pack("<II", 0, 0) + _xlsb_wstr("Verified summary")
+    )
+    row_cells = b"".join(_xlsb_rec(2, struct.pack("<III", c, 0, rk_one)) for c in range(10000))
+    xlsb_bomb = bytearray()
+    for r in range(27):
+        xlsb_bomb.extend(_xlsb_rec(0, struct.pack("<I7sB5s", r, b"\x00" * 7, 0x10, b"\x00" * 5)))
+        xlsb_bomb.extend(row_cells)
+    xlsb_bytes = _build_xlsb_from_raw_sheets(
+        [("Summary", 0, xlsb_summary), ("Archive Grid", 0, bytes(xlsb_bomb))]
+    )
+    return xls_bytes, xlsb_bytes
+
+
+def _parse_commonmark_html(md: str) -> str | None:
+    """Render Markdown to CommonMark HTML via `markdown_it` when installed.
+
+    Parameters:
+      md: Raw Markdown document string to parse under the CommonMark specification.
+
+    Returns:
+      Rendered HTML string when `markdown_it` is available, or `None` if not installed.
+
+    Failure modes:
+      Returns `None` gracefully on `ImportError`; propagates unexpected parser failures.
+    """
+    try:
+        import markdown_it  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return markdown_it.MarkdownIt("commonmark").render(md)
+
+
+def _build_ordered_parent_docx_bytes() -> bytes:
+    """Build a synthetic DOCX with an ordered parent (`1. `) and nested ordered child (`1. `).
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic DOCX ZIP bytes for `AOE-16` CommonMark 3-space indentation verification.
+
+    Failure modes:
+      Raises OSError or zipfile.BadZipFile only on unexpected in-memory ZIP serialization error.
+    """
+    ct = (
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    doc_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rIdNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+        "</Relationships>"
+    )
+    numbering = (
+        '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:abstractNum w:abstractNumId="1">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>'
+        '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/></w:lvl>'
+        '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>'
+    )
+    doc_xml = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Ordered parent item</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Nested ordered child item</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        zf.writestr("word/numbering.xml", numbering)
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+
+def _build_nested_ordered_start_above_1_docx_bytes() -> bytes:
+    """Build a synthetic DOCX with nested ordered lists starting at `2` and `7` (CommonMark §5.2).
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic DOCX ZIP bytes containing an unordered parent (with an in-list explicit
+      page break and continuation) above a nested ordered list starting at `2` (plus sibling `3`,
+      grandchild bullet, and returning sibling `4`), followed by an ordered `1.` parent above a
+      `<w:lvlOverride>` / `<w:startOverride w:val="7"/>` nested ordered list (`7.`, `8.`).
+
+    Failure modes:
+      Raises OSError or zipfile.BadZipFile only on unexpected in-memory ZIP serialization error.
+    """
+    ct = (
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    doc_rels = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rIdNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+        "</Relationships>"
+    )
+    numbering = (
+        '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:abstractNum w:abstractNumId="1">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl>'
+        '<w:lvl w:ilvl="1"><w:start w:val="2"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/></w:lvl>'
+        '<w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/></w:lvl>'
+        "</w:abstractNum>"
+        '<w:abstractNum w:abstractNumId="2">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>'
+        '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/></w:lvl>'
+        "</w:abstractNum>"
+        '<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>'
+        '<w:num w:numId="2"><w:abstractNumId w:val="2"/>'
+        '<w:lvlOverride w:ilvl="1"><w:startOverride w:val="7"/></w:lvlOverride></w:num>'
+        "</w:numbering>"
+    )
+    doc_xml = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        '<w:r><w:t>[x] Bullet parent</w:t><w:br w:type="page"/><w:t>Bullet continuation</w:t></w:r></w:p>'
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Child two</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Child three</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Grandchild bullet</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Child four</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Divider paragraph</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Ordered parent</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Child seven</w:t></w:r></w:p>"
+        '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr>'
+        "<w:r><w:t>Child eight</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        zf.writestr("word/numbering.xml", numbering)
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+
+def _build_sparse_directory_xlsb_bytes() -> bytes:
+    """Build a sparse-directory XLSB where slot 1 is corrupt, slot 2 is `Second`, slot 3 is `Third`.
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic `.xlsb` ZIP bytes for `AOE-17` Markdown sheet marker verification.
+
+    Failure modes:
+      None.
+    """
+    ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+    ns_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    wb_recs = bytearray(_xlsb_rec(153, struct.pack("<II", 0, 0) + _xlsb_wstr("")))
+    wb_recs.extend(_xlsb_rec(156, b"\x00\x00\x00\x00"))  # corrupt BrtBundleSh slot 1
+    for num, rid, name in ((2, "rId2", "Second"), (3, "rId3", "Third")):
+        decl = struct.pack("<II", 0, num) + _xlsb_wstr(rid) + _xlsb_wstr(name)
+        wb_recs.extend(_xlsb_rec(156, decl))
+
+    sh2 = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13) + _xlsb_rec(
+        6, struct.pack("<II", 0, 0) + _xlsb_wstr("Second value")
+    )
+    sh3 = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13) + _xlsb_rec(
+        6, struct.pack("<II", 0, 0) + _xlsb_wstr("Third value")
+    )
+
+    ct_xml = (
+        f'<Types xmlns="{ns_ct}">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="bin" ContentType="application/octet-stream"/>'
+        '<Override PartName="/xl/workbook.bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/>'
+        "</Types>"
+    )
+    root_rels = (
+        f'<Relationships xmlns="{ns_pkg}">'
+        f'<Relationship Id="rId1" Type="{ns_r}/officeDocument" Target="xl/workbook.bin"/>'
+        "</Relationships>"
+    )
+    wb_rels = (
+        f'<Relationships xmlns="{ns_pkg}">'
+        f'<Relationship Id="rId2" Type="{ns_r}/worksheet" Target="worksheets/sheet2.bin"/>'
+        f'<Relationship Id="rId3" Type="{ns_r}/worksheet" Target="worksheets/sheet3.bin"/>'
+        "</Relationships>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/_rels/workbook.bin.rels", wb_rels)
+        zf.writestr("xl/workbook.bin", bytes(wb_recs))
+        zf.writestr("xl/worksheets/sheet2.bin", sh2)
+        zf.writestr("xl/worksheets/sheet3.bin", sh3)
+    return buf.getvalue()
+
+
+def _build_hidden_origin_merge_legacy_workbooks() -> tuple[bytes, bytes]:
+    """Build synthetic XLS and XLSB workbooks with hidden column A merged across `A1:C1` (`Quarterly total`).
+
+    Parameters:
+      None.
+
+    Returns:
+      Tuple `(xls_bytes, xlsb_bytes)` for `AOE-18` verification.
+
+    Failure modes:
+      None.
+    """
+    colinfo = _biff_rec(0x007D, struct.pack("<HHHHHH", 0, 0, 0, 0, 0x0001, 0))
+    merged = _biff_rec(0x00E5, struct.pack("<HHHHH", 1, 0, 0, 0, 2))
+    xls_recs = [
+        colinfo,
+        _biff_rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0)),
+        _biff_rec(0x00FD, struct.pack("<HHHI", 1, 1, 0, 1)),
+        _biff_rec(0x00FD, struct.pack("<HHHI", 1, 2, 0, 2)),
+        merged,
+    ]
+    xls_bytes = _build_xls_from_raw_sheets(
+        [("Totals", 0, _wrap_biff_worksheet(xls_recs))],
+        ["Quarterly total", "Q1", "Q2"],
+    )
+
+    xlsb_recs = bytearray(_xlsb_rec(60, struct.pack("<II8sH", 0, 0, b"\x00" * 8, 1)))
+    xlsb_recs.extend(_xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13))
+    xlsb_recs.extend(_xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("Quarterly total")))
+    xlsb_recs.extend(_xlsb_rec(0, struct.pack("<I", 1) + b"\x00" * 13))
+    xlsb_recs.extend(_xlsb_rec(6, struct.pack("<II", 1, 0) + _xlsb_wstr("Q1")))
+    xlsb_recs.extend(_xlsb_rec(6, struct.pack("<II", 2, 0) + _xlsb_wstr("Q2")))
+    xlsb_recs.extend(_xlsb_rec(176, struct.pack("<IIII", 0, 0, 0, 2)))
+    xlsb_bytes = _build_xlsb_from_raw_sheets([("Totals", 0, bytes(xlsb_recs))])
+    return xls_bytes, xlsb_bytes
+
+
+def _build_vml_checkbox_xlsb_pair() -> tuple[bytes, bytes]:
+    """Build paired synthetic XLSB workbooks with VML checkbox `Approved` on visible vs hidden row 0.
+
+    Parameters:
+      None.
+
+    Returns:
+      Tuple `(visible_xlsb_bytes, hidden_xlsb_bytes)` for `AOE-19` verification.
+
+    Failure modes:
+      None.
+    """
+    ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+    ns_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    vml_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing"
+
+    vml_xml = (
+        '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel">'
+        '<v:shape id="_x0000_s1025" type="#_x0000_t201" style="position:absolute">'
+        "<v:textbox><div><font>Approved</font></div></v:textbox>"
+        '<x:ClientData ObjectType="Checkbox"><x:Anchor>0, 0, 0, 0, 1, 0, 1, 0</x:Anchor>'
+        "<x:Checked>1</x:Checked></x:ClientData></v:shape></xml>"
+    )
+    sh_rels = (
+        f'<?xml version="1.0"?><Relationships xmlns="{ns_pkg}">'
+        f'<Relationship Id="rId1" Type="{vml_rel}" Target="../drawings/vmlDrawing1.vml"/></Relationships>'
+    )
+
+    def pack_one(sheet_bytes: bytes) -> bytes:
+        wb_recs = _xlsb_rec(153, struct.pack("<II", 0, 0) + _xlsb_wstr("")) + _xlsb_rec(
+            156, struct.pack("<II", 0, 1) + _xlsb_wstr("rId1") + _xlsb_wstr("Approval")
+        )
+        ct_xml = (
+            f'<Types xmlns="{ns_ct}">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="bin" ContentType="application/octet-stream"/>'
+            '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>'
+            '<Override PartName="/xl/workbook.bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/>'
+            '<Override PartName="/xl/worksheets/sheet1.bin" ContentType="application/vnd.ms-excel.worksheet"/>'
+            "</Types>"
+        )
+        root_rels = (
+            f'<Relationships xmlns="{ns_pkg}">'
+            f'<Relationship Id="rId1" Type="{ns_r}/officeDocument" Target="xl/workbook.bin"/></Relationships>'
+        )
+        wb_rels = (
+            f'<Relationships xmlns="{ns_pkg}">'
+            f'<Relationship Id="rId1" Type="{ns_r}/worksheet" Target="worksheets/sheet1.bin"/></Relationships>'
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", ct_xml)
+            zf.writestr("_rels/.rels", root_rels)
+            zf.writestr("xl/_rels/workbook.bin.rels", wb_rels)
+            zf.writestr("xl/workbook.bin", wb_recs)
+            zf.writestr("xl/worksheets/sheet1.bin", sheet_bytes)
+            zf.writestr("xl/worksheets/_rels/sheet1.bin.rels", sh_rels)
+            zf.writestr("xl/drawings/vmlDrawing1.vml", vml_xml)
+        return buf.getvalue()
+
+    visible_sheet = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13)
+    hidden_sheet = (
+        _xlsb_rec(0, struct.pack("<I7sB5s", 0, b"\x00" * 7, 0x10, b"\x00" * 5))
+        + _xlsb_rec(0, struct.pack("<I", 1) + b"\x00" * 13)
+        + _xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("Item"))
+    )
+    return pack_one(visible_sheet), pack_one(hidden_sheet)
+
+
+def _build_blank_formula_rows_xls() -> bytes:
+    """Build a synthetic BIFF8 XLS with 7 leading blank-string `FORMULA` rows before numeric `123.5`.
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic `.xls` OLE2 bytes for `AOE-23` verification.
+
+    Failure modes:
+      None.
+    """
+    recs: list[bytes] = []
+    for r in range(7):
+        body = bytearray(22)
+        struct.pack_into("<HH", body, 0, r, 0)
+        body[6] = 0x00
+        body[12] = 0xFF
+        body[13] = 0xFF
+        recs.append(_biff_rec(0x0006, bytes(body)))
+        recs.append(_biff_rec(0x0207, struct.pack("<HB", 1, 0) + b" "))
+    recs.append(_biff_rec(0x0203, struct.pack("<HHHd", 7, 0, 0, 123.5)))
+    return _build_xls_from_raw_sheets([("Ledger", 0, _wrap_biff_worksheet(recs))], [])
+
+
+def _build_per_unit_cap_multi_sheet_xlsb() -> bytes:
+    """Build a 2-sheet XLSB whose Sheet 1 hits `MAX_UNIT_CHARS` with 2 tokens and Sheet 2 holds `Verified summary`.
+
+    Parameters:
+      None.
+
+    Returns:
+      Valid deterministic `.xlsb` ZIP bytes for `AOE-20` verification.
+
+    Failure modes:
+      None.
+    """
+    sh1 = (
+        _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13)
+        + _xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("A" * 32768))
+        + _xlsb_rec(6, struct.pack("<II", 1, 0) + _xlsb_wstr("B" * 32770))
+    )
+    sh2 = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13) + _xlsb_rec(
+        6, struct.pack("<II", 0, 0) + _xlsb_wstr("Verified summary")
+    )
+    return _build_xlsb_from_raw_sheets([("Giant", 0, sh1), ("Summary", 0, sh2)])
+
+
+def _build_wide_merge_xlsb_pair() -> tuple[bytes, bytes]:
+    """Build paired synthetic XLSB workbooks with `A1:D1` (`Quarterly total`) + `B2 = 42` for visible vs hidden col A.
+
+    Parameters:
+      None.
+
+    Returns:
+      Tuple `(visible_origin_xlsb_bytes, hidden_origin_xlsb_bytes)` for Audit-4 Finding 3 checks.
+
+    Failure modes:
+      None.
+    """
+    rk_42 = (42 << 2) | 0x02
+
+    vis_sheet = (
+        _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13)
+        + _xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("Quarterly total"))
+        + _xlsb_rec(0, struct.pack("<I", 1) + b"\x00" * 13)
+        + _xlsb_rec(2, struct.pack("<III", 1, 0, rk_42))
+        + _xlsb_rec(176, struct.pack("<IIII", 0, 0, 0, 3))
+    )
+    hid_sheet = (
+        _xlsb_rec(60, struct.pack("<II8sH", 0, 0, b"\x00" * 8, 1))
+        + _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13)
+        + _xlsb_rec(6, struct.pack("<II", 0, 0) + _xlsb_wstr("Quarterly total"))
+        + _xlsb_rec(0, struct.pack("<I", 1) + b"\x00" * 13)
+        + _xlsb_rec(2, struct.pack("<III", 1, 0, rk_42))
+        + _xlsb_rec(176, struct.pack("<IIII", 0, 0, 0, 3))
+    )
+    return (
+        _build_xlsb_from_raw_sheets([("Totals", 0, vis_sheet)]),
+        _build_xlsb_from_raw_sheets([("Totals", 0, hid_sheet)]),
+    )
+
+
+def _build_vml_quota_xlsb_pair() -> tuple[bytes, bytes]:
+    """Build paired XLSB workbooks with 16 VML drawing parts (complete) vs 17 VML parts (typed ResourceCap).
+
+    Parameters:
+      None.
+
+    Returns:
+      Tuple `(xlsb_16_parts, xlsb_17_parts)` where `xlsb_16_parts` holds 16 visible checkboxes in a
+      4x4 grid on Sheet 1 and `xlsb_17_parts` places 17 VML parts on Sheet 2 after verified Sheet 1.
+
+    Failure modes:
+      None.
+    """
+    ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
+    ns_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    ns_r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    vml_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing"
+
+    def pack_with_vml(
+        sheets: list[tuple[str, bytes]], vml_sheet_num: int, vml_count: int
+    ) -> bytes:
+        wb_recs = bytearray(_xlsb_rec(153, struct.pack("<II", 0, 0) + _xlsb_wstr("")))
+        wb_rels_items: list[str] = []
+        overrides = [
+            '<Override PartName="/xl/workbook.bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/>'
+        ]
+        for idx, (name, _) in enumerate(sheets, start=1):
+            rid = f"rId{idx}"
+            wb_recs.extend(
+                _xlsb_rec(156, struct.pack("<II", 0, idx) + _xlsb_wstr(rid) + _xlsb_wstr(name))
+            )
+            wb_rels_items.append(
+                f'<Relationship Id="{rid}" Type="{ns_r}/worksheet" Target="worksheets/sheet{idx}.bin"/>'
+            )
+            overrides.append(
+                f'<Override PartName="/xl/worksheets/sheet{idx}.bin" ContentType="application/vnd.ms-excel.worksheet"/>'
+            )
+        ct_xml = (
+            f'<Types xmlns="{ns_ct}">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="bin" ContentType="application/octet-stream"/>'
+            '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>'
+            + "".join(overrides)
+            + "</Types>"
+        )
+        root_rels = (
+            f'<Relationships xmlns="{ns_pkg}">'
+            f'<Relationship Id="rId1" Type="{ns_r}/officeDocument" Target="xl/workbook.bin"/></Relationships>'
+        )
+        wb_rels = f'<Relationships xmlns="{ns_pkg}">{"".join(wb_rels_items)}</Relationships>'
+        sh_rels_items: list[str] = []
+        vml_entries: list[tuple[str, str]] = []
+        for idx in range(vml_count):
+            num = idx + 1
+            row = idx // 4
+            col = idx % 4
+            sh_rels_items.append(
+                f'<Relationship Id="rId{num}" Type="{vml_rel}" Target="../drawings/vmlDrawing{vml_sheet_num}_{num}.vml"/>'
+            )
+            vml_xml = (
+                '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel">'
+                f'<v:shape id="_x0000_s{num}" type="#_x0000_t201" style="position:absolute">'
+                f"<v:textbox><div><font>Cap{num:02d}</font></div></v:textbox>"
+                f'<x:ClientData ObjectType="Checkbox"><x:Anchor>{col}, 0, {row}, 0, {col}, 0, {row}, 0</x:Anchor>'
+                "<x:Checked>1</x:Checked></x:ClientData></v:shape></xml>"
+            )
+            vml_entries.append((f"xl/drawings/vmlDrawing{vml_sheet_num}_{num}.vml", vml_xml))
+        sh_rels = f'<?xml version="1.0"?><Relationships xmlns="{ns_pkg}">{"".join(sh_rels_items)}</Relationships>'
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", ct_xml)
+            zf.writestr("_rels/.rels", root_rels)
+            zf.writestr("xl/_rels/workbook.bin.rels", wb_rels)
+            zf.writestr("xl/workbook.bin", bytes(wb_recs))
+            for idx, (_, body) in enumerate(sheets, start=1):
+                zf.writestr(f"xl/worksheets/sheet{idx}.bin", body)
+            zf.writestr(f"xl/worksheets/_rels/sheet{vml_sheet_num}.bin.rels", sh_rels)
+            for part_name, payload in vml_entries:
+                zf.writestr(part_name, payload)
+        return buf.getvalue()
+
+    empty_row0 = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13)
+    summary_sheet = _xlsb_rec(0, struct.pack("<I", 0) + b"\x00" * 13) + _xlsb_rec(
+        6, struct.pack("<II", 0, 0) + _xlsb_wstr("Verified summary")
+    )
+    xlsb_16 = pack_with_vml([("Controls16", empty_row0)], 1, 16)
+    xlsb_17 = pack_with_vml([("Summary", summary_sheet), ("Controls17", empty_row0)], 2, 17)
+    return xlsb_16, xlsb_17
+
+
 def _verify_v_aoe_01(verification_root: Path) -> dict[str, object]:
     """Execute V-AOE-01 custody, license, root Cargo hash, and cargo tree stub checks."""
     checks: list[dict[str, object]] = []
@@ -688,21 +1704,41 @@ def _verify_v_aoe_01(verification_root: Path) -> dict[str, object]:
     ok &= lic_ok
     checks.append({"name": "upstream_mit_license", "pass": lic_ok})
 
-    # 3. Root Cargo.toml / Cargo.lock hash parity vs baseline receipt (if present)
+    # 3. Root Cargo.toml / Cargo.lock hash parity vs baseline receipt (must exist and match)
     root_hashes = {
         "Cargo.toml": sha256_file(REPO_ROOT / "Cargo.toml"),
         "Cargo.lock": sha256_file(REPO_ROOT / "Cargo.lock"),
     }
     baseline_path = verification_root / "baseline" / "baseline_receipt.json"
-    baseline_match = True
-    if baseline_path.is_file():
-        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-        b_hashes = baseline.get("root_cargo_hashes", {})
-        for k in ("Cargo.toml", "Cargo.lock"):
-            if k in b_hashes and b_hashes[k] != root_hashes[k]:
-                baseline_match = False
+    baseline_present = baseline_path.is_file()
+    baseline_match = False
+    if baseline_present:
+        try:
+            baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            baseline = None
+        b_hashes = baseline.get("root_cargo_hashes") if isinstance(baseline, dict) else None
+        if isinstance(b_hashes, dict):
+            cargo_toml = b_hashes.get("Cargo.toml")
+            cargo_lock = b_hashes.get("Cargo.lock")
+            if (
+                isinstance(cargo_toml, str)
+                and bool(cargo_toml)
+                and isinstance(cargo_lock, str)
+                and bool(cargo_lock)
+                and cargo_toml == root_hashes["Cargo.toml"]
+                and cargo_lock == root_hashes["Cargo.lock"]
+            ):
+                baseline_match = True
     ok &= baseline_match
-    checks.append({"name": "root_cargo_hashes_unchanged", "pass": baseline_match, "hashes": root_hashes})
+    checks.append(
+        {
+            "name": "root_cargo_hashes_unchanged",
+            "pass": baseline_match,
+            "baseline_present": baseline_present,
+            "hashes": root_hashes,
+        }
+    )
 
     # 4. cargo tree -p anydoc verifies local pdf-inspector-stub
     p_tree = subprocess.run(
@@ -891,9 +1927,331 @@ def _verify_v_aoe_03(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
         "docx_explicit_vs_soft_break",
         ["extract", str(fixtures["word_rich_docx"]["path"]), "--format", "markdown"],
         [0],
-        ['<page-break number="1"/>', '<table number="1"/>', '<table number="2"/>'],
-        ['<page-break number="2"/>'],
+        [
+            '<page-break number="1"/>',
+            '<table number="1"/>',
+            '<table number="2"/>',
+            "- [x] Checked top-level item\n  1. Nested ordered child item",
+        ],
+        ['<page-break number="2"/>', "\n1. Nested ordered child item"],
     )
+    docx_unit4_res = run_cli_scrubbed(
+        binary,
+        ["extract", str(fixtures["word_rich_docx"]["path"]), "--pages", "4-4", "--format", "json"],
+    )
+    docx_unit4_ok = False
+    docx_unit4_available: object = None
+    docx_unit4_text: object = None
+    try:
+        u4_payload = json.loads(docx_unit4_res["stdout"])
+        docx_unit4_available = u4_payload.get("selection", {}).get("available", {}).get("value")
+        u4_units = u4_payload.get("content", {}).get("units", [])
+        if len(u4_units) == 1:
+            docx_unit4_text = u4_units[0].get("text")
+        docx_unit4_ok = (
+            docx_unit4_res["returncode"] == 0
+            and docx_unit4_available == 14
+            and u4_payload.get("selection", {}).get("returned_indices") == [4]
+            and len(u4_units) == 1
+            and u4_units[0].get("unit_index") == 4
+            and docx_unit4_text == "Nested ordered child item"
+            and docx_unit4_text != "Quoted compliance statement."
+        )
+    except json.JSONDecodeError:
+        docx_unit4_ok = False
+    ok &= docx_unit4_ok
+    checks.append(
+        {
+            "name": "docx_list_unit_4_ordinal",
+            "returncode": docx_unit4_res["returncode"],
+            "available": docx_unit4_available,
+            "unit_text": docx_unit4_text,
+            "pass": docx_unit4_ok,
+        }
+    )
+    with tempfile.TemporaryDirectory(prefix="gb-aoe03r-") as td:
+        td_path = Path(td)
+        in_list_path = td_path / "in_list_break.docx"
+        in_list_path.write_bytes(_build_in_list_break_docx_bytes())
+
+        res_in_list = run_cli_scrubbed(binary, ["extract", str(in_list_path), "--format", "markdown"])
+        res_in_list_nomark = run_cli_scrubbed(
+            binary, ["extract", str(in_list_path), "--format", "markdown", "--no-markers"]
+        )
+        in_list_markers, in_list_xml_errs = parse_bodymatter_markers(res_in_list["stdout"])
+        in_list_marker_lines = [
+            ln for ln in res_in_list["stdout"].splitlines() if "<!-- bodymatter:v1" in ln
+        ]
+        in_list_regex_ok = (
+            len(in_list_marker_lines) == 2
+            and all(MARKER_LINE_RE.match(ln) is not None for ln in in_list_marker_lines)
+            and [m["attrib"].get("number") for m in in_list_markers] == ["1", "2"]
+        )
+        cm_with = _parse_commonmark_html(res_in_list["stdout"])
+        cm_without = _parse_commonmark_html(res_in_list_nomark["stdout"])
+        cm_with_ok = True
+        cm_without_ok = True
+        if cm_with is not None:
+            compact_with = re.sub(r"\s*\n\s*", "", cm_with)
+            cm_with_ok = (
+                '<ul><li><p>[x] Checked top-level item</p><!-- bodymatter:v1 <page-break number="1"/> -->'
+                "<p>Continuation of checked item</p><ol><li>Nested ordered child item</li></ol></li></ul>"
+                in compact_with
+                and "<p>Post-list paragraph</p>" in compact_with
+                and "<pre" not in cm_with
+                and "<code" not in cm_with
+            )
+        if cm_without is not None:
+            compact_without = re.sub(r"\s*\n\s*", "", cm_without)
+            cm_without_ok = (
+                "<ul><li><p>[x] Checked top-level item</p><p>Continuation of checked item</p>"
+                "<ol><li>Nested ordered child item</li></ol></li></ul>"
+                in compact_without
+                and "<p>Post-list paragraph</p>" in compact_without
+                and "<pre" not in cm_without
+                and "<code" not in cm_without
+            )
+        in_list_ok = (
+            res_in_list["returncode"] == 0
+            and res_in_list_nomark["returncode"] == 0
+            and not in_list_xml_errs
+            and in_list_regex_ok
+            and "- [x] Checked top-level item" in res_in_list["stdout"]
+            and '  <!-- bodymatter:v1 <page-break number="1"/> -->' in res_in_list["stdout"]
+            and '\n<!-- bodymatter:v1 <page-break number="1"/> -->' not in res_in_list["stdout"]
+            and '\n<!-- bodymatter:v1 <page-break number="2"/> -->' in res_in_list["stdout"]
+            and "  Continuation of checked item" in res_in_list["stdout"]
+            and "  1. Nested ordered child item" in res_in_list["stdout"]
+            and "- Continuation" not in res_in_list["stdout"]
+            and "\n1. Nested ordered child item" not in res_in_list["stdout"]
+            and "<!-- bodymatter:v1 " not in res_in_list_nomark["stdout"]
+            and "  Continuation of checked item" in res_in_list_nomark["stdout"]
+            and "  1. Nested ordered child item" in res_in_list_nomark["stdout"]
+            and "- Continuation" not in res_in_list_nomark["stdout"]
+            and "\n1. Nested ordered child item" not in res_in_list_nomark["stdout"]
+            and cm_with_ok
+            and cm_without_ok
+        )
+        ok &= in_list_ok
+        checks.append(
+            {
+                "name": "docx_in_list_explicit_page_break",
+                "returncode": res_in_list["returncode"],
+                "no_markers_rc": res_in_list_nomark["returncode"],
+                "marker_count": len(in_list_markers),
+                "marker_regex_ok": in_list_regex_ok,
+                "xml_errors": in_list_xml_errs,
+                "commonmark_checked": cm_with is not None,
+                "commonmark_with_ok": cm_with_ok,
+                "commonmark_without_ok": cm_without_ok,
+                "pass": in_list_ok,
+            }
+        )
+
+        # Audit-4 Finding 2: Footnote on checked list parent preserves nested ordered child at depth 2
+        # and emits `[^fn1]:` after the list closes in CommonMark HTML.
+        fn_list_path = td_path / "list_parent_footnote.docx"
+        fn_list_path.write_bytes(_build_list_parent_footnote_docx_bytes())
+        res_fn_list = run_cli_scrubbed(binary, ["extract", str(fn_list_path), "--format", "markdown"])
+        res_fn_list_nomark = run_cli_scrubbed(
+            binary, ["extract", str(fn_list_path), "--format", "markdown", "--no-markers"]
+        )
+        _, fn_xml_errs = parse_bodymatter_markers(res_fn_list["stdout"])
+        fn_md = res_fn_list["stdout"]
+        cm_fn = _parse_commonmark_html(fn_md)
+        cm_fn_ok = True
+        if cm_fn is not None:
+            compact_fn = re.sub(r"\s*\n\s*", "", cm_fn)
+            ul_end = compact_fn.find("</ul>")
+            fn_def_pos = compact_fn.find("[^fn1]: Footnote on checked parent.")
+            cm_fn_ok = (
+                "<ul><li>[x] Checked top-level item[^fn1]<ol><li>Nested ordered child item</li></ol></li></ul>"
+                in compact_fn
+                and ul_end != -1
+                and fn_def_pos > ul_end
+                and "<pre" not in cm_fn
+                and "<code" not in cm_fn
+            )
+        idx_child = fn_md.find("  1. Nested ordered child item")
+        idx_fn_def = fn_md.find("[^fn1]: Footnote on checked parent.")
+        idx_trailing = fn_md.find("Trailing paragraph.")
+        fn_list_ok = (
+            res_fn_list["returncode"] == 0
+            and res_fn_list_nomark["returncode"] == 0
+            and not fn_xml_errs
+            and "- [x] Checked top-level item[^fn1]" in fn_md
+            and idx_child != -1
+            and idx_fn_def > idx_child
+            and idx_trailing > idx_fn_def
+            and "\n1. Nested ordered child item" not in fn_md
+            and cm_fn_ok
+        )
+        ok &= fn_list_ok
+        checks.append(
+            {
+                "name": "docx_list_parent_footnote_commonmark",
+                "returncode": res_fn_list["returncode"],
+                "no_markers_rc": res_fn_list_nomark["returncode"],
+                "xml_errors": fn_xml_errs,
+                "commonmark_checked": cm_fn is not None,
+                "commonmark_ok": cm_fn_ok,
+                "pass": fn_list_ok,
+            }
+        )
+
+        # Wave 3 AOE-16: Ordered parent (`1. `) + nested ordered child (`   1. `) CommonMark DOM check
+        ordered_path = td_path / "ordered_parent.docx"
+        ordered_path.write_bytes(_build_ordered_parent_docx_bytes())
+        res_ord = run_cli_scrubbed(binary, ["extract", str(ordered_path), "--format", "markdown"])
+        res_ord_nomark = run_cli_scrubbed(
+            binary, ["extract", str(ordered_path), "--format", "markdown", "--no-markers"]
+        )
+        cm_ord = _parse_commonmark_html(res_ord["stdout"])
+        cm_ord_nomark = _parse_commonmark_html(res_ord_nomark["stdout"])
+        cm_ord_ok = True
+        if cm_ord is not None:
+            cm_ord_ok = (
+                "<ol><li>Ordered parent item<ol><li>Nested ordered child item</li></ol></li></ol>"
+                in re.sub(r"\s*\n\s*", "", cm_ord)
+                and "<pre" not in cm_ord
+                and "<code" not in cm_ord
+            )
+        if cm_ord_nomark is not None:
+            cm_ord_ok = cm_ord_ok and (
+                "<ol><li>Ordered parent item<ol><li>Nested ordered child item</li></ol></li></ol>"
+                in re.sub(r"\s*\n\s*", "", cm_ord_nomark)
+                and "<pre" not in cm_ord_nomark
+                and "<code" not in cm_ord_nomark
+            )
+        ordered_ok = (
+            res_ord["returncode"] == 0
+            and res_ord_nomark["returncode"] == 0
+            and "1. Ordered parent item\n   1. Nested ordered child item" in res_ord["stdout"]
+            and "1. Ordered parent item\n   1. Nested ordered child item" in res_ord_nomark["stdout"]
+            and "\n  1. Nested ordered child item" not in res_ord["stdout"]
+            and "\n  1. Nested ordered child item" not in res_ord_nomark["stdout"]
+            and cm_ord_ok
+        )
+        ok &= ordered_ok
+        checks.append(
+            {
+                "name": "docx_ordered_parent_3space_commonmark",
+                "returncode": res_ord["returncode"],
+                "no_markers_rc": res_ord_nomark["returncode"],
+                "commonmark_checked": cm_ord is not None,
+                "commonmark_ok": cm_ord_ok,
+                "pass": ordered_ok,
+            }
+        )
+
+        # CommonMark §5.2: Nested ordered lists starting above 1 (`start="2"` and `start="7"`)
+        # render nested `<ol start="2">` and `<ol start="7">` under parent `<li>` for both
+        # default markers and `--no-markers`.
+        start_gt1_path = td_path / "nested_ordered_start_gt1.docx"
+        start_gt1_path.write_bytes(_build_nested_ordered_start_above_1_docx_bytes())
+        res_gt1 = run_cli_scrubbed(binary, ["extract", str(start_gt1_path), "--format", "markdown"])
+        res_gt1_nomark = run_cli_scrubbed(
+            binary, ["extract", str(start_gt1_path), "--format", "markdown", "--no-markers"]
+        )
+        gt1_markers, gt1_xml_errs = parse_bodymatter_markers(res_gt1["stdout"])
+        cm_gt1 = _parse_commonmark_html(res_gt1["stdout"])
+        cm_gt1_nomark = _parse_commonmark_html(res_gt1_nomark["stdout"])
+        cm_gt1_ok = True
+        if cm_gt1 is not None:
+            compact_gt1 = re.sub(r"\s*\n\s*", "", cm_gt1)
+            cm_gt1_ok = (
+                '<ul><li><p>[x] Bullet parent</p><!-- bodymatter:v1 <page-break number="1"/> -->'
+                '<p>Bullet continuation</p><ol start="2"><li>Child two</li>'
+                "<li>Child three<ul><li>Grandchild bullet</li></ul></li>"
+                "<li>Child four</li></ol></li></ul>"
+                in compact_gt1
+                and '<ol><li><p>Ordered parent</p><ol start="7"><li>Child seven</li>'
+                "<li>Child eight</li></ol></li></ol>"
+                in compact_gt1
+                and "<pre" not in cm_gt1
+                and "<code" not in cm_gt1
+            )
+        if cm_gt1_nomark is not None:
+            compact_gt1_nomark = re.sub(r"\s*\n\s*", "", cm_gt1_nomark)
+            cm_gt1_ok = cm_gt1_ok and (
+                '<ul><li><p>[x] Bullet parent</p><p>Bullet continuation</p>'
+                '<ol start="2"><li>Child two</li>'
+                "<li>Child three<ul><li>Grandchild bullet</li></ul></li>"
+                "<li>Child four</li></ol></li></ul>"
+                in compact_gt1_nomark
+                and '<ol><li><p>Ordered parent</p><ol start="7"><li>Child seven</li>'
+                "<li>Child eight</li></ol></li></ol>"
+                in compact_gt1_nomark
+                and "<pre" not in cm_gt1_nomark
+                and "<code" not in cm_gt1_nomark
+            )
+        gt1_ok = (
+            res_gt1["returncode"] == 0
+            and res_gt1_nomark["returncode"] == 0
+            and not gt1_xml_errs
+            and [m["attrib"].get("number") for m in gt1_markers] == ["1"]
+            and "  Bullet continuation\n\n  2. Child two\n  3. Child three\n     - Grandchild bullet\n  4. Child four"
+            in res_gt1["stdout"]
+            and "1. Ordered parent\n\n   7. Child seven\n   8. Child eight" in res_gt1["stdout"]
+            and "  Bullet continuation\n\n  2. Child two\n  3. Child three\n     - Grandchild bullet\n  4. Child four"
+            in res_gt1_nomark["stdout"]
+            and "1. Ordered parent\n\n   7. Child seven\n   8. Child eight" in res_gt1_nomark["stdout"]
+            and "<!-- bodymatter:v1 " not in res_gt1_nomark["stdout"]
+            and cm_gt1_ok
+        )
+        ok &= gt1_ok
+        checks.append(
+            {
+                "name": "docx_nested_ordered_start_above_1_commonmark",
+                "returncode": res_gt1["returncode"],
+                "no_markers_rc": res_gt1_nomark["returncode"],
+                "marker_count": len(gt1_markers),
+                "xml_errors": gt1_xml_errs,
+                "commonmark_checked": cm_gt1 is not None,
+                "commonmark_ok": cm_gt1_ok,
+                "pass": gt1_ok,
+            }
+        )
+
+        # Wave 3 AOE-17: Sparse-directory XLSB `--pages 2-2` uses authoritative unit.label ("Second", not "Third")
+        sparse_xlsb_path = td_path / "sparse_directory.xlsb"
+        sparse_xlsb_path.write_bytes(_build_sparse_directory_xlsb_bytes())
+        sp_json_res = run_cli_scrubbed(
+            binary, ["extract", str(sparse_xlsb_path), "--pages", "2-2", "--format", "json"]
+        )
+        sp_md_res = run_cli_scrubbed(
+            binary, ["extract", str(sparse_xlsb_path), "--pages", "2-2", "--format", "markdown"]
+        )
+        sp_markers, sp_xml_errs = parse_bodymatter_markers(sp_md_res["stdout"])
+        sparse_ok = False
+        try:
+            sp_rep = json.loads(sp_json_res["stdout"])
+            sp_units = sp_rep.get("content", {}).get("units", [])
+            sp_meta_names = sp_rep.get("metadata", {}).get("structure", {}).get("names", {}).get("sheets", [])
+            sparse_ok = (
+                sp_json_res["returncode"] in (0, 2)
+                and sp_md_res["returncode"] in (0, 2)
+                and not sp_xml_errs
+                and sp_meta_names == ["Second", "Third"]
+                and len(sp_units) == 1
+                and sp_units[0].get("unit_index") == 2
+                and sp_units[0].get("label") == "Second"
+                and '<!-- bodymatter:v1 <sheet number="2" name="Second"/> -->' in sp_md_res["stdout"]
+                and 'name="Third"' not in sp_md_res["stdout"]
+            )
+        except (json.JSONDecodeError, IndexError, TypeError):
+            sparse_ok = False
+        ok &= sparse_ok
+        checks.append(
+            {
+                "name": "xlsb_sparse_directory_markdown_marker_name",
+                "json_rc": sp_json_res["returncode"],
+                "md_rc": sp_md_res["returncode"],
+                "marker_count": len(sp_markers),
+                "xml_errors": sp_xml_errs,
+                "pass": sparse_ok,
+            }
+        )
     check_case(
         "docx_no_markers",
         ["extract", str(fixtures["word_rich_docx"]["path"]), "--format", "markdown", "--no-markers"],
@@ -946,7 +2304,7 @@ def _verify_v_aoe_04(binary: Path, fixtures: dict[str, dict], work_dir: Path) ->
     save_dir = work_dir / "v_aoe_04_saved"
     if save_dir.exists():
         shutil.rmtree(save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(save_dir)
     r_save = run_cli_scrubbed(
         binary, ["extract", rich_path, "--format", "markdown", "--output-dir", str(save_dir)]
     )
@@ -968,27 +2326,308 @@ def _verify_v_aoe_04(binary: Path, fixtures: dict[str, dict], work_dir: Path) ->
         and '<!-- bodymatter:v1 <page number="99" origin="native"/> -->' not in r_md["stdout"]
         and not xml_errs
     )
+    nested_list_ok = (
+        "- [x] Checked top-level item\n  1. Nested ordered child item" in r_md["stdout"]
+        and "\n1. Nested ordered child item" not in r_md["stdout"]
+    )
     parity_ok = r_save["returncode"] == 0 and bool(saved_mds) and (r_md["stdout"] in saved_text or saved_text.endswith(r_md["stdout"]))
-    ok = (
+    rich_docx_ok = (
         r_json["returncode"] == 0
         and r_text["returncode"] == 0
         and r_md["returncode"] == 0
         and json_ok
         and antiforgery_ok
+        and nested_list_ok
         and parity_ok
     )
+    ok &= rich_docx_ok
     checks.append(
         {
             "name": "rich_docx_json_text_md_saved_parity",
             "json_ok": json_ok,
             "antiforgery_ok": antiforgery_ok,
+            "nested_list_ok": nested_list_ok,
             "saved_md_count": len(saved_mds),
             "parity_ok": parity_ok,
             "marker_count": len(markers),
             "xml_errors": xml_errs,
-            "pass": ok,
+            "pass": rich_docx_ok,
         }
     )
+
+    # Wave 2 AOE-04R & AOE-07R legacy workbook regressions in private temp scratch:
+    with tempfile.TemporaryDirectory(prefix="gb-v-aoe-04-legacy-", dir=str(work_dir)) as td:
+        td_path = Path(td)
+        hid_xls_bytes, hid_xlsb_bytes = _build_hidden_col_7_legacy_workbooks()
+        for label, fname, payload_bytes in (
+            ("xls_hidden_col_7_inventory", "hidden_col_7.xls", hid_xls_bytes),
+            ("xlsb_hidden_col_7_inventory", "hidden_col_7.xlsb", hid_xlsb_bytes),
+        ):
+            fpath = td_path / fname
+            fpath.write_bytes(payload_bytes)
+            res = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "json"])
+            case_ok = False
+            try:
+                rep = json.loads(res["stdout"])
+                units = rep.get("content", {}).get("units", [])
+                case_ok = (
+                    res["returncode"] == 0
+                    and rep.get("status") == "complete"
+                    and rep.get("completeness") == "exact"
+                    and len(units) == 1
+                    and units[0].get("label") == "Inventory"
+                    and units[0].get("rows", [{}])[0].get("values") == ["Inventory"]
+                )
+            except (json.JSONDecodeError, IndexError, TypeError):
+                case_ok = False
+            ok &= case_ok
+            checks.append({"name": label, "returncode": res["returncode"], "pass": case_ok})
+
+        cap_xls_bytes, cap_xlsb_bytes = _build_later_sheet_cap_legacy_workbooks()
+        for label, fname, payload_bytes in (
+            ("xls_later_sheet_cap_preserves_summary", "later_cap.xls", cap_xls_bytes),
+            ("xlsb_later_sheet_cap_preserves_summary", "later_cap.xlsb", cap_xlsb_bytes),
+        ):
+            fpath = td_path / fname
+            fpath.write_bytes(payload_bytes)
+            res_p1 = run_cli_scrubbed(binary, ["extract", str(fpath), "--pages", "1-1", "--format", "json"])
+            res_all_json = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "json"])
+            res_all_text = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "text"])
+            res_all_md = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "markdown"])
+            case_ok = False
+            try:
+                p1 = json.loads(res_p1["stdout"])
+                all_j = json.loads(res_all_json["stdout"])
+                all_units = all_j.get("content", {}).get("units", [])
+                all_diags = all_j.get("diagnostics", [])
+                has_cap_diag = any(d.get("code") == "legacy_workbook_cell_cap" for d in all_diags)
+                case_ok = (
+                    res_p1["returncode"] == 0
+                    and p1.get("status") == "complete"
+                    and p1.get("content", {}).get("units", [{}])[0].get("label") == "Summary"
+                    and res_all_json["returncode"] == 2
+                    and all_j.get("status") == "partial"
+                    and all_j.get("selection", {}).get("omitted") == "safety_limit"
+                    and len(all_units) == 1
+                    and all_units[0].get("label") == "Summary"
+                    and all_units[0].get("rows", [{}])[0].get("values") == ["Verified summary"]
+                    and has_cap_diag
+                    and res_all_text["returncode"] == 2
+                    and "Verified summary" in res_all_text["stdout"]
+                    and res_all_md["returncode"] == 2
+                    and '<!-- bodymatter:v1 <sheet number="1" name="Summary"/> -->' in res_all_md["stdout"]
+                    and "Verified summary" in res_all_md["stdout"]
+                )
+            except (json.JSONDecodeError, IndexError, TypeError):
+                case_ok = False
+            ok &= case_ok
+            checks.append(
+                {
+                    "name": label,
+                    "page1_rc": res_p1["returncode"],
+                    "all_json_rc": res_all_json["returncode"],
+                    "all_text_rc": res_all_text["returncode"],
+                    "all_md_rc": res_all_md["returncode"],
+                    "pass": case_ok,
+                }
+            )
+
+        # Wave 3 AOE-18: Hidden-origin merged heading ("Quarterly total") preserved in XLS and XLSB
+        merge_xls_bytes, merge_xlsb_bytes = _build_hidden_origin_merge_legacy_workbooks()
+        for label, fname, payload_bytes in (
+            ("xls_hidden_origin_merge_heading", "hidden_origin_merge.xls", merge_xls_bytes),
+            ("xlsb_hidden_origin_merge_heading", "hidden_origin_merge.xlsb", merge_xlsb_bytes),
+        ):
+            fpath = td_path / fname
+            fpath.write_bytes(payload_bytes)
+            r_j = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "json"])
+            r_m = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "markdown"])
+            r_t = run_cli_scrubbed(binary, ["extract", str(fpath), "--format", "text"])
+            case_ok = (
+                r_j["returncode"] == 0
+                and r_m["returncode"] == 0
+                and r_t["returncode"] == 0
+                and "Quarterly total" in r_j["stdout"]
+                and "Quarterly total" in r_m["stdout"]
+                and "Quarterly total" in r_t["stdout"]
+            )
+            ok &= case_ok
+            checks.append(
+                {
+                    "name": label,
+                    "json_rc": r_j["returncode"],
+                    "md_rc": r_m["returncode"],
+                    "text_rc": r_t["returncode"],
+                    "pass": case_ok,
+                }
+            )
+
+        # Wave 3 AOE-19: XLSB VML checkbox visibility (visible retains Approved, hidden omits Approved)
+        vis_box_bytes, hid_box_bytes = _build_vml_checkbox_xlsb_pair()
+        vis_box_path = td_path / "visible_checkbox.xlsb"
+        hid_box_path = td_path / "hidden_checkbox.xlsb"
+        vis_box_path.write_bytes(vis_box_bytes)
+        hid_box_path.write_bytes(hid_box_bytes)
+        v_j = run_cli_scrubbed(binary, ["extract", str(vis_box_path), "--format", "json"])
+        v_m = run_cli_scrubbed(binary, ["extract", str(vis_box_path), "--format", "markdown"])
+        h_j = run_cli_scrubbed(binary, ["extract", str(hid_box_path), "--format", "json"])
+        h_m = run_cli_scrubbed(binary, ["extract", str(hid_box_path), "--format", "markdown"])
+        h_t = run_cli_scrubbed(binary, ["extract", str(hid_box_path), "--format", "text"])
+        box_ok = (
+            v_j["returncode"] == 0
+            and v_m["returncode"] == 0
+            and "Approved" in v_j["stdout"]
+            and "Approved" in v_m["stdout"]
+            and h_j["returncode"] == 0
+            and h_m["returncode"] == 0
+            and h_t["returncode"] == 0
+            and "Item" in h_j["stdout"]
+            and "Approved" not in h_j["stdout"]
+            and "Approved" not in h_m["stdout"]
+            and "Approved" not in h_t["stdout"]
+        )
+        ok &= box_ok
+        checks.append(
+            {
+                "name": "xlsb_hidden_row_vml_checkbox_visibility",
+                "visible_rc": v_j["returncode"],
+                "hidden_rc": h_j["returncode"],
+                "pass": box_ok,
+            }
+        )
+
+        # Wave 3 AOE-23: 7 leading blank-formula rows in XLS still retain row 8 numeric 123.5
+        blank_f_path = td_path / "blank_formulas.xls"
+        blank_f_path.write_bytes(_build_blank_formula_rows_xls())
+        bf_res = run_cli_scrubbed(binary, ["extract", str(blank_f_path), "--format", "json"])
+        bf_ok = False
+        try:
+            bf_rep = json.loads(bf_res["stdout"])
+            bf_units = bf_rep.get("content", {}).get("units", [])
+            bf_ok = (
+                bf_res["returncode"] == 0
+                and bf_rep.get("status") == "complete"
+                and len(bf_units) == 1
+                and bf_units[0].get("rows", [{}])[0].get("values") == ["123.5"]
+            )
+        except (json.JSONDecodeError, IndexError, TypeError):
+            bf_ok = False
+        ok &= bf_ok
+        checks.append(
+            {
+                "name": "xls_blank_cached_formula_rows_retain_123_5",
+                "returncode": bf_res["returncode"],
+                "pass": bf_ok,
+            }
+        )
+
+        # Wave 3 AOE-20: 2-sheet XLSB per-unit char cap on Sheet 1 preserves Sheet 2 under --max-tokens 100
+        per_unit_path = td_path / "per_unit_cap_multi_sheet.xlsb"
+        per_unit_path.write_bytes(_build_per_unit_cap_multi_sheet_xlsb())
+        pu_res = run_cli_scrubbed(
+            binary, ["extract", str(per_unit_path), "--max-tokens", "100", "--format", "json"]
+        )
+        pu_ok = False
+        try:
+            pu_rep = json.loads(pu_res["stdout"])
+            pu_units = pu_rep.get("content", {}).get("units", [])
+            pu_diags = pu_rep.get("diagnostics", [])
+            pu_ok = (
+                pu_res["returncode"] == 2
+                and len(pu_units) == 2
+                and pu_units[0].get("label") == "Giant"
+                and pu_units[1].get("label") == "Summary"
+                and pu_units[1].get("rows", [{}])[0].get("values") == ["Verified summary"]
+                and not any(d.get("code") == "sheet_budget_exhausted_omitted" for d in pu_diags)
+            )
+        except (json.JSONDecodeError, IndexError, TypeError):
+            pu_ok = False
+        ok &= pu_ok
+        checks.append(
+            {
+                "name": "xlsb_per_unit_char_cap_preserves_summary_sheet",
+                "returncode": pu_res["returncode"],
+                "pass": pu_ok,
+            }
+        )
+
+        # Audit-4 Finding 3: XLSB wide merge extent (A1:D1 "Quarterly total" + B2=42 -> 4 cols visible, 3 cols hidden A)
+        wm_vis_bytes, wm_hid_bytes = _build_wide_merge_xlsb_pair()
+        wm_vis_path = td_path / "wide_merge_visible.xlsb"
+        wm_hid_path = td_path / "wide_merge_hidden.xlsb"
+        wm_vis_path.write_bytes(wm_vis_bytes)
+        wm_hid_path.write_bytes(wm_hid_bytes)
+        wm_vis_res = run_cli_scrubbed(binary, ["extract", str(wm_vis_path), "--format", "json"])
+        wm_hid_res = run_cli_scrubbed(binary, ["extract", str(wm_hid_path), "--format", "json"])
+        wm_ok = False
+        try:
+            wm_vis_rep = json.loads(wm_vis_res["stdout"])
+            wm_hid_rep = json.loads(wm_hid_res["stdout"])
+            vis_rows = [
+                r.get("values") for r in wm_vis_rep.get("content", {}).get("units", [{}])[0].get("rows", [])
+            ]
+            hid_rows = [
+                r.get("values") for r in wm_hid_rep.get("content", {}).get("units", [{}])[0].get("rows", [])
+            ]
+            wm_ok = (
+                wm_vis_res["returncode"] == 0
+                and wm_hid_res["returncode"] == 0
+                and wm_vis_rep.get("status") == "complete"
+                and wm_hid_rep.get("status") == "complete"
+                and vis_rows == [["Quarterly total", "", "", ""], ["", "42", "", ""]]
+                and hid_rows == [["Quarterly total", "", ""], ["42", "", ""]]
+            )
+        except (json.JSONDecodeError, IndexError, TypeError):
+            wm_ok = False
+        ok &= wm_ok
+        checks.append(
+            {
+                "name": "xlsb_wide_merge_extent_visible_and_hidden_origin",
+                "visible_rc": wm_vis_res["returncode"],
+                "hidden_rc": wm_hid_res["returncode"],
+                "pass": wm_ok,
+            }
+        )
+
+        # Audit-4 Finding 4: XLSB 16-part VML quota succeeds (exit 0, 16 captions); 17 parts -> exit 2 + legacy_workbook_vml_cap
+        vml16_bytes, vml17_bytes = _build_vml_quota_xlsb_pair()
+        vml16_path = td_path / "vml_quota_16.xlsb"
+        vml17_path = td_path / "vml_quota_17.xlsb"
+        vml16_path.write_bytes(vml16_bytes)
+        vml17_path.write_bytes(vml17_bytes)
+        vml16_res = run_cli_scrubbed(binary, ["extract", str(vml16_path), "--format", "json"])
+        vml17_res = run_cli_scrubbed(binary, ["extract", str(vml17_path), "--format", "json"])
+        vml_quota_ok = False
+        try:
+            vml16_rep = json.loads(vml16_res["stdout"])
+            vml17_rep = json.loads(vml17_res["stdout"])
+            vml16_text = json.dumps(vml16_rep)
+            all_16_caps = all(f"Cap{num:02d}" in vml16_text for num in range(1, 17))
+            vml17_units = vml17_rep.get("content", {}).get("units", [])
+            vml17_diags = vml17_rep.get("diagnostics", [])
+            has_vml_cap = any(d.get("code") == "legacy_workbook_vml_cap" for d in vml17_diags)
+            vml_quota_ok = (
+                vml16_res["returncode"] == 0
+                and vml16_rep.get("status") == "complete"
+                and all_16_caps
+                and vml17_res["returncode"] == 2
+                and vml17_rep.get("status") == "partial"
+                and len(vml17_units) == 1
+                and vml17_units[0].get("label") == "Summary"
+                and vml17_units[0].get("rows", [{}])[0].get("values") == ["Verified summary"]
+                and has_vml_cap
+            )
+        except (json.JSONDecodeError, IndexError, TypeError):
+            vml_quota_ok = False
+        ok &= vml_quota_ok
+        checks.append(
+            {
+                "name": "xlsb_vml_part_quota_16_complete_17_partial_cap",
+                "vml16_rc": vml16_res["returncode"],
+                "vml17_rc": vml17_res["returncode"],
+                "pass": vml_quota_ok,
+            }
+        )
     return {"id": "V-AOE-04", "status": "PASS" if ok else "FAIL", "checks": checks}
 
 
@@ -1094,6 +2733,48 @@ def _verify_v_aoe_06(binary: Path, fixtures: dict[str, dict]) -> dict[str, objec
                 "max_rows_seen": max_rows_seen,
                 "max_cols_seen": max_cols_seen,
                 "pass": case_ok,
+            }
+        )
+
+    # Wave 2 AOE-06R regression: --max-chars 27 plain-text non-duplication on modern and legacy workbooks.
+    for fid in ("sheet_multi_xlsx", "sheet_odf_ods", "sheet_single_xls", "sheet_single_xlsb"):
+        fpath = str(fixtures[fid]["path"])
+        j_res = run_cli_scrubbed(
+            binary, ["extract", fpath, "--pages", "1-1", "--max-chars", "27", "--format", "json"]
+        )
+        t_res = run_cli_scrubbed(
+            binary, ["extract", fpath, "--pages", "1-1", "--max-chars", "27", "--format", "text"]
+        )
+        cap_ok = False
+        tsv_occurrences = 0
+        try:
+            j_payload = json.loads(j_res["stdout"])
+            unit = j_payload.get("content", {}).get("units", [{}])[0]
+            rows = unit.get("rows") or []
+            expected_tsv = "\n".join("\t".join(r.get("values", [])) for r in rows)
+            cell_chars = sum(len(v) for r in rows for v in r.get("values", []))
+            unit_text = unit.get("text")
+            text_ok = unit_text is None or len(unit_text) <= 27
+            tsv_occurrences = t_res["stdout"].count(expected_tsv) if expected_tsv else 0
+            cap_ok = (
+                j_res["returncode"] == 2
+                and t_res["returncode"] == 2
+                and j_payload.get("status") == "partial"
+                and bool(rows)
+                and cell_chars <= 27
+                and text_ok
+                and tsv_occurrences == 1
+            )
+        except (json.JSONDecodeError, IndexError, TypeError):
+            cap_ok = False
+        ok &= cap_ok
+        checks.append(
+            {
+                "name": f"{fid}_max_chars_27_text_non_duplication",
+                "json_rc": j_res["returncode"],
+                "text_rc": t_res["returncode"],
+                "tsv_occurrences": tsv_occurrences,
+                "pass": cap_ok,
             }
         )
     return {"id": "V-AOE-06", "status": "PASS" if ok else "FAIL", "checks": checks}
@@ -1213,22 +2894,108 @@ def _extract_baseline_stripped_bytes(baseline_path: Path) -> tuple[int | None, s
     return raw_val, None
 
 
+def _detect_linux_platform() -> str:
+    """Normalize the current host OS and CPU architecture into a matrix platform key.
+
+    Parameters:
+      None.
+
+    Returns:
+      `"linux-arm64"` on Linux ARM64 (`aarch64`/`arm64`), `"linux-x86_64"` on Linux
+      x86-64 (`x86_64`/`amd64`), or `f"{system}-{machine}"` otherwise.
+
+    Failure modes:
+      None.
+    """
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    if sys_name == "linux":
+        if mach in ("aarch64", "arm64"):
+            return "linux-arm64"
+        if mach in ("x86_64", "amd64"):
+            return "linux-x86_64"
+    return f"{sys_name}-{mach}"
+
+
+def _collect_platform_matrix_status(
+    verification_root: Path,
+    current_platform: str,
+    local_ok: bool,
+) -> dict[str, object]:
+    """Evaluate dual-platform (`linux-arm64` + `linux-x86_64`) receipt coverage for `V-AOE-08`.
+
+    Parameters:
+      verification_root: Feature verification directory containing optional `matrix/<platform>.json`.
+      current_platform: Normalized platform key for the currently executing host.
+      local_ok: True when all local `V-AOE-08` measurements succeeded with zero failures.
+
+    Returns:
+      Dict with `required`, `current_host`, `present`, `missing`, and `matrix_dir`. A companion
+      platform receipt under `verification_root / "matrix" / f"{plat}.json"` counts as present
+      only when it exists, parses as a JSON object, and reports either `status == "PASS"` (with
+      no non-empty `failures`) or `local_status == "PASS"` with empty `failures`.
+
+    Failure modes:
+      Never raises; unreadable, invalid, or failing companion receipts are treated as missing.
+    """
+    required = ["linux-arm64", "linux-x86_64"]
+    matrix_dir = verification_root / "matrix"
+    present: list[str] = []
+
+    for plat in required:
+        if plat == current_platform:
+            if local_ok:
+                present.append(plat)
+            continue
+        receipt_path = matrix_dir / f"{plat}.json"
+        if not receipt_path.is_file():
+            continue
+        try:
+            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        failures_val = data.get("failures")
+        has_no_failures = failures_val is None or (isinstance(failures_val, list) and len(failures_val) == 0)
+        status_pass = data.get("status") == "PASS" and has_no_failures
+        local_pass = (
+            data.get("local_status") == "PASS"
+            and isinstance(failures_val, list)
+            and len(failures_val) == 0
+        )
+        if status_pass or local_pass:
+            present.append(plat)
+
+    missing = [plat for plat in required if plat not in present]
+    return {
+        "required": required,
+        "current_host": current_platform,
+        "present": present,
+        "missing": missing,
+        "matrix_dir": str(matrix_dir),
+    }
+
+
 def _verify_v_aoe_08(binary: Path, fixtures: dict[str, dict], verification_root: Path) -> dict[str, object]:
-    """Execute V-AOE-08 warm latency (5 warm-ups + 21 timed runs), stripped binary delta, and RSS measurements.
+    """Execute V-AOE-08 warm latency (5 warm-ups + 21 timed runs), stripped binary delta, RSS, and dual-platform gating.
 
     Parameters:
       binary: Resolved absolute path to the candidate release `glassbox` binary.
       fixtures: Mapping of fixture IDs to corpus metadata dicts including `path`.
-      verification_root: Feature verification directory containing `baseline/baseline_receipt.json`.
+      verification_root: Feature verification directory containing `baseline/baseline_receipt.json`
+        and optional `matrix/<platform>.json` companion receipts.
 
     Returns:
-      Structured V-AOE-08 evidence dict with `status` (`PASS` only when all extraction/RSS
-      exit codes succeed and stripped binary delta is computed), `timings`, `peak_rss_kib`,
+      Structured V-AOE-08 evidence dict with `status` (`FAIL` when local failures exist, `BLOCKED`
+      when local checks pass but required dual-platform matrix receipts are missing, and `PASS`
+      only when local checks pass AND both `linux-arm64` and `linux-x86_64` evidence are present),
+      `local_status`, `platform_matrix`, optional `blocked_reason`, `timings`, `peak_rss_kib`,
       `stripped_binary_bytes`, `budget_flags`, and `failures`.
 
     Failure modes:
       Captures unexpected subprocess exit codes and missing/malformed baseline receipts in
-      `failures` and marks `status` as `FAIL`.
+      `failures` and marks `local_status` and `status` as `FAIL`.
     """
     bench_targets = [
         ("docx", "word_rich_docx"),
@@ -1313,9 +3080,26 @@ def _verify_v_aoe_08(binary: Path, fixtures: dict[str, dict], verification_root:
     else:
         failures.append("stripped binary delta_bytes could not be computed")
 
-    return {
+    local_status = "PASS" if not failures else "FAIL"
+    platform_matrix = _collect_platform_matrix_status(
+        verification_root,
+        _detect_linux_platform(),
+        local_status == "PASS",
+    )
+    missing_platforms = platform_matrix["missing"]
+    assert isinstance(missing_platforms, list)
+    if failures:
+        status = "FAIL"
+    elif missing_platforms:
+        status = "BLOCKED"
+    else:
+        status = "PASS"
+
+    result: dict[str, object] = {
         "id": "V-AOE-08",
-        "status": "PASS" if not failures else "FAIL",
+        "status": status,
+        "local_status": local_status,
+        "platform_matrix": platform_matrix,
         "timings": timings,
         "peak_rss_kib": {
             "modern_xlsx": modern_rss.get("peak_rss_kib"),
@@ -1334,6 +3118,11 @@ def _verify_v_aoe_08(binary: Path, fixtures: dict[str, dict], verification_root:
         "budget_flags": budget_flags,
         "failures": failures,
     }
+    if status == "BLOCKED":
+        result["blocked_reason"] = (
+            f"missing required platform matrix receipt(s): {', '.join(missing_platforms)}"
+        )
+    return result
 
 
 def run_verify_mode(
@@ -1377,7 +3166,19 @@ def run_verify_mode(
     for item in results:
         write_json(verify_dir / f"{item['id']}.json", item)
 
-    overall = "PASS" if all(item["status"] == "PASS" for item in results) else "FAIL"
+    statuses = [str(item["status"]) for item in results]
+    if any(st == "FAIL" for st in statuses):
+        overall = "FAIL"
+        rc = 1
+    elif any(st == "BLOCKED" for st in statuses):
+        overall = "BLOCKED"
+        rc = 2
+    elif all(st == "PASS" for st in statuses):
+        overall = "PASS"
+        rc = 0
+    else:
+        overall = "FAIL"
+        rc = 1
     receipt = {
         "schema": "glassbox.verify-receipt/v1",
         "feature": FEATURE_SLUG,
@@ -1395,7 +3196,7 @@ def run_verify_mode(
     }
     write_json(verify_dir / "verify_receipt.json", receipt)
     print(json.dumps(receipt, indent=2))
-    return 0 if overall == "PASS" else 1
+    return rc
 
 
 # ---------------------------------------------------------------------------
@@ -1408,7 +3209,19 @@ def _resolve_storyline_args(
     fixtures: dict[str, dict],
     output_dir: Path,
 ) -> list[str]:
-    """Expand `{fixture:<id>}` and `{output_dir}` placeholders in storyline step arguments."""
+    """Expand `{fixture:<id>}` and `{output_dir}` placeholders in storyline step arguments.
+
+    Parameters:
+      args: Raw storyline step CLI arguments containing optional placeholders.
+      fixtures: Mapping of fixture IDs to verified corpus metadata dicts with `path`.
+      output_dir: Private (`0o700`) output directory materialized when `{output_dir}` appears.
+
+    Returns:
+      List of resolved CLI argument strings.
+
+    Failure modes:
+      Raises DriverError (exit_code=2) if a `{fixture:<id>}` placeholder references an unknown ID.
+    """
     out: list[str] = []
     for token in args:
         if token.startswith("{fixture:") and token.endswith("}"):
@@ -1417,7 +3230,7 @@ def _resolve_storyline_args(
                 raise DriverError(f"Storyline references unknown fixture ID: {fid}", exit_code=2)
             out.append(str(fixtures[fid]["path"]))
         elif token == "{output_dir}":
-            output_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_dir(output_dir)
             out.append(str(output_dir))
         else:
             out.append(token)
@@ -1506,6 +3319,10 @@ def run_dogfood_mode(
             for needle in assertions.get("stdout_contains", []):
                 if needle not in res["stdout"]:
                     failures.append(f"stdout missing expected substring: {needle!r}")
+            for needle in assertions.get("stdout_contains_once", []):
+                count = res["stdout"].count(needle)
+                if count != 1:
+                    failures.append(f"stdout expected substring {needle!r} exactly once, found {count} times")
             for forbidden in assertions.get("stdout_not_contains", []):
                 if forbidden in res["stdout"] or forbidden in res["stderr"]:
                     failures.append(f"output leaked forbidden substring: {forbidden!r}")
@@ -1615,7 +3432,7 @@ def run_record_check_mode(
     guide_paths: tuple[Path, ...] = PUBLIC_GUIDE_PATHS,
     atlas_path: Path = DOCS_ATLAS_PATH,
 ) -> int:
-    """Verify W6 verify & dogfood receipts pass all V-AOE-01..09 and check public docs links/atlas.
+    """Verify W6 verify & dogfood receipts cover V-AOE-01..09 and check public docs links/atlas.
 
     Parameters:
       run_id: Validated run identifier string matching the W6 receipts.
@@ -1624,7 +3441,9 @@ def run_record_check_mode(
       atlas_path: Path to `extensionalities/docs/atlas.json`.
 
     Returns:
-      Exit code (`0` on full PASS, `1` if any verification ID or doc check fails).
+      Exit code (`0` on full PASS across all 9 checks + valid atlas/links, `1` if any check
+      FAILs/is missing or any doc/atlas check fails, `2` if zero failures exist and at least
+      one check is BLOCKED).
 
     Failure modes:
       Raises DriverError if `run_id` is invalid.
@@ -1636,27 +3455,43 @@ def run_record_check_mode(
     verify_receipt_path = run_dir / "verify" / "verify_receipt.json"
     dogfood_receipt_path = run_dir / "dogfood" / "dogfood_receipt.json"
     errors: list[str] = []
+    blocked: list[str] = []
     vid_statuses: dict[str, str] = {vid: "MISSING" for vid in ALL_VERIFICATION_IDS}
 
     if not verify_receipt_path.is_file():
         errors.append(f"missing verify receipt: {verify_receipt_path}")
     else:
-        vdata = json.loads(verify_receipt_path.read_text(encoding="utf-8"))
-        for vid, status in vdata.get("verification_results", {}).items():
-            if vid in vid_statuses:
-                vid_statuses[vid] = str(status)
+        try:
+            vdata = json.loads(verify_receipt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid verify receipt ({verify_receipt_path}): {exc}")
+            vdata = {}
+        if isinstance(vdata, dict):
+            for vid, status in vdata.get("verification_results", {}).items():
+                if vid in vid_statuses:
+                    vid_statuses[vid] = str(status)
 
     if not dogfood_receipt_path.is_file():
         errors.append(f"missing dogfood receipt: {dogfood_receipt_path}")
     else:
-        ddata = json.loads(dogfood_receipt_path.read_text(encoding="utf-8"))
-        for vid, status in ddata.get("verification_results", {}).items():
-            if vid in vid_statuses:
-                vid_statuses[vid] = str(status)
+        try:
+            ddata = json.loads(dogfood_receipt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid dogfood receipt ({dogfood_receipt_path}): {exc}")
+            ddata = {}
+        if isinstance(ddata, dict):
+            for vid, status in ddata.get("verification_results", {}).items():
+                if vid in vid_statuses:
+                    vid_statuses[vid] = str(status)
 
     for vid in ALL_VERIFICATION_IDS:
-        if vid_statuses[vid] != "PASS":
-            errors.append(f"{vid} is {vid_statuses[vid]} (expected PASS)")
+        st = vid_statuses[vid]
+        if st == "PASS":
+            continue
+        if st == "BLOCKED":
+            blocked.append(f"{vid} is BLOCKED")
+        else:
+            errors.append(f"{vid} is {st} (expected PASS)")
 
     broken_links = _check_markdown_links(guide_paths)
     errors.extend(broken_links)
@@ -1673,7 +3508,16 @@ def run_record_check_mode(
         except json.JSONDecodeError as exc:
             errors.append(f"docs atlas invalid JSON: {exc}")
 
-    overall = "PASS" if not errors else "FAIL"
+    if errors or broken_links or not atlas_ok or any(st == "FAIL" for st in vid_statuses.values()):
+        overall = "FAIL"
+        rc = 1
+    elif blocked or any(st == "BLOCKED" for st in vid_statuses.values()):
+        overall = "BLOCKED"
+        rc = 2
+    else:
+        overall = "PASS"
+        rc = 0
+
     receipt = {
         "schema": "glassbox.record-check-receipt/v1",
         "feature": FEATURE_SLUG,
@@ -1685,11 +3529,12 @@ def run_record_check_mode(
         "broken_links": broken_links,
         "atlas_valid": atlas_ok,
         "errors": errors,
+        "blocked": blocked,
         "overall_status": overall,
     }
     write_json(record_dir / "record_check_receipt.json", receipt)
     print(json.dumps(receipt, indent=2))
-    return 0 if overall == "PASS" else 1
+    return rc
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

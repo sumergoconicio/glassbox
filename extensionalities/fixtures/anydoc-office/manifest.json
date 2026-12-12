@@ -61,8 +61,8 @@
         "has_math": true,
         "hostile_literals_neutralized": true
       },
-      "size_bytes": 3368,
-      "sha256": "549de9a86b6a30af5b9cbeb87dc4687607105978a0d9aefb48dbd90f475f51a6"
+      "size_bytes": 7018,
+      "sha256": "f118f19023da63be3e7e551d2b904cf8f10fbc83f3f72bdc664dc929dbfe1ef2"
     },
     {
       "id": "word_macro_docm",
@@ -81,8 +81,8 @@
       "expected_units": {
         "min_units": 2
       },
-      "size_bytes": 1128,
-      "sha256": "999435f3cfb2906ad10f4e4d3a28e5ac784eee18580cc825b61624c494581371"
+      "size_bytes": 1579,
+      "sha256": "5a4b7cb856b44e314c42418166ae715e14f6506c4230acf4c3d5f481de6b3d2c"
     },
     {
       "id": "word_template_dotx",
@@ -101,8 +101,8 @@
       "expected_units": {
         "min_units": 2
       },
-      "size_bytes": 1143,
-      "sha256": "b8ec253bcb815d1e4037f034e3e49cb320d4f291049bf4ca82908510a788b404"
+      "size_bytes": 1607,
+      "sha256": "eb3c7c00c952d031a05539d21be390aeec5c6586b8f7e0e290a9871f9aaa07f7"
     },
     {
       "id": "word_macro_template_dotm",
@@ -121,8 +121,8 @@
       "expected_units": {
         "min_units": 2
       },
-      "size_bytes": 1151,
-      "sha256": "4cdd3909a6af7480adb999b07a508ce3c629c0f8fc30bd4652750f0417b1a34d"
+      "size_bytes": 1606,
+      "sha256": "8046d73f158f049dd3a871e74d78c0c01b709b5852a15d34783089be65118845"
     },
     {
       "id": "word_odf_odt",
@@ -144,8 +144,8 @@
         "tables": 1,
         "min_units": 3
       },
-      "size_bytes": 1242,
-      "sha256": "0ad172ebea00c49273a4946be851856cda88da3a495083132bfdc643901d76be"
+      "size_bytes": 2639,
+      "sha256": "2d53913879c50036a35740b2b879bf5d1e5e8857cc1becb646fe7cf0c4b1e542"
     },
     {
       "id": "word_template_ott",
@@ -164,8 +164,8 @@
       "expected_units": {
         "min_units": 2
       },
-      "size_bytes": 1096,
-      "sha256": "1370256249b354be7f377b879c3b6a5ca8f38461ba0ef6d77c8927242e271a17"
+      "size_bytes": 2058,
+      "sha256": "63ca9348094efcae306839d2d9d7a1dcb08b517430c244fc98d90d3c7e1ec90b"
     },
     {
       "id": "word_legacy_doc",
@@ -240,8 +240,8 @@
           3
         ]
       },
-      "size_bytes": 3847,
-      "sha256": "e63021e440a2cd0ab3fd84e49e2c92f9e3ed9987210e9a9c85b0f55dd4fa392c"
+      "size_bytes": 6887,
+      "sha256": "7f48d0cdafd36f44675e0041b585cf0b40ee24d3e3f3f9ad48162454a10b2aca"
     },
     {
       "id": "pres_macro_pptm",
@@ -260,8 +260,8 @@
       "expected_units": {
         "slides": 2
       },
-      "size_bytes": 2814,
-      "sha256": "752e9892fb3694cf7f59d8add9a5ccf31dedda01c1a5edc2458199954361fd04"
+      "size_bytes": 4782,
+      "sha256": "d8a2e863eb1506ede99026eb6894570051875bb3d1f25ad9bf29dd7b14bd1531"
     },
     {
       "id": "pres_show_ppsx",
@@ -280,8 +280,8 @@
       "expected_units": {
         "slides": 2
       },
-      "size_bytes": 2802,
-      "sha256": "32d7ec3ad24fa5af9fedfd702c25bb2b9eb3f30a7bc74cdca3a9d447401eaf6c"
+      "size_bytes": 4804,
+      "sha256": "80322019b8104deb9787eb18c6e4455dc8b3c350923583356ef6136c94c699cc"
     },
     {
       "id": "pres_macro_show_ppsm",
@@ -300,8 +300,8 @@
       "expected_units": {
         "slides": 2
       },
-      "size_bytes": 2812,
-      "sha256": "b63736e1c23299297d82eb08ef27ff539132420dd3f0ceb3b2eb77d9009b7f70"
+      "size_bytes": 4777,
+      "sha256": "f28f2533f1c3c451347294b52c3f387e49159e5b1091b459614e9f7e3babcb7b"
     },
     {
       "id": "pres_template_potx",
@@ -320,8 +320,8 @@
       "expected_units": {
         "slides": 2
       },
-      "size_bytes": 2151,
-      "sha256": "4d9e3a833ccf1e649bc36196ddd89d83cf771b842260aea201befc78d3b9ac73"
+      "size_bytes": 3733,
+      "sha256": "17d07207406eab3aab9492aa4ca1bbc6963b04d011980f1ed425b8b4da6b274d"
     },
     {
       "id": "pres_macro_template_potm",
@@ -340,8 +340,8 @@
       "expected_units": {
         "slides": 2
       },
-      "size_bytes": 2168,
-      "sha256": "9ad6595d1defe757f947344e67f0e666715a4e7ee0e6585afadc3db4be17cb22"
+      "size_bytes": 3718,
+      "sha256": "544e9868911ab80a91752412753e2af68ae1149f0fb1d94156ace5f649c728b3"
     },
     {
       "id": "pres_odf_odp",
@@ -361,8 +361,8 @@
       "expected_units": {
         "slides": 3
       },
-      "size_bytes": 1132,
-      "sha256": "92bd9627b8c1212adbd0b91a6a55c15ac7f0aa6fc70ee0be7fbfbf8bee3d3465"
+      "size_bytes": 2471,
+      "sha256": "4b9b763401fa149fe3b254903b2055c85539e39b970c863a4f70fd3370bfd8c6"
     },
     {
       "id": "pres_template_otp",
@@ -381,8 +381,8 @@
       "expected_units": {
         "slides": 2
       },
-      "size_bytes": 1122,
-      "sha256": "2f4db676b370a033778bc6a358a9a071f53a34daac0459e273626e77de5e8b33"
+      "size_bytes": 2246,
+      "sha256": "568404c52b4976a4ede60975f3e19275a94bcd869a7e21449369d51793135310"
     },
     {
       "id": "pres_legacy_ppt",
@@ -477,8 +477,8 @@
         "partial": true,
         "origin": "derived_preview"
       },
-      "size_bytes": 9046,
-      "sha256": "edd9e0c9bd89df6c150210f4768c7bc9badbe0c2bfc2295149fdaf6652933afe"
+      "size_bytes": 94816,
+      "sha256": "08156edb8e9231676c485ec286e3223959d2e8b6d11393a18ce48e084511bee2"
     },
     {
       "id": "sheet_macro_xlsm",
@@ -500,8 +500,8 @@
         "max_preview_rows": 6,
         "partial": false
       },
-      "size_bytes": 2129,
-      "sha256": "8c7dc232195089d1fb234cd8f7ed6bd9330281ba2db84210b21a08286bef18c9"
+      "size_bytes": 3960,
+      "sha256": "fa9e3b9ccdc87fe5a211c9384a1e1a4df71198c8ef9098b4bb1945215aa6657a"
     },
     {
       "id": "sheet_odf_ods",
@@ -523,8 +523,8 @@
         "max_preview_rows": 6,
         "partial": true
       },
-      "size_bytes": 1197,
-      "sha256": "324d8bf03575a70107e9a2e1d547a0a09f7e238b8f6d0d512bed73ddde43ccea"
+      "size_bytes": 2878,
+      "sha256": "ae521ec8e4de3e5dd286561d8f0f8128201b2f8a3c18fc010ccfb3b8fd31d887"
     },
     {
       "id": "sheet_multi_xls",
@@ -656,8 +656,8 @@
         "partial": true,
         "origin": "derived_preview"
       },
-      "size_bytes": 1993,
-      "sha256": "a5958e98fd83b6875f021c82f614f047a4ea1f166cc1817ae94848b87c229e4b"
+      "size_bytes": 4027,
+      "sha256": "0a3caad8bd2706e6e30bf53754e2d145b0da4fe56ea7758024694fd545695ad8"
     },
     {
       "id": "sheet_single_xlsb",
@@ -683,8 +683,8 @@
         ],
         "partial": false
       },
-      "size_bytes": 1255,
-      "sha256": "b09ac677ff41215f1481e61cfca8901c9d65dbe4ededbecc6870356a817a2869"
+      "size_bytes": 1922,
+      "sha256": "f8a2aacc3ee054f3c41d9bdd94194f95655f44cd6663f77012b2c25cde955a30"
     },
     {
       "id": "sheet_wide_xlsb",
@@ -707,8 +707,8 @@
         "max_preview_cols": 256,
         "partial": true
       },
-      "size_bytes": 7447,
-      "sha256": "29f82aef48ca3464b28f6b54f7c0adc0ce7afde9c5f8377952ae23108dc3b28c"
+      "size_bytes": 45962,
+      "sha256": "598c48f55f8fd8e00747eb67772aa95211d234879d1a7c7865f0eaba162da7aa"
     },
     {
       "id": "book_multi_epub",
@@ -738,8 +738,8 @@
           "OEBPS/chapters/ch4.xhtml"
         ]
       },
-      "size_bytes": 1891,
-      "sha256": "5caf49b0634db12d37f42e35898a4903ae4225e0a3148c4dd3d5d77cbb6147b0"
+      "size_bytes": 2568,
+      "sha256": "8ac78f88ebdcb1f1997f6dd76628bb6967c753666a859f20c2e55afa8b1474fb"
     },
     {
       "id": "pdf_native_rich",
@@ -792,8 +792,8 @@
           "ocr"
         ]
       },
-      "size_bytes": 1594,
-      "sha256": "59272bf7514fd09df9b00d5e40813a3da9a20771dcb738e029a9ccbabcd8ace4"
+      "size_bytes": 71423,
+      "sha256": "1bd386b42b73edb85a1f28aef33c9739e2d5edabbe2a131ee180a56954cb139e"
     },
     {
       "id": "image_control_png",
@@ -813,8 +813,8 @@
         "pages": 1,
         "raster_control": true
       },
-      "size_bytes": 573,
-      "sha256": "51ab9c0ee0167d5b3ddecfc9ea02a321c75669975ec9f8b4ffa09ecb0f100691"
+      "size_bytes": 93406,
+      "sha256": "8dbcc6aaef1bbc2703b0ce99298a123ba100d8890181bcb8f9b080adfd5e7388"
     },
     {
       "id": "mismatch_png_as_docx",
@@ -833,8 +833,8 @@
       "expected_units": {
         "boundary": "genuine_extension_mismatch"
       },
-      "size_bytes": 474,
-      "sha256": "4f88d7cd99f671db5f3b5be35ae50cf76cd866253bfb27ce8f9380afa01987b5"
+      "size_bytes": 64499,
+      "sha256": "6d2ed071ab97189aa0cd139961dfc0d4633a2a81c0988efc9bf0a241b61680fa"
     },
     {
       "id": "mismatch_rtf_as_pdf",
@@ -939,8 +939,8 @@
           2
         ]
       },
-      "size_bytes": 2441,
-      "sha256": "f03b97fb5e42d2ae35bbfe6d981b256d0b2bc1a60f0b0deb4a05cacbf02a2443"
+      "size_bytes": 4022,
+      "sha256": "ca397a03dee50aa8d37b0636d86e81fde754a32622f907fb15a6f5337b14029e"
     },
     {
       "id": "rejected_duplicate_zip_docx",
@@ -960,8 +960,8 @@
         "boundary": "duplicate_zip_entry",
         "units": 0
       },
-      "size_bytes": 997,
-      "sha256": "cb269b162b25151a758e72c04b2e897c2dcfb5181bc4b22099c47d34d87ed809"
+      "size_bytes": 1248,
+      "sha256": "fc65d1da376acfe324bf2a876cc75680390d9cba8dc21fc386b81e11e6a66b08"
     }
   ]
 }

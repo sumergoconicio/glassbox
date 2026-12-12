@@ -1083,3 +1083,472 @@ fn single_bounded_native_recovery_honors_pinned_fd_dedup_and_budgets() {
     .unwrap_err();
     assert!(legacy_err.contains("prohibited"));
 }
+
+/// Verifies end-to-end `extract()` and rich `extract_anydoc()` + Markdown rendering preserve
+/// nested DOCX list indentation alongside explicit `<w:br w:type="page"/>` breaks and
+/// independent table counters (`AOE-03`), and preserve ODP speaker-note blockquote formatting
+/// without native fallback when non-default XML namespace prefix aliases are used (Follow-up #1).
+#[test]
+fn docx_nested_list_and_odp_namespace_alias_render_rich_markdown_without_fallback() {
+    use glassbox_inspect::anydoc_bridge::{
+        AnydocExtractRequest, AssignedAnydocFormat, extract_anydoc,
+    };
+    use glassbox_inspect::office_admission::PinnedSource;
+    use glassbox_inspect::reports::{
+        EncryptionStatus, ExtractReport, ExtractedContent, OperationStatus,
+    };
+    use glassbox_inspect::selection::{parse_pages, render_markdown_with_companion};
+
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const DOCX_CT: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+    let dir = directory("nested-list-and-odf-alias");
+
+    let numbering_xml = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         </w:numbering>"
+    );
+    let doc_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rIdNum\" Type=\"{R}/numbering\" Target=\"numbering.xml\"/>\
+         </Relationships>"
+    );
+    let doc_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:r><w:t>Lead paragraph</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>[x] Checked top-level item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>Nested ordered child item</w:t></w:r></w:p>\
+         <w:tbl><w:tr><w:tc><w:p><w:r><w:t>T1A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>T1B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+         <w:p><w:r><w:t>Before explicit break</w:t><w:br w:type=\"page\"/><w:t>After explicit break</w:t></w:r></w:p>\
+         <w:tbl><w:tr><w:tc><w:p><w:r><w:t>T2A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>T2B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+         </w:body></w:document>"
+    );
+    let ct_xml = format!(
+        "<Types xmlns=\"{CT}\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/word/document.xml\" ContentType=\"{DOCX_CT}\"/>\
+         </Types>"
+    );
+    let root_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+         </Relationships>"
+    );
+
+    let docx_path = zip_fixture(
+        &dir,
+        "nested_with_break.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/document.xml", &doc_xml),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &numbering_xml),
+        ],
+    );
+
+    let full = extract(&docx_path, &options(NativeSelection::All));
+    assert_eq!(full.status, OperationStatus::Complete);
+    assert!(
+        full.diagnostics.iter().all(|d| d.code != "native_fallback"),
+        "nested list DOCX must not trigger native fallback: {:?}",
+        full.diagnostics
+    );
+
+    let render_rich = |outcome: &glassbox_inspect::anydoc_bridge::AnydocExtractOutcome| {
+        let rep = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: outcome.units.clone(),
+            },
+            ..ExtractReport::default()
+        };
+        render_markdown_with_companion(&rep, Some(&outcome.companion), true, false)
+    };
+
+    let pinned_docx = PinnedSource::open(&docx_path).expect("pin nested docx");
+    let rich_full = extract_anydoc(&AnydocExtractRequest::new(
+        &pinned_docx,
+        AssignedAnydocFormat::Docx,
+    ));
+    assert!(!rich_full.recovery_used);
+    assert_eq!(rich_full.completeness, Completeness::Exact);
+    let full_md = render_rich(&rich_full);
+    assert!(
+        full_md.contains("- [x] Checked top-level item\n  1. Nested ordered child item"),
+        "expected authentic indented nested Markdown list, got:\n{full_md}"
+    );
+    assert!(
+        full_md.contains("<!-- bodymatter:v1 <table number=\"1\"/> -->"),
+        "missing table 1 marker:\n{full_md}"
+    );
+    assert!(
+        full_md.contains("<!-- bodymatter:v1 <page-break number=\"1\"/> -->"),
+        "missing page-break 1 marker:\n{full_md}"
+    );
+    assert!(
+        full_md.contains("<!-- bodymatter:v1 <table number=\"2\"/> -->"),
+        "missing table 2 marker:\n{full_md}"
+    );
+
+    // Exact 1:1 DOCX paragraph/table/page-break source identity (8 units total):
+    // 1: Lead paragraph, 2: Checked top-level item, 3: Nested ordered child item,
+    // 4: Table 1, 5: Before explicit break, 6: PageBreak 1, 7: After explicit break, 8: Table 2.
+    assert_eq!(rich_full.available.value, Some(8));
+    assert_eq!(rich_full.units.len(), 8);
+    assert_eq!(
+        rich_full.units[2].text.as_deref(),
+        Some("Nested ordered child item")
+    );
+
+    // Subset selection `--pages 3-3` selects ONLY unit 3 ("Nested ordered child item", available == 8)
+    // and renders cleanly at column 0 without orphan leading indentation.
+    let subset_child_extract = extract(&docx_path, &options(parse_pages("3-3").unwrap()));
+    assert!(
+        subset_child_extract
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "native_fallback"),
+        "subset child list item must not trigger native fallback: {:?}",
+        subset_child_extract.diagnostics
+    );
+    assert_eq!(subset_child_extract.selection.available.value, Some(8));
+    assert_eq!(subset_child_extract.content.units.len(), 1);
+    assert_eq!(subset_child_extract.content.units[0].unit_index, 3);
+    assert_eq!(
+        subset_child_extract.content.units[0].text.as_deref(),
+        Some("Nested ordered child item")
+    );
+    let rich_child_only = extract_anydoc(&AnydocExtractRequest {
+        source: &pinned_docx,
+        format: AssignedAnydocFormat::Docx,
+        selection: parse_pages("3-3").unwrap(),
+        max_chars: 64 << 20,
+        max_tokens: None,
+        encryption_status: EncryptionStatus::NotEncrypted,
+    });
+    assert!(!rich_child_only.recovery_used);
+    assert_eq!(
+        render_rich(&rich_child_only),
+        "1. Nested ordered child item\n",
+        "single nested child range must normalize to column 0"
+    );
+
+    // Subset selection `--pages 2-3` covering parent + nested child preserves exact indentation.
+    let rich_subset = extract_anydoc(&AnydocExtractRequest {
+        source: &pinned_docx,
+        format: AssignedAnydocFormat::Docx,
+        selection: parse_pages("2-3").unwrap(),
+        max_chars: 64 << 20,
+        max_tokens: None,
+        encryption_status: EncryptionStatus::NotEncrypted,
+    });
+    assert!(!rich_subset.recovery_used);
+    let subset_md = render_rich(&rich_subset);
+    assert_eq!(
+        subset_md, "- [x] Checked top-level item\n  1. Nested ordered child item\n",
+        "expected indented nested list on adjacent range 2-3, got:\n{subset_md}"
+    );
+
+    // Explicit `<w:br w:type="page"/>` INSIDE the checked parent list item (`AOE-03R`):
+    // Unit 1: Title, Unit 2: Intro, Unit 3: Checked top-level item (depth=0, is_continuation=false),
+    // Unit 4: PageBreak (marker_index=1), Unit 5: Continuation of checked item (depth=0, is_continuation=true),
+    // Unit 6: Nested ordered child item (depth=1, ordered=true, item_number=1), Unit 7: Trailing quote.
+    let in_list_break_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:r><w:t>Title paragraph</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>Intro paragraph</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>[x] Checked top-level item</w:t><w:br w:type=\"page\"/><w:t>Continuation of checked item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>Nested ordered child item</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>Trailing prose.</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let in_list_path = zip_fixture(
+        &dir,
+        "in_list_break.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/document.xml", &in_list_break_xml),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &numbering_xml),
+        ],
+    );
+    let pinned_in_list = PinnedSource::open(&in_list_path).expect("pin in-list break docx");
+    let rich_in_list = extract_anydoc(&AnydocExtractRequest::new(
+        &pinned_in_list,
+        AssignedAnydocFormat::Docx,
+    ));
+    assert!(!rich_in_list.recovery_used);
+    assert_eq!(rich_in_list.available.value, Some(7));
+    assert_eq!(rich_in_list.units.len(), 7);
+    assert_eq!(rich_in_list.units[3].unit, NativeUnit::PageBreak);
+    assert_eq!(rich_in_list.units[3].marker_index, Some(1));
+    let in_list_md = render_rich(&rich_in_list);
+    let expected_list_block = concat!(
+        "- [x] Checked top-level item\n\n",
+        "  <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+        "  Continuation of checked item\n",
+        "  1. Nested ordered child item",
+    );
+    assert!(
+        in_list_md.contains(expected_list_block),
+        "in-list explicit break must emit indented marker + indented continuation paragraph + indented ordered child:\n{in_list_md}"
+    );
+    assert!(
+        !in_list_md.contains("- Continuation"),
+        "continuation segment must never fabricate a second bullet:\n{in_list_md}"
+    );
+    assert!(
+        !in_list_md.contains("\n1. Nested ordered child item"),
+        "nested ordered child must remain indented under parent list:\n{in_list_md}"
+    );
+
+    // Ordered parent (`1. ` -> 3 cols) with in-list break + continuation + nested child,
+    // plus double-digit ordered parent (`10. ` -> 4 cols) with nested child (`AOE-16`, `AOE-03R3`).
+    let ordered_numbering_xml = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:abstractNum w:abstractNumId=\"2\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"10\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         <w:num w:numId=\"2\"><w:abstractNumId w:val=\"2\"/></w:num>\
+         </w:numbering>"
+    );
+    let ordered_break_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked ordered parent</w:t><w:br w:type=\"page\"/><w:t>Continuation under ordered parent</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Ordered child under ordered parent</w:t></w:r></w:p>\
+         <w:p><w:r><w:t>Break between lists</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Tenth parent</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"2\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Child under tenth parent</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let ordered_path = zip_fixture(
+        &dir,
+        "ordered_in_list_break.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/document.xml", &ordered_break_xml),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/numbering.xml", &ordered_numbering_xml),
+        ],
+    );
+    let pinned_ordered = PinnedSource::open(&ordered_path).expect("pin ordered in-list docx");
+    let rich_ordered = extract_anydoc(&AnydocExtractRequest::new(
+        &pinned_ordered,
+        AssignedAnydocFormat::Docx,
+    ));
+    assert!(!rich_ordered.recovery_used);
+    assert_eq!(rich_ordered.available.value, Some(7));
+    let ordered_md = render_rich(&rich_ordered);
+    assert_eq!(
+        ordered_md,
+        concat!(
+            "1. [x] Checked ordered parent\n\n",
+            "   <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+            "   Continuation under ordered parent\n",
+            "   1. Ordered child under ordered parent\n\n",
+            "Break between lists\n\n",
+            "10. Tenth parent\n",
+            "    - Child under tenth parent\n",
+        ),
+        "ordered parents must indent children, continuations, and in-list breaks by exact marker width"
+    );
+
+    // ODP using non-default namespace prefixes `o:`, `t:`, `d:`, `p:` must retain
+    // speaker-note blockquote formatting with zero native fallback diagnostics.
+    const O: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+    const T: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+    const DRAW: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+    const PRES: &str = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0";
+    let aliased_odp = format!(
+        "<o:document-content xmlns:o=\"{O}\" xmlns:t=\"{T}\" xmlns:d=\"{DRAW}\" xmlns:p=\"{PRES}\">\
+         <o:body><o:presentation>\
+           <d:page d:name=\"s1\"><d:frame><d:text-box><t:p>Aliased Slide One</t:p></d:text-box></d:frame>\
+             <p:notes><d:frame><d:text-box><t:p>Aliased speaker note blockquote</t:p></d:text-box></d:frame></p:notes>\
+           </d:page>\
+         </o:presentation></o:body></o:document-content>"
+    );
+    let odp_path = zip_fixture(
+        &dir,
+        "aliased.odp",
+        &[
+            (
+                "mimetype",
+                "application/vnd.oasis.opendocument.presentation",
+            ),
+            ("content.xml", &aliased_odp),
+        ],
+    );
+    let odp_report = extract(&odp_path, &options(NativeSelection::All));
+    assert_eq!(odp_report.status, OperationStatus::Complete);
+    assert!(
+        odp_report
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "native_fallback"),
+        "aliased ODP must not trigger native fallback: {:?}",
+        odp_report.diagnostics
+    );
+    let pinned_odp = PinnedSource::open(&odp_path).expect("pin aliased odp");
+    let rich_odp = extract_anydoc(&AnydocExtractRequest::new(
+        &pinned_odp,
+        AssignedAnydocFormat::Odp,
+    ));
+    assert!(!rich_odp.recovery_used);
+    let odp_md = render_rich(&rich_odp);
+    assert!(
+        odp_md.contains("> Aliased speaker note blockquote"),
+        "aliased ODP must preserve speaker-note blockquote formatting:\n{odp_md}"
+    );
+}
+
+/// Verifies a real DOCX whose checked list parent carries a footnote reference
+/// (`<w:footnoteReference w:id="1"/>`) followed by a nested ordered child and a
+/// blockquote defers `[^fn1]: ...` until after the list closes so CommonMark
+/// preserves the nested child at list depth 2 (`<ul><li>...<ol><li>...</li></ol></li></ul>`).
+///
+/// Accepts no parameters. Builds a real DOCX package, runs both `extract_output`
+/// and `extract_anydoc`, asserts zero `native_fallback`, and checks the exact
+/// rendered Markdown with markers enabled and disabled. Panics on nesting drift
+/// or mid-list footnote emission.
+#[test]
+fn docx_parent_list_footnote_defers_definition_until_after_nested_child() {
+    use glassbox_inspect::anydoc_bridge::{
+        AnydocExtractRequest, AssignedAnydocFormat, extract_anydoc,
+    };
+    use glassbox_inspect::extract_output;
+    use glassbox_inspect::office_admission::PinnedSource;
+    use glassbox_inspect::reports::{ExtractReport, ExtractedContent, OperationStatus};
+    use glassbox_inspect::selection::render_markdown_with_companion;
+
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const DOCX_CT: &str =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+    let dir = directory("docx-parent-list-footnote");
+    let ct_xml = format!(
+        "<Types xmlns=\"{CT}\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/word/document.xml\" ContentType=\"{DOCX_CT}\"/>\
+         </Types>"
+    );
+    let root_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rId1\" Type=\"{R}/officeDocument\" Target=\"word/document.xml\"/>\
+         </Relationships>"
+    );
+    let doc_rels = format!(
+        "<Relationships xmlns=\"{PKG}\">\
+         <Relationship Id=\"rIdStyles\" Type=\"{R}/styles\" Target=\"styles.xml\"/>\
+         <Relationship Id=\"rIdNum\" Type=\"{R}/numbering\" Target=\"numbering.xml\"/>\
+         <Relationship Id=\"rIdFn\" Type=\"{R}/footnotes\" Target=\"footnotes.xml\"/>\
+         </Relationships>"
+    );
+    let styles_xml = format!(
+        "<w:styles xmlns:w=\"{W}\">\
+         <w:style w:type=\"paragraph\" w:styleId=\"Quote\"><w:name w:val=\"Quote\"/></w:style>\
+         </w:styles>"
+    );
+    let numbering_xml = format!(
+        "<w:numbering xmlns:w=\"{W}\">\
+         <w:abstractNum w:abstractNumId=\"1\">\
+           <w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl>\
+           <w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl>\
+         </w:abstractNum>\
+         <w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num>\
+         </w:numbering>"
+    );
+    let footnotes_xml = format!(
+        "<w:footnotes xmlns:w=\"{W}\">\
+         <w:footnote w:id=\"1\"><w:p><w:r><w:t>Deferred parent list footnote.</w:t></w:r></w:p></w:footnote>\
+         </w:footnotes>"
+    );
+    let doc_xml = format!(
+        "<w:document xmlns:w=\"{W}\"><w:body>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>[x] Checked top-level item</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r></w:p>\
+         <w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+           <w:r><w:t>Nested ordered child item</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:pStyle w:val=\"Quote\"/></w:pPr>\
+           <w:r><w:t>Quoted compliance statement.</w:t></w:r></w:p>\
+         </w:body></w:document>"
+    );
+    let path = zip_fixture(
+        &dir,
+        "parent_list_footnote.docx",
+        &[
+            ("[Content_Types].xml", &ct_xml),
+            ("_rels/.rels", &root_rels),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/styles.xml", &styles_xml),
+            ("word/numbering.xml", &numbering_xml),
+            ("word/footnotes.xml", &footnotes_xml),
+            ("word/document.xml", &doc_xml),
+        ],
+    );
+
+    let output = extract_output(&path, &options(NativeSelection::All));
+    assert_eq!(output.report.status, OperationStatus::Complete);
+    assert!(
+        output
+            .report
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "native_fallback"),
+        "parent-note list DOCX must not trigger native fallback: {:?}",
+        output.report.diagnostics
+    );
+
+    let expected = concat!(
+        "- [x] Checked top-level item[^fn1]\n",
+        "  1. Nested ordered child item\n\n",
+        "[^fn1]: Deferred parent list footnote.\n\n",
+        "> Quoted compliance statement.\n",
+    );
+    assert_eq!(output.render_markdown_full(true, false), expected);
+    assert_eq!(output.render_markdown_full(false, false), expected);
+
+    let pinned = PinnedSource::open(&path).expect("pin parent-note docx");
+    let outcome = extract_anydoc(&AnydocExtractRequest::new(
+        &pinned,
+        AssignedAnydocFormat::Docx,
+    ));
+    assert!(!outcome.recovery_used);
+    assert_eq!(outcome.completeness, Completeness::Exact);
+    assert_eq!(outcome.available.value, Some(3));
+    let report = ExtractReport {
+        content: ExtractedContent {
+            headers: Vec::new(),
+            units: outcome.units,
+        },
+        ..ExtractReport::default()
+    };
+    let rendered = render_markdown_with_companion(&report, Some(&outcome.companion), true, false);
+    assert_eq!(rendered, expected);
+}

@@ -2,20 +2,14 @@
 //! File: rich_projection.rs.
 //! Responsibility: Define the format-agnostic private rich AST, enforce one shared source
 //! character/token budget across plain text and rich Markdown with referenced note definitions,
-//! serialize safe authentic GitHub-Flavored Markdown (GFM), and manage private report-companion
-//! attachment without altering public v3 JSON schemas.
+//! and serialize safe authentic GitHub-Flavored Markdown (GFM).
 
-use crate::reports::{ContentUnit, ExtractReport};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::reports::ContentUnit;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock};
 
 /// Default per-unit source character ceiling enforced during unified budgeting.
 pub const MAX_UNIT_CHARS: usize = 65_536;
-
-/// Maximum number of live report-companion associations retained in the bounded cache.
-const MAX_COMPANION_CACHE_ENTRIES: usize = 512;
 
 /// Typed inline rich-content span kept independent of upstream parser ASTs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +189,23 @@ pub struct RichUnitFragment {
     pub suppress_marker: bool,
 }
 
+/// Structural list-item rendering context preserved independently of 1:1 source-unit identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichListContext {
+    /// Zero-based list nesting depth (`ilvl` in DOCX; 0 = top-level, 1 = nested child).
+    pub depth: usize,
+    /// True when this unit is a continuation segment of a list item split by an explicit
+    /// mid-paragraph page break; renders as an indented continuation paragraph, not a new bullet.
+    pub is_continuation: bool,
+    /// True for ordered list items (`decimal`, `lowerLetter`, etc.), false for bulleted/checkbox items.
+    pub ordered: bool,
+    /// Pre-selection 1-based item ordinal within `(list_group_id, depth)`.
+    pub item_number: usize,
+    /// Stable list group identifier (e.g. `docx-num:<numId>`) preserving nesting continuity
+    /// across adjacent units and intervening explicit page-break markers.
+    pub list_group_id: Option<String>,
+}
+
 /// Private rich projection companion attached to an extraction report without altering v3 JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RichCompanion {
@@ -202,6 +213,8 @@ pub struct RichCompanion {
     pub fragments: BTreeMap<usize, RichUnitFragment>,
     /// Document-level retained note definitions (deduplicated by `id`).
     pub notes: Vec<RichNote>,
+    /// Optional per-unit list rendering context keyed by one-based original `unit_index`.
+    pub list_contexts: BTreeMap<usize, RichListContext>,
 }
 
 impl RichCompanion {
@@ -242,6 +255,23 @@ impl RichCompanion {
     /// when present, else `None`. Performs no I/O and cannot fail.
     pub fn get_fragment_mut(&mut self, unit_index: usize) -> Option<&mut RichUnitFragment> {
         self.fragments.get_mut(&unit_index)
+    }
+
+    /// Inserts or replaces a [`RichListContext`] for one one-based `unit_index`.
+    ///
+    /// Accepts a one-based `unit_index` and owned [`RichListContext`]. Returns
+    /// unit after recording the streaming list metadata. Performs no I/O and
+    /// cannot fail.
+    pub fn insert_list_context(&mut self, unit_index: usize, context: RichListContext) {
+        self.list_contexts.insert(unit_index, context);
+    }
+
+    /// Looks up an immutable [`RichListContext`] for one one-based `unit_index`.
+    ///
+    /// Accepts a one-based `unit_index`. Returns `Some(&RichListContext)` when
+    /// present, else `None`. Performs no I/O and cannot fail.
+    pub fn get_list_context(&self, unit_index: usize) -> Option<&RichListContext> {
+        self.list_contexts.get(&unit_index)
     }
 
     /// Adds a document-level [`RichNote`] if its `id` is not already present.
@@ -364,7 +394,7 @@ impl DocumentBudgetState {
     }
 }
 
-/// Internal budget cursor with rollback checkpoints for row-atomic table retention.
+/// Internal budget cursor with rollback checkpoints for atomic block, list, table, and note retention.
 #[derive(Debug, Clone)]
 struct BudgetCursor {
     chars_remaining: usize,
@@ -375,6 +405,7 @@ struct BudgetCursor {
     in_word: bool,
     charged_notes: BTreeMap<String, RichNote>,
     unit_retained_note_ids: Vec<String>,
+    reserved_unit_notes: usize,
     active_notes: BTreeSet<String>,
 }
 
@@ -397,6 +428,7 @@ impl BudgetCursor {
             in_word: false,
             charged_notes: already_charged.clone(),
             unit_retained_note_ids: Vec::new(),
+            reserved_unit_notes: 0,
             active_notes: BTreeSet::new(),
         }
     }
@@ -416,8 +448,8 @@ impl BudgetCursor {
         self.in_word = false;
     }
 
-    /// Reserves `count` structural separator characters (such as table `\t`
-    /// column separators or `\n` row separators) without consuming a word token.
+    /// Reserves `count` structural separator characters (such as block `\n\n`,
+    /// list `\n`, table `\t`/`\n`, or break characters) without consuming a word token.
     ///
     /// Accepts `count`. Ends any active word boundary. Returns `true` and
     /// charges `count` characters when `self.chars_remaining >= count`; returns
@@ -506,7 +538,7 @@ impl BudgetCursor {
             }
         }
 
-        if !clipped && pending_ws_chars > 0 {
+        if !clipped && pending_ws_chars > 0 && self.tokens_remaining != Some(0) {
             out.push_str(&pending_ws);
             self.chars_remaining -= pending_ws_chars;
             self.retained_chars += pending_ws_chars;
@@ -637,8 +669,12 @@ pub fn budget_companion(
 /// Budgets a sequence of [`RichBlock`] nodes in source order under `cursor`.
 ///
 /// Accepts source blocks, unit-local note definitions, document-level note
-/// definitions, and the mutable [`BudgetCursor`]. Returns the retained,
-/// syntactically complete blocks. Cannot fail.
+/// definitions, and the mutable [`BudgetCursor`]. Reserves `"\n\n"` (2 chars)
+/// between consecutive retained blocks that render plain text with checkpoint
+/// rollback so plain-text rendering never exceeds `max_chars`. Scans remaining
+/// sibling blocks whenever the cursor is exhausted so omitted visible content
+/// always records `cursor.truncated = true`. Returns the retained, syntactically
+/// complete blocks. Cannot fail.
 fn budget_blocks(
     blocks: &[RichBlock],
     unit_notes: &[RichNote],
@@ -646,13 +682,140 @@ fn budget_blocks(
     cursor: &mut BudgetCursor,
 ) -> Vec<RichBlock> {
     let mut out = Vec::new();
-    for block in blocks {
+    let mut has_prev_plain_block = false;
+    for (idx, block) in blocks.iter().enumerate() {
         cursor.end_word();
+        if cursor.truncated {
+            break;
+        }
+        if cursor.is_exhausted() {
+            if blocks_have_unretained_for_cursor(&blocks[idx..], unit_notes, doc_notes, cursor) {
+                cursor.truncated = true;
+            }
+            break;
+        }
+        if matches!(block, RichBlock::ThematicBreak) {
+            out.push(RichBlock::ThematicBreak);
+            continue;
+        }
+        let checkpoint = cursor.clone();
+        let reserved_sep = if has_prev_plain_block {
+            if !cursor.consume_separators(2) {
+                *cursor = checkpoint;
+                if blocks_have_unretained_for_cursor(&blocks[idx..], unit_notes, doc_notes, cursor)
+                {
+                    cursor.truncated = true;
+                }
+                break;
+            }
+            true
+        } else {
+            false
+        };
         if let Some(retained) = budget_block(block, unit_notes, doc_notes, cursor) {
-            out.push(retained);
+            if block_renders_plain(&retained) {
+                has_prev_plain_block = true;
+                out.push(retained);
+            } else {
+                if reserved_sep {
+                    let was_truncated = cursor.truncated;
+                    *cursor = checkpoint;
+                    cursor.truncated = was_truncated;
+                }
+                out.push(retained);
+            }
+        } else {
+            let was_truncated = cursor.truncated;
+            if reserved_sep {
+                *cursor = checkpoint;
+            }
+            cursor.truncated = was_truncated;
+            if cursor.truncated {
+                break;
+            }
         }
     }
     out
+}
+
+/// Budgets a sequence of [`RichListItem`] entries under `cursor`, reserving `\n` item separators.
+///
+/// Accepts list items, unit/document note tables, and the mutable cursor.
+/// Charges 1 separator char (`"\n"`) between consecutive non-empty items with
+/// checkpoint rollback, and scans all remaining items whenever the budget is
+/// exhausted so omitted visible items always record `cursor.truncated = true`.
+/// Returns the retained list items. Cannot fail.
+fn budget_list_items(
+    items: &[RichListItem],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+    cursor: &mut BudgetCursor,
+) -> Vec<RichListItem> {
+    let mut retained_items = Vec::new();
+    let mut has_prev_plain_item = false;
+    for (idx, item) in items.iter().enumerate() {
+        cursor.end_word();
+        if cursor.truncated {
+            break;
+        }
+        if cursor.is_exhausted() {
+            if list_items_have_unretained_for_cursor(&items[idx..], unit_notes, doc_notes, cursor) {
+                cursor.truncated = true;
+            }
+            break;
+        }
+        let checkpoint = cursor.clone();
+        let reserved_sep = if has_prev_plain_item {
+            if !cursor.consume_separators(1) {
+                *cursor = checkpoint;
+                if list_items_have_unretained_for_cursor(
+                    &items[idx..],
+                    unit_notes,
+                    doc_notes,
+                    cursor,
+                ) {
+                    cursor.truncated = true;
+                }
+                break;
+            }
+            true
+        } else {
+            false
+        };
+        let retained_item_blocks = budget_blocks(&item.blocks, unit_notes, doc_notes, cursor);
+        let item_has_plain = retained_item_blocks.iter().any(block_renders_plain);
+        if !retained_item_blocks.is_empty() && item_has_plain {
+            has_prev_plain_item = true;
+            retained_items.push(RichListItem {
+                checked: item.checked,
+                blocks: retained_item_blocks,
+            });
+        } else if !retained_item_blocks.is_empty() {
+            if reserved_sep {
+                let was_truncated = cursor.truncated;
+                *cursor = checkpoint;
+                cursor.truncated = was_truncated;
+            }
+            retained_items.push(RichListItem {
+                checked: item.checked,
+                blocks: retained_item_blocks,
+            });
+        } else {
+            let was_truncated = cursor.truncated;
+            if reserved_sep {
+                *cursor = checkpoint;
+            }
+            cursor.truncated = was_truncated;
+            if blocks_have_unretained_for_cursor(&item.blocks, unit_notes, doc_notes, cursor) {
+                cursor.truncated = true;
+                break;
+            }
+            if cursor.truncated {
+                break;
+            }
+        }
+    }
+    retained_items
 }
 
 /// Budgets one [`RichBlock`] cleanly at construct boundaries.
@@ -669,13 +832,15 @@ fn budget_block(
     match block {
         RichBlock::Heading { level, inlines } => {
             if cursor.is_exhausted() {
-                if inlines_have_content(inlines, unit_notes, doc_notes) {
+                if inlines_have_unretained_for_cursor(inlines, unit_notes, doc_notes, cursor) {
                     cursor.truncated = true;
                 }
                 return None;
             }
             let retained = budget_inlines(inlines, unit_notes, doc_notes, cursor);
-            if retained.is_empty() && inlines_have_content(inlines, unit_notes, doc_notes) {
+            if retained.is_empty()
+                && inlines_have_unretained_for_cursor(inlines, unit_notes, doc_notes, cursor)
+            {
                 cursor.truncated = true;
                 None
             } else if retained.is_empty() {
@@ -689,13 +854,15 @@ fn budget_block(
         }
         RichBlock::Paragraph(inlines) => {
             if cursor.is_exhausted() {
-                if inlines_have_content(inlines, unit_notes, doc_notes) {
+                if inlines_have_unretained_for_cursor(inlines, unit_notes, doc_notes, cursor) {
                     cursor.truncated = true;
                 }
                 return None;
             }
             let retained = budget_inlines(inlines, unit_notes, doc_notes, cursor);
-            if retained.is_empty() && inlines_have_content(inlines, unit_notes, doc_notes) {
+            if retained.is_empty()
+                && inlines_have_unretained_for_cursor(inlines, unit_notes, doc_notes, cursor)
+            {
                 cursor.truncated = true;
                 None
             } else if retained.is_empty() {
@@ -709,27 +876,7 @@ fn budget_block(
             start,
             items,
         } => {
-            let mut retained_items = Vec::new();
-            for item in items {
-                cursor.end_word();
-                if cursor.is_exhausted() {
-                    if blocks_have_content(&item.blocks, unit_notes, doc_notes) {
-                        cursor.truncated = true;
-                    }
-                    break;
-                }
-                let retained_item_blocks =
-                    budget_blocks(&item.blocks, unit_notes, doc_notes, cursor);
-                if !retained_item_blocks.is_empty() {
-                    retained_items.push(RichListItem {
-                        checked: item.checked,
-                        blocks: retained_item_blocks,
-                    });
-                } else if blocks_have_content(&item.blocks, unit_notes, doc_notes) {
-                    cursor.truncated = true;
-                    break;
-                }
-            }
+            let retained_items = budget_list_items(items, unit_notes, doc_notes, cursor);
             if retained_items.is_empty() {
                 None
             } else {
@@ -742,7 +889,7 @@ fn budget_block(
         }
         RichBlock::BlockQuote(inner) => {
             if cursor.is_exhausted() {
-                if blocks_have_content(inner, unit_notes, doc_notes) {
+                if blocks_have_unretained_for_cursor(inner, unit_notes, doc_notes, cursor) {
                     cursor.truncated = true;
                 }
                 return None;
@@ -757,13 +904,18 @@ fn budget_block(
         RichBlock::CodeBlock { language, code } => {
             let normalized = normalize_source_text(code);
             if cursor.is_exhausted() {
-                if !normalized.is_empty() {
+                if (cursor.chars_remaining == 0 && !normalized.is_empty())
+                    || !normalized.trim().is_empty()
+                {
                     cursor.truncated = true;
                 }
                 return None;
             }
             let (retained_code, clipped) = cursor.consume_text(&normalized);
-            if retained_code.is_empty() && !normalized.is_empty() {
+            if retained_code.is_empty()
+                && ((cursor.chars_remaining == 0 && !normalized.is_empty())
+                    || !normalized.trim().is_empty())
+            {
                 cursor.truncated = true;
                 return None;
             }
@@ -778,13 +930,18 @@ fn budget_block(
         RichBlock::MathBlock(math) => {
             let normalized = normalize_source_text(math);
             if cursor.is_exhausted() {
-                if !normalized.is_empty() {
+                if (cursor.chars_remaining == 0 && !normalized.is_empty())
+                    || !normalized.trim().is_empty()
+                {
                     cursor.truncated = true;
                 }
                 return None;
             }
             let (retained_math, clipped) = cursor.consume_text(&normalized);
-            if retained_math.is_empty() && !normalized.is_empty() {
+            if retained_math.is_empty()
+                && ((cursor.chars_remaining == 0 && !normalized.is_empty())
+                    || !normalized.trim().is_empty())
+            {
                 cursor.truncated = true;
                 return None;
             }
@@ -823,12 +980,17 @@ fn budget_table(
 ) -> Option<RichTable> {
     let (header_row, body_rows, col_count) = normalize_table_grid(table)?;
     let col_separators = col_count.saturating_sub(1);
-    let has_any = row_has_content(&header_row, unit_notes, doc_notes)
-        || body_rows
-            .iter()
-            .any(|row| row_has_content(row, unit_notes, doc_notes));
+    let has_any = if cursor.chars_remaining == 0 {
+        row_has_content(&header_row, unit_notes, doc_notes)
+            || body_rows
+                .iter()
+                .any(|row| row_has_content(row, unit_notes, doc_notes))
+            || col_separators > 0
+    } else {
+        has_visible_table(table, unit_notes, doc_notes)
+    };
     if cursor.is_exhausted() || cursor.chars_remaining < col_separators {
-        if has_any || col_separators > 0 {
+        if has_any || (cursor.chars_remaining < col_separators && col_separators > 0) {
             cursor.truncated = true;
         }
         return None;
@@ -864,7 +1026,23 @@ fn budget_table(
     }
 
     let body_row_separators = 1 + col_separators;
-    for row in body_rows {
+    for (row_idx, row) in body_rows.iter().enumerate() {
+        if cursor.is_exhausted() {
+            let remaining_has_unretained = body_rows[row_idx..].iter().any(|candidate| {
+                if cursor.chars_remaining == 0 {
+                    row_has_content(candidate, unit_notes, doc_notes) || col_separators > 0
+                } else {
+                    candidate.iter().any(|cell| {
+                        !cell.is_covered
+                            && has_visible_inlines(&cell.inlines, unit_notes, doc_notes)
+                    })
+                }
+            });
+            if remaining_has_unretained {
+                cursor.truncated = true;
+            }
+            break;
+        }
         let checkpoint = cursor.clone();
         if !cursor.consume_separators(body_row_separators) {
             *cursor = checkpoint;
@@ -872,7 +1050,7 @@ fn budget_table(
             break;
         }
         let (candidate_row, row_clipped) =
-            budget_table_row(&row, col_count, unit_notes, doc_notes, cursor);
+            budget_table_row(row, col_count, unit_notes, doc_notes, cursor);
         if row_clipped {
             *cursor = checkpoint;
             cursor.truncated = true;
@@ -913,9 +1091,10 @@ fn budget_table_row(
             out.push(RichTableCell::covered());
             continue;
         }
-        let had_content = inlines_have_content(&cell.inlines, unit_notes, doc_notes);
+        let had_unretained =
+            inlines_have_unretained_for_cursor(&cell.inlines, unit_notes, doc_notes, cursor);
         if row_clipped || cursor.is_exhausted() {
-            if had_content {
+            if had_unretained {
                 row_clipped = true;
                 cursor.truncated = true;
             }
@@ -949,9 +1128,12 @@ fn budget_table_row(
 /// Budgets a sequence of [`RichInline`] spans in source order under `cursor`.
 ///
 /// Accepts inline spans, unit/document note tables, and the mutable cursor.
-/// Returns retained non-empty inline spans with all wrappers cleanly closed and
-/// every surviving [`RichInline::NoteRef`] backed by a charged [`RichNote`].
-/// Cannot fail.
+/// Scans remaining sibling inlines whenever character or token limits are
+/// exhausted so whitespace-only or break spans never halt scanning before
+/// trailing visible words. Charges `LineBreak` and `SoftBreak` separator chars
+/// against `cursor`. Returns retained non-empty inline spans with all wrappers
+/// cleanly closed and every surviving [`RichInline::NoteRef`] backed by a
+/// charged [`RichNote`]. Cannot fail.
 fn budget_inlines(
     inlines: &[RichInline],
     unit_notes: &[RichNote],
@@ -959,18 +1141,29 @@ fn budget_inlines(
     cursor: &mut BudgetCursor,
 ) -> Vec<RichInline> {
     let mut out = Vec::new();
-    for inline in inlines {
+    for (idx, inline) in inlines.iter().enumerate() {
+        if cursor.truncated {
+            break;
+        }
         match inline {
             RichInline::Text(text) => {
                 let normalized = normalize_source_text(text);
                 if normalized.is_empty() {
                     continue;
                 }
-                if cursor.is_exhausted() {
-                    if !normalized.trim().is_empty() || cursor.chars_remaining == 0 {
-                        cursor.truncated = true;
-                    }
+                if cursor.chars_remaining == 0 {
+                    cursor.truncated = true;
                     break;
+                }
+                if cursor.tokens_remaining == Some(0) {
+                    let starts_with_ws = normalized.chars().next().is_some_and(char::is_whitespace);
+                    if !cursor.in_word || starts_with_ws {
+                        cursor.end_word();
+                        if has_visible_inlines(&inlines[idx..], unit_notes, doc_notes) {
+                            cursor.truncated = true;
+                        }
+                        break;
+                    }
                 }
                 let (retained, clipped) = cursor.consume_text(&normalized);
                 if !retained.is_empty() {
@@ -985,7 +1178,7 @@ fn budget_inlines(
                 if !retained.is_empty() {
                     out.push(RichInline::Bold(retained));
                 }
-                if cursor.truncated && cursor.is_exhausted() {
+                if cursor.truncated {
                     break;
                 }
             }
@@ -994,7 +1187,7 @@ fn budget_inlines(
                 if !retained.is_empty() {
                     out.push(RichInline::Italic(retained));
                 }
-                if cursor.truncated && cursor.is_exhausted() {
+                if cursor.truncated {
                     break;
                 }
             }
@@ -1003,7 +1196,7 @@ fn budget_inlines(
                 if !retained.is_empty() {
                     out.push(RichInline::Strikethrough(retained));
                 }
-                if cursor.truncated && cursor.is_exhausted() {
+                if cursor.truncated {
                     break;
                 }
             }
@@ -1012,9 +1205,19 @@ fn budget_inlines(
                 if normalized.is_empty() {
                     continue;
                 }
-                if cursor.is_exhausted() {
+                if cursor.chars_remaining == 0 {
                     cursor.truncated = true;
                     break;
+                }
+                if cursor.tokens_remaining == Some(0) {
+                    let starts_with_ws = normalized.chars().next().is_some_and(char::is_whitespace);
+                    if !cursor.in_word || starts_with_ws {
+                        cursor.end_word();
+                        if has_visible_inlines(&inlines[idx..], unit_notes, doc_notes) {
+                            cursor.truncated = true;
+                        }
+                        break;
+                    }
                 }
                 let (retained, clipped) = cursor.consume_text(&normalized);
                 if !retained.is_empty() {
@@ -1029,9 +1232,19 @@ fn budget_inlines(
                 if normalized.is_empty() {
                     continue;
                 }
-                if cursor.is_exhausted() {
+                if cursor.chars_remaining == 0 {
                     cursor.truncated = true;
                     break;
+                }
+                if cursor.tokens_remaining == Some(0) {
+                    let starts_with_ws = normalized.chars().next().is_some_and(char::is_whitespace);
+                    if !cursor.in_word || starts_with_ws {
+                        cursor.end_word();
+                        if has_visible_inlines(&inlines[idx..], unit_notes, doc_notes) {
+                            cursor.truncated = true;
+                        }
+                        break;
+                    }
                 }
                 let (retained, clipped) = cursor.consume_text(&normalized);
                 if !retained.is_empty() {
@@ -1047,9 +1260,22 @@ fn budget_inlines(
                     if normalized_url.is_empty() {
                         continue;
                     }
-                    if cursor.is_exhausted() {
+                    if cursor.chars_remaining == 0 {
                         cursor.truncated = true;
                         break;
+                    }
+                    if cursor.tokens_remaining == Some(0) {
+                        let starts_with_ws = normalized_url
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_whitespace);
+                        if !cursor.in_word || starts_with_ws {
+                            cursor.end_word();
+                            if has_visible_inlines(&inlines[idx..], unit_notes, doc_notes) {
+                                cursor.truncated = true;
+                            }
+                            break;
+                        }
                     }
                     let (retained, clipped) = cursor.consume_text(&normalized_url);
                     if !retained.is_empty() {
@@ -1071,7 +1297,7 @@ fn budget_inlines(
                             title: title.clone(),
                         });
                     }
-                    if cursor.truncated && cursor.is_exhausted() {
+                    if cursor.truncated {
                         break;
                     }
                 }
@@ -1082,22 +1308,58 @@ fn budget_inlines(
                 {
                     out.push(retained_ref);
                 }
-                if cursor.truncated && cursor.is_exhausted() {
+                if cursor.truncated {
                     break;
                 }
             }
             RichInline::LineBreak => {
                 if cursor.is_exhausted() {
+                    if inlines_have_unretained_for_cursor(
+                        &inlines[idx + 1..],
+                        unit_notes,
+                        doc_notes,
+                        cursor,
+                    ) {
+                        cursor.truncated = true;
+                    }
                     break;
                 }
-                cursor.end_word();
+                if !cursor.consume_separators(1) {
+                    if inlines_have_unretained_for_cursor(
+                        &inlines[idx + 1..],
+                        unit_notes,
+                        doc_notes,
+                        cursor,
+                    ) {
+                        cursor.truncated = true;
+                    }
+                    break;
+                }
                 out.push(RichInline::LineBreak);
             }
             RichInline::SoftBreak => {
                 if cursor.is_exhausted() {
+                    if inlines_have_unretained_for_cursor(
+                        &inlines[idx + 1..],
+                        unit_notes,
+                        doc_notes,
+                        cursor,
+                    ) {
+                        cursor.truncated = true;
+                    }
                     break;
                 }
-                cursor.end_word();
+                if !cursor.consume_separators(1) {
+                    if inlines_have_unretained_for_cursor(
+                        &inlines[idx + 1..],
+                        unit_notes,
+                        doc_notes,
+                        cursor,
+                    ) {
+                        cursor.truncated = true;
+                    }
+                    break;
+                }
                 out.push(RichInline::SoftBreak);
             }
         }
@@ -1108,12 +1370,14 @@ fn budget_inlines(
 /// Resolves and budgets one [`RichInline::NoteRef`] against the shared budget cursor.
 ///
 /// Accepts the note `id`, display `label`, note definition tables, and mutable
-/// cursor. Already-charged notes incur zero additional cost. Uncharged notes
-/// are budgeted once against the remaining budget; if a non-empty note cannot
-/// retain any source content, the reference is dropped (`None`) and the note is
-/// neither charged nor emitted. If no definition exists for `id`, the reference
-/// degrades cleanly to literal `[label]` text so no dangling `[^label]` is ever
-/// emitted. Cannot fail.
+/// cursor. Reserves the inline `[label]` character cost for every surviving
+/// reference; already-charged notes incur zero additional word-token or
+/// definition cost. On the first surviving reference to an uncharged note,
+/// reserves the definition separator (`"\n\n"` for the unit's first note or
+/// `"\n"` for subsequent notes) and `"[label]: "` prefix before budgeting the
+/// note body, rolling back cleanly via cursor checkpoint if the reference or
+/// non-empty body cannot fit. If no definition exists for `id`, degrades cleanly
+/// to literal `[label]` text so no dangling `[^label]` is ever emitted. Cannot fail.
 fn budget_note_ref(
     id: &str,
     label: &str,
@@ -1122,12 +1386,29 @@ fn budget_note_ref(
     cursor: &mut BudgetCursor,
 ) -> Option<RichInline> {
     if let Some(charged) = cursor.charged_notes.get(id) {
+        let charged_label = charged.label.clone();
+        let clean_label = sanitize_note_label(&charged_label, id);
+        let inline_ref_chars = 2 + clean_label.chars().count();
+        if cursor.chars_remaining < inline_ref_chars {
+            cursor.truncated = true;
+            return None;
+        }
+        cursor.chars_remaining -= inline_ref_chars;
+        cursor.retained_chars += inline_ref_chars;
         return Some(RichInline::NoteRef {
             id: id.to_owned(),
-            label: charged.label.clone(),
+            label: charged_label,
         });
     }
     if cursor.active_notes.contains(id) {
+        let clean_label = sanitize_note_label(label, id);
+        let inline_ref_chars = 2 + clean_label.chars().count();
+        if cursor.chars_remaining < inline_ref_chars {
+            cursor.truncated = true;
+            return None;
+        }
+        cursor.chars_remaining -= inline_ref_chars;
+        cursor.retained_chars += inline_ref_chars;
         return Some(RichInline::NoteRef {
             id: id.to_owned(),
             label: label.to_owned(),
@@ -1137,31 +1418,16 @@ fn budget_note_ref(
     let Some(definition) = lookup_note(id, unit_notes, doc_notes) else {
         // Never emit a dangling `[^label]` with no matching definition.
         let fallback = format!("[{}]", normalize_source_text(label));
-        if cursor.is_exhausted() {
+        if cursor.chars_remaining == 0 || (cursor.tokens_remaining == Some(0) && !cursor.in_word) {
             cursor.truncated = true;
             return None;
         }
-        let (retained, _) = cursor.consume_text(&fallback);
+        let (retained, clipped) = cursor.consume_text(&fallback);
+        if clipped {
+            cursor.truncated = true;
+        }
         return (!retained.is_empty()).then_some(RichInline::Text(retained));
     };
-
-    let def_has_content = blocks_have_content(&definition.blocks, unit_notes, doc_notes);
-    if cursor.is_exhausted() && def_has_content {
-        cursor.truncated = true;
-        return None;
-    }
-
-    let saved_in_word = cursor.in_word;
-    cursor.end_word();
-    cursor.active_notes.insert(id.to_owned());
-    let retained_blocks = budget_blocks(&definition.blocks, unit_notes, doc_notes, cursor);
-    cursor.active_notes.remove(id);
-    cursor.in_word = saved_in_word;
-
-    if def_has_content && retained_blocks.is_empty() {
-        cursor.truncated = true;
-        return None;
-    }
 
     let resolved_label = if !definition.label.trim().is_empty() {
         definition.label.clone()
@@ -1170,6 +1436,39 @@ fn budget_note_ref(
     } else {
         id.to_owned()
     };
+    let clean_label = sanitize_note_label(&resolved_label, &definition.id);
+    let def_has_content = blocks_have_content(&definition.blocks, unit_notes, doc_notes);
+    let inline_ref_chars = 2 + clean_label.chars().count();
+    let note_sep_chars = if cursor.reserved_unit_notes == 0 {
+        2
+    } else {
+        1
+    };
+    let def_prefix_chars = 3 + clean_label.chars().count() + usize::from(def_has_content);
+    let total_overhead = inline_ref_chars + note_sep_chars + def_prefix_chars;
+
+    let checkpoint = cursor.clone();
+    if cursor.chars_remaining < total_overhead || (def_has_content && cursor.is_exhausted()) {
+        cursor.truncated = true;
+        return None;
+    }
+
+    cursor.chars_remaining -= total_overhead;
+    cursor.retained_chars += total_overhead;
+    cursor.reserved_unit_notes += 1;
+
+    let saved_in_word = cursor.in_word;
+    cursor.end_word();
+    cursor.active_notes.insert(id.to_owned());
+    let retained_blocks = budget_blocks(&definition.blocks, unit_notes, doc_notes, cursor);
+    cursor.active_notes.remove(id);
+    cursor.in_word = saved_in_word;
+
+    if def_has_content && !retained_blocks.iter().any(block_renders_plain) {
+        *cursor = checkpoint;
+        cursor.truncated = true;
+        return None;
+    }
 
     let retained_note = RichNote {
         id: definition.id.clone(),
@@ -1198,6 +1497,163 @@ fn lookup_note<'a>(
         .iter()
         .find(|note| note.id == id)
         .or_else(|| doc_notes.iter().find(|note| note.id == id))
+}
+
+/// Reports whether a retained [`RichBlock`] produces non-empty plain-text output.
+///
+/// Accepts a retained block reference. Returns `true` when `render_plain_blocks`
+/// emits at least one character for this block (so adjacent blocks require a
+/// `"\n\n"` separator). Cannot fail.
+fn block_renders_plain(block: &RichBlock) -> bool {
+    match block {
+        RichBlock::Heading { inlines, .. } | RichBlock::Paragraph(inlines) => {
+            !render_plain_inlines(inlines).is_empty()
+        }
+        RichBlock::List { items, .. } => items
+            .iter()
+            .any(|item| item.blocks.iter().any(block_renders_plain)),
+        RichBlock::BlockQuote(inner) => inner.iter().any(block_renders_plain),
+        RichBlock::CodeBlock { code, .. } => !normalize_source_text(code).is_empty(),
+        RichBlock::MathBlock(math) => !normalize_source_text(math).is_empty(),
+        RichBlock::Table(table) => !render_plain_table(table).is_empty(),
+        RichBlock::ThematicBreak => false,
+    }
+}
+
+/// Reports whether a block slice contains any unretained content relevant to `cursor`'s exhaustion mode.
+///
+/// Accepts blocks, note lookup tables, and `cursor`. Under character exhaustion
+/// (`chars_remaining == 0`), any non-empty content counts; under token-only
+/// exhaustion, only visible non-whitespace content counts. Cannot fail.
+fn blocks_have_unretained_for_cursor(
+    blocks: &[RichBlock],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+    cursor: &BudgetCursor,
+) -> bool {
+    if cursor.chars_remaining == 0 {
+        blocks_have_content(blocks, unit_notes, doc_notes)
+    } else {
+        has_visible_blocks(blocks, unit_notes, doc_notes)
+    }
+}
+
+/// Reports whether a list-item slice contains any unretained content relevant to `cursor`'s exhaustion mode.
+///
+/// Accepts list items, note lookup tables, and `cursor`. Returns `true` when
+/// dropping the remaining items loses content under the active limit. Cannot fail.
+fn list_items_have_unretained_for_cursor(
+    items: &[RichListItem],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+    cursor: &BudgetCursor,
+) -> bool {
+    if cursor.chars_remaining == 0 {
+        items
+            .iter()
+            .any(|item| blocks_have_content(&item.blocks, unit_notes, doc_notes))
+    } else {
+        has_visible_list_items(items, unit_notes, doc_notes)
+    }
+}
+
+/// Reports whether an inline slice contains any unretained content relevant to `cursor`'s exhaustion mode.
+///
+/// Accepts inline spans, note lookup tables, and `cursor`. Under character
+/// exhaustion (`chars_remaining == 0`), any non-empty span counts; under
+/// token-only exhaustion, only visible non-whitespace spans count. Cannot fail.
+fn inlines_have_unretained_for_cursor(
+    inlines: &[RichInline],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+    cursor: &BudgetCursor,
+) -> bool {
+    if cursor.chars_remaining == 0 {
+        inlines_have_content(inlines, unit_notes, doc_notes)
+    } else {
+        has_visible_inlines(inlines, unit_notes, doc_notes)
+    }
+}
+
+/// Reports whether a block slice contains any visible (non-whitespace) content.
+///
+/// Accepts blocks and note tables. Returns `true` when at least one block
+/// carries visible text, table cells, or note references. Cannot fail.
+fn has_visible_blocks(
+    blocks: &[RichBlock],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+) -> bool {
+    blocks.iter().any(|block| match block {
+        RichBlock::Heading { inlines, .. } | RichBlock::Paragraph(inlines) => {
+            has_visible_inlines(inlines, unit_notes, doc_notes)
+        }
+        RichBlock::List { items, .. } => has_visible_list_items(items, unit_notes, doc_notes),
+        RichBlock::BlockQuote(inner) => has_visible_blocks(inner, unit_notes, doc_notes),
+        RichBlock::CodeBlock { code, .. } => !normalize_source_text(code).trim().is_empty(),
+        RichBlock::MathBlock(math) => !normalize_source_text(math).trim().is_empty(),
+        RichBlock::Table(table) => has_visible_table(table, unit_notes, doc_notes),
+        RichBlock::ThematicBreak => false,
+    })
+}
+
+/// Reports whether a list-item slice contains any visible (non-whitespace) content.
+///
+/// Accepts list items and note tables. Returns `true` when any item contains
+/// visible block content. Cannot fail.
+fn has_visible_list_items(
+    items: &[RichListItem],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+) -> bool {
+    items
+        .iter()
+        .any(|item| has_visible_blocks(&item.blocks, unit_notes, doc_notes))
+}
+
+/// Reports whether a [`RichTable`] contains any visible (non-whitespace) uncovered cell content.
+///
+/// Accepts a table reference and note tables. Returns `true` when any uncovered
+/// header or body cell contains visible inline content. Cannot fail.
+fn has_visible_table(table: &RichTable, unit_notes: &[RichNote], doc_notes: &[RichNote]) -> bool {
+    table.headers.iter().chain(table.rows.iter()).any(|row| {
+        row.iter().any(|cell| {
+            !cell.is_covered && has_visible_inlines(&cell.inlines, unit_notes, doc_notes)
+        })
+    })
+}
+
+/// Reports whether an inline slice contains any visible (non-whitespace) content.
+///
+/// Accepts inline spans and note tables. Returns `true` when at least one span
+/// carries non-whitespace text, code, math, link label/URL, or note reference.
+/// Cannot fail.
+fn has_visible_inlines(
+    inlines: &[RichInline],
+    unit_notes: &[RichNote],
+    doc_notes: &[RichNote],
+) -> bool {
+    inlines.iter().any(|inline| match inline {
+        RichInline::Text(text) | RichInline::Code(text) | RichInline::Math(text) => {
+            !normalize_source_text(text).trim().is_empty()
+        }
+        RichInline::Bold(xs) | RichInline::Italic(xs) | RichInline::Strikethrough(xs) => {
+            has_visible_inlines(xs, unit_notes, doc_notes)
+        }
+        RichInline::Link { text, url, .. } => {
+            if text.is_empty() {
+                !normalize_source_text(url).trim().is_empty()
+            } else {
+                has_visible_inlines(text, unit_notes, doc_notes)
+            }
+        }
+        RichInline::NoteRef { id, label } => {
+            lookup_note(id, unit_notes, doc_notes)
+                .is_some_and(|note| has_visible_blocks(&note.blocks, unit_notes, doc_notes))
+                || !normalize_source_text(label).trim().is_empty()
+        }
+        RichInline::LineBreak | RichInline::SoftBreak => false,
+    })
 }
 
 /// Reports whether a block slice contains any non-empty source content.
@@ -1520,6 +1976,151 @@ pub(crate) fn render_rich_fragment_with_emitted_notes(
         sections.push(body);
     }
 
+    let note_defs = render_fragment_note_defs(fragment, emitted_notes);
+    if !note_defs.is_empty() {
+        sections.push(note_defs);
+    }
+
+    sections.join("\n\n")
+}
+
+/// Renders one retained [`RichUnitFragment`] as GFM applying streaming list-nesting and continuation context.
+///
+/// Accepts a retained [`RichUnitFragment`], relative `effective_depth` (`0` for
+/// top-level), `is_continuation` (`true` for a list item's continuation segment
+/// following an explicit mid-paragraph page break), and optional
+/// `ordered_override = Some((ordered, item_number))` carrying authoritative
+/// pre-selection list type and 1-based item ordinal.
+///
+/// Computes CommonMark-compatible column indentation from `effective_depth` and
+/// `ordered_override` (2 spaces per parent bullet level, plus the parent marker
+/// width for continuations: `2` for unordered `"- "` or `digits + 2` for
+/// ordered `"N. "`) and delegates to [`render_rich_fragment_with_list_indent_parts`].
+/// Referenced footnote definitions remain unindented after a blank line.
+/// Performs no I/O and cannot fail.
+pub fn render_rich_fragment_with_list_context(
+    fragment: &RichUnitFragment,
+    effective_depth: usize,
+    is_continuation: bool,
+    ordered_override: Option<(bool, usize)>,
+) -> String {
+    let indent_columns = if is_continuation {
+        let marker_width = match ordered_override {
+            Some((true, item_number)) => item_number.max(1).to_string().len() + 2,
+            _ => 2,
+        };
+        2 * effective_depth + marker_width
+    } else {
+        2 * effective_depth
+    };
+    let mut emitted_notes = BTreeSet::new();
+    let (body, note_defs) = render_rich_fragment_with_list_indent_parts(
+        fragment,
+        &mut emitted_notes,
+        indent_columns,
+        is_continuation,
+        ordered_override,
+    );
+    match (body.is_empty(), note_defs.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => body,
+        (true, false) => note_defs,
+        (false, false) => format!("{body}\n\n{note_defs}"),
+    }
+}
+
+/// Renders one retained [`RichUnitFragment`] with an exact CommonMark column
+/// indentation into separate `(body, note_defs)` strings.
+///
+/// Accepts a retained [`RichUnitFragment`], mutable `emitted_notes` deduplication
+/// set, exact leading `indent_columns` count in ASCII spaces, `is_continuation`
+/// (`true` for a list item's continuation segment following an explicit
+/// mid-paragraph page break), and optional `(ordered, item_number)` override.
+///
+/// When `is_continuation` is `true`, unwraps any single-item [`RichBlock::List`]
+/// wrapper and indents every non-empty body line by `indent_columns` spaces with
+/// no synthetic bullet. When `is_continuation` is `false`, applies
+/// `ordered_override` (preserving task checkboxes) and indents every non-empty
+/// body line by `indent_columns` spaces. Returns `(indented_body, unindented_note_defs)`
+/// so streaming Markdown renderers can join adjacent list items with `\n` while
+/// keeping footnote definitions blank-line separated and unindented at column 0.
+/// Performs no I/O and cannot fail.
+pub(crate) fn render_rich_fragment_with_list_indent_parts(
+    fragment: &RichUnitFragment,
+    emitted_notes: &mut BTreeSet<String>,
+    indent_columns: usize,
+    is_continuation: bool,
+    ordered_override: Option<(bool, usize)>,
+) -> (String, String) {
+    let body = if fragment.blocks.is_empty() {
+        String::new()
+    } else if is_continuation {
+        let unwrapped: Vec<RichBlock> = fragment
+            .blocks
+            .iter()
+            .flat_map(|block| match block {
+                RichBlock::List { items, .. } if items.len() == 1 => items[0].blocks.clone(),
+                other => vec![other.clone()],
+            })
+            .collect();
+        let raw = render_rich_blocks(&unwrapped);
+        indent_non_empty_lines(&raw, indent_columns)
+    } else {
+        let raw = if let Some((ordered, item_number)) = ordered_override {
+            let start = item_number.max(1);
+            let mut applied_override = false;
+            let adjusted: Vec<RichBlock> = fragment
+                .blocks
+                .iter()
+                .map(|block| match block {
+                    RichBlock::List { items, .. } if !applied_override => {
+                        applied_override = true;
+                        RichBlock::List {
+                            ordered,
+                            start,
+                            items: items.clone(),
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            if applied_override {
+                render_rich_blocks(&adjusted)
+            } else {
+                let plain_body = render_rich_blocks(&fragment.blocks);
+                if plain_body.is_empty() {
+                    String::new()
+                } else {
+                    render_rich_block(&RichBlock::List {
+                        ordered,
+                        start,
+                        items: vec![RichListItem {
+                            checked: None,
+                            blocks: fragment.blocks.clone(),
+                        }],
+                    })
+                }
+            }
+        } else {
+            render_rich_blocks(&fragment.blocks)
+        };
+        indent_non_empty_lines(&raw, indent_columns)
+    };
+
+    let note_defs = render_fragment_note_defs(fragment, emitted_notes);
+    (body, note_defs)
+}
+
+/// Renders all retained note definitions transitively referenced by `fragment.blocks`
+/// that have not yet been emitted.
+///
+/// Accepts a [`RichUnitFragment`] and mutable `emitted_notes` set. Returns
+/// blank-line-separated GFM footnote definitions, or an empty string when none apply.
+/// Performs no I/O and cannot fail.
+fn render_fragment_note_defs(
+    fragment: &RichUnitFragment,
+    emitted_notes: &mut BTreeSet<String>,
+) -> String {
     let mut referenced = collect_referenced_note_ids(&fragment.blocks);
     let mut progress = true;
     while progress {
@@ -1544,11 +2145,28 @@ pub(crate) fn render_rich_fragment_with_emitted_notes(
             note_defs.push(render_rich_note(note));
         }
     }
-    if !note_defs.is_empty() {
-        sections.push(note_defs.join("\n\n"));
-    }
+    note_defs.join("\n\n")
+}
 
-    sections.join("\n\n")
+/// Prepends `spaces` ASCII space characters to every non-empty line of `text`.
+///
+/// Accepts rendered Markdown text and an indentation width in spaces. Empty lines
+/// remain empty without trailing whitespace. Performs no I/O and cannot fail.
+fn indent_non_empty_lines(text: &str, spaces: usize) -> String {
+    if text.is_empty() || spaces == 0 {
+        return text.to_owned();
+    }
+    let pad = " ".repeat(spaces);
+    text.split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Renders any remaining document-level retained notes referenced by retained fragments.
@@ -2406,144 +3024,6 @@ pub fn normalize_source_text(text: &str) -> String {
     out
 }
 
-/// Process-local key binding an [`ExtractReport`]'s live `units` allocation and content to its private companion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct CompanionKey {
-    units_ptr: usize,
-    units_len: usize,
-    content_digest: [u8; 32],
-}
-
-/// Returns the shared bounded companion store protecting live report-only Rust callers.
-///
-/// Accepts no parameters. Returns a static mutex guarding the LRU deque. Cannot fail.
-fn companion_store() -> &'static Mutex<VecDeque<(CompanionKey, RichCompanion)>> {
-    static STORE: OnceLock<Mutex<VecDeque<(CompanionKey, RichCompanion)>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-/// Computes the live allocation and content fingerprint key for an [`ExtractReport`].
-///
-/// Accepts an [`ExtractReport`]. Returns `None` when `report.content.units` is
-/// empty (no retained units to associate), else `Some(CompanionKey)` combining
-/// the heap pointer of `content.units`, its length, and a SHA-256 digest of the
-/// retained unit payloads (excluding mutable publication artifacts). Moving a
-/// report by value or appending `metadata.artifacts` preserves the key, while
-/// JSON deserialization allocates a distinct `Vec` pointer and falls back to
-/// plain-text rendering automatically. Cannot fail.
-fn report_companion_key(report: &ExtractReport) -> Option<CompanionKey> {
-    if report.content.units.is_empty() {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update((report.content.units.len() as u64).to_le_bytes());
-    for unit in &report.content.units {
-        hasher.update(unit.unit_index.to_le_bytes());
-        hasher.update([match unit.completeness {
-            crate::reports::Completeness::Exact => 1,
-            crate::reports::Completeness::Claimed => 2,
-            crate::reports::Completeness::Partial => 3,
-            crate::reports::Completeness::Unavailable => 4,
-        }]);
-        hash_opt_str(&mut hasher, unit.source_part.as_deref());
-        hash_opt_str(&mut hasher, unit.label.as_deref());
-        match unit.marker_index {
-            Some(idx) => {
-                hasher.update([1u8]);
-                hasher.update(idx.to_le_bytes());
-            }
-            None => hasher.update([0u8]),
-        }
-        hash_opt_str(&mut hasher, unit.text.as_deref());
-        hasher.update((unit.rows.len() as u64).to_le_bytes());
-        for row in &unit.rows {
-            hasher.update(row.row_index.to_le_bytes());
-            hasher.update((row.values.len() as u64).to_le_bytes());
-            for value in &row.values {
-                hasher.update((value.len() as u64).to_le_bytes());
-                hasher.update(value.as_bytes());
-            }
-        }
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
-    Some(CompanionKey {
-        units_ptr: report.content.units.as_ptr() as usize,
-        units_len: report.content.units.len(),
-        content_digest: digest,
-    })
-}
-
-/// Feeds an optional string into a SHA-256 hasher with length prefixing.
-///
-/// Accepts a mutable hasher and optional string slice. Returns unit. Cannot fail.
-fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
-    match value {
-        Some(text) => {
-            hasher.update([1u8]);
-            hasher.update((text.len() as u64).to_le_bytes());
-            hasher.update(text.as_bytes());
-        }
-        None => hasher.update([0u8]),
-    }
-}
-
-/// Attaches or clears a private [`RichCompanion`] for a live [`ExtractReport`] instance.
-///
-/// Accepts a reference to an [`ExtractReport`] and an optional [`RichCompanion`].
-/// Stores non-empty companions under the report's live `units` allocation and
-/// content fingerprint in a bounded LRU cache without modifying `ExtractReport`'s
-/// public fields or JSON wire schema. Passing `None` or an empty companion
-/// clears any prior association. Performs no I/O and cannot fail.
-pub(crate) fn set_report_companion(report: &ExtractReport, companion: Option<RichCompanion>) {
-    let Some(key) = report_companion_key(report) else {
-        return;
-    };
-    let mut store = companion_store()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    store.retain(|(existing_key, _)| existing_key.units_ptr != key.units_ptr);
-    if let Some(companion) = companion
-        && !companion.is_empty()
-    {
-        while store.len() >= MAX_COMPANION_CACHE_ENTRIES {
-            let _ = store.pop_front();
-        }
-        store.push_back((key, companion));
-    }
-}
-
-/// Looks up the private [`RichCompanion`] attached to a live [`ExtractReport`].
-///
-/// Accepts an [`ExtractReport`]. Returns `Some(RichCompanion)` when this live
-/// report instance has an attached companion whose content has not been mutated,
-/// else `None` (including for reports deserialized from JSON). Performs no I/O
-/// and cannot fail.
-pub(crate) fn get_report_companion(report: &ExtractReport) -> Option<RichCompanion> {
-    let key = report_companion_key(report)?;
-    let store = companion_store()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    store
-        .iter()
-        .rev()
-        .find(|(existing_key, _)| *existing_key == key)
-        .map(|(_, companion)| companion.clone())
-}
-
-/// Clears any private [`RichCompanion`] association for an [`ExtractReport`].
-///
-/// Accepts an [`ExtractReport`]. Returns unit after removing matching entries.
-/// Performs no I/O and cannot fail.
-pub(crate) fn clear_report_companion(report: &ExtractReport) {
-    let Some(key) = report_companion_key(report) else {
-        return;
-    };
-    let mut store = companion_store()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    store.retain(|(existing_key, _)| *existing_key != key);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2615,5 +3095,174 @@ mod tests {
         let exact_17 = budget_unit_fragment(&fragment, &[], SourceBudget::new(17, None));
         assert_eq!(exact_17.plain_text, "Name\tAnalysis\tSta");
         assert!(exact_17.telemetry.truncated);
+    }
+
+    /// Verifies `render_rich_fragment_with_list_context` applies depth indentation,
+    /// ordered/start overrides while preserving checkboxes, and continuation unwrapping
+    /// without fabricating extra bullets (`AOE-03` / `AOE-03R`).
+    ///
+    /// Accepts no parameters. Exercises top-level checkbox item, continuation paragraph
+    /// (both raw paragraph and single-item list wrapper), and nested ordered child.
+    /// Panics on indentation, bullet, or numbering drift.
+    #[test]
+    fn render_rich_fragment_with_list_context_handles_nesting_and_continuations() {
+        let checked_parent = RichUnitFragment {
+            unit_index: 3,
+            blocks: vec![RichBlock::List {
+                ordered: false,
+                start: 1,
+                items: vec![RichListItem {
+                    checked: Some(true),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        "Checked top-level item".into(),
+                    )])],
+                }],
+            }],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        assert_eq!(
+            render_rich_fragment_with_list_context(&checked_parent, 0, false, Some((false, 1))),
+            "- [x] Checked top-level item"
+        );
+
+        let continuation_para = RichUnitFragment {
+            unit_index: 5,
+            blocks: vec![RichBlock::Paragraph(vec![
+                RichInline::Text("Continuation of ".into()),
+                RichInline::Bold(vec![RichInline::Text("checked".into())]),
+                RichInline::Text(" item".into()),
+            ])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        assert_eq!(
+            render_rich_fragment_with_list_context(&continuation_para, 0, true, Some((false, 1))),
+            "  Continuation of **checked** item"
+        );
+
+        let continuation_wrapped = RichUnitFragment {
+            unit_index: 5,
+            blocks: vec![RichBlock::List {
+                ordered: false,
+                start: 1,
+                items: vec![RichListItem {
+                    checked: None,
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        "Unwrapped continuation".into(),
+                    )])],
+                }],
+            }],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        assert_eq!(
+            render_rich_fragment_with_list_context(
+                &continuation_wrapped,
+                0,
+                true,
+                Some((false, 1))
+            ),
+            "  Unwrapped continuation"
+        );
+
+        let nested_child = RichUnitFragment {
+            unit_index: 6,
+            blocks: vec![RichBlock::List {
+                ordered: true,
+                start: 1,
+                items: vec![RichListItem {
+                    checked: None,
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        "Nested ordered child item".into(),
+                    )])],
+                }],
+            }],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        assert_eq!(
+            render_rich_fragment_with_list_context(&nested_child, 1, false, Some((true, 2))),
+            "  2. Nested ordered child item"
+        );
+    }
+
+    /// Verifies `render_rich_fragment_with_list_indent_parts` applies exact
+    /// CommonMark column indentation (0, 2, 3, and 4 spaces) to list items and
+    /// unwrapped continuations while keeping footnote definitions unindented at
+    /// column 0 (`AOE-16` / `AOE-03R3`).
+    ///
+    /// Accepts no parameters. Exercises ordered 1-digit (`3` cols) and 2-digit
+    /// (`4` cols) child and continuation indents plus an orphan continuation
+    /// (`0` cols) and footnote definitions. Panics on indentation drift.
+    #[test]
+    fn render_rich_fragment_with_list_indent_parts_respects_exact_columns() {
+        let child_item = RichUnitFragment {
+            unit_index: 2,
+            blocks: vec![RichBlock::Paragraph(vec![
+                RichInline::Text("Child with ref".into()),
+                RichInline::NoteRef {
+                    id: "n1".into(),
+                    label: "1".into(),
+                },
+            ])],
+            notes: vec![RichNote {
+                id: "n1".into(),
+                label: "1".into(),
+                blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                    "Footnote stays at col 0.".into(),
+                )])],
+            }],
+            suppress_marker: false,
+        };
+        let mut emitted = BTreeSet::new();
+        let (body_col3, notes_col3) = render_rich_fragment_with_list_indent_parts(
+            &child_item,
+            &mut emitted,
+            3,
+            false,
+            Some((true, 1)),
+        );
+        assert_eq!(body_col3, "   1. Child with ref[^1]");
+        assert_eq!(notes_col3, "[^1]: Footnote stays at col 0.");
+
+        let mut emitted_col4 = BTreeSet::new();
+        let (body_col4, _) = render_rich_fragment_with_list_indent_parts(
+            &child_item,
+            &mut emitted_col4,
+            4,
+            false,
+            Some((false, 1)),
+        );
+        assert_eq!(body_col4, "    - Child with ref[^1]");
+
+        let continuation = RichUnitFragment {
+            unit_index: 3,
+            blocks: vec![RichBlock::Paragraph(vec![
+                RichInline::Text("Line one".into()),
+                RichInline::LineBreak,
+                RichInline::Text("Line two".into()),
+            ])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        let mut emitted_cont = BTreeSet::new();
+        let (cont_col3, _) = render_rich_fragment_with_list_indent_parts(
+            &continuation,
+            &mut emitted_cont,
+            3,
+            true,
+            Some((true, 1)),
+        );
+        assert_eq!(cont_col3, "   Line one  \n   Line two");
+
+        let (cont_orphan, _) = render_rich_fragment_with_list_indent_parts(
+            &continuation,
+            &mut emitted_cont,
+            0,
+            true,
+            Some((true, 1)),
+        );
+        assert_eq!(cont_orphan, "Line one  \nLine two");
     }
 }

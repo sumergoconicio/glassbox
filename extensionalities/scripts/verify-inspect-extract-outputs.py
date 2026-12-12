@@ -91,7 +91,7 @@ NATIVE_PDF_PARSE_BASELINE_SHA256 = (
     "be908f7562914a0991d54c9c3540987feda3aa591f87df03b3ffd6151aaf6080"
 )
 
-MARKER_LINE_RE = re.compile(r"^<!-- bodymatter:v1 (<.*/>) -->$")
+MARKER_LINE_RE = re.compile(r"^ *<!-- bodymatter:v1 (<.*/>) -->$")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 ATX_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
@@ -1045,17 +1045,27 @@ def compute_sampled_fingerprint_oracle(path: Path) -> str:
 
 
 def parse_bodymatter_markers(markdown: str) -> list[dict]:
-    """Parse every `^<!-- bodymatter:v1 (<.*/>) -->$` line with strict XML 1.0 parser.
+    """Parse every `^ *<!-- bodymatter:v1 (<.*/>) -->$` line with strict XML 1.0 parser.
 
-    Raises ValueError if any matched marker contains `--` inside its HTML comment
-    payload or fails `xml.etree.ElementTree.fromstring`.
+    Parameters:
+      markdown: Extracted Markdown text containing top-level markers at column 0
+        and optional ASCII-space-indented in-list `<page-break/>` markers.
+
+    Returns:
+      List of marker dicts (`line`, `tag`, `attrib`, `raw`) in source order.
+
+    Failure modes:
+      Raises ValueError if any matched marker contains `--` inside its HTML
+      comment payload, fails `xml.etree.ElementTree.fromstring`, or is not a
+      self-closing empty element.
     """
     markers: list[dict] = []
     for line_no, raw_line in enumerate(markdown.splitlines(), start=1):
         match = MARKER_LINE_RE.match(raw_line)
         if not match:
             continue
-        comment_body = raw_line[len("<!-- ") : -len(" -->")]
+        trimmed = raw_line.lstrip(" ")
+        comment_body = trimmed[len("<!-- ") : -len(" -->")]
         if "--" in comment_body:
             raise ValueError(
                 f"line {line_no}: illegal `--` inside HTML comment payload: {raw_line!r}"
@@ -1347,7 +1357,8 @@ def validate_docs_tree(
         "sampled_scheme": SAMPLED_SCHEME in combined_docs,
         "bodymatter_v1": "bodymatter:v1" in combined_docs,
         "bodymatter_regex_or_recipe": (
-            "^<!-- bodymatter:v1 (<.*/>) -->$" in combined_docs
+            "^ *<!-- bodymatter:v1 (<.*/>) -->$" in combined_docs
+            or "^<!-- bodymatter:v1 (<.*/>) -->$" in combined_docs
             or ("bodymatter:v1" in combined_docs and "XML" in combined_docs)
         ),
         "flag_full_hash": "--full-hash" in combined_docs,

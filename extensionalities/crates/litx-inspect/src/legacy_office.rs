@@ -29,6 +29,27 @@ const MAX_XLSB_RECORDS: usize = 100_000;
 /// Maximum worksheet directory entries retained from BIFF8 or XLSB metadata.
 const MAX_SHEETS: usize = 4_096;
 
+/// Maximum declared character positions admitted before invoking `anydoc` on a binary `.doc`.
+pub const MAX_DOC_DECLARED_CHARS: u64 = 16_000_000;
+
+/// Maximum individual `WordDocument` or table stream size admitted before invoking `anydoc` (32 MiB).
+pub const MAX_DOC_STREAM_BYTES: u64 = 32 << 20;
+
+/// Pre-allocation work-budget inspection for a binary Word (`.doc`) OLE2 compound file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocWorkBudgetInspection {
+    /// Sum of declared FIB story character counts (`ccpText`..`ccpHdrTxbx`).
+    pub total_declared_chars: u64,
+    /// Physical byte length of the `WordDocument` stream.
+    pub word_stream_bytes: u64,
+    /// Physical byte length of the active `0Table`/`1Table` stream (`0` when absent).
+    pub table_stream_bytes: u64,
+    /// True when declared characters and stream lengths stay within pre-allocation caps.
+    pub within_cap: bool,
+    /// Content-free reason explaining which cap was exceeded when `within_cap` is `false`.
+    pub reason: Option<String>,
+}
+
 // BIFF record identifiers ([MS-XLS] 2.3.2).
 const BIFF_BOF_V2: u16 = 0x0009;
 const BIFF_BOF_V3: u16 = 0x0209;
@@ -116,6 +137,16 @@ pub struct SheetDirectoryEntry {
     pub kind: SheetKind,
 }
 
+impl SheetDirectoryEntry {
+    /// Returns `true` when this entry is a placeholder for an undecodable directory declaration.
+    ///
+    /// Accepts `&self`. Returns `true` iff `kind == SheetKind::Unknown` and `name.is_empty()`.
+    /// Performs no I/O and cannot fail.
+    pub fn is_undecodable_placeholder(&self) -> bool {
+        self.kind == SheetKind::Unknown && self.name.is_empty()
+    }
+}
+
 /// Bounded workbook sheet directory and structural encryption status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkbookSheetDirectory {
@@ -188,6 +219,105 @@ pub fn inspect_ole_file(file: &mut File, len: u64) -> Result<OleInspection, Stri
     let result = inspect_ole_reader(&mut *file);
     let _ = file.seek(SeekFrom::Start(0));
     result
+}
+
+/// Inspects a binary Word (`.doc`) OLE2 container's FIB header and stream sizes before
+/// `anydoc` allocates full-decoded-text vectors.
+///
+/// Accepts raw `.doc` bytes. Validates OLE2 bounds and magic header, reads only the leading
+/// 128 bytes of the `WordDocument` FIB header (`ccpText`, `ccpFtn`, `ccpHdd`, `ccpMcr`,
+/// `ccpAtn`, `ccpEdn`, `ccpTxbx`, `ccpHdrTxbx`) and stream lengths from `cfb` directory
+/// metadata without materializing stream payloads. Returns `Ok(DocWorkBudgetInspection)`
+/// with `within_cap = false` and a content-free `reason` when declared character counts
+/// exceed [`MAX_DOC_DECLARED_CHARS`] or stream sizes exceed [`MAX_DOC_STREAM_BYTES`], or
+/// `Err(String)` when the container or FIB header is invalid.
+pub fn inspect_doc_work_budget(bytes: &[u8]) -> Result<DocWorkBudgetInspection, String> {
+    validate_ole_bounds(bytes.len() as u64)?;
+    if !bytes.starts_with(&OLE_MAGIC) {
+        return Err("missing OLE2 compound file signature".into());
+    }
+    let mut ole = cfb::CompoundFile::open(Cursor::new(bytes))
+        .map_err(|err| format!("invalid OLE2 container: {err}"))?;
+
+    let mut stream_names = Vec::new();
+    for entry in ole.read_root_storage() {
+        if stream_names.len() >= MAX_OLE_ENTRIES {
+            return Err("OLE2 directory entry-count cap exceeded".into());
+        }
+        if entry.is_stream() {
+            stream_names.push(entry.name().to_owned());
+        }
+    }
+
+    let word_name = find_stream_name(&stream_names, "WordDocument")
+        .map(str::to_owned)
+        .ok_or_else(|| "missing WordDocument stream in OLE2 container".to_owned())?;
+
+    let (word_stream_bytes, header) = {
+        let mut stream = ole
+            .open_stream(&word_name)
+            .map_err(|err| format!("failed to open WordDocument stream: {err}"))?;
+        let stream_len = stream.len();
+        let mut buf = Vec::with_capacity(128);
+        (&mut stream)
+            .take(128)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("failed to read WordDocument FIB header: {err}"))?;
+        (stream_len, buf)
+    };
+
+    if header.len() < 12 {
+        return Err("truncated WordDocument FIB header".into());
+    }
+    let w_ident = u16::from_le_bytes([header[0], header[1]]);
+    if !matches!(w_ident, WORD_FIB_IDENT_97 | WORD_FIB_IDENT_95) {
+        return Err("invalid WordDocument FIB magic".into());
+    }
+    let flags = u16::from_le_bytes([header[0x0A], header[0x0B]]);
+    let (primary_table, fallback_table) = if flags & 0x0200 != 0 {
+        ("1Table", "0Table")
+    } else {
+        ("0Table", "1Table")
+    };
+    let table_stream_bytes = find_stream_name(&stream_names, primary_table)
+        .or_else(|| find_stream_name(&stream_names, fallback_table))
+        .map(str::to_owned)
+        .and_then(|name| ole.open_stream(&name).ok().map(|s| s.len()))
+        .unwrap_or(0);
+
+    // Sum FibRgLw97 character counts: ccpText, ccpFtn, ccpHdd, ccpMcr, ccpAtn,
+    // ccpEdn, ccpTxbx, and ccpHdrTxbx (offsets 0x4C..0x6C).
+    let mut total_declared_chars = 0u64;
+    for off in [0x4Cusize, 0x50, 0x54, 0x58, 0x5C, 0x60, 0x64, 0x68] {
+        if let Some(raw) = header.get(off..off + 4) {
+            let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            total_declared_chars = total_declared_chars.saturating_add(u64::from(count));
+        }
+    }
+
+    let reason = if total_declared_chars > MAX_DOC_DECLARED_CHARS {
+        Some(format!(
+            "binary Word declared character count ({total_declared_chars}) exceeds cap ({MAX_DOC_DECLARED_CHARS})"
+        ))
+    } else if word_stream_bytes > MAX_DOC_STREAM_BYTES {
+        Some(format!(
+            "WordDocument stream size ({word_stream_bytes} bytes) exceeds cap ({MAX_DOC_STREAM_BYTES} bytes)"
+        ))
+    } else if table_stream_bytes > MAX_DOC_STREAM_BYTES {
+        Some(format!(
+            "Word table stream size ({table_stream_bytes} bytes) exceeds cap ({MAX_DOC_STREAM_BYTES} bytes)"
+        ))
+    } else {
+        None
+    };
+
+    Ok(DocWorkBudgetInspection {
+        total_declared_chars,
+        word_stream_bytes,
+        table_stream_bytes,
+        within_cap: reason.is_none(),
+        reason,
+    })
 }
 
 /// Parses a BIFF5/BIFF7/BIFF8 Excel `Workbook` or `Book` stream into a bounded sheet directory.
@@ -399,6 +529,7 @@ fn parse_xlsb_bundle_entries(
 
     let mut pos = 0usize;
     let mut records = 0usize;
+    let mut declared_index = 0usize;
     let mut entries = Vec::new();
 
     while pos < workbook_bin.len() {
@@ -447,11 +578,24 @@ fn parse_xlsb_bundle_entries(
         pos = end;
 
         if rec_id == BRT_BUNDLE_SH {
-            if entries.len() >= MAX_SHEETS {
+            declared_index += 1;
+            if declared_index > MAX_SHEETS {
                 return Err("XLSB worksheet directory entry cap exceeded".into());
             }
-            let entry = parse_xlsb_bundle_sh_with_rel(payload, entries.len() + 1)?;
-            entries.push(entry);
+            match parse_xlsb_bundle_sh_with_rel(payload, declared_index) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => {
+                    entries.push((
+                        SheetDirectoryEntry {
+                            index: declared_index,
+                            name: String::new(),
+                            visibility: SheetVisibility::Visible,
+                            kind: SheetKind::Unknown,
+                        },
+                        None,
+                    ));
+                }
+            }
         }
     }
 
@@ -666,7 +810,7 @@ fn inspect_xls_workbook_stream<R: Read + Seek>(
 ///
 /// Accepts a 16-bit BIFF record type. Returns `true` when it matches a known
 /// Beginning-of-File record ID. Performs no I/O and cannot fail.
-fn is_biff_bof(rec_type: u16) -> bool {
+pub(crate) fn is_biff_bof(rec_type: u16) -> bool {
     matches!(
         rec_type,
         BIFF_BOF_V2 | BIFF_BOF_V3 | BIFF_BOF_V4 | BIFF_BOF_V8
@@ -709,12 +853,13 @@ fn parse_biff_globals_reader<R: Read + Seek>(
 /// Walks the BIFF workbook globals substream and also returns each `BoundSheet8` substream offset.
 ///
 /// Accepts a mutable seekable reader and its verified `stream_len`. Returns
-/// `(WorkbookSheetDirectory, Vec<u32>)` where the offset vector parallels `directory.entries`,
-/// or `Err(String)` when the opening `BOF` record is missing or invalid.
+/// `(WorkbookSheetDirectory, Vec<Option<u32>>)` where the offset vector parallels `directory.entries`
+/// (`None` marks an undecodable `BoundSheet8` declaration whose 1-based ordinal slot is preserved),
+/// or `Err(String)` when the opening `BOF` record is missing, invalid, or exceeds `MAX_SHEETS`.
 fn parse_biff_globals_with_offsets<R: Read + Seek>(
     reader: &mut R,
     stream_len: u64,
-) -> Result<(WorkbookSheetDirectory, Vec<u32>), String> {
+) -> Result<(WorkbookSheetDirectory, Vec<Option<u32>>), String> {
     if stream_len < 8 {
         return Err("BIFF workbook stream too short for BOF record".into());
     }
@@ -740,6 +885,7 @@ fn parse_biff_globals_with_offsets<R: Read + Seek>(
     let mut pos = 4u64 + bof_len as u64;
     let mut records = 1usize;
     let mut depth = 1usize;
+    let mut declared_index = 0usize;
     let mut encoding = encoding_rs::WINDOWS_1252;
     let mut entries = Vec::new();
     let mut offsets = Vec::new();
@@ -827,12 +973,24 @@ fn parse_biff_globals_with_offsets<R: Read + Seek>(
                 if !read_exact_or_eof(reader, &mut body)? {
                     break;
                 }
-                if entries.len() < MAX_SHEETS
-                    && let Some((entry, offset)) =
-                        parse_boundsheet8_with_offset(&body, entries.len() + 1, biff8, encoding)
-                {
-                    entries.push(entry);
-                    offsets.push(offset);
+                declared_index += 1;
+                if declared_index > MAX_SHEETS {
+                    return Err("BIFF worksheet directory entry cap exceeded".into());
+                }
+                match parse_boundsheet8_with_offset(&body, declared_index, biff8, encoding) {
+                    Some((entry, offset)) => {
+                        entries.push(entry);
+                        offsets.push(Some(offset));
+                    }
+                    None => {
+                        entries.push(SheetDirectoryEntry {
+                            index: declared_index,
+                            name: String::new(),
+                            visibility: SheetVisibility::Visible,
+                            kind: SheetKind::Unknown,
+                        });
+                        offsets.push(None);
+                    }
                 }
             }
             _ => {
@@ -1000,9 +1158,17 @@ fn inspect_xls_directory_reader<R: Read + Seek>(
     }
     let mut unreadable_indices = Vec::new();
     for (entry, &offset) in directory.entries.iter().zip(offsets.iter()) {
+        if entry.is_undecodable_placeholder() {
+            unreadable_indices.push(entry.index);
+            continue;
+        }
         if entry.visibility != SheetVisibility::Visible || entry.kind != SheetKind::Worksheet {
             continue;
         }
+        let Some(offset) = offset else {
+            unreadable_indices.push(entry.index);
+            continue;
+        };
         let off = u64::from(offset);
         if off.saturating_add(8) > stream_len {
             unreadable_indices.push(entry.index);
@@ -1057,7 +1223,7 @@ fn normalize_zip_entry_name(name: &str) -> String {
 ///
 /// Accepts the package-relative workbook part path. Returns its relationships part path.
 /// Performs no I/O and cannot fail.
-fn workbook_rels_part_path(wb_part: &str) -> String {
+pub(crate) fn workbook_rels_part_path(wb_part: &str) -> String {
     let (dir, file) = wb_part.rsplit_once('/').unwrap_or(("", wb_part));
     if dir.is_empty() {
         format!("_rels/{file}.rels")
@@ -1066,16 +1232,72 @@ fn workbook_rels_part_path(wb_part: &str) -> String {
     }
 }
 
-/// Resolves the main `.xlsb` binary workbook part from an audited [`crate::archive::Archive`].
+/// Validates that a package-relative OPC part path contains no traversal or empty segments.
+///
+/// Accepts a trimmed package-relative path string. Returns `true` when safe. Cannot fail.
+fn is_safe_opc_part_path(part: &str) -> bool {
+    !part.is_empty()
+        && !part.contains('\\')
+        && !part.split('/').any(|c| matches!(c, ".." | "." | ""))
+}
+
+/// Extracts an unambiguous XLSB main workbook part path from `[Content_Types].xml`
+/// using case-insensitive `ContentType` comparison.
+///
+/// Accepts raw `[Content_Types].xml` bytes. Returns `Ok(Some(part))` when exactly one
+/// `<Override>` declares `application/vnd.ms-excel.sheet.binary.macroenabled.main` with a
+/// safe part path, `Ok(None)` when none matches, or `Err(String)` when multiple conflicting
+/// XLSB overrides exist or a matching override has an unsafe path.
+fn extract_xlsb_workbook_part_from_content_types(
+    ct_bytes: &[u8],
+) -> Result<Option<String>, String> {
+    const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    const XLSB_MAIN_CT_LOWER: &str = "application/vnd.ms-excel.sheet.binary.macroenabled.main";
+    let root = crate::xml::parse(ct_bytes)
+        .map_err(|err| format!("invalid [Content_Types].xml in XLSB package: {err}"))?;
+    if !root.is(CT_NS, "Types") {
+        return Ok(None);
+    }
+    let mut found: Option<String> = None;
+    for node in root.children().filter(|n| n.is(CT_NS, "Override")) {
+        let ct = node.attr("ContentType").unwrap_or("");
+        if ct.eq_ignore_ascii_case(XLSB_MAIN_CT_LOWER) {
+            if found.is_some() {
+                return Err("ambiguous XLSB workbook parts in [Content_Types].xml".into());
+            }
+            let part = node
+                .attr("PartName")
+                .ok_or_else(|| "XLSB main part override missing PartName".to_owned())?
+                .trim_start_matches('/')
+                .to_owned();
+            if !is_safe_opc_part_path(&part) {
+                return Err("unsafe XLSB main part name in [Content_Types].xml".into());
+            }
+            found = Some(part);
+        }
+    }
+    Ok(found)
+}
+
+/// Resolves the canonical `.xlsb` binary workbook part from an audited [`crate::archive::Archive`].
 ///
 /// Accepts a mutable archive. Checks `_rels/.rels` `officeDocument` relationship first,
-/// falling back to `xl/workbook.bin` when present. Returns the resolved package-relative
-/// path or `Err(String)` when no binary workbook part is found.
-fn resolve_xlsb_workbook_part_from_archive(
+/// falling back to an unambiguous case-insensitive `[Content_Types].xml` XLSB `<Override>`,
+/// and finally `xl/workbook.bin` when present. Returns the resolved package-relative path
+/// or `Err(String)` when no binary workbook part is found or content types are ambiguous.
+pub(crate) fn resolve_xlsb_workbook_part_from_archive(
     archive: &mut crate::archive::Archive,
 ) -> Result<String, String> {
     if let Ok(Some(rels_bytes)) = archive.read("_rels/.rels")
         && let Some(target) = extract_office_document_rel(&rels_bytes)
+        && is_safe_opc_part_path(&target)
+        && archive.names.iter().any(|n| n == &target)
+    {
+        return Ok(target);
+    }
+    if archive.names.iter().any(|n| n == "[Content_Types].xml")
+        && let Ok(Some(ct_bytes)) = archive.read("[Content_Types].xml")
+        && let Some(target) = extract_xlsb_workbook_part_from_content_types(&ct_bytes)?
         && archive.names.iter().any(|n| n == &target)
     {
         return Ok(target);
@@ -1086,17 +1308,28 @@ fn resolve_xlsb_workbook_part_from_archive(
     Err("missing xl/workbook.bin part in XLSB package".into())
 }
 
-/// Resolves the main `.xlsb` binary workbook part from a validated in-memory `ZipArchive`.
+/// Resolves the canonical `.xlsb` binary workbook part from a validated in-memory `ZipArchive`.
 ///
-/// Accepts a mutable `ZipArchive` and its audited entry-name inventory. Returns the
-/// package-relative binary workbook part path or `Err(String)`.
-fn resolve_xlsb_workbook_part_from_zip<R: Read + Seek>(
+/// Accepts a mutable `ZipArchive` and its audited entry-name inventory. Uses the exact same
+/// precedence as [`resolve_xlsb_workbook_part_from_archive`]: `_rels/.rels` `officeDocument`
+/// relationship first, then unambiguous case-insensitive `[Content_Types].xml` XLSB `<Override>`,
+/// then `xl/workbook.bin`. Returns the package-relative binary workbook part path or `Err(String)`.
+pub(crate) fn resolve_xlsb_workbook_part_from_zip<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     names: &[String],
 ) -> Result<String, String> {
     if names.iter().any(|n| n == "_rels/.rels")
         && let Ok(rels_bytes) = read_bounded_zip_entry(zip, "_rels/.rels", MAX_XLSB_PART_BYTES)
         && let Some(target) = extract_office_document_rel(&rels_bytes)
+        && is_safe_opc_part_path(&target)
+        && names.iter().any(|n| n == &target)
+    {
+        return Ok(target);
+    }
+    if names.iter().any(|n| n == "[Content_Types].xml")
+        && let Ok(ct_bytes) =
+            read_bounded_zip_entry(zip, "[Content_Types].xml", MAX_XLSB_PART_BYTES)
+        && let Some(target) = extract_xlsb_workbook_part_from_content_types(&ct_bytes)?
         && names.iter().any(|n| n == &target)
     {
         return Ok(target);
@@ -1111,7 +1344,7 @@ fn resolve_xlsb_workbook_part_from_zip<R: Read + Seek>(
 ///
 /// Accepts a mutable `ZipArchive`, member name, and byte `cap`. Returns `Ok(Vec<u8>)`
 /// when the entry decompresses within `cap`, or `Err(String)` on I/O, ZIP, or cap error.
-fn read_bounded_zip_entry<R: Read + Seek>(
+pub(crate) fn read_bounded_zip_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
     cap: usize,
@@ -1137,7 +1370,7 @@ fn read_bounded_zip_entry<R: Read + Seek>(
 ///
 /// Accepts raw `_rels/.rels` XML bytes. Returns `Some(target)` when a valid internal
 /// `officeDocument` relationship resolves inside the package, or `None` otherwise.
-fn extract_office_document_rel(rels_bytes: &[u8]) -> Option<String> {
+pub(crate) fn extract_office_document_rel(rels_bytes: &[u8]) -> Option<String> {
     let root = crate::xml::parse(rels_bytes).ok()?;
     if !root.is(crate::office::PKG, "Relationships") {
         return None;
@@ -1578,5 +1811,80 @@ mod tests {
         assert_eq!(dir.entries[3].index, 4);
         assert_eq!(dir.entries[3].name, "Details");
         assert_eq!(dir.entries[3].visibility, SheetVisibility::Visible);
+    }
+
+    #[test]
+    fn undecodable_biff8_and_xlsb_directory_entries_preserve_later_ordinals() {
+        // AOE-05 BIFF8: corrupt truncated BoundSheet8 at declaration #1 followed by valid "SecondSheet" at #2.
+        let bof_body = [0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0];
+        let corrupt_bs = vec![0x00, 0x00, 0x00]; // too short (< 7 bytes)
+        let mut valid_bs2 = vec![0, 0, 0, 0, 0x00, 0x00, 11, 0x00];
+        valid_bs2.extend_from_slice(b"SecondSheet");
+
+        let mut biff_stream = Vec::new();
+        biff_stream.extend(biff_rec(BIFF_BOF_V8, &bof_body));
+        biff_stream.extend(biff_rec(BIFF_BOUNDSHEET, &corrupt_bs));
+        biff_stream.extend(biff_rec(BIFF_BOUNDSHEET, &valid_bs2));
+        biff_stream.extend(biff_rec(BIFF_EOF, &[]));
+
+        let dir = parse_biff8_workbook_directory(&biff_stream).unwrap();
+        assert_eq!(dir.entries.len(), 2);
+        assert_eq!(dir.entries[0].index, 1);
+        assert!(dir.entries[0].is_undecodable_placeholder());
+        assert_eq!(dir.entries[1].index, 2);
+        assert_eq!(dir.entries[1].name, "SecondSheet");
+
+        let ole_bytes = build_ole(&[("Workbook", &biff_stream)]);
+        let insp = inspect_xls_directory_bytes(&ole_bytes).unwrap();
+        assert_eq!(insp.directory.entries.len(), 2);
+        assert_eq!(insp.directory.entries[1].index, 2);
+        assert_eq!(insp.directory.entries[1].name, "SecondSheet");
+        assert!(insp.unreadable_indices.contains(&1));
+
+        // AOE-05 XLSB: corrupt BrtBundleSh at declaration #1 followed by valid "SecondSheet" at #2.
+        let mut wb = Vec::new();
+        wb.extend(xlsb_rec(153, &0u32.to_le_bytes()));
+        wb.extend(xlsb_rec(BRT_BUNDLE_SH, &[0x00, 0x00, 0x00, 0x00])); // truncated (< 12 bytes)
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(&0u32.to_le_bytes());
+        p2.extend_from_slice(&2u32.to_le_bytes());
+        p2.extend(xlsb_wstr("rId2"));
+        p2.extend(xlsb_wstr("SecondSheet"));
+        wb.extend(xlsb_rec(BRT_BUNDLE_SH, &p2));
+
+        let xlsb_dir = parse_xlsb_workbook_directory(&wb).unwrap();
+        assert_eq!(xlsb_dir.entries.len(), 2);
+        assert_eq!(xlsb_dir.entries[0].index, 1);
+        assert!(xlsb_dir.entries[0].is_undecodable_placeholder());
+        assert_eq!(xlsb_dir.entries[1].index, 2);
+        assert_eq!(xlsb_dir.entries[1].name, "SecondSheet");
+    }
+
+    #[test]
+    fn doc_work_budget_accepts_ordinary_and_rejects_oversized_fib_char_counts() {
+        let mut fib_ok = vec![0u8; 128];
+        fib_ok[0..2].copy_from_slice(&WORD_FIB_IDENT_97.to_le_bytes());
+        fib_ok[0x0A..0x0C].copy_from_slice(&0x0200u16.to_le_bytes()); // 1Table
+        fib_ok[0x4C..0x50].copy_from_slice(&250_000u32.to_le_bytes()); // ccpText = 250k chars
+        let doc_ok = build_ole(&[("WordDocument", &fib_ok), ("1Table", &[0u8; 4096])]);
+        let budget_ok = inspect_doc_work_budget(&doc_ok).unwrap();
+        assert!(budget_ok.within_cap);
+        assert_eq!(budget_ok.total_declared_chars, 250_000);
+        assert_eq!(budget_ok.word_stream_bytes, 128);
+        assert_eq!(budget_ok.table_stream_bytes, 4096);
+        assert!(budget_ok.reason.is_none());
+
+        let mut fib_huge = fib_ok.clone();
+        fib_huge[0x4C..0x50].copy_from_slice(&20_000_000u32.to_le_bytes()); // ccpText > 16M cap
+        let doc_huge = build_ole(&[("WordDocument", &fib_huge), ("1Table", &[0u8; 128])]);
+        let budget_huge = inspect_doc_work_budget(&doc_huge).unwrap();
+        assert!(!budget_huge.within_cap);
+        assert_eq!(budget_huge.total_declared_chars, 20_000_000);
+        assert!(
+            budget_huge
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("exceeds cap"))
+        );
     }
 }

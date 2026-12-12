@@ -12,8 +12,9 @@ use crate::reports::{
     QualifiedCount, SchemaKind, SelectionReport,
 };
 use crate::rich_projection::{
-    DocumentBudgetState, RichCompanion, SourceBudget, budget_unit_fragment_shared,
+    DocumentBudgetState, RichCompanion, RichListContext, SourceBudget, budget_unit_fragment_shared,
     render_remaining_companion_notes, render_rich_fragment_with_emitted_notes,
+    render_rich_fragment_with_list_indent_parts,
 };
 use crate::{InspectReport, reports::ExtractOptions};
 use std::collections::BTreeSet;
@@ -543,26 +544,67 @@ fn apply_content_limits_with_companion(
         } else {
             // Rows are the structured representation: prefix-clip each value
             // against the rows budget so retained row data is never wiped by
-            // the parallel text rendering.
-            for row in &mut unit.rows {
+            // the parallel text rendering. Worksheet units also enforce the
+            // per-unit 65,536-character ceiling so structured rows and rendered
+            // tables stay bounded consistently with rich text (AOE-06).
+            let is_worksheet = unit.unit == NativeUnit::Worksheet;
+            let mut unit_rows_chars = if is_worksheet {
+                rows_chars.min(crate::rich_projection::MAX_UNIT_CHARS)
+            } else {
+                rows_chars
+            };
+            let mut rows_consumed = 0usize;
+            let mut kept_rows = if is_worksheet {
+                Some(Vec::with_capacity(unit.rows.len()))
+            } else {
+                None
+            };
+            for (row_idx, row) in unit.rows.iter_mut().enumerate() {
+                let row_had_content = row.values.iter().any(|value| !value.is_empty());
+                let mut row_clipped = false;
                 for value in &mut row.values {
-                    unit_truncated |= truncate_chars(value, rows_chars);
-                    rows_chars = rows_chars.saturating_sub(value.chars().count());
+                    let value_clipped = truncate_chars(value, unit_rows_chars);
+                    row_clipped |= value_clipped;
+                    unit_truncated |= value_clipped;
+                    let consumed = value.chars().count();
+                    unit_rows_chars = unit_rows_chars.saturating_sub(consumed);
+                    rows_consumed += consumed;
                     if let Some(remaining) = &mut rows_tokens {
-                        unit_truncated |= truncate_tokens(value, *remaining);
+                        let tok_clipped = truncate_tokens(value, *remaining);
+                        row_clipped |= tok_clipped;
+                        unit_truncated |= tok_clipped;
                         *remaining = remaining.saturating_sub(value.split_whitespace().count());
                     }
                 }
+                if let Some(retained) = &mut kept_rows {
+                    let drop_empty_clipped_row = row_idx > 0
+                        && row_had_content
+                        && row_clipped
+                        && row.values.iter().all(String::is_empty);
+                    if !drop_empty_clipped_row {
+                        retained.push(row.clone());
+                    }
+                }
             }
+            if let Some(retained) = kept_rows {
+                unit.rows = retained;
+            }
+            rows_chars = rows_chars.saturating_sub(rows_consumed);
             // A row-bearing unit keeps its text whole exactly when it fits the
-            // remaining text budget; otherwise the redundant rendering is
-            // withheld beside the structured rows instead of shown clipped.
+            // remaining text budget (and per-unit ceiling for worksheets);
+            // otherwise the redundant rendering is withheld beside the
+            // structured rows instead of shown clipped.
             // The fit decision is made through a shared borrow so clearing
             // the Option field below never conflicts with a live text borrow.
+            let unit_text_chars = if is_worksheet {
+                text_chars.min(crate::rich_projection::MAX_UNIT_CHARS)
+            } else {
+                text_chars
+            };
             let keep_text = unit
                 .text
                 .as_ref()
-                .is_some_and(|text| text_fits(text, text_chars, text_tokens));
+                .is_some_and(|text| text_fits(text, unit_text_chars, text_tokens));
             if keep_text {
                 if let Some(text) = &mut unit.text {
                     text_chars = text_chars.saturating_sub(text.chars().count());
@@ -583,6 +625,9 @@ fn apply_content_limits_with_companion(
     if let Some(companion) = rich_companion {
         companion
             .fragments
+            .retain(|unit_index, _| retained_unit_indices.contains(unit_index));
+        companion
+            .list_contexts
             .retain(|unit_index, _| retained_unit_indices.contains(unit_index));
         companion.notes = rich_state.retained_notes();
     }
@@ -652,23 +697,38 @@ pub(crate) fn dataset_fallback(report: &mut InspectReport, requested: &NativeSel
 /// Converts reader-owned native units and diagnostics into a canonical v2 report.
 ///
 /// Accepts v2 metadata, the transitional reader result, and extraction options.
-/// Returns selected source-order content, exact returned indices, requested and
-/// omitted coverage, provenance, extraction-stage diagnostics, and extraction
-/// operation status while preserving `metadata` as the independent standalone
-/// inspection result. Selection-only omissions retain partial source coverage
-/// while a fully emitted request completes; parser, OCR, safety, and
-/// missing-selected-unit losses produce partial reports. Warning-only
-/// `native_fallback` recovery that recovers 100% of selected units without
-/// omissions or truncation retains its provenance diagnostic while completing.
-/// Reader, selection, confirmed-encryption, admission, or input failures
-/// classify as failures with the same precedence as the metadata stage; the
-/// unsupported boundary is reserved for identification-only formats and
-/// genuinely unsupported operations, never for a broken read or terminal error.
+/// Delegates to [`assemble_output`] and discards any private rich companion via
+/// [`crate::reports::ExtractionOutput::into_report`] so report-only Rust callers
+/// keep exact source compatibility with zero process-global state. Cannot fail.
 pub(crate) fn assemble(
+    metadata: MetadataReport,
+    legacy: InspectReport,
+    options: &ExtractOptions,
+) -> ExtractReport {
+    assemble_output(metadata, legacy, options).into_report()
+}
+
+/// Converts reader-owned native units, diagnostics, and optional rich companion into an owned [`crate::reports::ExtractionOutput`].
+///
+/// Accepts v2 metadata, the transitional reader result, and extraction options.
+/// Returns selected source-order content, exact returned indices, requested and
+/// omitted coverage, provenance, extraction-stage diagnostics, extraction
+/// operation status, and explicit ownership of any retained [`RichCompanion`]
+/// while preserving `metadata` as the independent standalone inspection result.
+/// Selection-only omissions retain partial source coverage while a fully emitted
+/// request completes; parser, OCR, safety, and missing-selected-unit losses
+/// produce partial reports. Warning-only `native_fallback` recovery that
+/// recovers 100% of selected units without omissions or truncation retains its
+/// provenance diagnostic while completing. Reader, selection, confirmed-encryption,
+/// admission, or input failures classify as failures with the same precedence as
+/// the metadata stage; the unsupported boundary is reserved for identification-only
+/// formats and genuinely unsupported operations, never for a broken read or
+/// terminal error. Cannot fail.
+pub(crate) fn assemble_output(
     metadata: MetadataReport,
     mut legacy: InspectReport,
     options: &ExtractOptions,
-) -> ExtractReport {
+) -> crate::reports::ExtractionOutput {
     let mut diagnostics = std::mem::take(&mut legacy.structured_diagnostics);
     for error in &legacy.errors {
         diagnostics.push(Diagnostic {
@@ -869,7 +929,11 @@ pub(crate) fn assemble(
         .iter()
         .flat_map(|unit| unit.provenance.clone())
         .collect();
-    let mut report = ExtractReport {
+    let rich_companion = legacy
+        .rich_companion
+        .take()
+        .filter(|companion| !companion.is_empty());
+    let report = ExtractReport {
         schema_version: crate::reports::LEGACY_REPORT_SCHEMA_VERSION,
         kind: crate::reports::ReportKind::Extract,
         status,
@@ -891,28 +955,30 @@ pub(crate) fn assemble(
         },
         media: None,
     };
-    report.set_rich_companion(legacy.rich_companion);
-    report
+    crate::reports::ExtractionOutput::new(report, rich_companion)
 }
 
 /// Renders one canonical v2 report as content-first plain text with coverage.
 ///
 /// Accepts an extraction report. Returns unit labels, available/returned source
-/// indices, omissions, diagnostics, and each selected text/row payload. This
-/// function performs no I/O and has no failure states.
+/// indices, omissions, diagnostics, and each selected payload once: row-bearing
+/// units emit their structured tab-delimited `unit.rows` (without duplicating
+/// redundant `unit.text`), while rowless units emit `unit.text`. This function
+/// performs no I/O and has no failure states.
 pub fn render_text(report: &ExtractReport) -> String {
     let mut out = coverage_text(report);
     for unit in &report.content.units {
         out.push_str(&format!("\n[unit {} {:?}]\n", unit.unit_index, unit.unit));
-        if let Some(text) = &unit.text {
+        if !unit.rows.is_empty() {
+            for row in &unit.rows {
+                out.push_str(&row.values.join("\t"));
+                out.push('\n');
+            }
+        } else if let Some(text) = &unit.text {
             out.push_str(text);
             if !text.ends_with('\n') {
                 out.push('\n');
             }
-        }
-        for row in &unit.rows {
-            out.push_str(&row.values.join("\t"));
-            out.push('\n');
         }
     }
     out
@@ -960,13 +1026,7 @@ pub fn render_markdown_full(
     include_markers: bool,
     include_frontmatter: bool,
 ) -> String {
-    let companion = report.rich_companion();
-    render_markdown_with_companion(
-        report,
-        companion.as_ref(),
-        include_markers,
-        include_frontmatter,
-    )
+    render_markdown_with_companion(report, None, include_markers, include_frontmatter)
 }
 
 /// Renders one extraction report as Markdown using an optional explicit [`RichCompanion`].
@@ -975,9 +1035,15 @@ pub fn render_markdown_full(
 /// and `include_frontmatter`. When a unit has a retained [`crate::rich_projection::RichUnitFragment`]
 /// and no tabular `rows`, renders authentic GFM through [`crate::rich_projection`]
 /// while honoring `suppress_marker` (for example on binary PPT/PPS/POT single-document
-/// decks) and placing trusted `bodymatter:v1` markers strictly outside the rendered
-/// unit body. Units without a rich fragment fall back seamlessly to the existing
-/// escaped plain-text and GFM-table renderer. Performs no I/O and cannot fail.
+/// decks), placing trusted `bodymatter:v1` markers strictly outside rendered
+/// unit bodies (`^ *<!-- bodymatter:v1 (<.*/>) -->$`, with ASCII-space
+/// indentation only for explicit `<page-break/>` markers inside an open list
+/// item), inserting a blank line before any newly opened ordered list whose
+/// starting number is not `1` (CommonMark §5.2), and deferring footnote/endnote
+/// definitions referenced inside an open list until the list closes (before a
+/// new list group, non-list unit, or EOF). Units without a rich fragment fall
+/// back seamlessly to the existing escaped plain-text and GFM-table renderer.
+/// Performs no I/O and cannot fail.
 #[doc(hidden)]
 pub fn render_markdown_with_companion(
     report: &ExtractReport,
@@ -1009,22 +1075,38 @@ pub fn render_markdown_with_companion(
         .map(|identifier| identifier.name.as_str())
         .collect();
 
-    let mut blocks: Vec<String> = Vec::new();
+    let mut out = String::new();
+
     let mut emitted_notes: BTreeSet<String> = BTreeSet::new();
     let mut table_counter: u64 = 0;
     let mut page_break_counter: u64 = 0;
     let mut dataset_sheet_counter: u64 = 0;
 
+    // Lightweight streaming list state tracking exact CommonMark content-column
+    // indentation and list kind `(source_depth, content_indent_columns, ordered)`
+    // across adjacent 1:1 list units, intervening explicit PageBreak markers, and
+    // deferred note definitions flushed once the list closes.
+    let mut active_list_group: Option<String> = None;
+    let mut list_indent_stack: Vec<(usize, usize, bool)> = Vec::new();
+    let mut prev_was_list_item = false;
+    let mut deferred_list_note_defs: Vec<String> = Vec::new();
+
     let units = &report.content.units;
     let mut index = 0usize;
     while index < units.len() {
         if units[index].unit == NativeUnit::DatasetRow && !units[index].rows.is_empty() {
+            flush_deferred_note_defs(&mut out, &mut deferred_list_note_defs);
+            active_list_group = None;
+            list_indent_stack.clear();
+            prev_was_list_item = false;
+
             dataset_sheet_counter += 1;
             if include_markers {
-                blocks.push(format_marker(&BodymatterMarker::Sheet {
+                let marker = format_marker(&BodymatterMarker::Sheet {
                     number: dataset_sheet_counter,
                     name: None,
-                }));
+                });
+                push_piece(&mut out, &marker, false);
             }
             let mut combined_rows: Vec<ContentRow> = Vec::new();
             if !report.content.headers.is_empty() {
@@ -1042,7 +1124,7 @@ pub fn render_markdown_with_companion(
             }
             let table = render_gfm_table(&combined_rows);
             if !table.is_empty() {
-                blocks.push(table);
+                push_piece(&mut out, &table, false);
             }
             continue;
         }
@@ -1050,10 +1132,9 @@ pub fn render_markdown_with_companion(
         let unit = &units[index];
         index += 1;
 
-        let rich_fragment = companion.and_then(|c| {
-            let idx = usize::try_from(unit.unit_index).ok()?;
-            c.get_fragment(idx)
-        });
+        let unit_index_usize = usize::try_from(unit.unit_index).ok();
+        let rich_fragment = companion.and_then(|c| c.get_fragment(unit_index_usize?));
+        let list_context = companion.and_then(|c| c.get_list_context(unit_index_usize?));
         let suppress_marker = rich_fragment.is_some_and(|fragment| fragment.suppress_marker);
 
         let marker = match unit.unit {
@@ -1105,45 +1186,211 @@ pub fn render_markdown_with_companion(
             _ => None,
         };
 
+        let is_standalone_page_break = unit.unit == NativeUnit::PageBreak
+            && unit.rows.is_empty()
+            && rich_fragment.is_none()
+            && unit.text.is_none();
+        if is_standalone_page_break {
+            if let Some(formatted) =
+                format_marker_if_enabled(marker.as_ref(), include_markers, suppress_marker)
+            {
+                let indent = list_indent_stack.last().map_or(0, |&(_, col, _)| col);
+                if indent > 0 {
+                    let indented = format!("{}{formatted}", " ".repeat(indent));
+                    push_piece(&mut out, &indented, false);
+                } else {
+                    push_piece(&mut out, &formatted, false);
+                }
+            }
+            // An explicit page break inside a list breaks tight `\n` adjacency
+            // while preserving `active_list_group` and `list_indent_stack` so
+            // continuation paragraphs and nested children stay aligned inside
+            // the exact open CommonMark list item.
+            prev_was_list_item = false;
+            continue;
+        }
+
+        if let (true, Some(fragment), Some(ctx)) =
+            (unit.rows.is_empty(), rich_fragment, list_context)
+        {
+            let continues_group = ctx.list_group_id.is_some()
+                && active_list_group.as_deref() == ctx.list_group_id.as_deref();
+            if !continues_group {
+                flush_deferred_note_defs(&mut out, &mut deferred_list_note_defs);
+                active_list_group = ctx.list_group_id.clone();
+                list_indent_stack.clear();
+            }
+
+            let mut continuing_ordered_at_depth = false;
+            let indent_columns = if ctx.is_continuation {
+                while list_indent_stack
+                    .last()
+                    .is_some_and(|&(d, _, _)| d > ctx.depth)
+                {
+                    list_indent_stack.pop();
+                }
+                list_indent_stack.last().map_or(0, |&(_, col, _)| col)
+            } else {
+                while list_indent_stack
+                    .last()
+                    .is_some_and(|&(d, _, _)| d >= ctx.depth)
+                {
+                    if let Some((d, _, was_ordered)) = list_indent_stack.pop()
+                        && d == ctx.depth
+                        && was_ordered
+                    {
+                        continuing_ordered_at_depth = true;
+                    }
+                }
+                list_indent_stack.last().map_or(0, |&(_, col, _)| col)
+            };
+
+            let mut emitted_leading_marker = false;
+            if let Some(formatted) =
+                format_marker_if_enabled(marker.as_ref(), include_markers, suppress_marker)
+            {
+                if indent_columns > 0 {
+                    let indented = format!("{}{formatted}", " ".repeat(indent_columns));
+                    push_piece(&mut out, &indented, false);
+                } else {
+                    push_piece(&mut out, &formatted, false);
+                }
+                emitted_leading_marker = true;
+            }
+
+            // CommonMark §5.2: only an ordered list starting at `1` may interrupt a
+            // paragraph without a blank line; any newly opened ordered list starting
+            // at `item_number != 1` requires a blank line so parsers emit `<ol start="N">`.
+            let starts_new_nonzero_ordered = !ctx.is_continuation
+                && ctx.ordered
+                && ctx.item_number != 1
+                && !continuing_ordered_at_depth;
+            let tight_join = continues_group
+                && prev_was_list_item
+                && !emitted_leading_marker
+                && !starts_new_nonzero_ordered;
+            let (body, note_defs) = render_rich_fragment_with_list_indent_parts(
+                fragment,
+                &mut emitted_notes,
+                indent_columns,
+                ctx.is_continuation,
+                Some((ctx.ordered, ctx.item_number)),
+            );
+            let trimmed_body = body.trim_end_matches(['\r', '\n']);
+            if !trimmed_body.trim().is_empty() {
+                if !ctx.is_continuation {
+                    list_indent_stack.push((
+                        ctx.depth,
+                        indent_columns + list_marker_width(ctx),
+                        ctx.ordered,
+                    ));
+                }
+                push_piece(&mut out, trimmed_body, tight_join);
+                if !note_defs.trim().is_empty() {
+                    deferred_list_note_defs
+                        .push(note_defs.trim_end_matches(['\r', '\n']).to_owned());
+                }
+                prev_was_list_item = true;
+            } else if !note_defs.trim().is_empty() {
+                deferred_list_note_defs.push(note_defs.trim_end_matches(['\r', '\n']).to_owned());
+            }
+            continue;
+        }
+
+        flush_deferred_note_defs(&mut out, &mut deferred_list_note_defs);
+        active_list_group = None;
+        list_indent_stack.clear();
+        prev_was_list_item = false;
+
         if let Some(formatted) =
             format_marker_if_enabled(marker.as_ref(), include_markers, suppress_marker)
         {
-            blocks.push(formatted);
+            push_piece(&mut out, &formatted, false);
         }
 
         if !unit.rows.is_empty() {
             let table = render_gfm_table(&unit.rows);
             if !table.is_empty() {
-                blocks.push(table);
+                push_piece(&mut out, &table, false);
             }
         } else if let Some(fragment) = rich_fragment {
             let rendered = render_rich_fragment_with_emitted_notes(fragment, &mut emitted_notes);
             let trimmed = rendered.trim_end_matches(['\r', '\n']);
             if !trimmed.trim().is_empty() {
-                blocks.push(trimmed.to_owned());
+                push_piece(&mut out, trimmed, false);
             }
         } else if let Some(text) = &unit.text {
             let sanitized = sanitize_body(text);
             let trimmed = sanitized.trim_end_matches(['\r', '\n']);
             if !trimmed.trim().is_empty() {
-                blocks.push(trimmed.to_owned());
+                push_piece(&mut out, trimmed, false);
             }
         }
     }
 
+    flush_deferred_note_defs(&mut out, &mut deferred_list_note_defs);
+
     if let Some(companion) = companion {
         let trailing_notes = render_remaining_companion_notes(companion, &mut emitted_notes);
         if !trailing_notes.trim().is_empty() {
-            blocks.push(trailing_notes);
+            push_piece(
+                &mut out,
+                trailing_notes.trim_end_matches(['\r', '\n']),
+                false,
+            );
         }
     }
 
-    if blocks.is_empty() {
-        String::new()
-    } else {
-        let mut out = blocks.join("\n\n");
+    if !out.is_empty() {
         out.push('\n');
-        out
+    }
+    out
+}
+
+/// Appends one rendered Markdown piece to `out` with tight (`\n`) or block (`\n\n`) separation.
+///
+/// Accepts the destination Markdown buffer `out`, the piece to append, and
+/// `tight_join` (`true` for adjacent list items joined by `\n`, `false` for
+/// block separation with `\n\n`). Ignores empty pieces. Performs no I/O and
+/// cannot fail.
+fn push_piece(out: &mut String, piece: &str, tight_join: bool) {
+    if piece.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        if tight_join {
+            out.push('\n');
+        } else {
+            out.push_str("\n\n");
+        }
+    }
+    out.push_str(piece);
+}
+
+/// Flushes footnote/endnote definitions deferred while inside an open list.
+///
+/// Accepts the Markdown output buffer `out` and the mutable queue `deferred`
+/// of trimmed note-definition blocks. Emits each non-empty buffered block via
+/// [`push_piece`] with `tight_join = false` (column-0 block separation) and
+/// drains `deferred`. Performs no I/O and cannot fail.
+fn flush_deferred_note_defs(out: &mut String, deferred: &mut Vec<String>) {
+    for def in deferred.drain(..) {
+        if !def.trim().is_empty() {
+            push_piece(out, &def, false);
+        }
+    }
+}
+
+/// Computes the CommonMark marker width in ASCII columns for one list item.
+///
+/// Accepts a [`RichListContext`]. Returns `2` for unordered bullets (`"- "`) or
+/// `digits + 2` for ordered items (`"1. "` = 3, `"10. "` = 4, `"100. "` = 5),
+/// clamping zero ordinals to `1`. Performs no I/O and cannot fail.
+fn list_marker_width(ctx: &RichListContext) -> usize {
+    if ctx.ordered {
+        ctx.item_number.max(1).to_string().len() + 2
+    } else {
+        2
     }
 }
 
@@ -1174,20 +1421,22 @@ fn page_origin(provenance: &[ExtractionProvenance]) -> &'static str {
 /// Resolves the optional worksheet display name for a [`NativeUnit::Worksheet`] unit.
 ///
 /// Accepts the ordered worksheet names collected from report schema identifiers
-/// and the target [`ContentUnit`]. Returns the matching one-based worksheet name
-/// from schema identifiers when present, otherwise falls back to `unit.label`
-/// and then `unit.source_part` (stripping any `content.xml#sheet/` prefix).
-/// Empty names return `None`. Performs no I/O and cannot fail.
+/// and the target [`ContentUnit`]. Checks `unit.label` first so surviving
+/// worksheets retain their authoritative source-bound name even when earlier
+/// directory slots were unreadable and compacted out of `worksheet_names`;
+/// falls back to the one-based `worksheet_names` slice and then `unit.source_part`
+/// (stripping any `content.xml#sheet/` prefix). Empty names return `None`.
+/// Performs no I/O and cannot fail.
 fn worksheet_name<'a>(worksheet_names: &[&'a str], unit: &'a ContentUnit) -> Option<&'a str> {
+    if let Some(label) = unit.label.as_deref().filter(|value| !value.is_empty()) {
+        return Some(label);
+    }
     if !worksheet_names.is_empty() {
         let index = usize::try_from(unit.unit_index.checked_sub(1)?).ok()?;
         return worksheet_names
             .get(index)
             .copied()
             .filter(|name| !name.is_empty());
-    }
-    if let Some(label) = unit.label.as_deref().filter(|value| !value.is_empty()) {
-        return Some(label);
     }
     let part = unit.source_part.as_deref()?;
     let stripped = part.strip_prefix("content.xml#sheet/").unwrap_or(part);
@@ -1776,10 +2025,11 @@ mod tests {
             selection: NativeSelection::FirstN { count: 5 },
             ..ExtractOptions::default()
         };
-        let deck_ok = assemble(metadata.clone(), deck_legacy, &first_n_opts);
-        assert_eq!(deck_ok.status, OperationStatus::Complete);
-        assert_eq!(deck_ok.selection.returned_indices, vec![1]);
-        let deck_md = render_markdown(&deck_ok);
+        let deck_out = assemble_output(metadata.clone(), deck_legacy, &first_n_opts);
+        assert_eq!(deck_out.report.status, OperationStatus::Complete);
+        assert_eq!(deck_out.report.selection.returned_indices, vec![1]);
+        assert!(deck_out.rich_companion().is_some());
+        let deck_md = deck_out.render_markdown_full(true, true);
         assert!(deck_md.contains("Legacy deck body"));
         assert!(!deck_md.contains("bodymatter:v1"));
 
@@ -1855,5 +2105,901 @@ mod tests {
         assert_eq!(adm_report.status, OperationStatus::Failed);
         assert_eq!(adm_report.completeness, Completeness::Unavailable);
         assert_eq!(adm_report.selection.omitted, OmissionStatus::PartialFailure);
+    }
+
+    /// Checks `NativeUnit::Worksheet` rows obey the 65,536-character per-unit
+    /// ceiling even when the document-wide `max_chars` budget is 64 MiB (`AOE-06`).
+    ///
+    /// Accepts no parameters. Constructs a worksheet unit with 3 rows exceeding
+    /// `MAX_UNIT_CHARS` and verifies retained row character count stays at or
+    /// below `MAX_UNIT_CHARS`, trailing empty clipped rows are dropped, and
+    /// completeness transitions to `Partial`. Panics on ceiling violation.
+    #[test]
+    fn worksheet_rows_enforce_per_unit_char_ceiling() {
+        let cell_a = "A".repeat(40_000);
+        let cell_b = "B".repeat(30_000);
+        let cell_c = "C".repeat(5_000);
+        let unit = dataset_unit(
+            1,
+            NativeUnit::Worksheet,
+            Some("xl/worksheets/sheet1.xml".into()),
+            format!("{cell_a}\t{cell_b}\n{cell_c}\tdropped"),
+            vec![
+                ContentRow {
+                    row_index: 1,
+                    values: vec![cell_a, cell_b],
+                },
+                ContentRow {
+                    row_index: 2,
+                    values: vec![cell_c, "dropped".into()],
+                },
+            ],
+        );
+        let mut units = vec![unit];
+        let truncated = apply_content_limits(&mut [], &mut units, 64 << 20, None);
+        assert!(truncated);
+        assert_eq!(units[0].completeness, Completeness::Partial);
+        let total_row_chars: usize = units[0]
+            .rows
+            .iter()
+            .flat_map(|row| row.values.iter())
+            .map(|value| value.chars().count())
+            .sum();
+        assert_eq!(total_row_chars, crate::rich_projection::MAX_UNIT_CHARS);
+        assert_eq!(units[0].rows.len(), 1);
+        assert!(units[0].text.is_none());
+    }
+
+    /// Checks `render_text` emits a row-bearing `Worksheet` payload ONCE (from
+    /// `unit.rows`) without duplicating `unit.text` (`AOE-06R`).
+    ///
+    /// Accepts no parameters. Constructs a worksheet unit carrying both a 27-char
+    /// TSV `unit.text` and matching `unit.rows`, renders plain text, and verifies
+    /// the TSV line appears strictly once. Panics on duplicate emission.
+    #[test]
+    fn render_text_does_not_duplicate_row_bearing_worksheet_payload() {
+        let tsv = format!("{}\t\t\t", "a".repeat(24));
+        assert_eq!(tsv.chars().count(), 27);
+        let unit = dataset_unit(
+            1,
+            NativeUnit::Worksheet,
+            Some("xl/workbook.bin#sheet/1".into()),
+            tsv.clone(),
+            vec![ContentRow {
+                row_index: 1,
+                values: vec!["a".repeat(24), String::new(), String::new(), String::new()],
+            }],
+        );
+        let report = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![unit],
+            },
+            ..ExtractReport::default()
+        };
+        let rendered = render_text(&report);
+        assert_eq!(
+            rendered.matches(&tsv).count(),
+            1,
+            "render_text must emit row-bearing worksheet TSV strictly once:\n{rendered}"
+        );
+    }
+
+    /// Checks CommonMark-exact column indentation for ordered single-digit
+    /// (`1. ` -> 3 cols), double-digit (`10. ` -> 4 cols), and in-list explicit
+    /// page-break markers across unordered and ordered parents (`AOE-16`, `AOE-03R3`).
+    ///
+    /// Accepts no parameters. Exercises streaming `render_markdown_with_companion`
+    /// with markers enabled and disabled, verifying exact leading spaces on
+    /// children, continuations, and in-list `<page-break/>` markers. Panics on
+    /// indentation or parity drift.
+    #[test]
+    fn render_markdown_with_companion_uses_commonmark_list_columns_and_indents_in_list_breaks() {
+        use crate::rich_projection::{RichBlock, RichInline, RichListItem, RichUnitFragment};
+
+        let make_list_unit = |idx: u64, text: &str| {
+            text_unit(
+                idx,
+                NativeUnit::DocumentBlock,
+                Some(format!("word/document.xml#body/{idx}")),
+                text.to_owned(),
+                ContentOrigin::Native,
+            )
+        };
+        let make_para_frag = |idx: usize, text: &str| RichUnitFragment {
+            unit_index: idx,
+            blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                text.to_owned(),
+            )])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        let make_checked_frag =
+            |idx: usize, ordered: bool, start: usize, text: &str| RichUnitFragment {
+                unit_index: idx,
+                blocks: vec![RichBlock::List {
+                    ordered,
+                    start,
+                    items: vec![RichListItem {
+                        checked: Some(true),
+                        blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                            text.to_owned(),
+                        )])],
+                    }],
+                }],
+                notes: Vec::new(),
+                suppress_marker: false,
+            };
+
+        // 1. Ordered parent `1. ` (width 3) -> nested ordered child (3 spaces) and nested unordered child (3 spaces).
+        let mut comp_ord = RichCompanion::new();
+        comp_ord.insert_fragment(make_checked_frag(1, true, 1, "Checked ordered parent"));
+        comp_ord.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_ord.insert_fragment(make_para_frag(2, "Nested ordered child"));
+        comp_ord.insert_list_context(
+            2,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_ord.insert_fragment(make_para_frag(3, "Nested unordered child"));
+        comp_ord.insert_list_context(
+            3,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        let rep_ord = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_list_unit(1, "Checked ordered parent"),
+                    make_list_unit(2, "Nested ordered child"),
+                    make_list_unit(3, "Nested unordered child"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        assert_eq!(
+            render_markdown_with_companion(&rep_ord, Some(&comp_ord), true, false),
+            "1. [x] Checked ordered parent\n   1. Nested ordered child\n   - Nested unordered child\n"
+        );
+
+        // 2. Double-digit ordered parent `10. ` (width 4) -> nested unordered and ordered children (4 spaces).
+        let mut comp_ten = RichCompanion::new();
+        comp_ten.insert_fragment(make_para_frag(1, "Tenth parent item"));
+        comp_ten.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: true,
+                item_number: 10,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        comp_ten.insert_fragment(make_para_frag(2, "Bullet under ten"));
+        comp_ten.insert_list_context(
+            2,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        comp_ten.insert_fragment(make_para_frag(3, "Ordered under ten"));
+        comp_ten.insert_list_context(
+            3,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        let rep_ten = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_list_unit(1, "Tenth parent item"),
+                    make_list_unit(2, "Bullet under ten"),
+                    make_list_unit(3, "Ordered under ten"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        assert_eq!(
+            render_markdown_with_companion(&rep_ten, Some(&comp_ten), true, false),
+            "10. Tenth parent item\n    - Bullet under ten\n    1. Ordered under ten\n"
+        );
+
+        // 3. Ordered parent `1. ` + in-list PageBreak + continuation + nested child (all aligned at 3 spaces).
+        let mut comp_break = RichCompanion::new();
+        comp_break.insert_fragment(make_checked_frag(1, true, 1, "Ordered parent"));
+        comp_break.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        comp_break.insert_fragment(make_para_frag(3, "Continuation of ordered parent"));
+        comp_break.insert_list_context(
+            3,
+            RichListContext {
+                depth: 0,
+                is_continuation: true,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        comp_break.insert_fragment(make_para_frag(4, "Nested child after break"));
+        comp_break.insert_list_context(
+            4,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        let page_break_unit = ContentUnit {
+            unit_index: 2,
+            unit: NativeUnit::PageBreak,
+            source_part: Some("word/document.xml#body/2".into()),
+            marker_index: Some(1),
+            label: None,
+            start_ms: None,
+            end_ms: None,
+            completeness: Completeness::Exact,
+            provenance: Vec::new(),
+            text: None,
+            rows: Vec::new(),
+        };
+        let rep_break = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_list_unit(1, "Ordered parent"),
+                    page_break_unit,
+                    make_list_unit(3, "Continuation of ordered parent"),
+                    make_list_unit(4, "Nested child after break"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        assert_eq!(
+            render_markdown_with_companion(&rep_break, Some(&comp_break), true, false),
+            concat!(
+                "1. [x] Ordered parent\n\n",
+                "   <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+                "   Continuation of ordered parent\n",
+                "   1. Nested child after break\n",
+            )
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_break, Some(&comp_break), false, false),
+            concat!(
+                "1. [x] Ordered parent\n\n",
+                "   Continuation of ordered parent\n",
+                "   1. Nested child after break\n",
+            )
+        );
+    }
+
+    /// Checks `worksheet_name` prioritizes `unit.label` over compacted
+    /// `metadata.schema_identifiers` worksheet names so unreadable earlier slots
+    /// never shift a surviving sheet's Markdown marker name (`AOE-17`).
+    ///
+    /// Accepts no parameters. Constructs an [`ExtractReport`] whose schema
+    /// identifiers contain `["Second", "Third"]` (simulating unreadable slot 1)
+    /// with selected `unit_index = 2, label = Some("Second")`, and verifies
+    /// `render_markdown` emits `name="Second"`, not `name="Third"`.
+    #[test]
+    fn worksheet_marker_prefers_unit_label_over_compacted_metadata_names() {
+        use crate::reports::SchemaIdentifier;
+
+        let mut unit = dataset_unit(
+            2,
+            NativeUnit::Worksheet,
+            Some("xl/workbook.bin#sheet/2".into()),
+            "A\tB".into(),
+            vec![ContentRow {
+                row_index: 1,
+                values: vec!["A".into(), "B".into()],
+            }],
+        );
+        unit.label = Some("Second".into());
+
+        let mut report = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![unit],
+            },
+            ..ExtractReport::default()
+        };
+        report.metadata.schema_identifiers = vec![
+            SchemaIdentifier {
+                kind: SchemaKind::Worksheet,
+                name: "Second".into(),
+                source: FactSource::NativeStructure,
+            },
+            SchemaIdentifier {
+                kind: SchemaKind::Worksheet,
+                name: "Third".into(),
+                source: FactSource::NativeStructure,
+            },
+        ];
+
+        let md = render_markdown(&report);
+        assert!(
+            md.contains("<!-- bodymatter:v1 <sheet number=\"2\" name=\"Second\"/> -->"),
+            "sheet 2 marker must use unit.label `Second`, not compacted index `Third`:\n{md}"
+        );
+        assert!(
+            !md.contains("name=\"Third\""),
+            "compacted metadata slot must not mislabel sheet 2:\n{md}"
+        );
+    }
+
+    /// Verifies footnote definitions referenced on a parent list item stay
+    /// deferred until the enclosing list closes:
+    /// 1. Parent list item with `[^fn1]` + nested child + following blockquote
+    ///    (markers ON and `--no-markers`), including an in-list `<page-break/>`.
+    /// 2. Trailing list with a parent footnote at EOF flushes after the list.
+    /// 3. Distinct second list group flushes the first list's footnote before
+    ///    opening the second list.
+    ///
+    /// Accepts no parameters. Exercises [`render_markdown_with_companion`] and
+    /// panics on mid-list footnote emission, lost definitions, or nesting drift.
+    #[test]
+    fn render_markdown_with_companion_defers_list_footnotes_until_list_close() {
+        use crate::rich_projection::{
+            RichBlock, RichInline, RichListItem, RichNote, RichUnitFragment,
+        };
+
+        let make_unit = |idx: u64, text: &str| {
+            text_unit(
+                idx,
+                NativeUnit::DocumentBlock,
+                Some(format!("word/document.xml#body/{idx}")),
+                text.to_owned(),
+                ContentOrigin::Native,
+            )
+        };
+        let make_checked_with_note =
+            |idx: usize, text: &str, note_id: &str, note_body: &str| RichUnitFragment {
+                unit_index: idx,
+                blocks: vec![RichBlock::List {
+                    ordered: false,
+                    start: 1,
+                    items: vec![RichListItem {
+                        checked: Some(true),
+                        blocks: vec![RichBlock::Paragraph(vec![
+                            RichInline::Text(text.to_owned()),
+                            RichInline::NoteRef {
+                                id: note_id.to_owned(),
+                                label: note_id.to_owned(),
+                            },
+                        ])],
+                    }],
+                }],
+                notes: vec![RichNote {
+                    id: note_id.to_owned(),
+                    label: note_id.to_owned(),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        note_body.to_owned(),
+                    )])],
+                }],
+                suppress_marker: false,
+            };
+        let make_para_frag = |idx: usize, text: &str| RichUnitFragment {
+            unit_index: idx,
+            blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                text.to_owned(),
+            )])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+
+        // Case 1: Parent with footnote + in-list page break + continuation + nested ordered child + blockquote.
+        let mut comp_quote = RichCompanion::new();
+        comp_quote.insert_fragment(make_checked_with_note(
+            1,
+            "Checked top-level item",
+            "fn1",
+            "Footnote on checked parent.",
+        ));
+        comp_quote.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_quote.insert_fragment(make_para_frag(3, "Continuation of checked item"));
+        comp_quote.insert_list_context(
+            3,
+            RichListContext {
+                depth: 0,
+                is_continuation: true,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_quote.insert_fragment(make_para_frag(4, "Nested ordered child"));
+        comp_quote.insert_list_context(
+            4,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_quote.insert_fragment(RichUnitFragment {
+            unit_index: 5,
+            blocks: vec![RichBlock::BlockQuote(vec![RichBlock::Paragraph(vec![
+                RichInline::Text("Quoted compliance statement.".into()),
+            ])])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+        let page_break_unit = ContentUnit {
+            unit_index: 2,
+            unit: NativeUnit::PageBreak,
+            source_part: Some("word/document.xml#body/2".into()),
+            marker_index: Some(1),
+            label: None,
+            start_ms: None,
+            end_ms: None,
+            completeness: Completeness::Exact,
+            provenance: Vec::new(),
+            text: None,
+            rows: Vec::new(),
+        };
+        let rep_quote = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_unit(1, "Checked top-level item"),
+                    page_break_unit,
+                    make_unit(3, "Continuation of checked item"),
+                    make_unit(4, "Nested ordered child"),
+                    make_unit(5, "Quoted compliance statement."),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        assert_eq!(
+            render_markdown_with_companion(&rep_quote, Some(&comp_quote), true, false),
+            concat!(
+                "- [x] Checked top-level item[^fn1]\n\n",
+                "  <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+                "  Continuation of checked item\n",
+                "  1. Nested ordered child\n\n",
+                "[^fn1]: Footnote on checked parent.\n\n",
+                "> Quoted compliance statement.\n",
+            )
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_quote, Some(&comp_quote), false, false),
+            concat!(
+                "- [x] Checked top-level item[^fn1]\n\n",
+                "  Continuation of checked item\n",
+                "  1. Nested ordered child\n\n",
+                "[^fn1]: Footnote on checked parent.\n\n",
+                "> Quoted compliance statement.\n",
+            )
+        );
+
+        // Case 2: Trailing list at EOF flushes deferred footnote cleanly after nested child.
+        let mut comp_eof = RichCompanion::new();
+        comp_eof.insert_fragment(make_checked_with_note(
+            1,
+            "Parent at EOF",
+            "fn1",
+            "Deferred until EOF.",
+        ));
+        comp_eof.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_eof.insert_fragment(make_para_frag(2, "Nested child at EOF"));
+        comp_eof.insert_list_context(
+            2,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        let rep_eof = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_unit(1, "Parent at EOF"),
+                    make_unit(2, "Nested child at EOF"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        let expected_eof = concat!(
+            "- [x] Parent at EOF[^fn1]\n",
+            "  1. Nested child at EOF\n\n",
+            "[^fn1]: Deferred until EOF.\n",
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_eof, Some(&comp_eof), true, false),
+            expected_eof
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_eof, Some(&comp_eof), false, false),
+            expected_eof
+        );
+
+        // Case 3: Distinct second list group flushes the first list's footnote before starting list 2.
+        let mut comp_two = RichCompanion::new();
+        comp_two.insert_fragment(make_checked_with_note(
+            1,
+            "First list parent",
+            "fn1",
+            "First list note.",
+        ));
+        comp_two.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_two.insert_fragment(make_para_frag(2, "First list nested child"));
+        comp_two.insert_list_context(
+            2,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:1".into()),
+            },
+        );
+        comp_two.insert_fragment(make_para_frag(3, "Second list first item"));
+        comp_two.insert_list_context(
+            3,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        let rep_two = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_unit(1, "First list parent"),
+                    make_unit(2, "First list nested child"),
+                    make_unit(3, "Second list first item"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        let expected_two = concat!(
+            "- [x] First list parent[^fn1]\n",
+            "  1. First list nested child\n\n",
+            "[^fn1]: First list note.\n\n",
+            "- Second list first item\n",
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_two, Some(&comp_two), true, false),
+            expected_two
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_two, Some(&comp_two), false, false),
+            expected_two
+        );
+    }
+
+    /// Checks CommonMark §5.2 blank-line separation when opening a nested or
+    /// sibling ordered list starting above `1` (`item_number != 1`), while
+    /// keeping `item_number == 1` starts, same-list siblings, and returns from
+    /// nested grandchildren tight.
+    ///
+    /// Accepts no parameters. Exercises unordered parents, ordered parents,
+    /// continuations, unordered-to-ordered depth switches, grandchildren, and
+    /// `item_number == 1` tight preservation across markers ON and `--no-markers`.
+    /// Panics on any blank-line or indentation drift.
+    #[test]
+    fn render_markdown_with_companion_separates_new_ordered_lists_starting_above_one() {
+        use crate::rich_projection::{RichBlock, RichInline, RichListItem, RichUnitFragment};
+
+        let make_unit = |idx: u64, text: &str| {
+            text_unit(
+                idx,
+                NativeUnit::DocumentBlock,
+                Some(format!("word/document.xml#body/{idx}")),
+                text.to_owned(),
+                ContentOrigin::Native,
+            )
+        };
+        let make_para_frag = |idx: usize, text: &str| RichUnitFragment {
+            unit_index: idx,
+            blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                text.to_owned(),
+            )])],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+        let make_checked_frag = |idx: usize, text: &str| RichUnitFragment {
+            unit_index: idx,
+            blocks: vec![RichBlock::List {
+                ordered: false,
+                start: 1,
+                items: vec![RichListItem {
+                    checked: Some(true),
+                    blocks: vec![RichBlock::Paragraph(vec![RichInline::Text(
+                        text.to_owned(),
+                    )])],
+                }],
+            }],
+            notes: Vec::new(),
+            suppress_marker: false,
+        };
+
+        // Case 1: Unordered parent -> nested ordered start=2 (blank line),
+        // tight sibling 3, grandchild bullet, tight returning sibling 4.
+        let mut comp_start2 = RichCompanion::new();
+        for (idx, text, depth, ordered, num) in [
+            (1usize, "Parent bullet", 0usize, false, 1usize),
+            (2, "Child two", 1, true, 2),
+            (3, "Child three", 1, true, 3),
+            (4, "Grandchild bullet", 2, false, 1),
+            (5, "Child four", 1, true, 4),
+        ] {
+            comp_start2.insert_fragment(make_para_frag(idx, text));
+            comp_start2.insert_list_context(
+                idx,
+                RichListContext {
+                    depth,
+                    is_continuation: false,
+                    ordered,
+                    item_number: num,
+                    list_group_id: Some("docx-num:1".into()),
+                },
+            );
+        }
+        let rep_start2 = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_unit(1, "Parent bullet"),
+                    make_unit(2, "Child two"),
+                    make_unit(3, "Child three"),
+                    make_unit(4, "Grandchild bullet"),
+                    make_unit(5, "Child four"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        let expected_start2 = concat!(
+            "- Parent bullet\n\n",
+            "  2. Child two\n",
+            "  3. Child three\n",
+            "     - Grandchild bullet\n",
+            "  4. Child four\n",
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_start2, Some(&comp_start2), true, false),
+            expected_start2
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_start2, Some(&comp_start2), false, false),
+            expected_start2
+        );
+
+        // Case 2: Ordered parent `1.` -> continuation after PageBreak -> nested
+        // ordered start=7 (blank line after continuation), tight sibling 8.
+        let mut comp_start7 = RichCompanion::new();
+        comp_start7.insert_fragment(make_para_frag(1, "Ordered parent"));
+        comp_start7.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        comp_start7.insert_fragment(make_para_frag(3, "Parent continuation"));
+        comp_start7.insert_list_context(
+            3,
+            RichListContext {
+                depth: 0,
+                is_continuation: true,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        comp_start7.insert_fragment(make_para_frag(4, "Child seven"));
+        comp_start7.insert_list_context(
+            4,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 7,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        comp_start7.insert_fragment(make_para_frag(5, "Child eight"));
+        comp_start7.insert_list_context(
+            5,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 8,
+                list_group_id: Some("docx-num:2".into()),
+            },
+        );
+        let page_break = ContentUnit {
+            unit_index: 2,
+            unit: NativeUnit::PageBreak,
+            source_part: Some("word/document.xml#body/2".into()),
+            marker_index: Some(1),
+            label: None,
+            start_ms: None,
+            end_ms: None,
+            completeness: Completeness::Exact,
+            provenance: Vec::new(),
+            text: None,
+            rows: Vec::new(),
+        };
+        let rep_start7 = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_unit(1, "Ordered parent"),
+                    page_break,
+                    make_unit(3, "Parent continuation"),
+                    make_unit(4, "Child seven"),
+                    make_unit(5, "Child eight"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        assert_eq!(
+            render_markdown_with_companion(&rep_start7, Some(&comp_start7), true, false),
+            concat!(
+                "1. Ordered parent\n\n",
+                "   <!-- bodymatter:v1 <page-break number=\"1\"/> -->\n\n",
+                "   Parent continuation\n\n",
+                "   7. Child seven\n",
+                "   8. Child eight\n",
+            )
+        );
+        assert_eq!(
+            render_markdown_with_companion(&rep_start7, Some(&comp_start7), false, false),
+            concat!(
+                "1. Ordered parent\n\n",
+                "   Parent continuation\n\n",
+                "   7. Child seven\n",
+                "   8. Child eight\n",
+            )
+        );
+
+        // Case 3: Checked parent -> tight `1.` child, then unordered sibling at
+        // depth 1 followed by a new ordered start=5 at depth 1 (blank line).
+        let mut comp_switch = RichCompanion::new();
+        comp_switch.insert_fragment(make_checked_frag(1, "Checked top-level item"));
+        comp_switch.insert_list_context(
+            1,
+            RichListContext {
+                depth: 0,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        comp_switch.insert_fragment(make_para_frag(2, "Nested ordered child item"));
+        comp_switch.insert_list_context(
+            2,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 1,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        comp_switch.insert_fragment(make_para_frag(3, "Unordered sibling"));
+        comp_switch.insert_list_context(
+            3,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: false,
+                item_number: 1,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        comp_switch.insert_fragment(make_para_frag(4, "Restarted ordered five"));
+        comp_switch.insert_list_context(
+            4,
+            RichListContext {
+                depth: 1,
+                is_continuation: false,
+                ordered: true,
+                item_number: 5,
+                list_group_id: Some("docx-num:3".into()),
+            },
+        );
+        let rep_switch = ExtractReport {
+            content: ExtractedContent {
+                headers: Vec::new(),
+                units: vec![
+                    make_unit(1, "Checked top-level item"),
+                    make_unit(2, "Nested ordered child item"),
+                    make_unit(3, "Unordered sibling"),
+                    make_unit(4, "Restarted ordered five"),
+                ],
+            },
+            ..ExtractReport::default()
+        };
+        assert_eq!(
+            render_markdown_with_companion(&rep_switch, Some(&comp_switch), true, false),
+            concat!(
+                "- [x] Checked top-level item\n",
+                "  1. Nested ordered child item\n",
+                "  - Unordered sibling\n\n",
+                "  5. Restarted ordered five\n",
+            )
+        );
     }
 }

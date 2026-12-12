@@ -9,7 +9,7 @@
 use crate::anydoc_render::{bounded_sheet_preview_to_fragment, convert_anydoc_unit_to_fragment};
 use crate::archive::{Archive, ArchiveError, ArchiveErrorClass};
 use crate::legacy_office::{self, EncryptionState, OLE_MAGIC};
-use crate::legacy_sheet::{self, LegacyWorkbookFormat};
+use crate::legacy_sheet::{self, BoundedSheetPreview, LegacyWorkbookFormat};
 use crate::office_admission::{
     PinnedSource, TerminalOutcome, check_encryption_readiness, sanitize_diagnostic_message,
 };
@@ -18,13 +18,13 @@ use crate::office_plan::{
     NativeRecoveryBudget, PlanOmission, PlannedOfficeFormat, SourcePlan,
 };
 use crate::reports::{
-    Completeness, ContentOrigin, ContentUnit, Diagnostic, DiagnosticSeverity, DiagnosticStage,
-    EncryptionStatus, ExtractionProvenance, FactSource, FormatIdentity, NativeSelection,
-    NativeUnit, QualifiedCount,
+    Completeness, ContentOrigin, ContentRow, ContentUnit, Diagnostic, DiagnosticSeverity,
+    DiagnosticStage, EncryptionStatus, ExtractionProvenance, FactSource, FormatIdentity,
+    NativeSelection, NativeUnit, QualifiedCount,
 };
 use crate::rich_projection::{
-    DocumentBudgetState, MAX_UNIT_CHARS, RichCompanion, SourceBudget, budget_companion,
-    budget_unit_fragment_shared, render_plain_fragment,
+    DocumentBudgetState, MAX_UNIT_CHARS, RichBlock, RichCompanion, RichUnitFragment, SourceBudget,
+    budget_companion, budget_unit_fragment_shared, render_plain_fragment,
 };
 use crate::selection::SelectionPlan;
 use crate::{InspectOptions, InspectReport};
@@ -966,7 +966,7 @@ fn extract_modern_package(
                         code: "correspondence_resource_cap",
                         message: sanitize_diagnostic_message(&err),
                     },
-                    1,
+                    0,
                 );
             }
             // Attempt at most one bounded native recovery for a non-cap correspondence failure.
@@ -987,12 +987,12 @@ fn extract_modern_package(
                 "correspondence_failed",
                 &err,
                 selected_ordinals.first().copied(),
-                1,
+                0,
             );
         }
     };
 
-    let anydoc_calls = estimate_anydoc_calls(&correspondence);
+    let anydoc_calls = correspondence.anydoc_calls;
     let scope_notes_per_unit = matches!(
         planned_format,
         PlannedOfficeFormat::Pptx | PlannedOfficeFormat::Odp | PlannedOfficeFormat::Epub
@@ -1060,6 +1060,9 @@ fn extract_modern_package(
                 }
                 let plain_text = render_plain_fragment(&fragment);
                 companion.insert_fragment(fragment);
+                if let Some(list_context) = binding.list_context {
+                    companion.insert_list_context(binding.unit_index, list_context);
+                }
 
                 units_by_index.insert(
                     binding.unit_index,
@@ -1486,43 +1489,54 @@ fn run_single_modern_recovery(
     }
 }
 
-/// Estimates the count of `anydoc::to_document` calls executed inside a [`CorrespondenceReport`].
-///
-/// Accepts `&CorrespondenceReport`. Returns at least `1` when whole-model or isolated bindings
-/// were attempted, or `0` if every selected unit was structurally omitted before parsing.
-fn estimate_anydoc_calls(report: &CorrespondenceReport) -> usize {
-    match report.strategy {
-        CorrespondenceStrategy::WholeModel => 1,
-        CorrespondenceStrategy::BoundedPartIsolation
-        | CorrespondenceStrategy::NativeFallbackRequired { .. } => {
-            let attempted = report
-                .bindings
-                .iter()
-                .filter(|b| {
-                    !matches!(b.outcome, CorrespondenceOutcome::Omitted { .. })
-                        && b.unit_kind != NativeUnit::PageBreak
-                })
-                .count();
-            attempted.max(1)
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // DOC / RTF extraction (ADR-002 + ADR-003 + ADR-004)
 // ---------------------------------------------------------------------------
 
 /// Extracts logical top-level blocks from an admitted legacy `.doc` or `.rtf` file with
-/// independent 1-based data-table marker ordinals and shared plain/rich budgeting.
+/// independent 1-based data-table marker ordinals, pre-allocation DOC work-budget gating,
+/// and shared plain/rich budgeting.
 ///
-/// Accepts `&AnydocExtractRequest` and admitted bytes. Never attempts modern native recovery
-/// on failure; returns `TerminalOutcome::LegacyFailure` (or `ConfirmedEncrypted`/`ResourceCap`
-/// if classified).
+/// Accepts `&AnydocExtractRequest` and admitted bytes. Checks
+/// [`legacy_office::inspect_doc_work_budget`] on binary `.doc` inputs before invoking
+/// `anydoc::to_document` so oversized FIB character declarations or streams stop cleanly
+/// with [`TerminalOutcome::ResourceCap`] and `anydoc_calls == 0`. Never attempts modern
+/// native recovery on failure; returns `TerminalOutcome::LegacyFailure` (or
+/// `ConfirmedEncrypted`/`ResourceCap` if classified) with observed `anydoc_calls`.
 fn extract_doc_or_rtf(request: &AnydocExtractRequest<'_>, bytes: &[u8]) -> AnydocExtractOutcome {
     let planned_format = request
         .format
         .to_planned_format()
         .expect("Doc and Rtf always map to PlannedOfficeFormat");
+
+    if request.format == AssignedAnydocFormat::Doc {
+        match legacy_office::inspect_doc_work_budget(bytes) {
+            Ok(budget) if !budget.within_cap => {
+                return AnydocExtractOutcome::stopped(
+                    TerminalOutcome::ResourceCap {
+                        code: "doc_work_budget_exceeded",
+                        message: sanitize_diagnostic_message(
+                            budget
+                                .reason
+                                .as_deref()
+                                .unwrap_or("binary Word pre-allocation work budget exceeded"),
+                        ),
+                    },
+                    0,
+                );
+            }
+            Err(err) if is_resource_cap_reason(&err) => {
+                return AnydocExtractOutcome::stopped(
+                    TerminalOutcome::ResourceCap {
+                        code: "doc_work_budget_exceeded",
+                        message: sanitize_diagnostic_message(&err),
+                    },
+                    0,
+                );
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
 
     let correspondence =
         match office_plan::correspond_doc_or_rtf(bytes, planned_format, &request.selection) {
@@ -1542,6 +1556,8 @@ fn extract_doc_or_rtf(request: &AnydocExtractRequest<'_>, bytes: &[u8]) -> Anydo
                 return AnydocExtractOutcome::stopped(terminal, 1);
             }
         };
+
+    let anydoc_calls = correspondence.anydoc_calls;
 
     let primary_unit = correspondence.plan.primary_unit_kind.clone();
     let available = QualifiedCount {
@@ -1602,7 +1618,7 @@ fn extract_doc_or_rtf(request: &AnydocExtractRequest<'_>, bytes: &[u8]) -> Anydo
         recovery_used: false,
         truncated,
         terminal: None,
-        anydoc_calls: 1,
+        anydoc_calls,
     }
 }
 
@@ -1654,6 +1670,7 @@ fn extract_binary_ppt(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
         }
     };
 
+    let anydoc_calls = correspondence.anydoc_calls;
     let mut units = Vec::with_capacity(1);
     let mut companion = RichCompanion::new();
 
@@ -1707,7 +1724,7 @@ fn extract_binary_ppt(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
         recovery_used: false,
         truncated,
         terminal: None,
-        anydoc_calls: 1,
+        anydoc_calls,
     }
 }
 
@@ -1721,9 +1738,13 @@ fn extract_binary_ppt(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
 ///
 /// Accepts `&AnydocExtractRequest`. Validates `NativeSelection` against the bounded BIFF8 /
 /// XLSB sheet directory first, delegates extraction to
-/// [`legacy_sheet::extract_legacy_workbook_preview_pinned`], emits `ContentUnit`s with
-/// `NativeUnit::Worksheet`, `DerivedPreview` provenance, and structured `rows`, attaches typed
-/// `RichBlock::Table` fragments to [`RichCompanion`], and preserves all explicit sheet omissions.
+/// [`legacy_sheet::extract_legacy_workbook_preview_pinned_budgeted`] with caller `max_chars`
+/// and `max_tokens` budgets, emits `ContentUnit`s with `NativeUnit::Worksheet`, `DerivedPreview`
+/// provenance, and structured `rows`, attaches typed `RichBlock::Table` fragments to
+/// [`RichCompanion`], skips trailing previews without emitting empty units when the document
+/// budget is exhausted, preserves verified earlier worksheets and exact observed `anydoc_calls`
+/// across later worksheet safety caps, and propagates any mid-workbook `ResourceCap` diagnostic
+/// and terminal outcome. Returns [`AnydocExtractOutcome`]; never panics or reopens pathnames.
 fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcome {
     let legacy_fmt = match request.format {
         AssignedAnydocFormat::Xls => LegacyWorkbookFormat::Xls,
@@ -1834,40 +1855,100 @@ fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractO
         }
     };
 
-    let preview_result = match legacy_sheet::extract_legacy_workbook_preview_pinned(
+    let preview_result = match legacy_sheet::extract_legacy_workbook_preview_pinned_budgeted(
         legacy_fmt,
         request.source,
         selected_ordinals.as_deref(),
+        Some(request.max_chars),
+        request.max_tokens,
     ) {
         Ok(res) => res,
-        Err(terminal) => return AnydocExtractOutcome::stopped(terminal, 1),
+        Err(err) => return AnydocExtractOutcome::stopped(err.outcome, err.anydoc_calls),
     };
 
+    let anydoc_calls = preview_result.anydoc_calls;
     let mut units = Vec::with_capacity(preview_result.previews.len());
     let mut companion = RichCompanion::new();
     let mut budget_state =
         DocumentBudgetState::new(SourceBudget::new(request.max_chars, request.max_tokens));
     let mut budget_truncated = false;
+    let mut omitted_sheet_indices: BTreeSet<usize> = preview_result
+        .omissions
+        .iter()
+        .map(|o| o.sheet_index)
+        .collect();
+    let mut omissions = Vec::with_capacity(preview_result.omissions.len());
+    let mut diagnostics = Vec::with_capacity(preview_result.omissions.len() + 1);
 
     for preview in &preview_result.previews {
-        let mut unit = preview.to_content_unit();
-        let raw_fragment = bounded_sheet_preview_to_fragment(preview);
-        let budgeted = budget_unit_fragment_shared(&raw_fragment, &[], &mut budget_state);
-        if budgeted.telemetry.truncated {
-            unit.completeness = Completeness::Partial;
+        let exhausted =
+            budget_state.remaining_chars == 0 || budget_state.remaining_tokens == Some(0);
+        if exhausted {
             budget_truncated = true;
-            // Keep unit.text aligned with budgeted plain text when caller limits are tighter
-            // than the 6x256 sheet preview itself.
-            unit.text = Some(budgeted.plain_text);
+            if omitted_sheet_indices.insert(preview.sheet_index) {
+                let code = legacy_sheet::SheetOmissionReason::BudgetExhausted
+                    .code()
+                    .to_owned();
+                let reason = sanitize_diagnostic_message(&format!(
+                    "worksheet '{}' (ordinal {}) skipped because the document character/token budget was exhausted",
+                    preview.sheet_name, preview.sheet_index
+                ));
+                diagnostics.push(Diagnostic {
+                    stage: DiagnosticStage::Extraction,
+                    severity: DiagnosticSeverity::Warning,
+                    code: code.clone(),
+                    message: reason.clone(),
+                    unit_index: Some(preview.sheet_index as u64),
+                });
+                omissions.push(AnydocOmission {
+                    unit_index: preview.sheet_index,
+                    source_part: Some(preview.source_part.clone()),
+                    code,
+                    reason,
+                });
+            }
+            continue;
         }
-        companion.insert_fragment(budgeted.fragment);
+        let (unit, fragment, truncated) =
+            project_budgeted_sheet_preview(preview, &mut budget_state);
+        budget_truncated |= truncated;
+        if unit.rows.is_empty() && unit.text.is_none() && truncated {
+            if omitted_sheet_indices.insert(preview.sheet_index) {
+                let code = legacy_sheet::SheetOmissionReason::BudgetExhausted
+                    .code()
+                    .to_owned();
+                let reason = sanitize_diagnostic_message(&format!(
+                    "worksheet '{}' (ordinal {}) skipped because the remaining document character/token budget could not admit its header row",
+                    preview.sheet_name, preview.sheet_index
+                ));
+                diagnostics.push(Diagnostic {
+                    stage: DiagnosticStage::Extraction,
+                    severity: DiagnosticSeverity::Warning,
+                    code: code.clone(),
+                    message: reason.clone(),
+                    unit_index: Some(preview.sheet_index as u64),
+                });
+                omissions.push(AnydocOmission {
+                    unit_index: preview.sheet_index,
+                    source_part: Some(preview.source_part.clone()),
+                    code,
+                    reason,
+                });
+            }
+            continue;
+        }
+        companion.insert_fragment(fragment);
         units.push(unit);
     }
 
-    let mut omissions = Vec::with_capacity(preview_result.omissions.len());
-    let mut diagnostics = Vec::with_capacity(preview_result.omissions.len());
-
+    let mut capped_unit_index: Option<u64> = None;
     for omission in preview_result.omissions {
+        if capped_unit_index.is_none()
+            && omission.reason == legacy_sheet::SheetOmissionReason::ResourceCap
+            && omission.sheet_index > 0
+        {
+            capped_unit_index = Some(omission.sheet_index as u64);
+        }
         let code = omission.reason.code().to_owned();
         let sanitized = sanitize_diagnostic_message(&omission.message);
         let source_part =
@@ -1886,8 +1967,18 @@ fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractO
             reason: sanitized,
         });
     }
+    omissions.sort_by_key(|o| o.unit_index);
 
-    let partial = preview_result.partial || budget_truncated;
+    if preview_result.capped
+        && let Some(ref cap) = preview_result.terminal_cap
+    {
+        diagnostics.push(cap.to_diagnostic(capped_unit_index));
+    }
+
+    let partial = preview_result.partial
+        || preview_result.capped
+        || preview_result.budget_exhausted
+        || budget_truncated;
     let completeness = if partial {
         Completeness::Partial
     } else {
@@ -1904,9 +1995,89 @@ fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractO
         completeness,
         recovery_used: false,
         truncated: partial,
-        terminal: None,
-        anydoc_calls: 1,
+        terminal: preview_result.terminal_cap,
+        anydoc_calls,
     }
+}
+
+/// Extracts normalized plain cell strings from a budgeted single-table [`RichUnitFragment`].
+///
+/// Accepts a [`RichUnitFragment`] produced by [`budget_unit_fragment_shared`] over a
+/// worksheet preview table. Returns the retained rectangular row grid (`Vec<Vec<String>>`),
+/// normalizing embedded tabs/newlines to single spaces identically to `render_plain_table`.
+/// Performs no I/O and cannot fail.
+fn extract_retained_table_rows(fragment: &RichUnitFragment) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for block in &fragment.blocks {
+        if let RichBlock::Table(table) = block {
+            for row in table.headers.iter().chain(table.rows.iter()) {
+                let values: Vec<String> = row
+                    .iter()
+                    .map(|cell| {
+                        if cell.is_covered {
+                            String::new()
+                        } else {
+                            let cell_frag = RichUnitFragment {
+                                unit_index: fragment.unit_index,
+                                blocks: vec![RichBlock::Paragraph(cell.inlines.clone())],
+                                notes: Vec::new(),
+                                suppress_marker: true,
+                            };
+                            render_plain_fragment(&cell_frag).replace(['\t', '\n'], " ")
+                        }
+                    })
+                    .collect();
+                rows.push(values);
+            }
+        }
+    }
+    rows
+}
+
+/// Budgets one [`BoundedSheetPreview`] into a single retained row set enforcing BOTH
+/// [`MAX_UNIT_CHARS`] (65,536 chars per unit) and the shared caller `budget_state`
+/// (`remaining_chars` and `remaining_tokens`, charging `\t`/`\n` separators consistently),
+/// then projects that exact same retained row set into [`ContentUnit`]`::rows`,
+/// [`ContentUnit`]`::text`, and [`RichUnitFragment`].
+///
+/// Accepts `&BoundedSheetPreview` and `&mut DocumentBudgetState`. Returns
+/// `(unit, budgeted_fragment, budget_truncated)` where JSON rows, plain text, and
+/// Markdown table rendering all derive from the exact same retained rows and never exceed
+/// `MAX_UNIT_CHARS` or remaining caller limits. Performs no I/O and cannot fail.
+#[doc(hidden)]
+pub fn project_budgeted_sheet_preview(
+    preview: &BoundedSheetPreview,
+    budget_state: &mut DocumentBudgetState,
+) -> (ContentUnit, RichUnitFragment, bool) {
+    let raw_fragment = bounded_sheet_preview_to_fragment(preview);
+    let budgeted = budget_unit_fragment_shared(&raw_fragment, &[], budget_state);
+    let retained_rows = extract_retained_table_rows(&budgeted.fragment);
+    let mut unit = preview.to_content_unit();
+
+    unit.rows = retained_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, values)| ContentRow {
+            row_index: idx as u64 + 1,
+            values: values.clone(),
+        })
+        .collect();
+    unit.text = if retained_rows.is_empty() {
+        None
+    } else {
+        Some(
+            retained_rows
+                .iter()
+                .map(|row| row.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    if budgeted.telemetry.truncated {
+        unit.completeness = Completeness::Partial;
+    }
+
+    (unit, budgeted.fragment, budgeted.telemetry.truncated)
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,10 +2097,12 @@ fn anydoc_provenance(stage: &str) -> ExtractionProvenance {
     }
 }
 
-/// Reports whether an error message represents a resource, size, entry, expansion, or work cap.
+/// Reports whether an error message represents a resource, size, entry, expansion, retention,
+/// isolation, or work cap.
 ///
-/// Accepts an error message slice. Returns `true` when the message indicates a cap/limit stop.
-/// Performs no I/O and cannot fail.
+/// Accepts an error message slice. Returns `true` when the message indicates a cap/limit stop
+/// across `anydoc`, `archive`, `legacy_office`, or `legacy_sheet` so cap diagnostics are never
+/// degraded to `LegacyFailure`. Performs no I/O and cannot fail.
 fn is_resource_cap_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     lower.contains("resource limit exceeded")
@@ -1937,6 +2110,22 @@ fn is_resource_cap_reason(reason: &str) -> bool {
         || lower.contains("budget exceeded")
         || lower.contains("exceeded entry cap")
         || lower.contains("exceeded byte cap")
+        || lower.contains("exceeds byte cap")
+        || lower.contains("expanded beyond byte cap")
+        || lower.contains("exceeds read cap")
+        || lower.contains("exceeds cap")
+        || lower.contains("size overflow")
+        || lower.contains("retention cap")
+        || lower.contains("isolation copy cap")
+        || lower.contains("legacy_workbook_isolation_cap")
+        || lower.contains("legacy_workbook_retention_cap")
+        || lower.contains("legacy_workbook_cell_cap")
+        || lower.contains("legacy_workbook_vml_cap")
+        || lower.contains("legacy_workbook_record_cap")
+        || lower.contains("legacy_workbook_sst_cap")
+        || lower.contains("legacy_workbook_globals_cap")
+        || lower.contains("legacy_workbook_styles_cap")
+        || lower.contains("legacy_workbook_resource_cap")
         || lower.contains("max_expansion")
         || lower.contains("max_entry_bytes")
         || lower.contains("max_nodes")

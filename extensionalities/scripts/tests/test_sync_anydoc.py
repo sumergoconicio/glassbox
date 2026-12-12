@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -455,13 +456,34 @@ class FixtureCorpusAndDriverTests(IsolatedSandboxTestCase):
             pass_rc = driver.run_record_check_mode("unit-w1", ver_root)
         self.assertEqual(pass_rc, 0)
 
-        # Flip one ID to FAIL and ensure record-check fails
+        # Flip V-AOE-08 to BLOCKED while all other 8 checks + docs/atlas pass -> exit 2 (BLOCKED)
+        verify_blocked = {f"V-AOE-0{i}": "PASS" for i in range(1, 8)}
+        verify_blocked["V-AOE-08"] = "BLOCKED"
+        driver.write_json(
+            verify_dir / "verify_receipt.json",
+            {"overall_status": "BLOCKED", "verification_results": verify_blocked},
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            blocked_rc = driver.run_record_check_mode("unit-w1", ver_root)
+        self.assertEqual(blocked_rc, 2)
+        blocked_receipt = json.loads(
+            (ver_root / "unit-w1" / "record" / "record_check_receipt.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(blocked_receipt["overall_status"], "BLOCKED")
+        self.assertEqual(blocked_receipt["errors"], [])
+        self.assertEqual(blocked_receipt["blocked"], ["V-AOE-08 is BLOCKED"])
+
+        # Flip one ID to FAIL while V-AOE-08 is BLOCKED -> FAIL wins (exit 1)
         driver.write_json(
             dogfood_dir / "dogfood_receipt.json",
             {"overall_status": "FAIL", "verification_results": {"V-AOE-09": "FAIL"}},
         )
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(driver.run_record_check_mode("unit-w1", ver_root), 1)
+        fail_receipt = json.loads(
+            (ver_root / "unit-w1" / "record" / "record_check_receipt.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(fail_receipt["overall_status"], "FAIL")
 
     def test_storyline_references_manifest_fixtures_and_covers_all_gwts(self) -> None:
         """Verify Frank storyline JSON covers AOE-GWT-01..07 and only references known manifest fixture IDs."""
@@ -536,7 +558,18 @@ class FixtureCorpusAndDriverTests(IsolatedSandboxTestCase):
             self.assertIsNotNone(e)
 
     def test_verify_v_aoe_08_delta_and_exit_code_failure_handling(self) -> None:
-        """Verify V-AOE-08 computes delta from artifacts.stripped_bytes and fails on bad exit codes or missing delta."""
+        """Verify V-AOE-08 dual-platform matrix gating (BLOCKED vs PASS), delta computation, and failure handling.
+
+        Parameters:
+          None.
+
+        Returns:
+          None.
+
+        Failure modes:
+          Fails assertion if single-host ARM64 marks PASS without x86-64 evidence, if valid
+          companion x86-64 evidence fails to converge to PASS, or if local failures do not FAIL.
+        """
         ver_root = self.tmp / "v08-root"
         baseline_file = ver_root / "baseline" / "baseline_receipt.json"
         baseline_file.parent.mkdir(parents=True, exist_ok=True)
@@ -564,64 +597,350 @@ class FixtureCorpusAndDriverTests(IsolatedSandboxTestCase):
                 return {"returncode": 2, "elapsed_ms": 12.0, "peak_rss_kib": 16384}
             return {"returncode": 0, "elapsed_ms": 8.5}
 
-        # 1. Clean PASS within budgets
-        with mock.patch.object(driver, "run_cli_scrubbed", side_effect=ok_cli), mock.patch.object(
-            driver, "_measure_stripped_bytes", return_value=22500000
-        ):
+        # 1. Single-host ARM64 (no companion x86-64 receipt) -> BLOCKED with local_status=PASS
+        with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+            driver, "run_cli_scrubbed", side_effect=ok_cli
+        ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22500000):
             res = driver._verify_v_aoe_08(fake_bin, fixtures, ver_root)
-        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["status"], "BLOCKED")
+        self.assertEqual(res["local_status"], "PASS")
+        self.assertEqual(res["platform_matrix"]["current_host"], "linux-arm64")
+        self.assertEqual(res["platform_matrix"]["present"], ["linux-arm64"])
+        self.assertEqual(res["platform_matrix"]["missing"], ["linux-x86_64"])
+        self.assertIn("linux-x86_64", str(res.get("blocked_reason", "")))
         self.assertEqual(res["failures"], [])
         self.assertEqual(res["budget_flags"], [])
         self.assertEqual(res["stripped_binary_bytes"]["baseline"], 22226640)
         self.assertEqual(res["stripped_binary_bytes"]["candidate"], 22500000)
         self.assertEqual(res["stripped_binary_bytes"]["delta_bytes"], 22500000 - 22226640)
 
-        # 2. Target miss (>1.5 MiB delta) is flagged cleanly while status remains PASS
-        with mock.patch.object(driver, "run_cli_scrubbed", side_effect=ok_cli), mock.patch.object(
-            driver, "_measure_stripped_bytes", return_value=22226640 + 2_000_000
-        ):
+        # 2. Target miss (>1.5 MiB delta) on single-host ARM64 flags budget_flags while remaining BLOCKED (local_status=PASS)
+        with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+            driver, "run_cli_scrubbed", side_effect=ok_cli
+        ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22226640 + 2_000_000):
             res_flag = driver._verify_v_aoe_08(fake_bin, fixtures, ver_root)
-        self.assertEqual(res_flag["status"], "PASS")
+        self.assertEqual(res_flag["status"], "BLOCKED")
+        self.assertEqual(res_flag["local_status"], "PASS")
+        self.assertEqual(res_flag["platform_matrix"]["missing"], ["linux-x86_64"])
         self.assertEqual(res_flag["failures"], [])
         self.assertTrue(any("exceeds" in msg for msg in res_flag["budget_flags"]))
 
-        # 3. Missing baseline receipt fails V-AOE-08 (delta_bytes is None)
-        missing_root = self.tmp / "v08-no-baseline"
-        with mock.patch.object(driver, "run_cli_scrubbed", side_effect=ok_cli), mock.patch.object(
-            driver, "_measure_stripped_bytes", return_value=22500000
+        # 3. Failing/malformed companion receipt is ignored (remains BLOCKED)
+        matrix_dir = ver_root / "matrix"
+        matrix_dir.mkdir(parents=True, exist_ok=True)
+        x86_receipt = matrix_dir / "linux-x86_64.json"
+        for bad_content in (
+            "{not-json",
+            json.dumps({"status": "FAIL", "local_status": "FAIL", "failures": ["boom"]}),
+            json.dumps({"status": "BLOCKED", "local_status": "PASS", "failures": ["stale"]}),
         ):
+            x86_receipt.write_text(bad_content, encoding="utf-8")
+            with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+                driver, "run_cli_scrubbed", side_effect=ok_cli
+            ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22500000):
+                res_bad_peer = driver._verify_v_aoe_08(fake_bin, fixtures, ver_root)
+            self.assertEqual(res_bad_peer["status"], "BLOCKED")
+            self.assertEqual(res_bad_peer["platform_matrix"]["missing"], ["linux-x86_64"])
+
+        # 4. Dual-platform convergence: valid x86-64 companion receipt (status=PASS or local_status=PASS + failures=[]) -> PASS
+        for good_payload in (
+            {"status": "PASS"},
+            {"status": "BLOCKED", "local_status": "PASS", "failures": []},
+        ):
+            x86_receipt.write_text(json.dumps(good_payload), encoding="utf-8")
+            with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+                driver, "run_cli_scrubbed", side_effect=ok_cli
+            ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22500000):
+                res_dual = driver._verify_v_aoe_08(fake_bin, fixtures, ver_root)
+            self.assertEqual(res_dual["status"], "PASS")
+            self.assertEqual(res_dual["local_status"], "PASS")
+            self.assertEqual(res_dual["platform_matrix"]["missing"], [])
+            self.assertEqual(res_dual["platform_matrix"]["present"], ["linux-arm64", "linux-x86_64"])
+            self.assertNotIn("blocked_reason", res_dual)
+            self.assertEqual(res_dual["failures"], [])
+
+        # 5. Missing baseline receipt fails V-AOE-08 (status=FAIL, local_status=FAIL, delta_bytes is None)
+        missing_root = self.tmp / "v08-no-baseline"
+        with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+            driver, "run_cli_scrubbed", side_effect=ok_cli
+        ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22500000):
             res_no_base = driver._verify_v_aoe_08(fake_bin, fixtures, missing_root)
         self.assertEqual(res_no_base["status"], "FAIL")
+        self.assertEqual(res_no_base["local_status"], "FAIL")
         self.assertIsNone(res_no_base["stripped_binary_bytes"]["delta_bytes"])
         self.assertTrue(len(res_no_base["failures"]) >= 1)
 
-        # 4. Non-zero exit on timed extraction fails V-AOE-08
+        # 6. Non-zero exit on timed extraction fails V-AOE-08 (even when companion x86-64 receipt exists)
         def failing_timed_cli(_binary: Path, args: list[str], *, measure_rss: bool = False, **_kw: object) -> dict[str, object]:
             if measure_rss:
                 return {"returncode": 0, "elapsed_ms": 10.0, "peak_rss_kib": 12000}
             rc = 1 if "word_rich_docx.bin" in args[1] else 0
             return {"returncode": rc, "elapsed_ms": 5.0}
 
-        with mock.patch.object(driver, "run_cli_scrubbed", side_effect=failing_timed_cli), mock.patch.object(
-            driver, "_measure_stripped_bytes", return_value=22500000
-        ):
+        with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+            driver, "run_cli_scrubbed", side_effect=failing_timed_cli
+        ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22500000):
             res_bad_timed = driver._verify_v_aoe_08(fake_bin, fixtures, ver_root)
         self.assertEqual(res_bad_timed["status"], "FAIL")
+        self.assertEqual(res_bad_timed["local_status"], "FAIL")
         self.assertGreater(res_bad_timed["timings"]["docx"]["failed_runs"], 0)
         self.assertTrue(any("docx" in f for f in res_bad_timed["failures"]))
 
-        # 5. Unexpected exit code (1) on RSS measurement fails V-AOE-08
+        # 7. Unexpected exit code (1) on RSS measurement fails V-AOE-08
         def failing_rss_cli(_binary: Path, _args: list[str], *, measure_rss: bool = False, **_kw: object) -> dict[str, object]:
             if measure_rss:
                 return {"returncode": 1, "elapsed_ms": 10.0, "peak_rss_kib": 12000}
             return {"returncode": 0, "elapsed_ms": 5.0}
 
-        with mock.patch.object(driver, "run_cli_scrubbed", side_effect=failing_rss_cli), mock.patch.object(
-            driver, "_measure_stripped_bytes", return_value=22500000
-        ):
+        with mock.patch.object(driver, "_detect_linux_platform", return_value="linux-arm64"), mock.patch.object(
+            driver, "run_cli_scrubbed", side_effect=failing_rss_cli
+        ), mock.patch.object(driver, "_measure_stripped_bytes", return_value=22500000):
             res_bad_rss = driver._verify_v_aoe_08(fake_bin, fixtures, ver_root)
         self.assertEqual(res_bad_rss["status"], "FAIL")
+        self.assertEqual(res_bad_rss["local_status"], "FAIL")
         self.assertTrue(any("RSS run exited 1" in f for f in res_bad_rss["failures"]))
+
+    def test_detect_linux_platform_and_verify_mode_blocked_exit_code(self) -> None:
+        """Verify `_detect_linux_platform` normalization and `run_verify_mode` exit codes (0 PASS, 1 FAIL, 2 BLOCKED).
+
+        Parameters:
+          None.
+
+        Returns:
+          None.
+
+        Failure modes:
+          Fails assertion if architecture normalization or `run_verify_mode` exit codes diverge.
+        """
+        for sys_name, mach, expected in (
+            ("Linux", "aarch64", "linux-arm64"),
+            ("Linux", "arm64", "linux-arm64"),
+            ("Linux", "x86_64", "linux-x86_64"),
+            ("Linux", "amd64", "linux-x86_64"),
+            ("Darwin", "arm64", "darwin-arm64"),
+        ):
+            with mock.patch.object(driver.platform, "system", return_value=sys_name), mock.patch.object(
+                driver.platform, "machine", return_value=mach
+            ):
+                self.assertEqual(driver._detect_linux_platform(), expected)
+
+        ver_root = self.tmp / "verify-mode-root"
+        fake_bin = (self.tmp / "fake_glassbox").resolve()
+        fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+        fake_corpus = self.tmp / "corpus"
+        fake_corpus.mkdir()
+
+        def run_with_v08_status(v08_status: str, v02_status: str = "PASS") -> tuple[int, dict[str, object]]:
+            run_id = f"rc-{v08_status.lower()}-{v02_status.lower()}"
+            with mock.patch.object(driver, "_ensure_corpus_map", return_value=(fake_corpus, {})), mock.patch.object(
+                driver, "_verify_v_aoe_01", return_value={"id": "V-AOE-01", "status": "PASS"}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_02", return_value={"id": "V-AOE-02", "status": v02_status}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_03", return_value={"id": "V-AOE-03", "status": "PASS"}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_04", return_value={"id": "V-AOE-04", "status": "PASS"}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_05", return_value={"id": "V-AOE-05", "status": "PASS"}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_06", return_value={"id": "V-AOE-06", "status": "PASS"}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_07", return_value={"id": "V-AOE-07", "status": "PASS"}
+            ), mock.patch.object(
+                driver, "_verify_v_aoe_08", return_value={"id": "V-AOE-08", "status": v08_status}
+            ), contextlib.redirect_stdout(io.StringIO()):
+                rc = driver.run_verify_mode(run_id, fake_bin, fake_corpus, ver_root)
+            receipt = json.loads(
+                (ver_root / run_id / "verify" / "verify_receipt.json").read_text(encoding="utf-8")
+            )
+            return rc, receipt
+
+        rc_blocked, rec_blocked = run_with_v08_status("BLOCKED")
+        self.assertEqual(rc_blocked, 2)
+        self.assertEqual(rec_blocked["overall_status"], "BLOCKED")
+
+        rc_pass, rec_pass = run_with_v08_status("PASS")
+        self.assertEqual(rc_pass, 0)
+        self.assertEqual(rec_pass["overall_status"], "PASS")
+
+        rc_fail, rec_fail = run_with_v08_status("BLOCKED", v02_status="FAIL")
+        self.assertEqual(rc_fail, 1)
+        self.assertEqual(rec_fail["overall_status"], "FAIL")
+
+    def test_ensure_private_dir_enforces_0o700_under_permissive_umask(self) -> None:
+        """Verify `_ensure_private_dir` and `_resolve_storyline_args` always enforce `0o700` under umask `0o002`."""
+        old_umask = os.umask(0o002)
+        try:
+            fresh = self.tmp / "nested" / "private_out"
+            returned = driver._ensure_private_dir(fresh)
+            self.assertEqual(returned, fresh)
+            self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
+
+            existing = self.tmp / "preexisting_open"
+            existing.mkdir(mode=0o775)
+            os.chmod(existing, 0o775)
+            driver._ensure_private_dir(existing)
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o700)
+
+            story_out = self.tmp / "storyline_out"
+            resolved = driver._resolve_storyline_args(["--output-dir", "{output_dir}"], {}, story_out)
+            self.assertEqual(resolved, ["--output-dir", str(story_out)])
+            self.assertEqual(stat.S_IMODE(story_out.stat().st_mode), 0o700)
+        finally:
+            os.umask(old_umask)
+
+    def test_measure_peak_rss_kib_isolated_and_fallback(self) -> None:
+        """Verify `_measure_peak_rss_kib` returns a positive integer cleanly via GNU time and wait4 fallback."""
+        probe_bin = Path(shutil.which("true") or sys.executable).resolve()
+        probe_argv = [str(probe_bin)] if probe_bin.name == "true" else [str(probe_bin), "-c", "pass"]
+        env = driver.scrubbed_env()
+
+        rss_primary = driver._measure_peak_rss_kib(probe_argv, env=env, temp_dir=self.tmp)
+        self.assertIsInstance(rss_primary, int)
+        self.assertGreater(rss_primary, 0)
+
+        # Verify non-zero child exit code (e.g., exit 2) still yields clean positive integer RSS.
+        sh_path = shutil.which("sh")
+        if sh_path is not None:
+            rss_nonzero = driver._measure_peak_rss_kib(
+                [str(Path(sh_path).resolve()), "-c", "exit 2"],
+                env=env,
+                temp_dir=self.tmp,
+            )
+            self.assertIsInstance(rss_nonzero, int)
+            self.assertGreater(rss_nonzero, 0)
+
+        # Verify wait4 fallback when /usr/bin/time is unavailable.
+        rss_fallback = driver._measure_peak_rss_kib(
+            probe_argv,
+            env=env,
+            time_bin=self.tmp / "nonexistent-time",
+            temp_dir=self.tmp,
+        )
+        self.assertIsInstance(rss_fallback, int)
+        self.assertGreater(rss_fallback, 0)
+
+    def test_verify_v_aoe_01_fails_when_baseline_receipt_absent_or_mismatched_and_passes_when_matching(
+        self,
+    ) -> None:
+        """Verify AOE-22: `_verify_v_aoe_01` fails without `baseline_receipt.json` and passes only on exact hash match.
+
+        Parameters:
+          None.
+
+        Returns:
+          None.
+
+        Failure modes:
+          Fails assertion if missing, malformed, empty, or mismatched baseline hashes pass `V-AOE-01`.
+        """
+        def fake_subprocess_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if any("sync_anydoc.py" in str(a) for a in argv):
+                return subprocess.CompletedProcess(argv, 0, b"OK: verified\n", b"")
+            return subprocess.CompletedProcess(
+                argv, 0, b"anydoc v0.2.5\n|-- pdf-inspector-stub v0.1.0\n", b""
+            )
+
+        def hash_check(res: dict[str, object]) -> dict[str, object]:
+            checks = res["checks"]
+            assert isinstance(checks, list)
+            for item in checks:
+                if item["name"] == "root_cargo_hashes_unchanged":
+                    return item
+            raise AssertionError("missing root_cargo_hashes_unchanged check")
+
+        # 1. Fresh verification_root lacking baseline/baseline_receipt.json MUST FAIL.
+        fresh_root = self.tmp / "fresh-v01-root"
+        fresh_root.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(driver.subprocess, "run", side_effect=fake_subprocess_run):
+            res_missing = driver._verify_v_aoe_01(fresh_root)
+        chk_missing = hash_check(res_missing)
+        self.assertFalse(chk_missing["pass"])
+        self.assertFalse(chk_missing["baseline_present"])
+        self.assertEqual(res_missing["status"], "FAIL")
+
+        # 2. Present baseline_receipt.json with matching Cargo.toml & Cargo.lock hashes MUST PASS.
+        ok_root = self.tmp / "matching-v01-root"
+        baseline_file = ok_root / "baseline" / "baseline_receipt.json"
+        baseline_file.parent.mkdir(parents=True, exist_ok=True)
+        exact_hashes = {
+            "Cargo.toml": driver.sha256_file(REPO_ROOT / "Cargo.toml"),
+            "Cargo.lock": driver.sha256_file(REPO_ROOT / "Cargo.lock"),
+        }
+        baseline_file.write_text(
+            json.dumps({"schema_version": 1, "root_cargo_hashes": exact_hashes}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(driver.subprocess, "run", side_effect=fake_subprocess_run):
+            res_match = driver._verify_v_aoe_01(ok_root)
+        chk_match = hash_check(res_match)
+        self.assertTrue(chk_match["pass"])
+        self.assertTrue(chk_match["baseline_present"])
+        self.assertEqual(res_match["status"], "PASS")
+
+        # 3. Empty string, missing key, or mismatched hash MUST FAIL even when file exists.
+        for idx, bad_payload in enumerate(
+            [
+                {"root_cargo_hashes": {"Cargo.toml": "", "Cargo.lock": exact_hashes["Cargo.lock"]}},
+                {"root_cargo_hashes": {"Cargo.toml": exact_hashes["Cargo.toml"]}},
+                {"root_cargo_hashes": {"Cargo.toml": "0" * 64, "Cargo.lock": exact_hashes["Cargo.lock"]}},
+                {"root_cargo_hashes": "not-a-dict"},
+            ]
+        ):
+            bad_root = self.tmp / f"bad-v01-root-{idx}"
+            bad_file = bad_root / "baseline" / "baseline_receipt.json"
+            bad_file.parent.mkdir(parents=True, exist_ok=True)
+            bad_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_subprocess_run):
+                res_bad = driver._verify_v_aoe_01(bad_root)
+            chk_bad = hash_check(res_bad)
+            self.assertFalse(chk_bad["pass"], msg=f"case {idx} should fail: {bad_payload}")
+            self.assertTrue(chk_bad["baseline_present"])
+            self.assertEqual(res_bad["status"], "FAIL")
+
+    def test_parse_commonmark_html_helper_nests_lists_properly(self) -> None:
+        """Verify `_parse_commonmark_html` renders CommonMark nested lists without code blocks when installed."""
+        html = driver._parse_commonmark_html("1. Parent\n   1. Child\n")
+        if html is not None:
+            self.assertIn("<ol><li>Parent<ol><li>Child</li></ol></li></ol>", html.replace("\n", ""))
+            self.assertNotIn("<pre", html)
+            self.assertNotIn("<code", html)
+
+    def test_parse_bodymatter_markers_enforces_exact_ascii_space_contract(self) -> None:
+        """Verify `parse_bodymatter_markers` enforces `^ *<!-- bodymatter:v1 (<.*/>) -->$` without stripping tabs or trailing text.
+
+        Parameters:
+          None.
+
+        Returns:
+          None.
+
+        Failure modes:
+          Fails assertion if column-0 or ASCII-space-indented `<page-break/>` markers fail or
+          if tab-indented, trailing-whitespace, or trailing-text markers are accepted.
+        """
+        valid_md = (
+            '  <!-- bodymatter:v1 <page-break number="1"/> -->\n'
+            '<!-- bodymatter:v1 <page-break number="2"/> -->\n'
+            'Normal prose with &lt;!-- bodymatter:v1 <page number="99"/> --&gt;\n'
+        )
+        markers, errs = driver.parse_bodymatter_markers(valid_md)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(markers), 2)
+        self.assertEqual(markers[0]["tag"], "page-break")
+        self.assertEqual(markers[0]["attrib"], {"number": "1"})
+        self.assertEqual(markers[1]["tag"], "page-break")
+        self.assertEqual(markers[1]["attrib"], {"number": "2"})
+
+        for bad_label, bad_line in (
+            ("tab_indented", '\t<!-- bodymatter:v1 <page-break number="1"/> -->\n'),
+            ("trailing_space", '<!-- bodymatter:v1 <page-break number="1"/> --> \n'),
+            ("trailing_text", '<!-- bodymatter:v1 <page-break number="1"/> --> extra\n'),
+            ("leading_text", 'prefix <!-- bodymatter:v1 <page-break number="1"/> -->\n'),
+        ):
+            bad_markers, bad_errs = driver.parse_bodymatter_markers(bad_line)
+            self.assertEqual(bad_markers, [], msg=f"{bad_label} must not parse as valid marker")
+            self.assertEqual(len(bad_errs), 1, msg=f"{bad_label} must produce exactly one syntax error")
 
 
 if __name__ == "__main__":

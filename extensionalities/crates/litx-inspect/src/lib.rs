@@ -66,6 +66,7 @@ pub use json_profile::JsonProfile;
 pub use markdown::Markdown;
 pub use parquet::ParquetProfile;
 pub use pdf::{PdfAnalysis, PdfGeometry};
+pub use reports::ExtractionOutput;
 pub use tables::{DocumentTable, TableCell};
 pub use tabular::DatasetPreview;
 pub use xml_profile::{XmlName, XmlPath, XmlProfile};
@@ -792,6 +793,17 @@ pub fn extract(path: &Path, options: &reports::ExtractOptions) -> reports::Extra
     extract_with_policy(path, options, hashing::HashPolicy::SampledAboveThreshold)
 }
 
+/// Extracts requested native units into an owned [`reports::ExtractionOutput`]
+/// carrying both the canonical report and any private rich Markdown companion.
+///
+/// Accepts a source path and extraction controls. Uses
+/// [`hashing::HashPolicy::SampledAboveThreshold`]. Returns an owned
+/// [`reports::ExtractionOutput`]; all operational failures remain qualified in
+/// report diagnostics.
+pub fn extract_output(path: &Path, options: &reports::ExtractOptions) -> reports::ExtractionOutput {
+    extract_output_with_policy(path, options, hashing::HashPolicy::SampledAboveThreshold)
+}
+
 /// Extracts requested native units using an explicit [`hashing::HashPolicy`].
 ///
 /// Accepts a source path, extraction controls, and a hash policy controlling
@@ -803,9 +815,27 @@ pub fn extract_with_policy(
     options: &reports::ExtractOptions,
     policy: hashing::HashPolicy,
 ) -> reports::ExtractReport {
+    extract_output_with_policy(path, options, policy).into_report()
+}
+
+/// Extracts requested native units with explicit rich-companion ownership using an
+/// explicit [`hashing::HashPolicy`].
+///
+/// Accepts a source path, extraction controls, and a hash policy controlling
+/// full SHA-256 versus sampled fingerprinting for the embedded metadata block.
+/// Returns an owned [`reports::ExtractionOutput`] whose private rich companion
+/// is bound directly to the returned value's lifetime; all operational failures
+/// remain qualified in report diagnostics.
+pub fn extract_output_with_policy(
+    path: &Path,
+    options: &reports::ExtractOptions,
+    policy: hashing::HashPolicy,
+) -> reports::ExtractionOutput {
     match Inspector::with_budget(&options.budget) {
-        Ok(inspector) => inspector.with_hash_policy(policy).extract(path, options),
-        Err(error) => unadmitted_extract(path, options, &error),
+        Ok(inspector) => inspector
+            .with_hash_policy(policy)
+            .extract_output(path, options),
+        Err(error) => unadmitted_extract_output(path, options, &error),
     }
 }
 
@@ -860,23 +890,24 @@ fn unadmitted_metadata(path: &Path, message: &str) -> reports::MetadataReport {
     report
 }
 
-/// Builds a failed extraction report without entering the file reader.
+/// Builds a failed extraction output without entering the file reader.
 ///
 /// Accepts a source path, extraction controls, and an admission diagnostic.
-/// Returns a canonical failed v2 extraction with no fabricated content. Input,
-/// hashing, PDFium, OCR, and artifact stages remain unentered after rejection.
-fn unadmitted_extract(
+/// Returns a canonical failed [`reports::ExtractionOutput`] with no fabricated
+/// content or rich companion. Input, hashing, PDFium, OCR, and artifact stages
+/// remain unentered after rejection.
+fn unadmitted_extract_output(
     path: &Path,
     options: &reports::ExtractOptions,
     message: &str,
-) -> reports::ExtractReport {
+) -> reports::ExtractionOutput {
     let metadata = unadmitted_metadata(path, message);
     let mut legacy = InspectReport {
         source_path: path.to_path_buf(),
         ..InspectReport::default()
     };
     legacy.error("work_budget", message);
-    selection::assemble(metadata, legacy, options)
+    reports::ExtractionOutput::from_report(selection::assemble(metadata, legacy, options))
 }
 
 impl Inspector {
@@ -982,23 +1013,27 @@ impl Inspector {
         finalize_public_inspection(report)
     }
 
-    /// Extracts native units through the canonical reader and owned OCR session.
+    /// Extracts native units through the canonical reader and owned OCR session,
+    /// returning an owned [`reports::ExtractionOutput`] with explicit rich-companion
+    /// ownership.
     ///
     /// Accepts a source path and extraction controls. Admits regular files once through
     /// no-follow opening and carries that single pinned descriptor across metadata hashing,
-    /// format detection, and container extraction without reopening the pathname. Returns a
-    /// typed report with source-order units, honest omissions, and metadata hashed under this
-    /// inspector's configured [`hashing::HashPolicy`]. Rejected inputs (bad paths, link
-    /// components, unopenable or non-regular sources) fail at the metadata stage and never
-    /// reach the native readers. Cancellation, reader, model, safety, and input failures
-    /// remain diagnostics instead of Rust exceptions.
-    pub fn extract(
+    /// format detection, and container extraction without reopening the pathname. Returns an
+    /// owned [`reports::ExtractionOutput`] carrying both the canonical report and any private
+    /// rich Markdown companion. Rejected inputs fail at the metadata stage and never reach
+    /// native readers; operational failures remain diagnostics.
+    pub fn extract_output(
         &mut self,
         path: &Path,
         options: &reports::ExtractOptions,
-    ) -> reports::ExtractReport {
+    ) -> reports::ExtractionOutput {
         if !self.ocr.begin_file() {
-            return unadmitted_extract(path, options, "operation cancelled before file admission");
+            return unadmitted_extract_output(
+                path,
+                options,
+                "operation cancelled before file admission",
+            );
         }
         let meta_options = reports::InspectOptions {
             thumbnail: options.thumbnail.clone(),
@@ -1054,21 +1089,36 @@ impl Inspector {
         )
     }
 
+    /// Extracts native units through the canonical reader and owned OCR session.
+    ///
+    /// Accepts a source path and extraction controls. Delegates to
+    /// [`Self::extract_output`] and returns its canonical [`reports::ExtractReport`]
+    /// for report-only Rust callers. Rejected inputs fail at the metadata stage and
+    /// operational failures remain diagnostics.
+    pub fn extract(
+        &mut self,
+        path: &Path,
+        options: &reports::ExtractOptions,
+    ) -> reports::ExtractReport {
+        self.extract_output(path, options).into_report()
+    }
+
     /// Extracts native units directly from an already-admitted [`office_admission::PinnedSource`]
-    /// under the shared file lease without reopening its pathname.
+    /// under the shared file lease without reopening its pathname, returning an owned
+    /// [`reports::ExtractionOutput`] carrying any private rich Markdown companion.
     ///
     /// Accepts a validated [`office_admission::PinnedSource`] and [`reports::ExtractOptions`].
     /// Hashes and inspects metadata on a cloned rewound handle, carries the same pinned descriptor
     /// into [`Self::extract_after_metadata`], and always releases the active file lease before
-    /// returning [`reports::ExtractReport`]. Cancellation and admission failures remain diagnostics.
+    /// returning [`reports::ExtractionOutput`]. Cancellation and admission failures remain diagnostics.
     #[doc(hidden)]
-    pub fn extract_pinned_source(
+    pub fn extract_pinned_source_output(
         &mut self,
         source: office_admission::PinnedSource,
         options: &reports::ExtractOptions,
-    ) -> reports::ExtractReport {
+    ) -> reports::ExtractionOutput {
         if !self.ocr.begin_file() {
-            return unadmitted_extract(
+            return unadmitted_extract_output(
                 source.path(),
                 options,
                 "operation cancelled before file admission",
@@ -1083,7 +1133,7 @@ impl Inspector {
             Ok(inspect_source) => inspect_source,
             Err(error) => {
                 self.ocr.end_file();
-                return unadmitted_extract(
+                return unadmitted_extract_output(
                     pinned.path(),
                     options,
                     &format!("failed to clone pinned source handle: {error}"),
@@ -1116,6 +1166,22 @@ impl Inspector {
         )
     }
 
+    /// Extracts native units directly from an already-admitted [`office_admission::PinnedSource`]
+    /// under the shared file lease without reopening its pathname.
+    ///
+    /// Accepts a validated [`office_admission::PinnedSource`] and [`reports::ExtractOptions`].
+    /// Delegates to [`Self::extract_pinned_source_output`] and returns its canonical
+    /// [`reports::ExtractReport`]. Cancellation and admission failures remain diagnostics.
+    #[doc(hidden)]
+    pub fn extract_pinned_source(
+        &mut self,
+        source: office_admission::PinnedSource,
+        options: &reports::ExtractOptions,
+    ) -> reports::ExtractReport {
+        self.extract_pinned_source_output(source, options)
+            .into_report()
+    }
+
     /// Completes extraction after metadata inspection, short-circuiting before `legacy_reader`
     /// whenever source preparation, hashing/rewind, or detection failed, when encryption is
     /// confirmed inaccessible, or when the format is inspect-only (AI models, Apache Arrow /
@@ -1125,7 +1191,7 @@ impl Inspector {
     /// [`hashing::IdentityObservation`], optional admitted [`hashing::PinnedFile`],
     /// [`reports::ExtractOptions`], and `legacy_reader` (`inspect_with_verified_pinned_session`
     /// in production). Releases the active file lease before assembly and returns the finalized
-    /// [`reports::ExtractReport`]. Never panics.
+    /// [`reports::ExtractionOutput`]. Never panics.
     fn extract_after_metadata(
         &mut self,
         mut metadata: reports::MetadataReport,
@@ -1138,7 +1204,7 @@ impl Inspector {
             &InspectOptions,
             &mut images::OcrSession,
         ) -> InspectReport,
-    ) -> reports::ExtractReport {
+    ) -> reports::ExtractionOutput {
         let validated_path = metadata.metadata.identity.path.clone();
         // A source-preparation, hashing/rewind, or detection failure already
         // failed the metadata stage; it must never reach legacy native readers,
@@ -1245,25 +1311,31 @@ impl Inspector {
         } else if legacy.dataset.is_some() || legacy.json.is_some() || legacy.xml.is_some() {
             selection::dataset_fallback(&mut legacy, &options.selection);
         }
-        let mut assembled = selection::assemble(metadata, legacy, options);
+        let mut assembled = selection::assemble_output(metadata, legacy, options);
         if reader_confirmed_encrypted {
-            assembled.metadata.encryption = reports::EncryptionStatus::EncryptedInaccessible;
+            assembled.report.metadata.encryption = reports::EncryptionStatus::EncryptedInaccessible;
         }
         if let Some(outcome) = confirmed_encrypted
             && !matches!(
-                assembled.metadata.extraction_support,
+                assembled.report.metadata.extraction_support,
                 reports::SupportStatus::IdentificationOnly | reports::SupportStatus::Unsupported
             )
         {
-            assembled.status = outcome.operation_status(!assembled.content.units.is_empty());
+            assembled.report.status =
+                outcome.operation_status(!assembled.report.content.units.is_empty());
             assembled
+                .report
                 .diagnostics
                 .retain(|diagnostic| diagnostic.code != "encryption");
-            assembled.diagnostics.push(outcome.to_diagnostic(None));
+            assembled
+                .report
+                .diagnostics
+                .push(outcome.to_diagnostic(None));
         }
-        if inspect_only_model_or_arrow && assembled.status == reports::OperationStatus::Unsupported
+        if inspect_only_model_or_arrow
+            && assembled.report.status == reports::OperationStatus::Unsupported
         {
-            assembled.diagnostics.push(reports::Diagnostic {
+            assembled.report.diagnostics.push(reports::Diagnostic {
                 stage: reports::DiagnosticStage::Extraction,
                 severity: reports::DiagnosticSeverity::Info,
                 code: "extract_unsupported_format".to_owned(),
@@ -2268,16 +2340,18 @@ mod session_tests {
                 unit_index: None,
             });
             let calls = AtomicUsize::new(0);
-            let extracted = inspector.extract_after_metadata(
-                meta,
-                None,
-                None,
-                &reports::ExtractOptions::default(),
-                |_path, _pinned, _opts, _ocr| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    InspectReport::default()
-                },
-            );
+            let extracted = inspector
+                .extract_after_metadata(
+                    meta,
+                    None,
+                    None,
+                    &reports::ExtractOptions::default(),
+                    |_path, _pinned, _opts, _ocr| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        InspectReport::default()
+                    },
+                )
+                .into_report();
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 0,
@@ -2318,16 +2392,18 @@ mod session_tests {
         meta.metadata.encryption = reports::EncryptionStatus::EncryptedInaccessible;
 
         let calls = AtomicUsize::new(0);
-        let extracted = inspector.extract_after_metadata(
-            meta,
-            None,
-            None,
-            &reports::ExtractOptions::default(),
-            |_path, _pinned, _opts, _ocr| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                InspectReport::default()
-            },
-        );
+        let extracted = inspector
+            .extract_after_metadata(
+                meta,
+                None,
+                None,
+                &reports::ExtractOptions::default(),
+                |_path, _pinned, _opts, _ocr| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    InspectReport::default()
+                },
+            )
+            .into_report();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,

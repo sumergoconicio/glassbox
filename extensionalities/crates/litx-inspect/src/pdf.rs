@@ -1022,6 +1022,7 @@ fn extract_v2(
                 extract_links: true,
                 output: ExtractionOutputOptions {
                     continue_on_page_error: true,
+                    extract_annotations: true,
                     emit_word_boxes: true,
                     ..Default::default()
                 },
@@ -1530,17 +1531,18 @@ fn pdf_page_to_rich_blocks(
                 });
             }
             stages::Block::Table { header, rows } => {
-                let convert_row = |row: &[stages::Cell]| -> Vec<RichTableCell> {
-                    row.iter()
-                        .map(|cell| table_cell_from_liteparse(page, cell))
-                        .collect()
-                };
+                let convert_row =
+                    |row: &[stages::Cell], include_emphasis: bool| -> Vec<RichTableCell> {
+                        row.iter()
+                            .map(|cell| table_cell_from_liteparse(page, cell, include_emphasis))
+                            .collect()
+                    };
                 let headers = header
                     .as_ref()
-                    .map(|row| vec![convert_row(row)])
+                    .map(|row| vec![convert_row(row, false)])
                     .unwrap_or_default();
                 let body_rows: Vec<Vec<RichTableCell>> =
-                    rows.iter().map(|row| convert_row(row)).collect();
+                    rows.iter().map(|row| convert_row(row, true)).collect();
                 if !headers.is_empty() || !body_rows.is_empty() {
                     out.push(RichBlock::Table(RichTable {
                         headers,
@@ -1551,13 +1553,17 @@ fn pdf_page_to_rich_blocks(
             stages::Block::MergedTable { rows, header_rows } => {
                 let converted: Vec<Vec<RichTableCell>> = rows
                     .iter()
-                    .map(|row| {
+                    .enumerate()
+                    .map(|(row_idx, row)| {
+                        let include_emphasis = row_idx >= *header_rows;
                         row.iter()
                             .map(|cell| {
                                 let inlines = cell_inlines_from_source(
                                     page,
                                     &cell.text,
+                                    cell.bbox.as_ref(),
                                     &cell.text_item_indices,
+                                    include_emphasis,
                                 );
                                 RichTableCell {
                                     inlines,
@@ -1608,21 +1614,49 @@ fn positioned_items_have_link(page: &liteparse::types::ParsedPage, indices: &[us
     })
 }
 
-/// Reconstructs typed [`crate::rich_projection::RichInline`] spans directly from raw source [`liteparse::types::TextItem`]s.
+/// Line-joining policy when reconstructing [`crate::rich_projection::RichInline`] runs across PDF lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineJoinMode {
+    /// Prose blocks: heal soft/hard hyphen wraps and join wrapped lines with spaces.
+    Prose,
+    /// Single-line or wrapped table cells without explicit newlines: join lines with spaces.
+    TableSpace,
+    /// Multi-line table cells with explicit newlines: emit [`crate::rich_projection::RichInline::LineBreak`].
+    TableLineBreak,
+}
+
+/// Lightweight borrowed span view over a [`liteparse::types::TextItem`] or [`liteparse::types::WordBox`].
 ///
-/// Accepts a [`liteparse::types::ParsedPage`], the block's `text_item_indices`, and
-/// `include_emphasis` (`true` for prose/list items, `false` for headings). Expands
-/// merged `style_pieces`, deduplicates repeated item indices while keeping reading
-/// order, heals soft-hyphen line wraps, groups adjacent identically styled spans,
-/// and preserves genuine PDF hyperlinks as typed [`crate::rich_projection::RichInline::Link`]
-/// nodes without reading any upstream-generated Markdown delimiters. Performs no I/O
+/// Carries only the span text slice, bounding coordinates, precomputed [`PdfSpanStyle`],
+/// spacing flags, optional normalized link URI, and original extraction index so word-level
+/// cell expansion avoids cloning parent [`liteparse::types::TextItem`] structs.
+#[derive(Debug, Clone, Copy)]
+struct CellSpan<'a> {
+    text: &'a str,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    style: PdfSpanStyle,
+    followed_by_space: bool,
+    had_ws_before: bool,
+    link: Option<&'a str>,
+    orig_idx: usize,
+}
+
+/// Collects deduplicated non-empty source [`CellSpan`] views in reading order.
+///
+/// Accepts a [`liteparse::types::ParsedPage`], a slice of `text_items` indices, and
+/// `include_emphasis` (`true` for prose/list items, `false` for headings). Deduplicates
+/// repeated indices, expands merged `style_pieces` when present, and records whether an
+/// intervening whitespace-only piece preceded each returned span. Returns the ordered
+/// [`CellSpan`] vector without cloning [`liteparse::types::TextItem`]s. Performs no I/O
 /// and cannot fail.
-fn inlines_from_text_items(
-    page: &liteparse::types::ParsedPage,
+fn collect_text_item_pieces<'a>(
+    page: &'a liteparse::types::ParsedPage,
     indices: &[usize],
     include_emphasis: bool,
-) -> Vec<crate::rich_projection::RichInline> {
-    use crate::rich_projection::RichInline;
+) -> Vec<CellSpan<'a>> {
     use std::collections::HashSet;
 
     if indices.is_empty() || page.text_items.is_empty() {
@@ -1630,7 +1664,7 @@ fn inlines_from_text_items(
     }
 
     let mut seen: HashSet<usize> = HashSet::with_capacity(indices.len());
-    let mut pieces: Vec<(&liteparse::types::TextItem, bool)> = Vec::new();
+    let mut pieces: Vec<CellSpan<'a>> = Vec::new();
     let mut pending_space = false;
 
     for &idx in indices {
@@ -1652,10 +1686,42 @@ fn inlines_from_text_items(
                 }
                 continue;
             }
-            pieces.push((piece, pending_space));
+            let orig_idx = pieces.len();
+            pieces.push(CellSpan {
+                text: piece.text.as_str(),
+                x: piece.x,
+                y: piece.y,
+                width: piece.width,
+                height: piece.height,
+                style: PdfSpanStyle::from_item(piece, include_emphasis),
+                followed_by_space: piece.followed_by_space,
+                had_ws_before: pending_space,
+                link: piece
+                    .link
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty()),
+                orig_idx,
+            });
             pending_space = false;
         }
     }
+
+    pieces
+}
+
+/// Builds typed [`crate::rich_projection::RichInline`] spans from collected [`CellSpan`] views.
+///
+/// Accepts ordered [`CellSpan`] entries (carrying precomputed [`PdfSpanStyle`] flags and
+/// normalized optional link URIs) and [`LineJoinMode`]. Groups adjacent identically styled
+/// and identically linked spans, preserves distinct hyperlink destinations as separate
+/// [`crate::rich_projection::RichInline::Link`] nodes, and keeps unlinked text as plain or
+/// styled spans. Returns the reconstructed inline sequence. Performs no I/O and cannot fail.
+fn build_inlines_from_pieces(
+    pieces: &[CellSpan<'_>],
+    line_join: LineJoinMode,
+) -> Vec<crate::rich_projection::RichInline> {
+    use crate::rich_projection::RichInline;
 
     if pieces.is_empty() {
         return Vec::new();
@@ -1663,69 +1729,82 @@ fn inlines_from_text_items(
 
     let mut out: Vec<RichInline> = Vec::new();
     let mut current_style: Option<PdfSpanStyle> = None;
-    let mut current_link: Option<String> = None;
+    let mut current_link: Option<&str> = None;
     let mut current_text = String::new();
-    let mut prev_piece: Option<&liteparse::types::TextItem> = None;
+    let mut prev_piece: Option<&CellSpan<'_>> = None;
 
-    let flush_group = |out: &mut Vec<RichInline>,
-                       style: PdfSpanStyle,
-                       link: Option<String>,
-                       text: &mut String| {
-        if text.is_empty() {
-            return;
-        }
-        let payload = std::mem::take(text);
-        out.push(wrap_pdf_inline(payload, style, link));
-    };
+    let flush_group =
+        |out: &mut Vec<RichInline>, style: PdfSpanStyle, link: Option<&str>, text: &mut String| {
+            if text.is_empty() {
+                return;
+            }
+            let payload = std::mem::take(text);
+            out.push(wrap_pdf_inline(payload, style, link.map(str::to_owned)));
+        };
 
-    for (piece, had_ws_item) in pieces {
-        let clean = collapse_whitespace_trimmed(&piece.text);
+    for piece in pieces {
+        let clean = collapse_whitespace_trimmed(piece.text);
         if clean.is_empty() {
             continue;
         }
-        let style = PdfSpanStyle::from_item(piece, include_emphasis);
-        let link = piece
-            .link
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned);
+        let style = piece.style;
+        let link = piece.link.map(str::trim).filter(|url| !url.is_empty());
 
         let same_group = current_style == Some(style) && current_link == link;
         if let Some(prev) = prev_piece {
             let line_h = prev.height.max(piece.height).max(8.0);
             let different_line = (piece.y - prev.y).abs() > line_h * 0.5;
             if different_line {
-                if same_group && is_soft_hyphen_join(&current_text, &clean) {
-                    current_text.pop();
-                    current_text.push_str(&clean);
-                    prev_piece = Some(piece);
-                    continue;
-                }
-                if same_group && is_hard_hyphen_join(&current_text, &clean) {
-                    current_text.push_str(&clean);
-                    prev_piece = Some(piece);
-                    continue;
-                }
-                if same_group {
-                    current_text.push(' ');
-                    current_text.push_str(&clean);
-                } else {
-                    flush_group(
-                        &mut out,
-                        current_style.unwrap_or_default(),
-                        current_link.take(),
-                        &mut current_text,
-                    );
-                    out.push(RichInline::Text(" ".to_owned()));
-                    current_style = Some(style);
-                    current_link = link;
-                    current_text.push_str(&clean);
+                match line_join {
+                    LineJoinMode::TableLineBreak => {
+                        flush_group(
+                            &mut out,
+                            current_style.unwrap_or_default(),
+                            current_link.take(),
+                            &mut current_text,
+                        );
+                        out.push(RichInline::LineBreak);
+                        current_style = Some(style);
+                        current_link = link;
+                        current_text.push_str(&clean);
+                    }
+                    LineJoinMode::Prose
+                        if same_group && is_soft_hyphen_join(&current_text, &clean) =>
+                    {
+                        current_text.pop();
+                        current_text.push_str(&clean);
+                        prev_piece = Some(piece);
+                        continue;
+                    }
+                    LineJoinMode::Prose
+                        if same_group && is_hard_hyphen_join(&current_text, &clean) =>
+                    {
+                        current_text.push_str(&clean);
+                        prev_piece = Some(piece);
+                        continue;
+                    }
+                    LineJoinMode::Prose | LineJoinMode::TableSpace => {
+                        if same_group {
+                            current_text.push(' ');
+                            current_text.push_str(&clean);
+                        } else {
+                            flush_group(
+                                &mut out,
+                                current_style.unwrap_or_default(),
+                                current_link.take(),
+                                &mut current_text,
+                            );
+                            out.push(RichInline::Text(" ".to_owned()));
+                            current_style = Some(style);
+                            current_link = link;
+                            current_text.push_str(&clean);
+                        }
+                    }
                 }
             } else {
                 let gap = piece.x - (prev.x + prev.width.max(0.0));
                 let threshold = prev.height.min(piece.height).max(1.0) * 0.125;
-                let needs_space = had_ws_item
+                let needs_space = piece.had_ws_before
                     || prev.followed_by_space
                     || prev.text.ends_with(char::is_whitespace)
                     || piece.text.starts_with(char::is_whitespace)
@@ -1762,6 +1841,24 @@ fn inlines_from_text_items(
         flush_group(&mut out, style, current_link.take(), &mut current_text);
     }
     out
+}
+
+/// Reconstructs typed [`crate::rich_projection::RichInline`] spans directly from raw source [`liteparse::types::TextItem`]s.
+///
+/// Accepts a [`liteparse::types::ParsedPage`], the block's `text_item_indices`, and
+/// `include_emphasis` (`true` for prose/list items, `false` for headings). Expands
+/// merged `style_pieces`, deduplicates repeated item indices while keeping reading
+/// order, heals soft-hyphen line wraps, groups adjacent identically styled spans,
+/// and preserves genuine PDF hyperlinks as typed [`crate::rich_projection::RichInline::Link`]
+/// nodes without reading any upstream-generated Markdown delimiters. Performs no I/O
+/// and cannot fail.
+fn inlines_from_text_items(
+    page: &liteparse::types::ParsedPage,
+    indices: &[usize],
+    include_emphasis: bool,
+) -> Vec<crate::rich_projection::RichInline> {
+    let pieces = collect_text_item_pieces(page, indices, include_emphasis);
+    build_inlines_from_pieces(&pieces, LineJoinMode::Prose)
 }
 
 /// Wraps one raw text payload with its typed [`PdfSpanStyle`] and optional hyperlink target.
@@ -1904,68 +2001,473 @@ fn unescape_upstream_inline(raw: &str) -> String {
 
 /// Converts one LiteParse [`stages::Cell`] into a [`crate::rich_projection::RichTableCell`].
 ///
-/// Accepts the parsed page and a table cell. Preserves a hyperlink only when every
-/// referenced source item shares one link target; otherwise keeps literal source text
-/// so `crate::rich_projection` escapes pipes, `<`, and controls safely. Performs no
-/// I/O and cannot fail.
+/// Accepts the parsed page, a table cell, and `include_emphasis` (`false` for header
+/// cells so bold headers do not emit redundant `**` wrappers, `true` for body cells).
+/// Reconstructs per-span linked and unlinked inlines when any referenced source item
+/// or overlapping page link annotation carries a hyperlink while keeping literal text
+/// and cell-level escaping via `crate::rich_projection`. Performs no I/O and cannot fail.
 fn table_cell_from_liteparse(
     page: &liteparse::types::ParsedPage,
     cell: &stages::Cell,
+    include_emphasis: bool,
 ) -> crate::rich_projection::RichTableCell {
-    let inlines = cell_inlines_from_source(page, &cell.text, &cell.text_item_indices);
+    let inlines = cell_inlines_from_source(
+        page,
+        &cell.text,
+        cell.bbox.as_ref(),
+        &cell.text_item_indices,
+        include_emphasis,
+    );
     crate::rich_projection::RichTableCell::from_inlines(inlines)
 }
 
-/// Builds typed cell inlines from raw cell text and its optional source `text_item_indices`.
+/// One page-level PDF link annotation target rectangle in viewport coordinates.
+struct PdfLinkTarget<'a> {
+    rect: &'a liteparse::types::Rect,
+    uri: &'a str,
+    from_quadpoints: bool,
+}
+
+/// Collects all non-empty hyperlink annotation targets from a [`liteparse::types::ParsedPage`].
 ///
-/// Accepts the parsed page, raw cell text, and source item indices. Wraps `raw_text`
-/// in [`crate::rich_projection::RichInline::Link`] only when all valid referenced
-/// source items carry the exact same non-empty link URI; otherwise emits one literal
-/// [`crate::rich_projection::RichInline::Text`] span. Performs no I/O and cannot fail.
+/// Accepts a parsed page. Extracts `"link"` annotations carrying a trimmed non-empty
+/// `uri`, preferring per-line `quadpoint_rects` when present and falling back to `rect`.
+/// Returns a vector of [`PdfLinkTarget`] entries. Performs no I/O and cannot fail.
+fn page_link_targets(page: &liteparse::types::ParsedPage) -> Vec<PdfLinkTarget<'_>> {
+    let Some(annotations) = page.annotations.as_deref() else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    for annot in annotations {
+        if annot.subtype != "link" {
+            continue;
+        }
+        let Some(uri) = annot
+            .uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+        else {
+            continue;
+        };
+        if !annot.quadpoint_rects.is_empty() {
+            for rect in &annot.quadpoint_rects {
+                targets.push(PdfLinkTarget {
+                    rect,
+                    uri,
+                    from_quadpoints: true,
+                });
+            }
+        } else if let Some(rect) = annot.rect.as_ref() {
+            targets.push(PdfLinkTarget {
+                rect,
+                uri,
+                from_quadpoints: false,
+            });
+        }
+    }
+    targets
+}
+
+/// Resolves the hyperlink URI covering a span box in viewport coordinates.
+///
+/// Accepts the span's `(x, y, width, height)` in viewport coordinates and the page's
+/// [`PdfLinkTarget`] slice. Returns the first target URI whose rectangle contains the
+/// span's center point, ignoring unsegmented multi-line union rectangles taller than
+/// `1.8 * height` (mirroring upstream `assign_links`). Performs no I/O and cannot fail.
+fn link_for_box<'a>(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    targets: &[PdfLinkTarget<'a>],
+) -> Option<&'a str> {
+    const MULTILINE_DROP_FACTOR: f32 = 1.8;
+    let cx = x + width / 2.0;
+    let cy = y + height / 2.0;
+    for target in targets {
+        let r = target.rect;
+        if !target.from_quadpoints && height > 0.0 && r.height > MULTILINE_DROP_FACTOR * height {
+            continue;
+        }
+        if cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height {
+            return Some(target.uri);
+        }
+    }
+    None
+}
+
+/// Reports whether a span's center lies inside `bbox` within a small rounding tolerance.
+///
+/// Accepts a candidate span's `(x, y, width, height)` and the target cell's viewport
+/// `bbox`. Returns `true` when the span center falls inside `bbox` expanded by `1.5pt`
+/// to account for rounded table-cell boxes. Performs no I/O and cannot fail.
+fn box_center_in_cell(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    bbox: &liteparse::types::Rect,
+) -> bool {
+    const TOLERANCE_PT: f32 = 1.5;
+    let cx = x + width / 2.0;
+    let cy = y + height / 2.0;
+    cx >= bbox.x - TOLERANCE_PT
+        && cx <= bbox.x + bbox.width + TOLERANCE_PT
+        && cy >= bbox.y - TOLERANCE_PT
+        && cy <= bbox.y + bbox.height + TOLERANCE_PT
+}
+
+/// Expands one [`liteparse::types::TextItem`] into borrowed word- or piece-level [`CellSpan`] views with resolved link URIs.
+///
+/// Accepts a source item, whether a whitespace-only item preceded it, an optional cell
+/// bounding box filter, page [`PdfLinkTarget`] entries, and `include_emphasis`. When
+/// `targets` is non-empty and the item carries `words`, emits lightweight borrowed
+/// [`CellSpan`] views per word without cloning the parent [`liteparse::types::TextItem`]
+/// so links covering only part of a merged PDFium run (or multiple links within one run)
+/// preserve exact per-word URLs. Appends resulting [`CellSpan`] entries into `out` with
+/// monotonically increasing `orig_idx`. Performs no I/O and cannot fail.
+fn push_expanded_cell_item<'a>(
+    item: &'a liteparse::types::TextItem,
+    had_ws_before: bool,
+    bbox_filter: Option<&liteparse::types::Rect>,
+    targets: &[PdfLinkTarget<'a>],
+    include_emphasis: bool,
+    out: &mut Vec<CellSpan<'a>>,
+) {
+    let sub_items: &[liteparse::types::TextItem] = if item.style_pieces.is_empty() {
+        std::slice::from_ref(item)
+    } else {
+        item.style_pieces.as_slice()
+    };
+    let mut pending_ws = had_ws_before;
+    for piece in sub_items {
+        if piece.text.trim().is_empty() {
+            if !out.is_empty() {
+                pending_ws = true;
+            }
+            continue;
+        }
+        let style = PdfSpanStyle::from_item(piece, include_emphasis);
+        let piece_link = piece
+            .link
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        if !targets.is_empty() && !piece.words.is_empty() {
+            for word in &piece.words {
+                if word.text.trim().is_empty() {
+                    if !out.is_empty() {
+                        pending_ws = true;
+                    }
+                    continue;
+                }
+                if let Some(bbox) = bbox_filter
+                    && !box_center_in_cell(word.x, word.y, word.width, word.height, bbox)
+                {
+                    continue;
+                }
+                let link =
+                    link_for_box(word.x, word.y, word.width, word.height, targets).or(piece_link);
+                let orig_idx = out.len();
+                out.push(CellSpan {
+                    text: word.text.as_str(),
+                    x: word.x,
+                    y: word.y,
+                    width: word.width,
+                    height: word.height,
+                    style,
+                    followed_by_space: piece.followed_by_space,
+                    had_ws_before: pending_ws,
+                    link,
+                    orig_idx,
+                });
+                pending_ws = false;
+            }
+        } else {
+            if let Some(bbox) = bbox_filter
+                && !box_center_in_cell(piece.x, piece.y, piece.width, piece.height, bbox)
+            {
+                continue;
+            }
+            let link = piece_link
+                .or_else(|| link_for_box(piece.x, piece.y, piece.width, piece.height, targets));
+            let orig_idx = out.len();
+            out.push(CellSpan {
+                text: piece.text.as_str(),
+                x: piece.x,
+                y: piece.y,
+                width: piece.width,
+                height: piece.height,
+                style,
+                followed_by_space: piece.followed_by_space,
+                had_ws_before: pending_ws,
+                link,
+                orig_idx,
+            });
+            pending_ws = false;
+        }
+    }
+}
+
+/// Sorts table-cell [`CellSpan`] entries into deterministic reading order using strict total-order comparators.
+///
+/// Accepts a mutable slice of [`CellSpan`]s. First orders all spans by the exact total order
+/// `(y.total_cmp, x.total_cmp, orig_idx)`, groups consecutive spans into visual lines where
+/// a new line starts whenever `span.y - line_anchor_y > line_tol` (or either `y` coordinate
+/// is non-finite), and then sorts each visual line strictly by `(x.total_cmp, orig_idx)`.
+/// Every `slice::sort_by` comparator is a mathematical strict weak order, eliminating
+/// transitivity violations and panic risk on arbitrary `f32`/NaN coordinates. Performs no I/O
+/// and cannot fail.
+fn sort_cell_spans(spans: &mut [CellSpan<'_>]) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_by(|a, b| {
+        a.y.total_cmp(&b.y)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+
+    let mut line_start = 0;
+    while line_start < spans.len() {
+        let line_anchor_y = spans[line_start].y;
+        let mut line_max_height = if spans[line_start].height.is_finite() {
+            spans[line_start].height.max(8.0)
+        } else {
+            8.0
+        };
+        let mut line_end = line_start + 1;
+        if line_anchor_y.is_finite() {
+            while line_end < spans.len() {
+                let candidate = &spans[line_end];
+                if !candidate.y.is_finite() {
+                    break;
+                }
+                let candidate_height = if candidate.height.is_finite() {
+                    candidate.height.max(8.0)
+                } else {
+                    8.0
+                };
+                let line_tol = line_max_height.max(candidate_height) * 0.5;
+                if candidate.y - line_anchor_y > line_tol {
+                    break;
+                }
+                line_max_height = line_max_height.max(candidate_height);
+                line_end += 1;
+            }
+        }
+        spans[line_start..line_end].sort_by(|a, b| {
+            a.x.total_cmp(&b.x)
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        });
+        line_start = line_end;
+    }
+}
+
+/// Collects borrowed reading-order [`CellSpan`] views for one table cell with resolved per-span hyperlinks.
+///
+/// Accepts the parsed page, optional cell `bbox`, `item_indices`, page link `targets`, and
+/// `include_emphasis`. Prefers `item_indices` when populated; when `item_indices` is empty
+/// and `bbox` is present, selects word/piece spans whose centers fall within `bbox` and
+/// sorts them top-to-bottom, left-to-right via [`sort_cell_spans`]. Returns borrowed
+/// [`CellSpan`] entries without cloning [`liteparse::types::TextItem`]s. Performs no I/O
+/// and cannot fail.
+fn collect_cell_pieces<'a>(
+    page: &'a liteparse::types::ParsedPage,
+    cell_bbox: Option<&liteparse::types::Rect>,
+    item_indices: &[usize],
+    targets: &[PdfLinkTarget<'a>],
+    include_emphasis: bool,
+) -> Vec<CellSpan<'a>> {
+    use std::collections::HashSet;
+
+    let mut spans: Vec<CellSpan<'a>> = Vec::new();
+    if !item_indices.is_empty() {
+        let mut seen: HashSet<usize> = HashSet::with_capacity(item_indices.len());
+        let mut pending_ws = false;
+        for &idx in item_indices {
+            if !seen.insert(idx) {
+                continue;
+            }
+            let Some(item) = page.text_items.get(idx) else {
+                continue;
+            };
+            if item.text.trim().is_empty() && item.style_pieces.is_empty() {
+                if !spans.is_empty() {
+                    pending_ws = true;
+                }
+                continue;
+            }
+            push_expanded_cell_item(
+                item,
+                pending_ws,
+                None,
+                targets,
+                include_emphasis,
+                &mut spans,
+            );
+            pending_ws = false;
+        }
+        return spans;
+    }
+
+    let Some(bbox) = cell_bbox else {
+        return spans;
+    };
+    for item in &page.text_items {
+        push_expanded_cell_item(
+            item,
+            false,
+            Some(bbox),
+            targets,
+            include_emphasis,
+            &mut spans,
+        );
+    }
+    sort_cell_spans(&mut spans);
+    spans
+}
+
+/// Reports whether the non-whitespace characters across `pieces` match `raw_text` identically.
+///
+/// Accepts collected [`CellSpan`]s and the table cell's raw text. Returns `true` when
+/// every non-whitespace Unicode scalar matches in exact order, permitting minor
+/// inter-span spacing differences while rejecting straddling items shared with adjacent
+/// columns. Performs no I/O and cannot fail.
+fn pieces_match_raw_text(pieces: &[CellSpan<'_>], raw_text: &str) -> bool {
+    let mut piece_chars = pieces
+        .iter()
+        .flat_map(|piece| piece.text.chars().filter(|ch| !ch.is_whitespace()));
+    let mut raw_chars = raw_text.chars().filter(|ch| !ch.is_whitespace());
+    loop {
+        match (piece_chars.next(), raw_chars.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Finds the first contiguous sub-slice of `pieces` whose non-whitespace characters match `raw_text`.
+///
+/// Accepts collected [`CellSpan`]s and the cell's raw text. Used when a merged
+/// [`liteparse::types::TextItem`] straddled adjacent columns and was split by the
+/// table classifier so only the sub-slice belonging to this cell is projected.
+/// Returns `Some(sub_slice)` on an exact non-whitespace match, else `None`.
+/// Performs no I/O and cannot fail.
+fn find_matching_piece_slice<'a, 'b>(
+    pieces: &'b [CellSpan<'a>],
+    raw_text: &str,
+) -> Option<&'b [CellSpan<'a>]> {
+    let target: Vec<char> = raw_text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if target.is_empty() {
+        return None;
+    }
+    for start in 0..pieces.len() {
+        let mut matched = 0usize;
+        for (offset, piece) in pieces[start..].iter().enumerate() {
+            let mut ok = true;
+            for ch in piece.text.chars().filter(|ch| !ch.is_whitespace()) {
+                if target.get(matched) == Some(&ch) {
+                    matched += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            if matched == target.len() {
+                return Some(&pieces[start..=start + offset]);
+            }
+        }
+    }
+    None
+}
+
+/// Returns the single shared non-empty hyperlink URI when every span in `pieces` carries it.
+///
+/// Accepts collected [`CellSpan`]s. Returns `Some(url)` when `pieces` is non-empty and
+/// every span has the exact same trimmed non-empty `link`, else `None`. Performs no I/O
+/// and cannot fail.
+fn shared_piece_link<'a>(pieces: &[CellSpan<'a>]) -> Option<&'a str> {
+    let mut shared: Option<&'a str> = None;
+    for piece in pieces {
+        let url = piece.link.map(str::trim).filter(|url| !url.is_empty())?;
+        match shared {
+            None => shared = Some(url),
+            Some(existing) if existing == url => {}
+            Some(_) => return None,
+        }
+    }
+    shared
+}
+
+/// Builds typed cell inlines from raw cell text, optional cell `bbox`, and source `text_item_indices`.
+///
+/// Accepts the parsed page, raw cell text, optional cell bounding box, source item
+/// indices, and `include_emphasis`. When any referenced source item, expanded
+/// `style_pieces` entry, or word box overlapping a page `/Link` annotation carries a
+/// hyperlink, reconstructs per-span [`crate::rich_projection::RichInline`] runs so
+/// mixed unlinked/linked prose and multiple distinct link destinations survive inside
+/// the same cell while verifying piece text matches `raw_text` (or a contiguous split
+/// sub-slice) so straddling column items never duplicate neighboring column text.
+/// Falls back to a single shared link when all pieces share one URL, or to literal
+/// [`crate::rich_projection::RichInline::Text`] when unlinked or unaligned. Performs
+/// no I/O and cannot fail.
 fn cell_inlines_from_source(
     page: &liteparse::types::ParsedPage,
     raw_text: &str,
+    cell_bbox: Option<&liteparse::types::Rect>,
     item_indices: &[usize],
+    include_emphasis: bool,
 ) -> Vec<crate::rich_projection::RichInline> {
     use crate::rich_projection::RichInline;
 
     if raw_text.is_empty() {
         return Vec::new();
     }
-    let mut shared_link: Option<&str> = None;
-    let mut all_linked = !item_indices.is_empty();
-    for &idx in item_indices {
-        let Some(item) = page.text_items.get(idx) else {
-            all_linked = false;
-            break;
-        };
-        let Some(url) = item
-            .link
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-        else {
-            all_linked = false;
-            break;
-        };
-        match shared_link {
-            None => shared_link = Some(url),
-            Some(existing) if existing == url => {}
-            Some(_) => {
-                all_linked = false;
-                break;
-            }
+    let targets = page_link_targets(page);
+    let has_item_links = positioned_items_have_link(page, item_indices);
+    if !has_item_links && targets.is_empty() {
+        return vec![RichInline::Text(raw_text.to_owned())];
+    }
+    let pieces = collect_cell_pieces(page, cell_bbox, item_indices, &targets, include_emphasis);
+    if pieces.is_empty() {
+        return vec![RichInline::Text(raw_text.to_owned())];
+    }
+    let any_piece_linked = pieces
+        .iter()
+        .any(|piece| piece.link.is_some_and(|u| !u.trim().is_empty()));
+    if !any_piece_linked {
+        return vec![RichInline::Text(raw_text.to_owned())];
+    }
+    let line_join = if raw_text.contains('\n') {
+        LineJoinMode::TableLineBreak
+    } else {
+        LineJoinMode::TableSpace
+    };
+    if pieces_match_raw_text(&pieces, raw_text) {
+        let reconstructed = build_inlines_from_pieces(&pieces, line_join);
+        if !reconstructed.is_empty() {
+            return reconstructed;
+        }
+    } else if let Some(sub_slice) = find_matching_piece_slice(&pieces, raw_text) {
+        let matched = build_inlines_from_pieces(sub_slice, line_join);
+        if !matched.is_empty() {
+            return matched;
         }
     }
-    if all_linked && let Some(url) = shared_link {
-        vec![RichInline::Link {
+    if let Some(url) = shared_piece_link(&pieces) {
+        return vec![RichInline::Link {
             text: vec![RichInline::Text(raw_text.to_owned())],
             url: url.to_owned(),
             title: None,
-        }]
-    } else {
-        vec![RichInline::Text(raw_text.to_owned())]
+        }];
     }
+    vec![RichInline::Text(raw_text.to_owned())]
 }
 
 /// Removes a leading list `marker` and following whitespace from reconstructed list-item inlines.
@@ -3912,7 +4414,7 @@ mod tests {
         use crate::reports::{
             ContentOrigin, ExtractOptions, MetadataReport, NativeUnit, OperationStatus,
         };
-        use crate::selection::{assemble, render_markdown_full, render_markdown_with_options};
+        use crate::selection::assemble_output;
         use liteparse::types::{Page, TextItem};
 
         let make_item = |text: &str,
@@ -4062,10 +4564,11 @@ mod tests {
         };
         legacy.counts.pages = Some(3);
 
-        let assembled = assemble(metadata, legacy, &ExtractOptions::default());
-        assert_eq!(assembled.status, OperationStatus::Complete);
+        let assembled = assemble_output(metadata, legacy, &ExtractOptions::default());
+        assert_eq!(assembled.report.status, OperationStatus::Complete);
         // Spatial ContentUnit.text must remain byte-identical to `stages::project`.
         let actual_spatial: Vec<&str> = assembled
+            .report
             .content
             .units
             .iter()
@@ -4073,7 +4576,7 @@ mod tests {
             .collect();
         assert_eq!(actual_spatial, baseline_spatial);
 
-        let md = render_markdown_full(&assembled, true, true);
+        let md = assembled.render_markdown_full(true, true);
         assert!(
             md.contains(
                 "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->"
@@ -4119,7 +4622,7 @@ mod tests {
             "expected escaped forged comment:\n{md}"
         );
         // `--no-markers` strips only bodymatter comments while preserving identical body blocks.
-        let no_markers = render_markdown_with_options(&assembled, false);
+        let no_markers = assembled.render_markdown_full(false, true);
         assert!(!no_markers.contains("<!-- bodymatter:v1"));
         assert!(no_markers.contains("# Executive Overview"));
         assert!(no_markers.contains("\\# Not an OCR Heading"));
@@ -4249,6 +4752,550 @@ mod tests {
         assert!(
             rendered.contains("- Parent item\n  3. Nested # literal"),
             "nested list structure should preserve parent/child ordering:\n{rendered}"
+        );
+    }
+
+    /// Verifies PDF table cells (`Block::Table` and `Block::MergedTable`) preserve
+    /// mixed linked/unlinked spans, merged `style_pieces` links, multiple distinct
+    /// URLs in one cell, pipe/`<`/destination escaping, and straddling-item column splits.
+    ///
+    /// Accepts no parameters. Exercises [`pdf_page_to_rich_blocks`] and
+    /// [`crate::rich_projection::render_rich_fragment`] directly against synthetic
+    /// [`liteparse::types::ParsedPage`] items. Panics if links are dropped, plain prose
+    /// is falsely linked, escaping leaks, or split columns duplicate text.
+    #[test]
+    fn pdf_table_cells_preserve_mixed_links_multiple_urls_escaping_and_split_columns() {
+        use crate::rich_projection::{RichUnitFragment, render_rich_fragment};
+        use liteparse::stages::{Block, Cell, PositionedBlock, SpanCell};
+        use liteparse::types::{ParsedPage, Rect, Region, TextItem};
+
+        let make_piece = |text: &str, x: f32, y: f32, link: Option<&str>| TextItem {
+            text: text.to_owned(),
+            x,
+            y,
+            width: text.chars().count() as f32 * 6.5,
+            height: 12.0,
+            font_name: Some("Helvetica".to_owned()),
+            font_size: Some(12.0),
+            link: link.map(str::to_owned),
+            ..TextItem::default()
+        };
+
+        // Item 0: merged item with style_pieces mixing plain + linked + plain text.
+        let mut merged_mixed = make_piece("See Docs for details", 200.0, 200.0, None);
+        merged_mixed.style_pieces = vec![
+            make_piece("See", 200.0, 200.0, None),
+            make_piece("Docs", 224.0, 200.0, Some("https://example.invalid/docs")),
+            make_piece("for details", 254.0, 200.0, None),
+        ];
+
+        // Items 1 & 2: two distinct URLs in the same cell.
+        let alpha = make_piece("Alpha", 200.0, 225.0, Some("https://example.invalid/a"));
+        let beta = make_piece("Beta", 240.0, 225.0, Some("https://example.invalid/b"));
+
+        // Items 3 & 4: pipe + `<` literal plus link with spaces/parens/pipe in destination.
+        let pipe_prefix = make_piece("Pipe | <x>", 200.0, 250.0, None);
+        let escaped_link = make_piece(
+            "Spec | v1",
+            272.0,
+            250.0,
+            Some("https://example.invalid/spec (1)|v2"),
+        );
+
+        // Item 5: straddling merged item split across two columns by table recovery.
+        let mut straddling = make_piece("LeftCol RightCol", 50.0, 275.0, None);
+        straddling.style_pieces = vec![
+            make_piece("LeftCol", 50.0, 275.0, Some("https://example.invalid/left")),
+            make_piece("RightCol", 200.0, 275.0, None),
+        ];
+
+        let page = ParsedPage {
+            page_number: 1,
+            page_label: None,
+            page_width: 600.0,
+            page_height: 800.0,
+            content_bounds: None,
+            text: String::new(),
+            markdown: String::new(),
+            text_items: vec![
+                merged_mixed,
+                alpha,
+                beta,
+                pipe_prefix,
+                escaped_link,
+                straddling,
+            ],
+            projected_lines: Vec::new(),
+            regions: Region::default(),
+            graphics: Vec::new(),
+            vector_graphics: None,
+            figures: Vec::new(),
+            projected_item_frames: Vec::new(),
+            model_tables: Vec::new(),
+            model_classes: Vec::new(),
+            model_blocks: Vec::new(),
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            complexity: None,
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            blocks: None,
+            ocr_deskew: None,
+        };
+
+        let unit_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 12.0,
+        };
+        let mut merged_cell = SpanCell::new("Alpha Beta");
+        merged_cell.text_item_indices = vec![1, 2];
+        let mut merged_escaped_cell = SpanCell::new("Pipe | <x> Spec | v1");
+        merged_escaped_cell.text_item_indices = vec![3, 4];
+
+        let blocks = vec![
+            PositionedBlock::unlocated(Block::Table {
+                header: Some(vec![Cell::from("Case"), Cell::from("Content")]),
+                rows: vec![
+                    vec![
+                        Cell::from("Mixed"),
+                        Cell::sourced("See Docs for details", unit_rect.clone(), vec![0]),
+                    ],
+                    vec![
+                        Cell::from("Dual"),
+                        Cell::sourced("Alpha Beta", unit_rect.clone(), vec![1, 2]),
+                    ],
+                    vec![
+                        Cell::sourced("LeftCol", unit_rect.clone(), vec![5]),
+                        Cell::sourced("RightCol", unit_rect, vec![5]),
+                    ],
+                ],
+            }),
+            PositionedBlock::unlocated(Block::MergedTable {
+                header_rows: 1,
+                rows: vec![
+                    vec![SpanCell::new("Links"), SpanCell::new("Escaping")],
+                    vec![merged_cell, merged_escaped_cell],
+                ],
+            }),
+        ];
+
+        let rich = pdf_page_to_rich_blocks(&page, Some(&blocks));
+        let rendered = render_rich_fragment(&RichUnitFragment {
+            unit_index: 1,
+            blocks: rich,
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+
+        assert!(
+            rendered.contains("| Mixed | See [Docs](https://example.invalid/docs) for details |"),
+            "mixed cell should link only Docs and keep plain prefix/suffix unlinked:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "| Dual | [Alpha](https://example.invalid/a) [Beta](https://example.invalid/b) |"
+            ),
+            "dual-link cell should preserve both distinct destinations:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("| [LeftCol](https://example.invalid/left) | RightCol |"),
+            "straddling split item must project only each column's sub-slice:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "| [Alpha](https://example.invalid/a) [Beta](https://example.invalid/b) | Pipe \\| &lt;x> [Spec \\| v1](https://example.invalid/spec%20%281%29%7Cv2) |"
+            ),
+            "MergedTable should preserve multi-links and escape pipes, `<`, and URLs:\n{rendered}"
+        );
+    }
+
+    /// Verifies end-to-end PDFium extraction (`extract_v2` -> `assemble_output` ->
+    /// `render_markdown_full`) preserves mixed unlinked/linked spans, multiple
+    /// distinct link URLs in one cell, and cell-level pipe/`<`/destination escaping.
+    ///
+    /// Accepts no parameters. Constructs a real 1-page PDF 1.7 document with `/Link`
+    /// annotations aligned over table-cell spans, runs [`extract_v2`] and
+    /// [`crate::selection::assemble_output`], and asserts rendered GFM output.
+    /// Panics if PDFium/LiteParse extraction drops cell links, links plain prose,
+    /// or leaks unescaped pipes/HTML/destinations.
+    #[test]
+    fn pdf_extract_v2_table_cells_preserve_mixed_links_and_multiple_urls() {
+        use crate::reports::{ExtractOptions, MetadataReport, NativeSelection, OperationStatus};
+        use crate::selection::assemble_output;
+
+        let escape_pdf = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)")
+        };
+        let page_content = format!(
+            concat!(
+                "BT /F2 12 Tf 50 650 Td ({}) Tj ET\n",
+                "BT /F2 12 Tf 200 650 Td ({}) Tj ET\n",
+                "BT /F2 12 Tf 420 650 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 50 625 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 200 625 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 226 625 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 258 625 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 420 625 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 50 600 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 200 600 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 236 600 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 420 600 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 50 575 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 200 575 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 259 575 Td ({}) Tj ET\n",
+                "BT /F1 12 Tf 420 575 Td ({}) Tj ET\n",
+            ),
+            escape_pdf("Kind"),
+            escape_pdf("Reference"),
+            escape_pdf("Status"),
+            escape_pdf("Mixed"),
+            escape_pdf("See"),
+            escape_pdf("Docs"),
+            escape_pdf("for details"),
+            escape_pdf("Active"),
+            escape_pdf("Dual"),
+            escape_pdf("Alpha"),
+            escape_pdf("Beta"),
+            escape_pdf("OK"),
+            escape_pdf("Escaped"),
+            escape_pdf("Note | <x>"),
+            escape_pdf("Ref"),
+            escape_pdf("Safe"),
+        );
+        let resources = "<< /Font << /F1 3 0 R /F2 4 0 R >> >>";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+            format!(
+                "<< /Length {} >>\nstream\n{page_content}endstream",
+                page_content.len()
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 5 0 R /Annots [7 0 R 8 0 R 9 0 R 10 0 R] >>"
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [224 622 255 638] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+                escape_pdf("https://example.invalid/docs")
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [198 597 233 613] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+                escape_pdf("https://example.invalid/a")
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [234 597 263 613] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+                escape_pdf("https://example.invalid/b")
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [257 572 281 588] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
+                escape_pdf("https://example.invalid/ref (1)|x")
+            )
+            .into_bytes(),
+        ];
+        let mut pdf_bytes = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = vec![0usize];
+        for (idx, obj) in objects.iter().enumerate() {
+            offsets.push(pdf_bytes.len());
+            pdf_bytes.extend(format!("{} 0 obj\n", idx + 1).into_bytes());
+            pdf_bytes.extend(obj);
+            pdf_bytes.extend(b"\nendobj\n");
+        }
+        let xref = pdf_bytes.len();
+        pdf_bytes.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
+        for offset in &offsets[1..] {
+            pdf_bytes.extend(format!("{offset:010} 00000 n \n").into_bytes());
+        }
+        pdf_bytes.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .into_bytes(),
+        );
+
+        let mut legacy = InspectReport::default();
+        let options = InspectOptions {
+            identify: false,
+            native_selection: Some(NativeSelection::All),
+            ..InspectOptions::default()
+        };
+        let mut ocr = crate::images::OcrSession::default();
+        extract_v2(pdf_bytes, &mut legacy, &options, &mut ocr).expect("extract_v2 succeeds");
+
+        let mut metadata = MetadataReport::default();
+        metadata.metadata.status = OperationStatus::Complete;
+        let assembled = assemble_output(metadata, legacy, &ExtractOptions::default());
+        assert_eq!(assembled.report.status, OperationStatus::Complete);
+
+        let md = assembled.render_markdown_full(true, true);
+        assert!(
+            md.contains("| Kind | Reference | Status |") && md.contains("| --- | --- | --- |"),
+            "expected GFM pipe table header:\n{md}"
+        );
+        assert!(
+            md.contains(
+                "| Mixed | See [Docs](https://example.invalid/docs) for details | Active |"
+            ),
+            "mixed unlinked + linked + unlinked cell failed:\n{md}"
+        );
+        assert!(
+            !md.contains("[See Docs for details]("),
+            "plain prefix/suffix around linked span must stay unlinked:\n{md}"
+        );
+        assert!(
+            md.contains(
+                "| Dual | [Alpha](https://example.invalid/a) [Beta](https://example.invalid/b) | OK |"
+            ),
+            "multi-link cell with two distinct destinations failed:\n{md}"
+        );
+        assert!(
+            md.contains(
+                "| Escaped | Note \\| &lt;x> [Ref](https://example.invalid/ref%20%281%29%7Cx) | Safe |"
+            ),
+            "table-cell pipe, angle-bracket, and destination escaping failed:\n{md}"
+        );
+    }
+
+    /// Verifies [`sort_cell_spans`] and zero-clone [`CellSpan`] word expansion produce
+    /// deterministic reading order for multi-row jittered `y` coordinates, non-transitive
+    /// staircase edge values, and non-finite floats while preserving mixed cell hyperlinks.
+    ///
+    /// Accepts no parameters. Exercises both direct [`sort_cell_spans`] permutation invariance
+    /// (on 3-cycle coordinates where a naive pair-dependent tolerance comparator is non-transitive,
+    /// plus `NaN`/`±inf`/`±0.0` floats) and bbox-based table-cell projection via
+    /// [`pdf_page_to_rich_blocks`] and [`crate::rich_projection::render_rich_fragment`].
+    /// Panics if sort order depends on input permutation, non-finite coordinates panic, or
+    /// multi-row mixed links drift.
+    #[test]
+    fn pdf_table_cell_sort_is_total_order_on_jittered_rows_and_preserves_mixed_links() {
+        use crate::rich_projection::{RichUnitFragment, render_rich_fragment};
+        use liteparse::stages::{Block, Cell, PositionedBlock};
+        use liteparse::types::{DocumentAnnotation, ParsedPage, Rect, Region, TextItem, WordBox};
+
+        let make_span = |text: &'static str, x: f32, y: f32, orig_idx: usize| CellSpan {
+            text,
+            x,
+            y,
+            width: 24.0,
+            height: 12.0,
+            style: PdfSpanStyle::default(),
+            followed_by_space: false,
+            had_ws_before: false,
+            link: None,
+            orig_idx,
+        };
+
+        // 1. Classic non-transitive 3-cycle under naive pair-dependent tolerance (tol = 6.0):
+        //    B(200, 104) < A(260, 100), C(140, 108) < B(200, 104), A(260, 100) < C(140, 108).
+        //    Every permutation must yield the same anchored row-grouped reading order:
+        //    Row 1 (anchor y=100): [B, A]; Row 2 (anchor y=108): [C].
+        let cycle_base = [
+            make_span("R1-right", 260.0, 100.0, 0),
+            make_span("R1-left", 200.0, 104.0, 1),
+            make_span("R2-left", 140.0, 108.0, 2),
+        ];
+        for perm in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut spans: Vec<CellSpan<'_>> = perm.iter().map(|&i| cycle_base[i]).collect();
+            sort_cell_spans(&mut spans);
+            let texts: Vec<&str> = spans.iter().map(|s| s.text).collect();
+            assert_eq!(
+                texts,
+                vec!["R1-left", "R1-right", "R2-left"],
+                "non-transitive 3-cycle permutation {perm:?} drifted"
+            );
+        }
+
+        // 2. Non-finite coordinates and tied (x, y) coordinates must never panic and must
+        //    preserve deterministic `orig_idx` tie-breaking.
+        let mut extreme = vec![
+            make_span("nan-b", 10.0, f32::NAN, 5),
+            make_span("tie-2", 50.0, 100.0, 4),
+            make_span("pos-inf", 20.0, f32::INFINITY, 3),
+            make_span("tie-1", 50.0, 100.0, 1),
+            make_span("neg-zero", 40.0, -0.0, 2),
+            make_span("pos-zero", 60.0, 0.0, 0),
+            make_span("neg-inf", 30.0, f32::NEG_INFINITY, 6),
+        ];
+        sort_cell_spans(&mut extreme);
+        let tie_order: Vec<&str> = extreme
+            .iter()
+            .filter(|s| s.text.starts_with("tie-"))
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(tie_order, vec!["tie-1", "tie-2"]);
+        let zero_order: Vec<&str> = extreme
+            .iter()
+            .filter(|s| s.text.ends_with("-zero"))
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(zero_order, vec!["neg-zero", "pos-zero"]);
+
+        // 3. End-to-end multi-row table cell with slightly jittered `y` values, scrambled
+        //    source item/word order, empty `text_item_indices` (forcing bbox collection +
+        //    `sort_cell_spans`), word-box expansion without parent `TextItem` cloning, and
+        //    mixed linked/unlinked spans across two rows.
+        let row2_item = TextItem {
+            text: "Check Spec later".to_owned(),
+            x: 200.0,
+            y: 118.0,
+            width: 100.0,
+            height: 12.0,
+            font_name: Some("Helvetica".to_owned()),
+            font_size: Some(12.0),
+            words: vec![
+                WordBox {
+                    text: "later".to_owned(),
+                    x: 274.0,
+                    y: 120.1,
+                    width: 26.0,
+                    height: 12.0,
+                },
+                WordBox {
+                    text: "Spec".to_owned(),
+                    x: 240.0,
+                    y: 117.8,
+                    width: 28.0,
+                    height: 12.0,
+                },
+                WordBox {
+                    text: "Check".to_owned(),
+                    x: 200.0,
+                    y: 119.3,
+                    width: 34.0,
+                    height: 12.0,
+                },
+            ],
+            ..TextItem::default()
+        };
+        let row1_item = TextItem {
+            text: "See Docs now".to_owned(),
+            x: 200.0,
+            y: 100.0,
+            width: 82.0,
+            height: 12.0,
+            font_name: Some("Helvetica".to_owned()),
+            font_size: Some(12.0),
+            words: vec![
+                WordBox {
+                    text: "now".to_owned(),
+                    x: 260.0,
+                    y: 102.2,
+                    width: 22.0,
+                    height: 12.0,
+                },
+                WordBox {
+                    text: "Docs".to_owned(),
+                    x: 226.0,
+                    y: 100.0,
+                    width: 28.0,
+                    height: 12.0,
+                },
+                WordBox {
+                    text: "See".to_owned(),
+                    x: 200.0,
+                    y: 101.4,
+                    width: 20.0,
+                    height: 12.0,
+                },
+            ],
+            ..TextItem::default()
+        };
+
+        let make_link_annot =
+            |x: f32, y: f32, width: f32, height: f32, uri: &str| DocumentAnnotation {
+                subtype: "link".to_owned(),
+                contents: None,
+                created: None,
+                modified: None,
+                title: None,
+                rect: Some(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }),
+                quadpoint_rects: Vec::new(),
+                uri: Some(uri.to_owned()),
+            };
+
+        let page = ParsedPage {
+            page_number: 1,
+            page_label: None,
+            page_width: 600.0,
+            page_height: 800.0,
+            content_bounds: None,
+            text: String::new(),
+            markdown: String::new(),
+            text_items: vec![row2_item, row1_item],
+            projected_lines: Vec::new(),
+            regions: Region::default(),
+            graphics: Vec::new(),
+            vector_graphics: None,
+            figures: Vec::new(),
+            projected_item_frames: Vec::new(),
+            model_tables: Vec::new(),
+            model_classes: Vec::new(),
+            model_blocks: Vec::new(),
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            complexity: None,
+            annotations: Some(vec![
+                make_link_annot(224.0, 98.0, 32.0, 16.0, "https://example.invalid/docs"),
+                make_link_annot(238.0, 116.0, 32.0, 16.0, "https://example.invalid/spec"),
+            ]),
+            form_fields: None,
+            structure_tree: None,
+            blocks: None,
+            ocr_deskew: None,
+        };
+
+        let cell_bbox = Rect {
+            x: 195.0,
+            y: 96.0,
+            width: 115.0,
+            height: 40.0,
+        };
+        let blocks = vec![PositionedBlock::unlocated(Block::Table {
+            header: Some(vec![Cell::from("Case"), Cell::from("Details")]),
+            rows: vec![vec![
+                Cell::from("MultiRow"),
+                Cell::sourced("See Docs now\nCheck Spec later", cell_bbox, Vec::new()),
+            ]],
+        })];
+
+        let rich = pdf_page_to_rich_blocks(&page, Some(&blocks));
+        let rendered = render_rich_fragment(&RichUnitFragment {
+            unit_index: 1,
+            blocks: rich,
+            notes: Vec::new(),
+            suppress_marker: false,
+        });
+
+        assert!(
+            rendered.contains(
+                "| MultiRow | See [Docs](https://example.invalid/docs) now<br>Check [Spec](https://example.invalid/spec) later |"
+            ),
+            "multi-row jittered table cell should sort deterministically and preserve mixed links:\n{rendered}"
         );
     }
 }

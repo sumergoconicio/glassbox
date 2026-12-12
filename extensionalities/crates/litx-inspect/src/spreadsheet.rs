@@ -120,10 +120,13 @@ pub(crate) fn xlsx_from_file(
     }
     let mut main = None;
     for node in types.children().filter(|n| n.is(CT_NS, "Override")) {
-        let ext = match node.attr("ContentType").unwrap_or("") {
-            XLSX_MAIN_CT => Some("xlsx"),
-            XLSM_MAIN_CT => Some("xlsm"),
-            _ => None,
+        let content_type = node.attr("ContentType").unwrap_or("");
+        let ext = if content_type.eq_ignore_ascii_case(XLSX_MAIN_CT) {
+            Some("xlsx")
+        } else if content_type.eq_ignore_ascii_case(XLSM_MAIN_CT) {
+            Some("xlsm")
+        } else {
+            None
         };
         if let Some(ext) = ext {
             if main.is_some() {
@@ -137,9 +140,10 @@ pub(crate) fn xlsx_from_file(
             main = Some((ext, part));
         }
     }
-    let Some((ext, part)) = main else {
+    let Some((ext, ct_part)) = main else {
         return Err("ZIP package does not declare an XLSX/XLSM workbook main part".into());
     };
+    let part = resolve_canonical_ooxml_workbook_part(&mut archive, &ct_part);
     if part.split('/').any(|p| matches!(p, ".." | "." | "")) || part.contains('\\') {
         return Err("unsafe OOXML main part name".into());
     }
@@ -159,6 +163,27 @@ pub(crate) fn xlsx_from_file(
     );
     office::metadata(&mut archive, report);
     xlsx_from_archive(&mut archive, &root, &part, report, options)
+}
+
+/// Resolves the canonical OOXML workbook part path uniformly via `_rels/.rels` `officeDocument`
+/// relationship first, falling back to the unambiguous `[Content_Types].xml` `<Override>` part.
+///
+/// Accepts the open `archive` and the `[Content_Types].xml` override path `ct_part`. Returns the
+/// canonical package-relative workbook part path. Cannot fail.
+pub(crate) fn resolve_canonical_ooxml_workbook_part(
+    archive: &mut Archive,
+    ct_part: &str,
+) -> String {
+    if archive.names.iter().any(|n| n == "_rels/.rels")
+        && let Ok(Some(rels_bytes)) = archive.read("_rels/.rels")
+        && let Some(target) = crate::legacy_office::extract_office_document_rel(&rels_bytes)
+        && !target.contains('\\')
+        && !target.split('/').any(|c| matches!(c, ".." | "." | ""))
+        && archive.names.iter().any(|n| n == &target)
+    {
+        return target;
+    }
+    ct_part.to_owned()
 }
 
 /// Profiles an OpenDocument Spreadsheet (`.ods`) directly from an already-opened pinned

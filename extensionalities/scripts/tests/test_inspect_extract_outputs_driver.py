@@ -222,6 +222,60 @@ class BodymatterMarkerParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             driver.parse_bodymatter_markers(bad)
 
+    def test_accepts_space_indented_in_list_page_breaks_and_rejects_tabs_double_hyphen_and_forged(
+        self,
+    ) -> None:
+        """Verify `^ *<!-- bodymatter:v1 (<.*/>) -->$` accepts ASCII-space-indented in-list markers and rejects invalid forms.
+
+        Parameters:
+          self: TestCase instance.
+
+        Returns:
+          None after verifying space-indented parsing, tab/trailing-space/forged ignoring, and `--` rejection.
+
+        Failure modes:
+          Raises AssertionError if valid space-indented markers fail or invalid forms match.
+        """
+        markdown = "\n".join(
+            [
+                "- [x] Checked item",
+                "",
+                '  <!-- bodymatter:v1 <page-break number="1"/> -->',
+                "",
+                "  Continuation line",
+                "",
+                "1. Ordered parent",
+                "",
+                '   <!-- bodymatter:v1 <page-break number="2"/> -->',
+                "",
+                "10. Tenth parent",
+                "",
+                '    <!-- bodymatter:v1 <page-break number="3"/> -->',
+                "",
+                '\t<!-- bodymatter:v1 <page-break number="91"/> -->',
+                '  <!-- bodymatter:v1 <page-break number="92"/> --> ',
+                '  &lt;!-- bodymatter:v1 <page-break number="93"/> -->',
+                '&lt;!-- bodymatter:v1 <page number="94" origin="native"/> -->',
+            ]
+        )
+        parsed = driver.parse_bodymatter_markers(markdown)
+        self.assertEqual(
+            [(m["tag"], m["attrib"]) for m in parsed],
+            [
+                ("page-break", {"number": "1"}),
+                ("page-break", {"number": "2"}),
+                ("page-break", {"number": "3"}),
+            ],
+        )
+
+        # Space-indented markers with illegal `--` inside payload must still raise ValueError.
+        for bad in (
+            '  <!-- bodymatter:v1 <sheet number="1" name="Q1--Draft"/> -->\n',
+            '    <!-- bodymatter:v1 <sheet number="1" name="Q1--Draft"/> -->\n',
+        ):
+            with self.assertRaises(ValueError):
+                driver.parse_bodymatter_markers(bad)
+
 
 class MarkerStripEquivalenceTests(unittest.TestCase):
     def test_equivalent_blocks_pass(self) -> None:
@@ -275,6 +329,63 @@ class MarkerStripEquivalenceTests(unittest.TestCase):
         )
         self.assertFalse(ok_bad)
         self.assertIn("with_markers_parse_error", details_bad)
+
+    def test_space_indented_in_list_page_break_strip_equivalence(self) -> None:
+        """Verify strip equivalence accepts space-indented in-list `<page-break/>` markers and rejects tab/forged leaks.
+
+        Parameters:
+          self: TestCase instance.
+
+        Returns:
+          None after asserting positive strip parity and negative double-hyphen/tab rejection.
+
+        Failure modes:
+          Raises AssertionError if space-indented in-list markers break strip equivalence or invalid lines slip through.
+        """
+        with_markers = (
+            "- [x] Checked top-level item\n\n"
+            '  <!-- bodymatter:v1 <page-break number="1"/> -->\n\n'
+            "  Continuation of checked item\n"
+            "  1. Nested ordered child item\n\n"
+            "10. Tenth parent\n\n"
+            '    <!-- bodymatter:v1 <page-break number="2"/> -->\n\n'
+            "    Continuation under tenth parent\n"
+        )
+        without_markers = (
+            "- [x] Checked top-level item\n\n"
+            "  Continuation of checked item\n"
+            "  1. Nested ordered child item\n\n"
+            "10. Tenth parent\n\n"
+            "    Continuation under tenth parent\n"
+        )
+        ok, details = driver.check_marker_strip_equivalence(
+            with_markers, without_markers
+        )
+        self.assertTrue(ok, details)
+        self.assertEqual(details["with_marker_matches_count"], 2)
+        self.assertEqual(details["no_marker_matches_count"], 0)
+        self.assertTrue(details["blocks_equal"])
+
+        # Tab-indented marker line is NOT a valid marker and must NOT be stripped as one.
+        tab_indented = (
+            "- [x] Checked top-level item\n\n"
+            '\t<!-- bodymatter:v1 <page-break number="1"/> -->\n\n'
+            "  Continuation of checked item\n"
+        )
+        ok_tab, details_tab = driver.check_marker_strip_equivalence(
+            tab_indented,
+            "- [x] Checked top-level item\n\n  Continuation of checked item\n",
+        )
+        self.assertFalse(ok_tab, details_tab)
+        self.assertEqual(details_tab["with_marker_matches_count"], 0)
+
+        # Space-indented marker containing `--` must fail parsing.
+        ok_dash, details_dash = driver.check_marker_strip_equivalence(
+            '  <!-- bodymatter:v1 <sheet number="1" name="bad--name"/> -->\n\nAlpha\n',
+            "Alpha\n",
+        )
+        self.assertFalse(ok_dash, details_dash)
+        self.assertIn("with_markers_parse_error", details_dash)
 
 
 class SampledFingerprintOracleTests(SandboxTestCase):

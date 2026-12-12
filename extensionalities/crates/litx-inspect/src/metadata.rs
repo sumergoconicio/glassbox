@@ -1496,8 +1496,16 @@ fn inspect_office_package(
 
     match kind {
         OoxmlMainKind::Xlsb { mime, name } => {
-            let workbook_bin = archive.read(&part)?.ok_or("missing XLSB workbook part")?;
+            let wb_part = crate::legacy_office::resolve_xlsb_workbook_part_from_archive(archive)
+                .map_err(std::io::Error::other)?;
+            let workbook_bin = archive
+                .read(&wb_part)?
+                .ok_or("missing XLSB workbook part")?;
             let directory = crate::legacy_office::parse_xlsb_workbook_directory(&workbook_bin)?;
+            let has_undecodable = directory
+                .entries
+                .iter()
+                .any(crate::legacy_office::SheetDirectoryEntry::is_undecodable_placeholder);
             identify(
                 metadata,
                 "xlsb",
@@ -1513,15 +1521,34 @@ fn inspect_office_package(
                 NativeUnit::Worksheet,
                 Some(directory.entries.len() as u64),
                 FactSource::NativeStructure,
-                Completeness::Exact,
+                if has_undecodable {
+                    Completeness::Partial
+                } else {
+                    Completeness::Exact
+                },
             );
             for entry in &directory.entries {
-                add_schema(
-                    metadata,
-                    SchemaKind::Worksheet,
-                    entry.name.clone(),
-                    FactSource::NativeStructure,
-                );
+                if entry.is_undecodable_placeholder() {
+                    add_diagnostic(
+                        metadata,
+                        DiagnosticStage::Metadata,
+                        DiagnosticSeverity::Warning,
+                        "sheet_directory_entry_unreadable",
+                        format!(
+                            "XLSB worksheet directory entry {} could not be decoded",
+                            entry.index
+                        ),
+                        Some(entry.index as u64),
+                    );
+                    mark_partial(metadata);
+                } else {
+                    add_schema(
+                        metadata,
+                        SchemaKind::Worksheet,
+                        entry.name.clone(),
+                        FactSource::NativeStructure,
+                    );
+                }
             }
             // Legacy XLSB MultiTable shape profiling is intentionally deferred per ADR-002.
             metadata.extraction_support = SupportStatus::Supported;
@@ -1543,7 +1570,12 @@ fn inspect_office_package(
             bucket,
             supported,
         } => {
-            let root = crate::office::read_xml(archive, &part)?;
+            let canonical_part = if matches!(extension, "xlsx" | "xlsm") {
+                crate::spreadsheet::resolve_canonical_ooxml_workbook_part(archive, &part)
+            } else {
+                part
+            };
+            let root = crate::office::read_xml(archive, &canonical_part)?;
             if !root.is(namespace, root_name) {
                 return Err("OOXML main part namespace/root mismatch".into());
             }
@@ -1767,11 +1799,16 @@ fn inspect_ole(
             if let Some(directory) = &inspection.sheet_directory
                 && !matches!(inspection.encrypted, EncryptionState::Locked(_))
             {
-                let completeness = if matches!(inspection.encrypted, EncryptionState::None) {
-                    Completeness::Exact
-                } else {
-                    Completeness::Partial
-                };
+                let has_undecodable = directory
+                    .entries
+                    .iter()
+                    .any(crate::legacy_office::SheetDirectoryEntry::is_undecodable_placeholder);
+                let completeness =
+                    if matches!(inspection.encrypted, EncryptionState::None) && !has_undecodable {
+                        Completeness::Exact
+                    } else {
+                        Completeness::Partial
+                    };
                 add_count(
                     metadata,
                     NativeUnit::Worksheet,
@@ -1780,12 +1817,27 @@ fn inspect_ole(
                     completeness,
                 );
                 for entry in &directory.entries {
-                    add_schema(
-                        metadata,
-                        SchemaKind::Worksheet,
-                        entry.name.clone(),
-                        FactSource::NativeStructure,
-                    );
+                    if entry.is_undecodable_placeholder() {
+                        add_diagnostic(
+                            metadata,
+                            DiagnosticStage::Metadata,
+                            DiagnosticSeverity::Warning,
+                            "sheet_directory_entry_unreadable",
+                            format!(
+                                "BIFF worksheet directory entry {} could not be decoded",
+                                entry.index
+                            ),
+                            Some(entry.index as u64),
+                        );
+                        mark_partial(metadata);
+                    } else {
+                        add_schema(
+                            metadata,
+                            SchemaKind::Worksheet,
+                            entry.name.clone(),
+                            FactSource::NativeStructure,
+                        );
+                    }
                 }
             }
             // Legacy XLS MultiTable shape profiling is intentionally deferred per ADR-002.

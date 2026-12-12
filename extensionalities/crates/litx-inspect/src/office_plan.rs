@@ -8,7 +8,8 @@ use crate::reports::{NativeSelection, NativeUnit};
 use crate::xml::{self, Content, Node};
 use anydoc::model::{Block, CellSlot, Document, Inline, Note, TableKind, inlines_to_plain_text};
 use quick_xml::events::{BytesEnd, BytesStart, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::name::{LocalName, ResolveResult};
+use quick_xml::{NsReader, Reader, Writer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
 use zip::write::SimpleFileOptions;
@@ -24,6 +25,9 @@ pub const EPUB_SPINE_CAP: usize = 4096;
 pub const DOCX_WRAPPER_DEPTH_CAP: usize = 32;
 /// Hard per-unit Unicode character ceiling enforced during native recovery (65,536).
 pub const NATIVE_RECOVERY_UNIT_CHAR_CAP: usize = 65_536;
+/// Hard cumulative uncompressed byte budget across all isolated packages assembled
+/// during one correspondence operation (256 MiB).
+pub const MAX_CUMULATIVE_ISOLATION_BYTES: usize = 256 << 20;
 
 const MAX_ZIP_ENTRIES: usize = 4096;
 const MAX_ZIP_ENTRY_BYTES: u64 = 16 << 20;
@@ -130,6 +134,8 @@ pub struct PlannedSourceUnit {
     pub marker_index: Option<usize>,
     /// Optional human label (slide title/name, chapter href, table name).
     pub label: Option<String>,
+    /// Optional rich list-rendering context preserved independently of 1:1 source identity.
+    pub list_context: Option<crate::rich_projection::RichListContext>,
     /// Readiness or omission status for this source unit.
     pub status: PlannedUnitStatus,
 }
@@ -264,6 +270,8 @@ pub struct CorrespondenceBinding {
     pub marker_index: Option<usize>,
     /// Optional human label (slide title/name, chapter href, table name).
     pub label: Option<String>,
+    /// Optional rich list-rendering context preserved independently of 1:1 source identity.
+    pub list_context: Option<crate::rich_projection::RichListContext>,
     /// Verified binding, omission, or ambiguity outcome.
     pub outcome: CorrespondenceOutcome,
 }
@@ -281,6 +289,7 @@ impl CorrespondenceBinding {
             notes_part: unit.notes_part.clone(),
             marker_index: unit.marker_index,
             label: unit.label.clone(),
+            list_context: unit.list_context.clone(),
             outcome,
         }
     }
@@ -295,6 +304,80 @@ pub struct CorrespondenceReport {
     pub plan: SourcePlan,
     /// Per-selected-unit correspondence bindings in ascending source order.
     pub bindings: Vec<CorrespondenceBinding>,
+    /// Exact observed count of `anydoc::to_document` invocations executed during correspondence.
+    pub anydoc_calls: usize,
+}
+
+/// Invokes `anydoc::to_document` while recording the exact observed invocation count.
+///
+/// Accepts raw document bytes, target [`anydoc::Format`], and mutable invocation counter.
+/// Increments `*call_count` immediately prior to calling `anydoc::to_document` so every
+/// conversion attempt (whether successful or failing) is accounted for accurately.
+fn invoke_anydoc(
+    bytes: &[u8],
+    format: anydoc::Format,
+    call_count: &mut usize,
+) -> Result<Document, anydoc::ConvertError> {
+    *call_count += 1;
+    anydoc::to_document(bytes, format)
+}
+
+/// Cumulative uncompressed byte budget enforced across all isolated packages built
+/// during one correspondence call so reused assets cannot amplify memory unboundedly.
+#[derive(Debug, Clone, Copy)]
+struct IsolationBudget {
+    used_bytes: usize,
+    cap_bytes: usize,
+}
+
+impl IsolationBudget {
+    /// Creates a new cumulative isolation budget enforcing `cap_bytes`.
+    ///
+    /// Accepts the hard byte limit. Returns [`IsolationBudget`]. Performs no I/O.
+    fn new(cap_bytes: usize) -> Self {
+        Self {
+            used_bytes: 0,
+            cap_bytes,
+        }
+    }
+
+    /// Checks whether `prospective_bytes` fits within the remaining cumulative budget
+    /// without mutating the counter.
+    ///
+    /// Accepts prospective uncompressed bytes. Returns `Ok(())` when within cap, or a
+    /// resource-cap error message on overflow or cap exhaustion.
+    fn check_prospective(&self, prospective_bytes: usize) -> Result<(), String> {
+        let next = self
+            .used_bytes
+            .checked_add(prospective_bytes)
+            .ok_or_else(|| "cumulative isolation byte cap overflow".to_string())?;
+        if next > self.cap_bytes {
+            return Err(format!(
+                "cumulative isolation byte cap exceeded ({} bytes limit)",
+                self.cap_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserves `actual_bytes` against the cumulative budget prior to writing an isolated ZIP.
+    ///
+    /// Accepts exact uncompressed bytes for one isolated package. Returns `Ok(())` when
+    /// within cap, or a resource-cap error message on overflow or cap exhaustion.
+    fn reserve(&mut self, actual_bytes: usize) -> Result<(), String> {
+        let next = self
+            .used_bytes
+            .checked_add(actual_bytes)
+            .ok_or_else(|| "cumulative isolation byte cap overflow".to_string())?;
+        if next > self.cap_bytes {
+            return Err(format!(
+                "cumulative isolation byte cap exceeded ({} bytes limit)",
+                self.cap_bytes
+            ));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
 }
 
 /// Bounded in-memory ZIP reader honoring Glassbox archive entry and expansion caps.
@@ -302,6 +385,7 @@ struct MemZip<'a> {
     inner: ZipArchive<Cursor<&'a [u8]>>,
     names: Vec<String>,
     name_set: HashSet<String>,
+    entry_sizes: HashMap<String, u64>,
     read_bytes: u64,
 }
 
@@ -326,6 +410,7 @@ impl<'a> MemZip<'a> {
         let mut total_uncompressed = 0u64;
         let mut names = Vec::with_capacity(inner.len());
         let mut name_set = HashSet::with_capacity(inner.len());
+        let mut entry_sizes = HashMap::with_capacity(inner.len());
         for i in 0..inner.len() {
             let entry = inner
                 .by_index_data(i)
@@ -334,8 +419,9 @@ impl<'a> MemZip<'a> {
                 .name()
                 .map_err(|error| format!("invalid ZIP entry name: {error}"))?
                 .into_owned();
+            let size = entry.size();
             total_uncompressed = total_uncompressed
-                .checked_add(entry.size())
+                .checked_add(size)
                 .ok_or_else(|| "ZIP size overflow".to_string())?;
             if total_uncompressed > MAX_ZIP_TOTAL_BYTES {
                 return Err("ZIP total-uncompressed-bytes cap exceeded".into());
@@ -343,12 +429,14 @@ impl<'a> MemZip<'a> {
             if !name_set.insert(name.clone()) {
                 return Err("duplicate ZIP entry names are ambiguous".into());
             }
+            entry_sizes.insert(name.clone(), size);
             names.push(name);
         }
         Ok(Self {
             inner,
             names,
             name_set,
+            entry_sizes,
             read_bytes: 0,
         })
     }
@@ -358,6 +446,36 @@ impl<'a> MemZip<'a> {
     /// Accepts a package-internal entry path. Returns `true` when present.
     fn contains(&self, name: &str) -> bool {
         self.name_set.contains(name)
+    }
+
+    /// Returns the declared uncompressed byte length of `name` from the central directory.
+    ///
+    /// Accepts a package-internal entry path. Returns `Some(bytes)` when present or `None`.
+    fn entry_size(&self, name: &str) -> Option<u64> {
+        self.entry_sizes.get(name).copied()
+    }
+
+    /// Ensures `name` is loaded once into `cache`, reading from the underlying ZIP only on miss.
+    ///
+    /// Accepts a package-internal entry path and shared byte cache. Returns `Ok(true)` when
+    /// the part exists and is cached, `Ok(false)` when absent, or an error on read/cap failure.
+    fn ensure_cached(
+        &mut self,
+        name: &str,
+        cache: &mut HashMap<String, Vec<u8>>,
+    ) -> Result<bool, String> {
+        if cache.contains_key(name) {
+            return Ok(true);
+        }
+        if !self.name_set.contains(name) {
+            return Ok(false);
+        }
+        if let Some(bytes) = self.read(name)? {
+            cache.insert(name.to_string(), bytes);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Reads one ZIP member within per-entry and cumulative byte caps.
@@ -760,11 +878,19 @@ fn read_opc_rels(archive: &mut MemZip<'_>, part: &str) -> Result<Vec<OpcRel>, St
     Ok(out)
 }
 
-/// Writes an in-memory ZIP archive with deterministic options and bounded size/count checks.
+/// Ordered cached shared ZIP entries `(entry_name, bytes, store_uncompressed)`.
+type SharedZipEntries = Vec<(String, Vec<u8>, bool)>;
+
+/// Writes an in-memory ZIP archive with deterministic options after checking per-isolate
+/// and cumulative isolation byte/entry caps BEFORE copying payloads.
 ///
-/// Accepts ordered `(entry_name, bytes, store_uncompressed)` tuples. Returns
-/// the serialized ZIP bytes or an error if isolation caps are exceeded.
-fn build_isolated_zip(entries: &[(&str, &[u8], bool)]) -> Result<Vec<u8>, String> {
+/// Accepts ordered `(entry_name, bytes, store_uncompressed)` tuples and mutable
+/// [`IsolationBudget`]. Returns the serialized ZIP bytes or an error if isolation caps
+/// are exceeded.
+fn build_isolated_zip_budgeted(
+    entries: &[(&str, &[u8], bool)],
+    budget: &mut IsolationBudget,
+) -> Result<Vec<u8>, String> {
     if entries.len() > MAX_ISOLATED_ENTRIES {
         return Err("isolated package entry cap exceeded".into());
     }
@@ -775,6 +901,7 @@ fn build_isolated_zip(entries: &[(&str, &[u8], bool)]) -> Result<Vec<u8>, String
     if total > MAX_ISOLATED_ZIP_BYTES {
         return Err("isolated package byte cap exceeded".into());
     }
+    budget.reserve(total)?;
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let mut seen = HashSet::with_capacity(entries.len());
     for &(name, data, stored) in entries {
@@ -807,11 +934,14 @@ fn build_isolated_zip(entries: &[(&str, &[u8], bool)]) -> Result<Vec<u8>, String
 /// Internal structural descriptor for one planned DOCX source unit.
 #[derive(Debug, Clone)]
 struct DocxUnitMeta {
-    /// 0-based index into top-level collected `<w:p>`/`<w:tbl>` blocks in `<w:body>`.
+    /// 0-based index into [`DocxBodyIndex::block_spans`] for this unit's `<w:p>` or `<w:tbl>`.
     body_block_idx: usize,
     /// When a `<w:p>` is split by explicit `<w:br w:type="page"/>`, the 0-based segment ordinal.
     paragraph_segment: Option<usize>,
-    /// True when the owning `<w:p>` had `<w:numPr>` (possible list item).
+    /// True when isolating this segment must suppress `<w:numPr>` so `anydoc` emits a
+    /// continuation `Block::Paragraph` rather than fabricating a duplicate list bullet.
+    strip_num_pr: bool,
+    /// True when the owning `<w:p>` resolved to a list item.
     has_num_pr: bool,
     /// Normalized plain-text signature extracted directly from source XML.
     expected_text_norm: String,
@@ -819,11 +949,655 @@ struct DocxUnitMeta {
     has_non_text_content: bool,
 }
 
-/// Internal DOCX plan pairing public [`SourcePlan`] with per-unit structural metadata.
+/// Single-pass byte-offset index of a DOCX `<w:body>` and its collected `<w:p>` / `<w:tbl>` blocks.
+#[derive(Debug, Clone)]
+struct DocxBodyIndex {
+    /// Byte offset immediately after the opening `<w:body ...>` tag (`0..body_open_end` is prefix).
+    body_open_end: usize,
+    /// Byte offset immediately before the closing `</w:body>` tag (`body_close_start..` is suffix).
+    body_close_start: usize,
+    /// Exact `(start, end)` byte spans inside `main_bytes` of each collected `<w:p>` or `<w:tbl>`
+    /// in the exact order produced by [`collect_docx_body_blocks`].
+    block_spans: Vec<(usize, usize)>,
+}
+
+/// Internal DOCX plan pairing public [`SourcePlan`] with per-unit structural metadata,
+/// single-pass body byte spans, and the cached raw XML bytes of the main document part.
 struct DocxInternalPlan {
     main_part: String,
+    main_bytes: Vec<u8>,
+    body_index: DocxBodyIndex,
     plan: SourcePlan,
     unit_meta: Vec<DocxUnitMeta>,
+}
+
+/// Number of ECMA-376 WordprocessingML numbering levels (`ilvl` `0..=8`).
+const DOCX_NUMBERING_LEVELS: usize = 9;
+
+/// Resolved heading, list-numbering, and `<w:basedOn>` inheritance metadata from `word/styles.xml`.
+#[derive(Default)]
+struct DocxStyleInfo {
+    heading_styles: HashSet<String>,
+    list_num_ids: HashMap<String, u64>,
+    list_ilvls: HashMap<String, usize>,
+    based_on: HashMap<String, String>,
+    numbering_style_num_ids: HashMap<String, u64>,
+}
+
+/// One resolved WordprocessingML `<w:lvl>` definition inside a numbering instance.
+#[derive(Debug, Clone)]
+struct DocxNumberingLevel {
+    /// `true` for ordered formats (`decimal`, `lowerLetter`, etc.), `false` for bulleted levels.
+    ordered: bool,
+    /// `true` when `<w:numFmt w:val="none"/>` explicitly suppresses list numbering.
+    suppressed: bool,
+    /// Starting ordinal for this level (`<w:start>` or `<w:startOverride>`, default `1`).
+    start: usize,
+    /// Optional `<w:lvlRestart>` threshold (`None` = restart on any shallower level, `Some(0)` = never).
+    restart: Option<u32>,
+    /// Optional paragraph style bound to this level via `<w:lvl><w:pStyle w:val="..."/>`.
+    pstyle: Option<String>,
+}
+
+impl Default for DocxNumberingLevel {
+    /// Returns the default bulleted WordprocessingML level starting at `1`.
+    ///
+    /// Accepts no parameters. Returns default [`DocxNumberingLevel`]. Cannot fail.
+    fn default() -> Self {
+        Self {
+            ordered: false,
+            suppressed: false,
+            start: 1,
+            restart: None,
+            pstyle: None,
+        }
+    }
+}
+
+/// Resolved numbering instance (`<w:num w:numId="...">`) with level overrides applied.
+#[derive(Debug, Clone)]
+struct DocxNumberingInstance {
+    levels: [DocxNumberingLevel; DOCX_NUMBERING_LEVELS],
+}
+
+impl DocxNumberingInstance {
+    /// Finds the level (`ilvl`) bound to `style_id` via `<w:lvl><w:pStyle w:val="..."/>`.
+    ///
+    /// Accepts a paragraph style ID. Returns `Some(ilvl)` on match, else `None`. Cannot fail.
+    fn style_level(&self, style_id: &str) -> Option<usize> {
+        self.levels
+            .iter()
+            .position(|lvl| lvl.pstyle.as_deref() == Some(style_id))
+    }
+}
+
+/// Parsed `word/numbering.xml` instance table keyed by `numId`.
+#[derive(Debug, Default)]
+struct DocxNumbering {
+    instances: HashMap<u64, DocxNumberingInstance>,
+}
+
+impl DocxNumbering {
+    /// Looks up a resolved numbering instance by its `numId`.
+    ///
+    /// Accepts a `numId`. Returns `Some(&DocxNumberingInstance)` when defined, else `None`.
+    fn instance(&self, num_id: u64) -> Option<&DocxNumberingInstance> {
+        self.instances.get(&num_id)
+    }
+}
+
+/// Sequential document-order numbering counters tracking pre-selection 1-based item ordinals
+/// per `(numId, ilvl)` across the entire DOCX body before selection slicing.
+#[derive(Debug, Default)]
+struct DocxNumberingCounters {
+    state: HashMap<u64, DocxNumberingCounterState>,
+}
+
+#[derive(Debug, Default)]
+struct DocxNumberingCounterState {
+    values: [usize; DOCX_NUMBERING_LEVELS],
+    initialized: [bool; DOCX_NUMBERING_LEVELS],
+    restart_pending: [bool; DOCX_NUMBERING_LEVELS],
+}
+
+impl DocxNumberingCounters {
+    /// Advances the counter for `(num_id, ilvl)` and returns its pre-selection 1-based ordinal.
+    ///
+    /// Accepts `num_id`, clamped `ilvl`, and the resolved [`DocxNumberingInstance`].
+    /// Initializes from `<w:start>` / `<w:startOverride>` on first use or pending restart,
+    /// increments sequentially on subsequent items, and schedules restarts on deeper levels
+    /// `> ilvl` honoring `<w:lvlRestart>`. Cannot fail.
+    fn next(&mut self, num_id: u64, ilvl: usize, instance: &DocxNumberingInstance) -> usize {
+        let ilvl = ilvl.min(DOCX_NUMBERING_LEVELS - 1);
+        let entry = self.state.entry(num_id).or_default();
+        let def = &instance.levels[ilvl];
+        if !entry.initialized[ilvl] || entry.restart_pending[ilvl] {
+            entry.values[ilvl] = def.start;
+            entry.initialized[ilvl] = true;
+            entry.restart_pending[ilvl] = false;
+        } else {
+            entry.values[ilvl] = entry.values[ilvl].saturating_add(1);
+        }
+        for (deeper, level_def) in instance.levels.iter().enumerate().skip(ilvl + 1) {
+            let triggered = match level_def.restart {
+                None => true,
+                Some(0) => false,
+                Some(n) => (ilvl as u32) < n,
+            };
+            if triggered {
+                entry.restart_pending[deeper] = true;
+            }
+        }
+        entry.values[ilvl].max(1)
+    }
+}
+
+/// Inspects an optional DOCX `styles.xml` part to identify heading styles, paragraph styles that
+/// inherit `<w:numPr>` list numbering, `<w:basedOn>` chains, and numbering styles (`numStyleLink`).
+///
+/// Accepts a mutable [`MemZip`] and the resolved DOCX main part path. Returns [`DocxStyleInfo`];
+/// missing or unreadable optional styles parts yield an empty [`DocxStyleInfo`].
+fn collect_docx_style_info(archive: &mut MemZip<'_>, main_part: &str) -> DocxStyleInfo {
+    const STYLES_REL_TYPE: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+    let styles_part = read_opc_rels(archive, main_part)
+        .ok()
+        .and_then(|rels| {
+            rels.into_iter()
+                .find(|rel| !rel.external && rel.rel_type == STYLES_REL_TYPE)
+                .and_then(|rel| office::resolve_part(main_part, &rel.target).ok())
+        })
+        .unwrap_or_else(|| "word/styles.xml".to_string());
+    let Ok(styles_root) = archive.read_xml(&styles_part) else {
+        return DocxStyleInfo::default();
+    };
+    if !styles_root.is(office::W, "styles") {
+        return DocxStyleInfo::default();
+    }
+
+    struct RawStyle {
+        based_on: Option<String>,
+        outline_heading: Option<bool>,
+        name_heading: bool,
+        num_id: Option<u64>,
+        ilvl: Option<usize>,
+    }
+
+    let mut raw: HashMap<String, RawStyle> = HashMap::new();
+    let mut numbering_style_num_ids: HashMap<String, u64> = HashMap::new();
+    for style in styles_root.children().filter(|n| n.is(office::W, "style")) {
+        let style_type = style
+            .attr_ns(office::W, "type")
+            .or_else(|| style.attr("type"));
+        let Some(style_id) = style
+            .attr_ns(office::W, "styleId")
+            .or_else(|| style.attr("styleId"))
+        else {
+            continue;
+        };
+        let ppr = style.children().find(|c| c.is(office::W, "pPr"));
+        let num_pr = ppr.and_then(|pr| pr.children().find(|c| c.is(office::W, "numPr")));
+        let num_id = num_pr
+            .and_then(|np| np.children().find(|c| c.is(office::W, "numId")))
+            .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+            .and_then(|v| v.parse::<u64>().ok());
+        if style_type == Some("numbering") {
+            if let Some(id) = num_id {
+                numbering_style_num_ids.insert(style_id.to_string(), id);
+            }
+            continue;
+        }
+        if style_type != Some("paragraph") {
+            continue;
+        }
+        let based_on = style
+            .children()
+            .find(|c| c.is(office::W, "basedOn"))
+            .and_then(|c| c.attr_ns(office::W, "val").or_else(|| c.attr("val")))
+            .map(str::to_string);
+        let style_name = style
+            .children()
+            .find(|c| c.is(office::W, "name"))
+            .and_then(|c| c.attr_ns(office::W, "val").or_else(|| c.attr("val")))
+            .unwrap_or("");
+        let name_heading = is_heading_style_name(style_id) || is_heading_style_name(style_name);
+        let outline_heading = ppr
+            .and_then(|pr| pr.children().find(|c| c.is(office::W, "outlineLvl")))
+            .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(|lvl| lvl < 9);
+        let ilvl = num_pr
+            .and_then(|np| np.children().find(|c| c.is(office::W, "ilvl")))
+            .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+            .and_then(|v| v.parse::<usize>().ok());
+        raw.insert(
+            style_id.to_string(),
+            RawStyle {
+                based_on,
+                outline_heading,
+                name_heading,
+                num_id,
+                ilvl,
+            },
+        );
+    }
+
+    let mut info = DocxStyleInfo {
+        numbering_style_num_ids,
+        ..DocxStyleInfo::default()
+    };
+    for (style_id, entry) in &raw {
+        if let Some(parent) = &entry.based_on {
+            info.based_on.insert(style_id.clone(), parent.clone());
+        }
+        let mut cursor = Some(style_id.as_str());
+        let mut resolved_heading: Option<bool> = None;
+        let mut resolved_num_id: Option<u64> = None;
+        let mut resolved_ilvl: Option<usize> = None;
+        for _ in 0..16 {
+            let Some(id) = cursor else {
+                break;
+            };
+            let Some(cur) = raw.get(id) else {
+                break;
+            };
+            if resolved_heading.is_none() {
+                if let Some(h) = cur.outline_heading {
+                    resolved_heading = Some(h);
+                } else if cur.name_heading {
+                    resolved_heading = Some(true);
+                }
+            }
+            if resolved_num_id.is_none() && cur.num_id.is_some() {
+                resolved_num_id = cur.num_id;
+            }
+            if resolved_ilvl.is_none() && cur.ilvl.is_some() {
+                resolved_ilvl = cur.ilvl;
+            }
+            if resolved_heading.is_some() && resolved_num_id.is_some() && resolved_ilvl.is_some() {
+                break;
+            }
+            cursor = cur.based_on.as_deref();
+        }
+        if resolved_heading == Some(true) {
+            info.heading_styles.insert(style_id.clone());
+        }
+        if let Some(num_id) = resolved_num_id {
+            info.list_num_ids.insert(style_id.clone(), num_id);
+        }
+        if let Some(ilvl) = resolved_ilvl {
+            info.list_ilvls.insert(style_id.clone(), ilvl);
+        }
+    }
+    info
+}
+
+/// Parses one WordprocessingML `<w:lvl>` element into a [`DocxNumberingLevel`].
+///
+/// Accepts a `<w:lvl>` XML node. Extracts `<w:numFmt>`, `<w:start>`, `<w:lvlRestart>`,
+/// and `<w:pStyle>`. Defaults to bulleted level starting at `1`. Cannot fail.
+fn parse_docx_numbering_level(lvl: &Node) -> DocxNumberingLevel {
+    let fmt = lvl
+        .children()
+        .find(|c| c.is(office::W, "numFmt"))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .unwrap_or("bullet");
+    let (suppressed, ordered) = match fmt {
+        "none" => (true, false),
+        "bullet" => (false, false),
+        _ => (false, true),
+    };
+    let start = lvl
+        .children()
+        .find(|c| c.is(office::W, "start"))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|n| n.clamp(0, i32::MAX as i64) as usize)
+        .unwrap_or(1);
+    let restart = lvl
+        .children()
+        .find(|c| c.is(office::W, "lvlRestart"))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .and_then(|v| v.parse::<u32>().ok());
+    let pstyle = lvl
+        .children()
+        .find(|c| c.is(office::W, "pStyle"))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .map(str::to_string);
+    DocxNumberingLevel {
+        ordered,
+        suppressed,
+        start,
+        restart,
+        pstyle,
+    }
+}
+
+/// Inspects an optional DOCX `numbering.xml` part and resolves every `<w:num>` instance
+/// across `<w:abstractNum>`, `<w:numStyleLink>`, and `<w:lvlOverride>` / `<w:startOverride>`.
+///
+/// Accepts a mutable [`MemZip`], the resolved DOCX main part path, and [`DocxStyleInfo`].
+/// Returns [`DocxNumbering`]; missing or unreadable optional numbering parts yield an empty
+/// table. Performs bounded ZIP/XML reads and cannot fail.
+fn collect_docx_numbering(
+    archive: &mut MemZip<'_>,
+    main_part: &str,
+    style_info: &DocxStyleInfo,
+) -> DocxNumbering {
+    const NUMBERING_REL_TYPE: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+    let numbering_part = read_opc_rels(archive, main_part)
+        .ok()
+        .and_then(|rels| {
+            rels.into_iter()
+                .find(|rel| !rel.external && rel.rel_type == NUMBERING_REL_TYPE)
+                .and_then(|rel| office::resolve_part(main_part, &rel.target).ok())
+        })
+        .unwrap_or_else(|| "word/numbering.xml".to_string());
+    let Ok(root) = archive.read_xml(&numbering_part) else {
+        return DocxNumbering::default();
+    };
+    if !root.is(office::W, "numbering") {
+        return DocxNumbering::default();
+    }
+
+    struct RawAbstract {
+        levels: [DocxNumberingLevel; DOCX_NUMBERING_LEVELS],
+        num_style_link: Option<String>,
+    }
+
+    let mut abstracts: HashMap<String, RawAbstract> = HashMap::new();
+    for abs in root.children().filter(|n| n.is(office::W, "abstractNum")) {
+        let Some(id) = abs
+            .attr_ns(office::W, "abstractNumId")
+            .or_else(|| abs.attr("abstractNumId"))
+        else {
+            continue;
+        };
+        let mut levels: [DocxNumberingLevel; DOCX_NUMBERING_LEVELS] =
+            std::array::from_fn(|_| DocxNumberingLevel::default());
+        for lvl in abs.children().filter(|n| n.is(office::W, "lvl")) {
+            let ilvl = lvl
+                .attr_ns(office::W, "ilvl")
+                .or_else(|| lvl.attr("ilvl"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            if ilvl < DOCX_NUMBERING_LEVELS {
+                levels[ilvl] = parse_docx_numbering_level(lvl);
+            }
+        }
+        let num_style_link = abs
+            .children()
+            .find(|c| c.is(office::W, "numStyleLink"))
+            .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+            .map(str::to_string);
+        abstracts.insert(
+            id.to_string(),
+            RawAbstract {
+                levels,
+                num_style_link,
+            },
+        );
+    }
+
+    let mut direct: HashMap<u64, (String, &Node)> = HashMap::new();
+    for num in root.children().filter(|n| n.is(office::W, "num")) {
+        let num_id = num
+            .attr_ns(office::W, "numId")
+            .or_else(|| num.attr("numId"))
+            .and_then(|v| v.parse::<u64>().ok());
+        let abs_id = num
+            .children()
+            .find(|c| c.is(office::W, "abstractNumId"))
+            .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")));
+        if let (Some(num_id), Some(abs_id)) = (num_id, abs_id) {
+            direct.insert(num_id, (abs_id.to_string(), num));
+        }
+    }
+
+    let mut numbering = DocxNumbering::default();
+    for (&num_id, (abs_id, num_node)) in &direct {
+        // Resolve `numStyleLink` indirection with cycle guard.
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur_abs_id = abs_id.clone();
+        let resolved_abs = loop {
+            if seen.contains(&cur_abs_id) {
+                break None;
+            }
+            seen.push(cur_abs_id.clone());
+            let Some(abs) = abstracts.get(&cur_abs_id) else {
+                break None;
+            };
+            let Some(style_link) = &abs.num_style_link else {
+                break Some(abs);
+            };
+            let next_abs = style_info
+                .numbering_style_num_ids
+                .get(style_link)
+                .and_then(|linked_num_id| direct.get(linked_num_id))
+                .map(|(next_id, _)| next_id.clone());
+            match next_abs {
+                Some(next_id) => cur_abs_id = next_id,
+                None => break Some(abs),
+            }
+        };
+        let Some(abs) = resolved_abs else {
+            continue;
+        };
+
+        let mut levels = abs.levels.clone();
+        for over in num_node
+            .children()
+            .filter(|n| n.is(office::W, "lvlOverride"))
+        {
+            let ilvl = over
+                .attr_ns(office::W, "ilvl")
+                .or_else(|| over.attr("ilvl"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            if ilvl >= DOCX_NUMBERING_LEVELS {
+                continue;
+            }
+            if let Some(lvl) = over.children().find(|c| c.is(office::W, "lvl")) {
+                levels[ilvl] = parse_docx_numbering_level(lvl);
+            }
+            if let Some(start) = over
+                .children()
+                .find(|c| c.is(office::W, "startOverride"))
+                .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|n| n.clamp(0, i32::MAX as i64) as usize)
+            {
+                levels[ilvl].start = start;
+            }
+        }
+        numbering
+            .instances
+            .insert(num_id, DocxNumberingInstance { levels });
+    }
+    numbering
+}
+
+/// Reports whether a WordprocessingML style ID or display name identifies a built-in heading.
+///
+/// Accepts a style name or ID string. Returns `true` for `"heading 1"`..`"heading 6"` or
+/// `"heading1"`..`"heading6"` (ASCII case-insensitive). Performs no I/O.
+fn is_heading_style_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("heading ")
+        .or_else(|| lower.strip_prefix("heading"));
+    matches!(rest, Some("1" | "2" | "3" | "4" | "5" | "6"))
+}
+
+/// Resolves effective list numbering `(num_id, ilvl, ordered)` for one DOCX `<w:p>` node
+/// matching ECMA-376 / `anydoc` numbering semantics across direct `<w:numPr>`, `<w:pStyle>`
+/// inheritance, and `word/numbering.xml`.
+///
+/// Accepts a `<w:p>` node, [`DocxStyleInfo`], and [`DocxNumbering`]. Returns
+/// `Some((num_id, ilvl, ordered))` when the paragraph is a non-heading list item with an
+/// active numbering instance and non-`"none"` format, or `None` otherwise. Cannot fail.
+fn resolve_docx_paragraph_list(
+    p: &Node,
+    style_info: &DocxStyleInfo,
+    numbering: &DocxNumbering,
+) -> Option<(u64, usize, bool)> {
+    let ppr = p.children().find(|c| c.is(office::W, "pPr"));
+    let pstyle_id = ppr
+        .and_then(|pr| pr.children().find(|c| c.is(office::W, "pStyle")))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")));
+
+    let direct_outline = ppr
+        .and_then(|pr| pr.children().find(|c| c.is(office::W, "outlineLvl")))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|lvl| lvl < 9);
+    let is_heading = direct_outline.unwrap_or_else(|| {
+        pstyle_id
+            .is_some_and(|id| style_info.heading_styles.contains(id) || is_heading_style_name(id))
+    });
+    if is_heading {
+        return None;
+    }
+
+    let direct_num_pr = ppr.and_then(|pr| pr.children().find(|c| c.is(office::W, "numPr")));
+    let direct_num_id = direct_num_pr
+        .and_then(|np| np.children().find(|c| c.is(office::W, "numId")))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .and_then(|v| v.parse::<u64>().ok());
+    let direct_ilvl = direct_num_pr
+        .and_then(|np| np.children().find(|c| c.is(office::W, "ilvl")))
+        .and_then(|e| e.attr_ns(office::W, "val").or_else(|| e.attr("val")))
+        .and_then(|v| v.parse::<usize>().ok());
+
+    let style_num_id = pstyle_id.and_then(|id| style_info.list_num_ids.get(id).copied());
+    let num_id = direct_num_id.or(style_num_id)?;
+    if num_id == 0 {
+        return None;
+    }
+    let instance = numbering.instance(num_id)?;
+    let ilvl = direct_ilvl
+        .or_else(|| {
+            let mut cursor = pstyle_id;
+            for _ in 0..16 {
+                let id = cursor?;
+                if let Some(level) = instance.style_level(id) {
+                    return Some(level);
+                }
+                cursor = style_info.based_on.get(id).map(String::as_str);
+            }
+            pstyle_id.and_then(|id| style_info.list_ilvls.get(id).copied())
+        })
+        .unwrap_or(0)
+        .min(DOCX_NUMBERING_LEVELS - 1);
+    let def = &instance.levels[ilvl];
+    if def.suppressed {
+        return None;
+    }
+    Some((num_id, ilvl, def.ordered))
+}
+
+/// Indexes `<w:body>` open/close byte boundaries and every collected `<w:p>` / `<w:tbl>`
+/// byte span inside `word/document.xml` in a single linear pass (`AOE-15`).
+///
+/// Accepts raw `word/document.xml` bytes. Mirrors [`collect_docx_body_blocks`] traversal
+/// across supported content wrappers up to [`DOCX_WRAPPER_DEPTH_CAP`] and [`DOCX_UNIT_CAP`]
+/// using `NsReader` URI resolution so isolating any unit slices `&main_bytes[start..end]`
+/// in O(unit_size) without rescanning `word/document.xml`. Returns [`DocxBodyIndex`] or an
+/// error on malformed XML or missing `<w:body>`.
+fn index_docx_body_spans(doc_xml: &[u8]) -> Result<DocxBodyIndex, String> {
+    let mut reader = NsReader::from_reader(doc_xml);
+    let mut in_body = false;
+    let mut wrapper_depth = 0usize;
+    let mut body_open_end: Option<usize> = None;
+    let mut body_close_start: Option<usize> = None;
+    let mut block_spans: Vec<(usize, usize)> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        match reader.read_resolved_event() {
+            Ok((_, Event::Eof)) => break,
+            Ok((ns, Event::Start(e))) => {
+                let is_w = matches!(ns, ResolveResult::Bound(n) if n.as_ref() == office::W);
+                let local = e.local_name();
+                let local_str = local.as_ref();
+                if !in_body {
+                    if is_w && local_str == "body" {
+                        body_open_end = Some(reader.buffer_position() as usize);
+                        in_body = true;
+                        wrapper_depth = 0;
+                    }
+                    continue;
+                }
+                if is_w && (local_str == "p" || local_str == "tbl") {
+                    skip_ns_element(&mut reader)?;
+                    let ev_end = reader.buffer_position() as usize;
+                    if block_spans.len() < DOCX_UNIT_CAP {
+                        block_spans.push((ev_start, ev_end));
+                    }
+                } else if is_w
+                    && matches!(
+                        local_str,
+                        "sdt"
+                            | "sdtContent"
+                            | "ins"
+                            | "moveTo"
+                            | "smartTag"
+                            | "customXml"
+                            | "hyperlink"
+                    )
+                    && wrapper_depth < DOCX_WRAPPER_DEPTH_CAP
+                {
+                    wrapper_depth += 1;
+                } else {
+                    skip_ns_element(&mut reader)?;
+                }
+            }
+            Ok((ns, Event::Empty(e))) => {
+                let is_w = matches!(ns, ResolveResult::Bound(n) if n.as_ref() == office::W);
+                let local = e.local_name();
+                let local_str = local.as_ref();
+                if !in_body {
+                    if is_w && local_str == "body" {
+                        return Ok(DocxBodyIndex {
+                            body_open_end: 0,
+                            body_close_start: doc_xml.len(),
+                            block_spans: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                if is_w
+                    && (local_str == "p" || local_str == "tbl")
+                    && block_spans.len() < DOCX_UNIT_CAP
+                {
+                    let ev_end = reader.buffer_position() as usize;
+                    block_spans.push((ev_start, ev_end));
+                }
+            }
+            Ok((_, Event::End(_))) => {
+                if !in_body {
+                    continue;
+                }
+                if wrapper_depth == 0 {
+                    body_close_start = Some(ev_start);
+                    break;
+                }
+                wrapper_depth -= 1;
+            }
+            Ok(_) => {}
+            Err(error) => return Err(format!("XML read error while indexing DOCX body: {error}")),
+        }
+    }
+
+    let body_open_end = body_open_end.ok_or_else(|| "DOCX document has no body".to_string())?;
+    let body_close_start =
+        body_close_start.ok_or_else(|| "DOCX document body closing tag missing".to_string())?;
+    Ok(DocxBodyIndex {
+        body_open_end,
+        body_close_start,
+        block_spans,
+    })
 }
 
 /// Reports whether `node` is an explicit WordprocessingML page break (`<w:br w:type="page"/>`).
@@ -1036,15 +1810,21 @@ fn word_table_plain_signature(tbl: &Node) -> String {
     normalize_for_match(&out)
 }
 
-/// Builds the full internal DOCX pre-selection plan with source-unit metadata.
+/// Builds the full internal DOCX pre-selection plan from an already-open [`MemZip`].
 ///
-/// Accepts raw DOCX/DOCM/DOTX/DOTM bytes. Returns [`DocxInternalPlan`] preserving
-/// independent 1-based table and explicit-page-break counters and the 4,096-unit cap,
-/// or an error if the ZIP or XML structure is invalid.
-fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
-    let mut archive = MemZip::open(bytes)?;
-    let main_part = resolve_ooxml_main_part(&mut archive, DOCX_CONTENT_TYPES, "word/document.xml")?;
-    let root = archive.read_xml(&main_part)?;
+/// Accepts a mutable [`MemZip`]. Reads the OOXML main part once, indexes every collected
+/// `<w:p>` and `<w:tbl>` byte span in a single pass (`AOE-15`), parses optional `styles.xml`
+/// and `numbering.xml` to attach exact pre-selection [`crate::rich_projection::RichListContext`]
+/// metadata while preserving 1:1 DOCX paragraph/table/explicit-page-break source identity
+/// (`AOE-03` / `AOE-03R`), and enforces the 4,096-unit cap. Returns [`DocxInternalPlan`] or
+/// an error if the ZIP or XML structure is invalid.
+fn plan_docx_from_archive(archive: &mut MemZip<'_>) -> Result<DocxInternalPlan, String> {
+    let main_part = resolve_ooxml_main_part(archive, DOCX_CONTENT_TYPES, "word/document.xml")?;
+    let main_bytes = archive
+        .read(&main_part)?
+        .ok_or_else(|| format!("missing package part {main_part}"))?;
+    let root =
+        xml::parse(&main_bytes).map_err(|error| format!("invalid XML in {main_part}: {error}"))?;
     if !root.is(office::W, "document") {
         return Err("OOXML main part is not a WordprocessingML document".into());
     }
@@ -1052,11 +1832,22 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
         .children()
         .find(|n| n.is(office::W, "body"))
         .ok_or_else(|| "DOCX document has no body".to_string())?;
+    let body_index = index_docx_body_spans(&main_bytes)?;
+    let style_info = collect_docx_style_info(archive, &main_part);
+    let numbering = collect_docx_numbering(archive, &main_part, &style_info);
+    let mut counters = DocxNumberingCounters::default();
 
     let mut body_blocks = Vec::new();
     let mut capped = false;
     let mut skipped_content = false;
     collect_docx_body_blocks(body, &mut body_blocks, 0, &mut capped, &mut skipped_content);
+    if body_index.block_spans.len() != body_blocks.len() {
+        return Err(format!(
+            "DOCX single-pass body index block count mismatch: indexed {} spans for {} blocks",
+            body_index.block_spans.len(),
+            body_blocks.len()
+        ));
+    }
 
     let mut units = Vec::with_capacity(body_blocks.len());
     let mut unit_meta = Vec::with_capacity(body_blocks.len());
@@ -1070,12 +1861,16 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
             break;
         }
         if block.is(office::W, "p") {
-            let has_num_pr = block
-                .children()
-                .find(|c| c.is(office::W, "pPr"))
-                .is_some_and(|ppr| ppr.children().any(|c| c.is(office::W, "numPr")));
+            let list_info = resolve_docx_paragraph_list(block, &style_info, &numbering);
+            let list_base = list_info.and_then(|(num_id, ilvl, ordered)| {
+                let instance = numbering.instance(num_id)?;
+                let item_number = counters.next(num_id, ilvl, instance);
+                Some((num_id, ilvl, ordered, item_number))
+            });
             let segments = split_word_paragraph_segments(block);
             let split_paragraph = segments.iter().any(Option::is_none);
+            let mut emitted_text_segment = false;
+
             for segment in segments {
                 if units.len() >= DOCX_UNIT_CAP {
                     capped = true;
@@ -1084,6 +1879,19 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
                 let unit_index = units.len() + 1;
                 match segment {
                     Some((seg_idx, text, has_non_text)) => {
+                        let is_continuation = emitted_text_segment;
+                        emitted_text_segment = true;
+                        let list_context =
+                            list_base.map(|(num_id, depth, ordered, item_number)| {
+                                crate::rich_projection::RichListContext {
+                                    depth,
+                                    is_continuation,
+                                    ordered,
+                                    item_number,
+                                    list_group_id: Some(format!("docx-num:{num_id}")),
+                                }
+                            });
+                        let strip_num_pr = list_base.is_some() && is_continuation;
                         units.push(PlannedSourceUnit {
                             unit_index,
                             unit_kind: NativeUnit::DocumentBlock,
@@ -1091,12 +1899,14 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
                             notes_part: None,
                             marker_index: None,
                             label: None,
+                            list_context,
                             status: PlannedUnitStatus::Ready,
                         });
                         unit_meta.push(DocxUnitMeta {
                             body_block_idx: block_idx,
                             paragraph_segment: split_paragraph.then_some(seg_idx),
-                            has_num_pr,
+                            strip_num_pr,
+                            has_num_pr: list_base.is_some(),
                             expected_text_norm: normalize_for_match(&text),
                             has_non_text_content: has_non_text,
                         });
@@ -1110,11 +1920,13 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
                             notes_part: None,
                             marker_index: Some(page_break_ordinal),
                             label: None,
+                            list_context: None,
                             status: PlannedUnitStatus::Ready,
                         });
                         unit_meta.push(DocxUnitMeta {
                             body_block_idx: block_idx,
                             paragraph_segment: None,
+                            strip_num_pr: false,
                             has_num_pr: false,
                             expected_text_norm: String::new(),
                             has_non_text_content: false,
@@ -1132,11 +1944,13 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(table_ordinal),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Ready,
             });
             unit_meta.push(DocxUnitMeta {
                 body_block_idx: block_idx,
                 paragraph_segment: None,
+                strip_num_pr: false,
                 has_num_pr: false,
                 expected_text_norm: word_table_plain_signature(block),
                 has_non_text_content: false,
@@ -1165,6 +1979,8 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
     let total_source_units = units.len();
     Ok(DocxInternalPlan {
         main_part,
+        main_bytes,
+        body_index,
         plan: SourcePlan {
             format: PlannedOfficeFormat::Docx,
             primary_unit_kind: NativeUnit::DocumentBlock,
@@ -1175,6 +1991,16 @@ fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
         },
         unit_meta,
     })
+}
+
+/// Builds the full internal DOCX pre-selection plan with source-unit metadata.
+///
+/// Accepts raw DOCX/DOCM/DOTX/DOTM bytes. Returns [`DocxInternalPlan`] preserving
+/// independent 1-based table and explicit-page-break counters and the 4,096-unit cap,
+/// or an error if the ZIP or XML structure is invalid.
+fn plan_docx_internal(bytes: &[u8]) -> Result<DocxInternalPlan, String> {
+    let mut archive = MemZip::open(bytes)?;
+    plan_docx_from_archive(&mut archive)
 }
 
 /// Enumerates DOCX/DOCM/DOTX/DOTM body units in source order prior to selection.
@@ -1273,8 +2099,40 @@ pub fn correspond_docx_whole_model(
         .into_iter()
         .map(|u| u.unit_index)
         .collect();
+    let mut anydoc_calls = 0usize;
 
-    let mut doc = match anydoc::to_document(bytes, anydoc::Format::Docx) {
+    let precheck_reason = if internal.plan.capped {
+        Some("DOCX source plan is capped or has skipped wrappers".to_string())
+    } else if internal.plan.explicit_page_break_count() > 0 {
+        Some(
+            "DOCX contains explicit page breaks that anydoc collapses into inline LineBreaks"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    if let Some(reason) = precheck_reason {
+        let bindings = selected_indices
+            .iter()
+            .filter_map(|&idx| internal.plan.unit(idx))
+            .map(|unit| {
+                CorrespondenceBinding::from_unit(
+                    unit,
+                    CorrespondenceOutcome::Ambiguous {
+                        reason: reason.clone(),
+                    },
+                )
+            })
+            .collect();
+        return Ok(CorrespondenceReport {
+            strategy: CorrespondenceStrategy::NativeFallbackRequired { reason },
+            plan: internal.plan,
+            bindings,
+            anydoc_calls,
+        });
+    }
+
+    let mut doc = match invoke_anydoc(bytes, anydoc::Format::Docx, &mut anydoc_calls) {
         Ok(doc) => doc,
         Err(error) => {
             let reason = format!("anydoc DOCX parse failed: {error}");
@@ -1294,6 +2152,7 @@ pub fn correspond_docx_whole_model(
                 strategy: CorrespondenceStrategy::NativeFallbackRequired { reason },
                 plan: internal.plan,
                 bindings,
+                anydoc_calls,
             });
         }
     };
@@ -1320,6 +2179,7 @@ pub fn correspond_docx_whole_model(
                 strategy: CorrespondenceStrategy::WholeModel,
                 plan: internal.plan,
                 bindings,
+                anydoc_calls,
             })
         }
         Err(reason) => {
@@ -1339,159 +2199,180 @@ pub fn correspond_docx_whole_model(
                 strategy: CorrespondenceStrategy::NativeFallbackRequired { reason },
                 plan: internal.plan,
                 bindings,
+                anydoc_calls,
             })
         }
     }
 }
 
-/// Rewrites `word/document.xml` bytes to keep ONLY the `target_block_idx`-th
-/// `<w:p>` or `<w:tbl>` inside `<w:body>` (optionally slicing a `<w:p>` to one
-/// explicit-page-break segment while preserving `<w:pPr>`, `<w:rPr>`, and inline wrappers).
+/// Builds an isolated `word/document.xml` byte payload for one planned DOCX unit in
+/// O(unit_size) using the precomputed single-pass [`DocxBodyIndex`] byte spans (`AOE-15`).
 ///
-/// Accepts original `word/document.xml` bytes, 0-based target body block index,
-/// and optional 0-based paragraph segment index. Returns rewritten XML bytes or
-/// an error on malformed XML or missing target block.
-fn rewrite_docx_single_block(
-    doc_xml: &[u8],
-    target_block_idx: usize,
-    target_segment: Option<usize>,
+/// Accepts the internal DOCX plan and target [`DocxUnitMeta`]. For unsplit paragraphs and
+/// tables, concatenates `prefix + raw_block + suffix` directly from `main_bytes` with zero
+/// XML rescanning. For explicit-page-break split paragraphs, slices ONLY the single
+/// `<w:p>...</w:p>` byte span and strips/suppresses `<w:numPr>` on continuation segments.
+/// Returns rewritten XML bytes or an error on out-of-range block index or malformed XML.
+fn build_isolated_docx_main_xml(
+    internal: &DocxInternalPlan,
+    meta: &DocxUnitMeta,
 ) -> Result<Vec<u8>, String> {
-    let mut reader = Reader::from_reader(doc_xml);
-    let mut writer = Writer::new(Vec::new());
-    let mut in_body = false;
-    let mut body_depth = 0usize;
-    let mut block_idx = 0usize;
-    let mut capturing = false;
-    let mut capture_depth = 0usize;
-    let mut captured_block: Vec<u8> = Vec::new();
-    let mut found = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => {
-                let local = local_name_bytes(e.name().as_ref()).to_vec();
-                if !in_body {
-                    writer
-                        .write_event(Event::Start(e.clone()))
-                        .map_err(|err| format!("XML write error: {err}"))?;
-                    if local.as_slice() == b"body" {
-                        in_body = true;
-                        body_depth = 1;
-                    }
-                    continue;
-                }
-                if capturing {
-                    capture_depth += 1;
-                    write_event_to_buf(&mut captured_block, Event::Start(e.clone()))?;
-                    continue;
-                }
-                if local.as_slice() == b"p" || local.as_slice() == b"tbl" {
-                    if block_idx == target_block_idx {
-                        capturing = true;
-                        capture_depth = 1;
-                        found = true;
-                        write_event_to_buf(&mut captured_block, Event::Start(e.clone()))?;
-                    } else {
-                        skip_element(&mut reader)?;
-                    }
-                    block_idx += 1;
-                    continue;
-                }
-                if matches!(
-                    local.as_slice(),
-                    b"sdt"
-                        | b"sdtContent"
-                        | b"ins"
-                        | b"moveTo"
-                        | b"smartTag"
-                        | b"customXml"
-                        | b"hyperlink"
-                ) {
-                    body_depth += 1;
-                } else {
-                    skip_element(&mut reader)?;
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let local = local_name_bytes(e.name().as_ref()).to_vec();
-                if !in_body {
-                    writer
-                        .write_event(Event::Empty(e.clone()))
-                        .map_err(|err| format!("XML write error: {err}"))?;
-                    continue;
-                }
-                if capturing {
-                    write_event_to_buf(&mut captured_block, Event::Empty(e.clone()))?;
-                    continue;
-                }
-                if local.as_slice() == b"p" || local.as_slice() == b"tbl" {
-                    if block_idx == target_block_idx {
-                        found = true;
-                        write_event_to_buf(&mut captured_block, Event::Empty(e.clone()))?;
-                    }
-                    block_idx += 1;
-                }
-            }
-            Ok(Event::End(e)) => {
-                if !in_body {
-                    writer
-                        .write_event(Event::End(e.clone()))
-                        .map_err(|err| format!("XML write error: {err}"))?;
-                    continue;
-                }
-                if capturing {
-                    write_event_to_buf(&mut captured_block, Event::End(e.clone()))?;
-                    capture_depth -= 1;
-                    if capture_depth == 0 {
-                        capturing = false;
-                    }
-                    continue;
-                }
-                body_depth -= 1;
-                if body_depth == 0 {
-                    if found {
-                        let block_bytes = match target_segment {
-                            Some(seg) => slice_word_paragraph_segment(&captured_block, seg)?,
-                            None => captured_block.clone(),
-                        };
-                        writer.get_mut().extend_from_slice(&block_bytes);
-                    }
-                    in_body = false;
-                    writer
-                        .write_event(Event::End(e.clone()))
-                        .map_err(|err| format!("XML write error: {err}"))?;
-                }
-            }
-            Ok(event) => {
-                if capturing {
-                    write_event_to_buf(&mut captured_block, event.into_owned())?;
-                } else if !in_body {
-                    writer
-                        .write_event(event)
-                        .map_err(|err| format!("XML write error: {err}"))?;
-                }
-            }
-            Err(error) => return Err(format!("XML read error in DOCX main part: {error}")),
+    let &(span_start, span_end) = internal
+        .body_index
+        .block_spans
+        .get(meta.body_block_idx)
+        .ok_or_else(|| {
+            format!(
+                "target DOCX block {} not found in single-pass body index",
+                meta.body_block_idx
+            )
+        })?;
+    let raw_block = &internal.main_bytes[span_start..span_end];
+    let prefix = &internal.main_bytes[..internal.body_index.body_open_end];
+    let suffix = &internal.main_bytes[internal.body_index.body_close_start..];
+    match meta.paragraph_segment {
+        Some(seg) => {
+            let sliced = slice_word_paragraph_segment(raw_block, seg, meta.strip_num_pr)?;
+            let mut out = Vec::with_capacity(prefix.len() + sliced.len() + suffix.len());
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(&sliced);
+            out.extend_from_slice(suffix);
+            Ok(out)
+        }
+        None => {
+            let mut out = Vec::with_capacity(prefix.len() + raw_block.len() + suffix.len());
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(raw_block);
+            out.extend_from_slice(suffix);
+            Ok(out)
         }
     }
+}
 
-    if !found {
-        return Err(format!(
-            "target DOCX block index {target_block_idx} not found during isolation"
-        ));
+/// Computes a conservative lower-bound prospective uncompressed byte size for isolating
+/// one DOCX unit BEFORE slicing XML or building an isolated ZIP (`AOE-15`).
+///
+/// Accepts `internal`, `meta`, and cached `shared_bytes`. For unsplit blocks returns the
+/// exact isolated package uncompressed byte size; for mid-paragraph split segments returns
+/// `shared_bytes + prefix.len() + suffix.len()`. Returns an error on arithmetic overflow.
+fn prospective_docx_isolated_bytes(
+    internal: &DocxInternalPlan,
+    meta: &DocxUnitMeta,
+    shared_bytes: usize,
+) -> Result<usize, String> {
+    let &(span_start, span_end) = internal
+        .body_index
+        .block_spans
+        .get(meta.body_block_idx)
+        .ok_or_else(|| {
+            format!(
+                "target DOCX block {} not found in single-pass body index",
+                meta.body_block_idx
+            )
+        })?;
+    let prefix_len = internal.body_index.body_open_end;
+    let suffix_len = internal.main_bytes.len() - internal.body_index.body_close_start;
+    let block_len = if meta.paragraph_segment.is_some() {
+        0
+    } else {
+        span_end - span_start
+    };
+    shared_bytes
+        .checked_add(prefix_len)
+        .and_then(|v| v.checked_add(suffix_len))
+        .and_then(|v| v.checked_add(block_len))
+        .ok_or_else(|| "isolated package size overflow".to_string())
+}
+
+/// Captures a `<w:pPr>...</w:pPr>` element while stripping any `<w:numPr>` child and
+/// appending `<{prefix}numPr><{prefix}numId {prefix}val="0"/></{prefix}numPr>` to
+/// suppress both direct and style-inherited list numbering on continuation segments.
+///
+/// Accepts the opening `<w:pPr>` [`BytesStart`], mutable [`Reader`], WordprocessingML tag
+/// prefix bytes (e.g. `b"w:"` or `b""`), and destination buffer. Returns `Ok(())` or an
+/// error on malformed XML.
+fn capture_ppr_suppressing_num_pr(
+    start: BytesStart<'_>,
+    reader: &mut Reader<&[u8]>,
+    w_prefix: &[u8],
+    buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut writer = Writer::new(buf);
+    writer
+        .write_event(Event::Start(start))
+        .map_err(|err| format!("XML write error: {err}"))?;
+    let mut depth = 1usize;
+    while depth > 0 {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if depth == 1 && local_name_bytes(e.name().as_ref()) == b"numPr" {
+                    skip_element(reader)?;
+                    continue;
+                }
+                depth += 1;
+                writer
+                    .write_event(Event::Start(e))
+                    .map_err(|err| format!("XML write error: {err}"))?;
+            }
+            Ok(Event::Empty(e)) => {
+                if depth == 1 && local_name_bytes(e.name().as_ref()) == b"numPr" {
+                    continue;
+                }
+                writer
+                    .write_event(Event::Empty(e))
+                    .map_err(|err| format!("XML write error: {err}"))?;
+            }
+            Ok(Event::End(e)) => {
+                depth -= 1;
+                if depth == 0 {
+                    write_zero_num_pr(writer.get_mut(), w_prefix);
+                }
+                writer
+                    .write_event(Event::End(e))
+                    .map_err(|err| format!("XML write error: {err}"))?;
+            }
+            Ok(Event::Eof) => return Err("unexpected EOF while capturing DOCX pPr".into()),
+            Ok(event) => {
+                writer
+                    .write_event(event)
+                    .map_err(|err| format!("XML write error: {err}"))?;
+            }
+            Err(error) => return Err(format!("XML error while capturing DOCX pPr: {error}")),
+        }
     }
-    Ok(writer.into_inner())
+    Ok(())
+}
+
+/// Appends `<{prefix}numPr><{prefix}numId {prefix}val="0"/></{prefix}numPr>` to `out`.
+///
+/// Accepts a mutable byte buffer and WordprocessingML tag prefix bytes. Performs no I/O
+/// and cannot fail.
+fn write_zero_num_pr(out: &mut Vec<u8>, w_prefix: &[u8]) {
+    out.push(b'<');
+    out.extend_from_slice(w_prefix);
+    out.extend_from_slice(b"numPr><");
+    out.extend_from_slice(w_prefix);
+    out.extend_from_slice(b"numId ");
+    out.extend_from_slice(w_prefix);
+    out.extend_from_slice(b"val=\"0\"/></");
+    out.extend_from_slice(w_prefix);
+    out.extend_from_slice(b"numPr>");
 }
 
 /// Slices a single captured `<w:p>...</w:p>` XML fragment to the `target_seg`-th
 /// segment split by explicit `<w:br w:type="page"/>` elements while preserving
 /// `<w:pPr>`, `<w:rPr>`, and active inline wrapper elements.
 ///
-/// Accepts raw `<w:p>` XML bytes and 0-based segment ordinal. Returns a well-formed
-/// `<w:p>...</w:p>` XML byte vector containing only that segment, or an error on
-/// malformed XML.
-fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Vec<u8>, String> {
+/// Accepts raw `<w:p>` XML bytes, 0-based segment ordinal, and `strip_num_pr` (`true`
+/// for list-item continuation segments after an explicit break so `<w:numPr>` is
+/// suppressed to `numId="0"` and `anydoc` parses the continuation as a rich paragraph).
+/// Returns a well-formed `<w:p>...</w:p>` XML byte vector containing only that segment,
+/// or an error on malformed XML.
+fn slice_word_paragraph_segment(
+    para_xml: &[u8],
+    target_seg: usize,
+    strip_num_pr: bool,
+) -> Result<Vec<u8>, String> {
     struct OpenElem {
         start: BytesStart<'static>,
         end: BytesEnd<'static>,
@@ -1504,6 +2385,7 @@ fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Ve
     let mut current_seg = 0usize;
     let mut open_stack: Vec<OpenElem> = Vec::new();
     let mut emitted_p_open = false;
+    let mut w_prefix: Vec<u8> = Vec::new();
     let mut seg_open_count = 0usize;
 
     loop {
@@ -1514,6 +2396,11 @@ fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Ve
                 let local = local_name_bytes(owned.name().as_ref()).to_vec();
                 if !emitted_p_open {
                     emitted_p_open = true;
+                    let qname = owned.name();
+                    let raw_name = qname.as_ref().as_bytes();
+                    if let Some(colon_pos) = raw_name.iter().rposition(|&b| b == b':') {
+                        w_prefix = raw_name[..=colon_pos].to_vec();
+                    }
                     writer
                         .write_event(Event::Start(owned.clone()))
                         .map_err(|err| format!("XML write error: {err}"))?;
@@ -1527,7 +2414,16 @@ fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Ve
                 }
                 if open_stack.len() == 1 && local.as_slice() == b"pPr" {
                     let mut ppr_buf = Vec::new();
-                    capture_element_bytes(owned, &mut reader, &mut ppr_buf)?;
+                    if strip_num_pr {
+                        capture_ppr_suppressing_num_pr(
+                            owned,
+                            &mut reader,
+                            &w_prefix,
+                            &mut ppr_buf,
+                        )?;
+                    } else {
+                        capture_element_bytes(owned, &mut reader, &mut ppr_buf)?;
+                    }
                     writer.get_mut().extend_from_slice(&ppr_buf);
                     continue;
                 }
@@ -1617,9 +2513,21 @@ fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Ve
                     continue;
                 }
                 if open_stack.len() == 1 && local.as_slice() == b"pPr" {
-                    writer
-                        .write_event(Event::Empty(owned))
-                        .map_err(|err| format!("XML write error: {err}"))?;
+                    if strip_num_pr {
+                        let start = BytesStart::new(owned.name().as_ref().to_owned());
+                        let end = start.to_end().into_owned();
+                        writer
+                            .write_event(Event::Start(start))
+                            .map_err(|err| format!("XML write error: {err}"))?;
+                        write_zero_num_pr(writer.get_mut(), &w_prefix);
+                        writer
+                            .write_event(Event::End(end))
+                            .map_err(|err| format!("XML write error: {err}"))?;
+                    } else {
+                        writer
+                            .write_event(Event::Empty(owned))
+                            .map_err(|err| format!("XML write error: {err}"))?;
+                    }
                     continue;
                 }
                 if current_seg == target_seg {
@@ -1671,6 +2579,84 @@ fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Ve
     Ok(writer.into_inner())
 }
 
+/// Collects shared non-main entries from an already-open DOCX [`MemZip`] once after
+/// checking declared entry-count, per-isolate byte, and cumulative isolation byte bounds
+/// BEFORE decompressing or copying payloads.
+///
+/// Accepts a mutable [`MemZip`], the main document part path to exclude, and the active
+/// [`IsolationBudget`]. Returns `(shared_entries, total_shared_bytes)` or a cap/read error.
+fn collect_docx_shared_entries(
+    archive: &mut MemZip<'_>,
+    main_part: &str,
+    budget: &IsolationBudget,
+) -> Result<(SharedZipEntries, usize), String> {
+    let names: Vec<String> = archive
+        .names
+        .iter()
+        .filter(|name| name.as_str() != main_part)
+        .cloned()
+        .collect();
+    if names.len() + 1 > MAX_ISOLATED_ENTRIES {
+        return Err("isolated package entry cap exceeded".into());
+    }
+    let mut declared_bytes = 0usize;
+    for name in &names {
+        let sz = usize::try_from(archive.entry_size(name).unwrap_or(0))
+            .map_err(|_| "isolated package size overflow".to_string())?;
+        declared_bytes = declared_bytes
+            .checked_add(sz)
+            .ok_or_else(|| "isolated package size overflow".to_string())?;
+        if declared_bytes > MAX_ISOLATED_ZIP_BYTES {
+            return Err("isolated package byte cap exceeded".into());
+        }
+    }
+    budget.check_prospective(declared_bytes)?;
+
+    let mut entries = Vec::with_capacity(names.len());
+    let mut actual_bytes = 0usize;
+    for name in names {
+        if let Some(data) = archive.read(&name)? {
+            actual_bytes = actual_bytes
+                .checked_add(data.len())
+                .ok_or_else(|| "isolated package size overflow".to_string())?;
+            if actual_bytes > MAX_ISOLATED_ZIP_BYTES {
+                return Err("isolated package byte cap exceeded".into());
+            }
+            entries.push((name, data, false));
+        }
+    }
+    Ok((entries, actual_bytes))
+}
+
+/// Assembles one isolated DOCX ZIP combining cached shared parts and rewritten main XML
+/// while enforcing per-isolate and cumulative [`IsolationBudget`] limits before writing.
+///
+/// Accepts the main part path, rewritten main XML bytes, cached shared entries, precomputed
+/// shared byte total, and mutable [`IsolationBudget`]. Returns isolated DOCX ZIP bytes or
+/// an error on cap violation or ZIP write failure.
+fn assemble_docx_isolated_zip(
+    main_part: &str,
+    rewritten_main: &[u8],
+    shared_entries: &[(String, Vec<u8>, bool)],
+    shared_bytes: usize,
+    budget: &mut IsolationBudget,
+) -> Result<Vec<u8>, String> {
+    let prospective = shared_bytes
+        .checked_add(rewritten_main.len())
+        .ok_or_else(|| "isolated package size overflow".to_string())?;
+    if prospective > MAX_ISOLATED_ZIP_BYTES {
+        return Err("isolated package byte cap exceeded".into());
+    }
+    budget.check_prospective(prospective)?;
+
+    let mut refs: Vec<(&str, &[u8], bool)> = Vec::with_capacity(shared_entries.len() + 1);
+    for (name, data, stored) in shared_entries {
+        refs.push((name.as_str(), data.as_slice(), *stored));
+    }
+    refs.push((main_part, rewritten_main, false));
+    build_isolated_zip_budgeted(&refs, budget)
+}
+
 /// Builds a bounded single-unit DOCX ZIP package isolating one planned source unit.
 ///
 /// Accepts raw DOCX bytes and a 1-based `unit_index` (must be `DocumentBlock` or
@@ -1679,19 +2665,8 @@ fn slice_word_paragraph_segment(para_xml: &[u8], target_seg: usize) -> Result<Ve
 /// the main document part with only the targeted unit. Returns isolated ZIP bytes
 /// or an error.
 pub fn isolate_docx_unit(bytes: &[u8], unit_index: usize) -> Result<Vec<u8>, String> {
-    let internal = plan_docx_internal(bytes)?;
-    isolate_docx_unit_with_plan(bytes, &internal, unit_index)
-}
-
-/// Internal helper building an isolated DOCX ZIP from an already-computed [`DocxInternalPlan`].
-///
-/// Accepts raw DOCX bytes, internal plan, and 1-based `unit_index`. Returns
-/// minimal valid DOCX ZIP bytes or an error.
-fn isolate_docx_unit_with_plan(
-    bytes: &[u8],
-    internal: &DocxInternalPlan,
-    unit_index: usize,
-) -> Result<Vec<u8>, String> {
+    let mut archive = MemZip::open(bytes)?;
+    let internal = plan_docx_from_archive(&mut archive)?;
     let unit = internal
         .plan
         .unit(unit_index)
@@ -1702,50 +2677,73 @@ fn isolate_docx_unit_with_plan(
         ));
     }
     let meta = &internal.unit_meta[unit_index - 1];
-    let mut archive = MemZip::open(bytes)?;
-    let main_bytes = archive
-        .read(&internal.main_part)?
-        .ok_or_else(|| format!("missing DOCX main part {}", internal.main_part))?;
-    let rewritten_main =
-        rewrite_docx_single_block(&main_bytes, meta.body_block_idx, meta.paragraph_segment)?;
-
-    let mut owned_entries: Vec<(String, Vec<u8>, bool)> = Vec::new();
-    let names = archive.names.clone();
-    for name in names {
-        if name == internal.main_part {
-            owned_entries.push((name, rewritten_main.clone(), false));
-        } else if let Some(data) = archive.read(&name)? {
-            owned_entries.push((name, data, false));
-        }
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
+    let (shared_entries, shared_bytes) =
+        collect_docx_shared_entries(&mut archive, &internal.main_part, &budget)?;
+    let prospective = prospective_docx_isolated_bytes(&internal, meta, shared_bytes)?;
+    if prospective > MAX_ISOLATED_ZIP_BYTES {
+        return Err("isolated package byte cap exceeded".into());
     }
-    let refs: Vec<(&str, &[u8], bool)> = owned_entries
-        .iter()
-        .map(|(n, d, s)| (n.as_str(), d.as_slice(), *s))
-        .collect();
-    build_isolated_zip(&refs)
+    budget.check_prospective(prospective)?;
+    let rewritten_main = build_isolated_docx_main_xml(&internal, meta)?;
+    assemble_docx_isolated_zip(
+        &internal.main_part,
+        &rewritten_main,
+        &shared_entries,
+        shared_bytes,
+        &mut budget,
+    )
 }
 
 /// Plans and verifies DOCX/DOCM/DOTX/DOTM correspondence using whole-model first,
-/// then bounded unit isolation (including mid-paragraph explicit page-break splits).
+/// then single-pass bounded unit isolation carrying exact 1:1 paragraph/table/page-break
+/// source identity and pre-selection [`crate::rich_projection::RichListContext`] metadata.
 ///
-/// Accepts raw OOXML Word bytes and a [`NativeSelection`]. Returns a
-/// [`CorrespondenceReport`] preserving original 1-based source ordinals, independent
-/// table and explicit-page-break counters, footnotes/endnotes, links, math, and
-/// styles. Rejects any unit whose isolated parse fails or diverges from source XML
-/// without shifting ordinals.
+/// Accepts raw OOXML Word bytes and a [`NativeSelection`]. Opens the source ZIP once,
+/// enforces [`MAX_CUMULATIVE_ISOLATION_BYTES`] before rewriting XML or writing ZIPs (stopping
+/// immediately on exhaustion), tracks exact `anydoc_calls`, and returns a [`CorrespondenceReport`]
+/// preserving original 1-based source ordinals, independent table and explicit-page-break
+/// counters, footnotes/endnotes, links, math, and styles.
 pub fn correspond_docx(
     bytes: &[u8],
     selection: &NativeSelection,
 ) -> Result<CorrespondenceReport, String> {
-    let internal = plan_docx_internal(bytes)?;
+    correspond_docx_with_budget(bytes, selection, MAX_CUMULATIVE_ISOLATION_BYTES)
+}
+
+/// Internal DOCX correspondence entry point accepting an explicit cumulative isolation byte cap.
+///
+/// Accepts raw OOXML Word bytes, a [`NativeSelection`], and cumulative `isolation_cap_bytes`.
+/// Returns [`CorrespondenceReport`] or a container/selection error.
+fn correspond_docx_with_budget(
+    bytes: &[u8],
+    selection: &NativeSelection,
+    isolation_cap_bytes: usize,
+) -> Result<CorrespondenceReport, String> {
+    let mut archive = MemZip::open(bytes)?;
+    let internal = plan_docx_from_archive(&mut archive)?;
     let selected_indices: Vec<usize> = internal
         .plan
         .select_units(selection)?
         .into_iter()
         .map(|u| u.unit_index)
         .collect();
+    let mut anydoc_calls = 0usize;
 
-    if let Ok(mut doc) = anydoc::to_document(bytes, anydoc::Format::Docx) {
+    let has_adjacent_same_list_group = internal.plan.units.windows(2).any(|pair| {
+        matches!(
+            (&pair[0].list_context, &pair[1].list_context),
+            (Some(a), Some(b))
+                if a.list_group_id.is_some() && a.list_group_id == b.list_group_id
+        )
+    });
+
+    if !selected_indices.is_empty()
+        && !internal.plan.capped
+        && internal.plan.explicit_page_break_count() == 0
+        && !has_adjacent_same_list_group
+        && let Ok(mut doc) = invoke_anydoc(bytes, anydoc::Format::Docx, &mut anydoc_calls)
+    {
         suppress_document_anchors(&mut doc);
         if verify_docx_whole_model_inner(&internal, &doc).is_ok() {
             let mut bindings = Vec::with_capacity(selected_indices.len());
@@ -1766,12 +2764,28 @@ pub fn correspond_docx(
                 strategy: CorrespondenceStrategy::WholeModel,
                 plan: internal.plan,
                 bindings,
+                anydoc_calls,
             });
         }
     }
 
     let mut bindings = Vec::with_capacity(selected_indices.len());
     let mut first_ambiguity: Option<String> = None;
+
+    let has_non_break = selected_indices.iter().any(|&idx| {
+        internal
+            .plan
+            .unit(idx)
+            .is_some_and(|u| u.unit_kind != NativeUnit::PageBreak)
+    });
+    let mut budget = IsolationBudget::new(isolation_cap_bytes);
+    let shared_cache = if has_non_break {
+        collect_docx_shared_entries(&mut archive, &internal.main_part, &budget)
+    } else {
+        Ok((Vec::new(), 0usize))
+    };
+
+    let mut budget_exhausted_reason: Option<String> = None;
 
     for idx in selected_indices {
         let unit = internal.plan.unit(idx).expect("selected unit exists");
@@ -1786,12 +2800,59 @@ pub fn correspond_docx(
             ));
             continue;
         }
+        if let Some(reason) = &budget_exhausted_reason {
+            bindings.push(CorrespondenceBinding::from_unit(
+                unit,
+                CorrespondenceOutcome::Ambiguous {
+                    reason: reason.clone(),
+                },
+            ));
+            continue;
+        }
+        let (shared_entries, shared_bytes) = match &shared_cache {
+            Ok((entries, total)) => (entries.as_slice(), *total),
+            Err(reason) => {
+                if first_ambiguity.is_none() {
+                    first_ambiguity = Some(reason.clone());
+                }
+                budget_exhausted_reason = Some(reason.clone());
+                bindings.push(CorrespondenceBinding::from_unit(
+                    unit,
+                    CorrespondenceOutcome::Ambiguous {
+                        reason: reason.clone(),
+                    },
+                ));
+                continue;
+            }
+        };
         let meta = &internal.unit_meta[idx - 1];
-        let isolated = match isolate_docx_unit_with_plan(bytes, &internal, idx) {
+        // Check prospective isolation byte cap BEFORE slicing XML or building a ZIP (`AOE-15`).
+        let precheck = prospective_docx_isolated_bytes(&internal, meta, shared_bytes).and_then(
+            |prospective| {
+                if prospective > MAX_ISOLATED_ZIP_BYTES {
+                    return Err("isolated package byte cap exceeded".into());
+                }
+                budget.check_prospective(prospective)
+            },
+        );
+        let isolated = match precheck
+            .and_then(|()| build_isolated_docx_main_xml(&internal, meta))
+            .and_then(|rewritten_main| {
+                assemble_docx_isolated_zip(
+                    &internal.main_part,
+                    &rewritten_main,
+                    shared_entries,
+                    shared_bytes,
+                    &mut budget,
+                )
+            }) {
             Ok(zip_bytes) => zip_bytes,
             Err(reason) => {
                 if first_ambiguity.is_none() {
                     first_ambiguity = Some(reason.clone());
+                }
+                if reason.contains("cumulative isolation byte cap") {
+                    budget_exhausted_reason = Some(reason.clone());
                 }
                 bindings.push(CorrespondenceBinding::from_unit(
                     unit,
@@ -1800,7 +2861,7 @@ pub fn correspond_docx(
                 continue;
             }
         };
-        match anydoc::to_document(&isolated, anydoc::Format::Docx) {
+        match invoke_anydoc(&isolated, anydoc::Format::Docx, &mut anydoc_calls) {
             Ok(mut doc) => {
                 suppress_document_anchors(&mut doc);
                 let kind_ok = match unit.unit_kind {
@@ -1861,6 +2922,7 @@ pub fn correspond_docx(
         strategy,
         plan: internal.plan,
         bindings,
+        anydoc_calls,
     })
 }
 
@@ -1875,9 +2937,14 @@ struct PptxSlideMeta {
     source_part: Option<String>,
 }
 
-/// Internal PPTX plan pairing public [`SourcePlan`] with presentation-part metadata.
+/// Internal PPTX plan pairing public [`SourcePlan`] with presentation-part metadata
+/// and cached presentation XML / relationships bytes.
 struct PptxInternalPlan {
     pres_part: String,
+    pres_bytes: Vec<u8>,
+    pres_rels_path: String,
+    pres_rels_bytes: Option<Vec<u8>>,
+    pres_rels: Vec<OpcRel>,
     plan: SourcePlan,
     slides: Vec<PptxSlideMeta>,
 }
@@ -1907,24 +2974,37 @@ fn extract_pptx_slide_title(slide_root: &Node) -> Option<String> {
     None
 }
 
-/// Builds the full internal PPTX pre-selection plan in `p:sldIdLst` order.
+/// Builds the full internal PPTX pre-selection plan in `p:sldIdLst` order from an already-open [`MemZip`].
 ///
-/// Accepts raw PPTX/PPTM/PPSX/PPSM/POTX/POTM bytes. Enumerates slides in
-/// presentation order, resolves `notesSlide` relationships, marks missing or
-/// broken slide parts as `Omitted` at their original 1-based index, and returns
-/// [`PptxInternalPlan`] or an error when the presentation container is invalid.
-fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
-    let mut archive = MemZip::open(bytes)?;
-    let pres_part =
-        resolve_ooxml_main_part(&mut archive, PPTX_CONTENT_TYPES, "ppt/presentation.xml")?;
-    let pres_root = archive.read_xml(&pres_part)?;
+/// Accepts a mutable [`MemZip`] and shared part byte cache. Enumerates slides in
+/// presentation order, resolves `notesSlide` relationships, marks missing or broken
+/// slide parts as `Omitted` at their original 1-based index, and caches read slide
+/// bytes so isolation never reopens or re-decompresses the package.
+fn plan_pptx_from_archive(
+    archive: &mut MemZip<'_>,
+    part_cache: &mut HashMap<String, Vec<u8>>,
+) -> Result<PptxInternalPlan, String> {
+    let pres_part = resolve_ooxml_main_part(archive, PPTX_CONTENT_TYPES, "ppt/presentation.xml")?;
+    let pres_bytes = archive
+        .read(&pres_part)?
+        .ok_or_else(|| format!("missing package part {pres_part}"))?;
+    let pres_root =
+        xml::parse(&pres_bytes).map_err(|error| format!("invalid XML in {pres_part}: {error}"))?;
     if !pres_root.is(office::P, "presentation") {
         return Err("OOXML main part is not a PresentationML presentation".into());
     }
-    let pres_rels = read_opc_rels(&mut archive, &pres_part)?;
+    let pres_rels_path = rels_part_for(&pres_part);
+    let pres_rels_bytes = archive.read(&pres_rels_path)?;
+    let pres_rels = match &pres_rels_bytes {
+        Some(raw) => parse_opc_rels_bytes(&pres_rels_path, raw)?,
+        None => Vec::new(),
+    };
     let mut rel_by_id: HashMap<String, Vec<OpcRel>> = HashMap::new();
-    for rel in pres_rels {
-        rel_by_id.entry(rel.id.clone()).or_default().push(rel);
+    for rel in &pres_rels {
+        rel_by_id
+            .entry(rel.id.clone())
+            .or_default()
+            .push(rel.clone());
     }
 
     let sld_ids = pres_root.descendants(office::P, "sldId");
@@ -1950,6 +3030,7 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "pptx_missing_slide_rel_id".into(),
                     reason,
@@ -1993,6 +3074,7 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
                     notes_part: None,
                     marker_index: Some(unit_index),
                     label: None,
+                    list_context: None,
                     status: PlannedUnitStatus::Omitted {
                         code: "pptx_invalid_slide_rel".into(),
                         reason,
@@ -2021,6 +3103,7 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "pptx_missing_slide_part".into(),
                     reason,
@@ -2033,7 +3116,19 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
             continue;
         }
 
-        let slide_node = match archive.read_xml(&source_part) {
+        let slide_parse = archive
+            .ensure_cached(&source_part, part_cache)
+            .and_then(|present| {
+                if !present {
+                    return Err(format!("missing package part {source_part}"));
+                }
+                let raw = part_cache
+                    .get(&source_part)
+                    .ok_or_else(|| format!("missing cached part {source_part}"))?;
+                xml::parse(raw).map_err(|error| format!("invalid XML in {source_part}: {error}"))
+            });
+
+        let slide_node = match slide_parse {
             Ok(node)
                 if node.is(office::P, "sld")
                     && node
@@ -2059,6 +3154,7 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
                     notes_part: None,
                     marker_index: Some(unit_index),
                     label: None,
+                    list_context: None,
                     status: PlannedUnitStatus::Omitted {
                         code: "pptx_malformed_slide".into(),
                         reason,
@@ -2085,6 +3181,7 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
                     notes_part: None,
                     marker_index: Some(unit_index),
                     label: None,
+                    list_context: None,
                     status: PlannedUnitStatus::Omitted {
                         code: "pptx_unreadable_slide".into(),
                         reason,
@@ -2099,13 +3196,19 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
         };
 
         let label = extract_pptx_slide_title(&slide_node);
-        let notes_part = match read_opc_rels(&mut archive, &source_part) {
-            Ok(slide_rels) => slide_rels
-                .into_iter()
-                .filter(|rel| !rel.external && rel.rel_type == NOTES_SLIDE_REL_TYPE)
-                .filter_map(|rel| office::resolve_part(&source_part, &rel.target).ok())
-                .find(|resolved| archive.contains(resolved)),
-            Err(_) => None,
+        let slide_rels_path = rels_part_for(&source_part);
+        let notes_part = match archive.ensure_cached(&slide_rels_path, part_cache) {
+            Ok(true) => part_cache
+                .get(&slide_rels_path)
+                .and_then(|raw| parse_opc_rels_bytes(&slide_rels_path, raw).ok())
+                .and_then(|slide_rels| {
+                    slide_rels
+                        .into_iter()
+                        .filter(|rel| !rel.external && rel.rel_type == NOTES_SLIDE_REL_TYPE)
+                        .filter_map(|rel| office::resolve_part(&source_part, &rel.target).ok())
+                        .find(|resolved| archive.contains(resolved))
+                }),
+            _ => None,
         };
 
         units.push(PlannedSourceUnit {
@@ -2115,6 +3218,7 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
             notes_part,
             marker_index: Some(unit_index),
             label,
+            list_context: None,
             status: PlannedUnitStatus::Ready,
         });
         slides_meta.push(PptxSlideMeta {
@@ -2126,6 +3230,10 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
     let total_source_units = units.len();
     Ok(PptxInternalPlan {
         pres_part,
+        pres_bytes,
+        pres_rels_path,
+        pres_rels_bytes,
+        pres_rels,
         plan: SourcePlan {
             format: PlannedOfficeFormat::Pptx,
             primary_unit_kind: NativeUnit::Slide,
@@ -2136,6 +3244,44 @@ fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
         },
         slides: slides_meta,
     })
+}
+
+/// Parses OPC relationships XML bytes into a deterministic vector of [`OpcRel`].
+///
+/// Accepts the `.rels` part path (for error context) and raw XML bytes. Returns parsed
+/// relationships or an error if the XML or root element is invalid.
+fn parse_opc_rels_bytes(rels_path: &str, bytes: &[u8]) -> Result<Vec<OpcRel>, String> {
+    let root = xml::parse(bytes).map_err(|error| format!("invalid XML in {rels_path}: {error}"))?;
+    if !root.is(office::PKG, "Relationships") {
+        return Err(format!("invalid relationships root in {rels_path}"));
+    }
+    let mut out = Vec::new();
+    for rel in root
+        .children()
+        .filter(|n| n.is(office::PKG, "Relationship"))
+    {
+        if let (Some(id), Some(rel_type), Some(target)) =
+            (rel.attr("Id"), rel.attr("Type"), rel.attr("Target"))
+        {
+            out.push(OpcRel {
+                id: id.to_string(),
+                rel_type: rel_type.to_string(),
+                target: target.to_string(),
+                external: rel.attr("TargetMode") == Some("External"),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Builds the full internal PPTX pre-selection plan in `p:sldIdLst` order.
+///
+/// Accepts raw PPTX/PPTM/PPSX/PPSM/POTX/POTM bytes. Returns [`PptxInternalPlan`]
+/// or an error when the presentation container is invalid.
+fn plan_pptx_internal(bytes: &[u8]) -> Result<PptxInternalPlan, String> {
+    let mut archive = MemZip::open(bytes)?;
+    let mut cache = HashMap::new();
+    plan_pptx_from_archive(&mut archive, &mut cache)
 }
 
 /// Enumerates PPTX/PPTM/PPSX/PPSM/POTX/POTM slides in presentation order prior to selection.
@@ -2284,18 +3430,34 @@ fn rewrite_pptx_pres_rels_single_slide(rels_xml: &[u8], keep_rid: &str) -> Resul
 /// PPTX ZIP bytes suitable for unambiguous `anydoc::to_document(..., Format::Pptx)`
 /// parsing, or an error if the slide is out of range, omitted, or exceeds isolation caps.
 pub fn isolate_pptx_slide(bytes: &[u8], slide_index: usize) -> Result<Vec<u8>, String> {
-    let internal = plan_pptx_internal(bytes)?;
-    isolate_pptx_slide_with_plan(bytes, &internal, slide_index)
+    let mut archive = MemZip::open(bytes)?;
+    let mut part_cache = HashMap::new();
+    let internal = plan_pptx_from_archive(&mut archive, &mut part_cache)?;
+    let mut rels_cache = HashMap::new();
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
+    isolate_pptx_slide_from_archive(
+        &mut archive,
+        &internal,
+        slide_index,
+        &mut part_cache,
+        &mut rels_cache,
+        &mut budget,
+    )
 }
 
-/// Internal helper building an isolated PPTX ZIP from an already-computed [`PptxInternalPlan`].
+/// Internal helper building an isolated PPTX ZIP from an already-open [`MemZip`], cached
+/// parts/relationships, and active [`IsolationBudget`], enforcing entry, per-isolate byte,
+/// and cumulative isolation byte caps BEFORE reading uncached assets or writing ZIP payloads.
 ///
-/// Accepts raw PresentationML bytes, internal plan, and 1-based `slide_index`.
-/// Returns isolated PPTX ZIP bytes or an error.
-fn isolate_pptx_slide_with_plan(
-    bytes: &[u8],
+/// Accepts mutable [`MemZip`], [`PptxInternalPlan`], 1-based `slide_index`, shared part cache,
+/// parsed-rels cache, and mutable [`IsolationBudget`]. Returns isolated PPTX ZIP bytes or an error.
+fn isolate_pptx_slide_from_archive(
+    archive: &mut MemZip<'_>,
     internal: &PptxInternalPlan,
     slide_index: usize,
+    part_cache: &mut HashMap<String, Vec<u8>>,
+    rels_cache: &mut HashMap<String, Vec<OpcRel>>,
+    budget: &mut IsolationBudget,
 ) -> Result<Vec<u8>, String> {
     let unit = internal
         .plan
@@ -2314,17 +3476,12 @@ fn isolate_pptx_slide_with_plan(
         .as_deref()
         .ok_or_else(|| format!("slide {slide_index} missing source part"))?;
 
-    let mut archive = MemZip::open(bytes)?;
-    let pres_bytes = archive
-        .read(&internal.pres_part)?
-        .ok_or_else(|| format!("missing presentation part {}", internal.pres_part))?;
-    let rewritten_pres = rewrite_pptx_presentation_single_slide(&pres_bytes, keep_rid)?;
-
-    let pres_rels_path = rels_part_for(&internal.pres_part);
-    let pres_rels_bytes = archive
-        .read(&pres_rels_path)?
-        .ok_or_else(|| format!("missing presentation rels {pres_rels_path}"))?;
-    let rewritten_pres_rels = rewrite_pptx_pres_rels_single_slide(&pres_rels_bytes, keep_rid)?;
+    let rewritten_pres = rewrite_pptx_presentation_single_slide(&internal.pres_bytes, keep_rid)?;
+    let pres_rels_bytes = internal
+        .pres_rels_bytes
+        .as_deref()
+        .ok_or_else(|| format!("missing presentation rels {}", internal.pres_rels_path))?;
+    let rewritten_pres_rels = rewrite_pptx_pres_rels_single_slide(pres_rels_bytes, keep_rid)?;
 
     // Transitively collect the selected slide and every non-slide internal dependency
     // (notesSlide, slideLayout, slideMaster, theme, media, charts, diagrams, styles).
@@ -2334,7 +3491,7 @@ fn isolate_pptx_slide_with_plan(
     queue.push_back(slide_part.to_string());
 
     // Seed non-slide dependencies from presentation.xml.rels (masters, themes, tableStyles, etc.).
-    for rel in read_opc_rels(&mut archive, &internal.pres_part)? {
+    for rel in &internal.pres_rels {
         if rel.external || rel.rel_type == SLIDE_REL_TYPE {
             continue;
         }
@@ -2354,7 +3511,17 @@ fn isolate_pptx_slide_with_plan(
         if !archive.contains(&rels_path) {
             continue;
         }
-        if let Ok(rels) = read_opc_rels(&mut archive, &part) {
+        if !rels_cache.contains_key(&rels_path) {
+            if archive.ensure_cached(&rels_path, part_cache)?
+                && let Some(raw) = part_cache.get(&rels_path)
+                && let Ok(parsed) = parse_opc_rels_bytes(&rels_path, raw)
+            {
+                rels_cache.insert(rels_path.clone(), parsed);
+            } else {
+                rels_cache.insert(rels_path.clone(), Vec::new());
+            }
+        }
+        if let Some(rels) = rels_cache.get(&rels_path).cloned() {
             for rel in rels {
                 if rel.external || rel.rel_type == SLIDE_REL_TYPE {
                     continue;
@@ -2369,45 +3536,97 @@ fn isolate_pptx_slide_with_plan(
         }
     }
 
-    let mut owned_entries: Vec<(String, Vec<u8>, bool)> = Vec::new();
-    if let Some(ct) = archive.read("[Content_Types].xml")? {
-        owned_entries.push(("[Content_Types].xml".into(), ct, false));
+    // Collect every archive member path needed for this isolated slide and check entry count,
+    // per-isolate bytes, and cumulative isolation budget BEFORE decompressing uncached assets!
+    let mut cached_part_names: Vec<String> = Vec::with_capacity(needed_parts.len() * 2 + 2);
+    if archive.contains("[Content_Types].xml") {
+        cached_part_names.push("[Content_Types].xml".into());
     }
-    if let Some(root_rels) = archive.read("_rels/.rels")? {
-        owned_entries.push(("_rels/.rels".into(), root_rels, false));
+    if archive.contains("_rels/.rels") {
+        cached_part_names.push("_rels/.rels".into());
     }
-    owned_entries.push((internal.pres_part.clone(), rewritten_pres, false));
-    owned_entries.push((pres_rels_path, rewritten_pres_rels, false));
-
-    for part in needed_parts {
-        if let Some(data) = archive.read(&part)? {
-            owned_entries.push((part.clone(), data, false));
+    for part in &needed_parts {
+        if archive.contains(part) {
+            cached_part_names.push(part.clone());
         }
-        let rels_path = rels_part_for(&part);
-        if let Some(rels_data) = archive.read(&rels_path)? {
-            owned_entries.push((rels_path, rels_data, false));
+        let rels_path = rels_part_for(part);
+        if archive.contains(&rels_path) {
+            cached_part_names.push(rels_path);
         }
     }
 
-    let refs: Vec<(&str, &[u8], bool)> = owned_entries
-        .iter()
-        .map(|(n, d, s)| (n.as_str(), d.as_slice(), *s))
-        .collect();
-    build_isolated_zip(&refs)
+    if cached_part_names.len() + 2 > MAX_ISOLATED_ENTRIES {
+        return Err("isolated package entry cap exceeded".into());
+    }
+    let mut prospective_bytes = rewritten_pres
+        .len()
+        .checked_add(rewritten_pres_rels.len())
+        .ok_or_else(|| "isolated package size overflow".to_string())?;
+    for name in &cached_part_names {
+        let part_len = if let Some(data) = part_cache.get(name) {
+            data.len()
+        } else {
+            usize::try_from(archive.entry_size(name).unwrap_or(0))
+                .map_err(|_| "isolated package size overflow".to_string())?
+        };
+        prospective_bytes = prospective_bytes
+            .checked_add(part_len)
+            .ok_or_else(|| "isolated package size overflow".to_string())?;
+        if prospective_bytes > MAX_ISOLATED_ZIP_BYTES {
+            return Err("isolated package byte cap exceeded".into());
+        }
+    }
+    budget.check_prospective(prospective_bytes)?;
+
+    for name in &cached_part_names {
+        archive.ensure_cached(name, part_cache)?;
+    }
+
+    let mut refs: Vec<(&str, &[u8], bool)> = Vec::with_capacity(cached_part_names.len() + 2);
+    refs.push((
+        internal.pres_part.as_str(),
+        rewritten_pres.as_slice(),
+        false,
+    ));
+    refs.push((
+        internal.pres_rels_path.as_str(),
+        rewritten_pres_rels.as_slice(),
+        false,
+    ));
+    for name in &cached_part_names {
+        if let Some(data) = part_cache.get(name) {
+            refs.push((name.as_str(), data.as_slice(), false));
+        }
+    }
+    build_isolated_zip_budgeted(&refs, budget)
 }
 
 /// Plans PPTX/PPTM/PPSX/PPSM/POTX/POTM slides and binds selected slides via
 /// bounded single-slide package isolation.
 ///
-/// Accepts raw PresentationML bytes and a [`NativeSelection`]. Missing or broken
-/// slides produce explicit `CorrespondenceOutcome::Omitted` entries while later
-/// slides retain their original 1-based ordinal, `source_part`, and owning speaker
-/// notes. Returns [`CorrespondenceReport`] or a selection/container error.
+/// Accepts raw PresentationML bytes and a [`NativeSelection`]. Opens the source ZIP once,
+/// reuses cached shared assets, enforces [`MAX_CUMULATIVE_ISOLATION_BYTES`], tracks exact
+/// `anydoc_calls`, and preserves explicit omissions and owning speaker notes. Returns
+/// [`CorrespondenceReport`] or a selection/container error.
 pub fn correspond_pptx(
     bytes: &[u8],
     selection: &NativeSelection,
 ) -> Result<CorrespondenceReport, String> {
-    let internal = plan_pptx_internal(bytes)?;
+    correspond_pptx_with_budget(bytes, selection, MAX_CUMULATIVE_ISOLATION_BYTES)
+}
+
+/// Internal PPTX correspondence entry point accepting an explicit cumulative isolation byte cap.
+///
+/// Accepts raw PresentationML bytes, a [`NativeSelection`], and cumulative `isolation_cap_bytes`.
+/// Returns [`CorrespondenceReport`] or a selection/container error.
+fn correspond_pptx_with_budget(
+    bytes: &[u8],
+    selection: &NativeSelection,
+    isolation_cap_bytes: usize,
+) -> Result<CorrespondenceReport, String> {
+    let mut archive = MemZip::open(bytes)?;
+    let mut part_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let internal = plan_pptx_from_archive(&mut archive, &mut part_cache)?;
     let selected_indices: Vec<usize> = internal
         .plan
         .select_units(selection)?
@@ -2415,8 +3634,11 @@ pub fn correspond_pptx(
         .map(|u| u.unit_index)
         .collect();
 
+    let mut rels_cache: HashMap<String, Vec<OpcRel>> = HashMap::new();
+    let mut budget = IsolationBudget::new(isolation_cap_bytes);
     let mut bindings = Vec::with_capacity(selected_indices.len());
     let mut first_failure: Option<String> = None;
+    let mut anydoc_calls = 0usize;
 
     for idx in selected_indices {
         let unit = internal.plan.unit(idx).expect("selected unit exists");
@@ -2430,7 +3652,14 @@ pub fn correspond_pptx(
             ));
             continue;
         }
-        let isolated = match isolate_pptx_slide_with_plan(bytes, &internal, idx) {
+        let isolated = match isolate_pptx_slide_from_archive(
+            &mut archive,
+            &internal,
+            idx,
+            &mut part_cache,
+            &mut rels_cache,
+            &mut budget,
+        ) {
             Ok(zip_bytes) => zip_bytes,
             Err(reason) => {
                 if first_failure.is_none() {
@@ -2443,7 +3672,7 @@ pub fn correspond_pptx(
                 continue;
             }
         };
-        match anydoc::to_document(&isolated, anydoc::Format::Pptx) {
+        match invoke_anydoc(&isolated, anydoc::Format::Pptx, &mut anydoc_calls) {
             Ok(mut doc) => {
                 suppress_document_anchors(&mut doc);
                 bindings.push(CorrespondenceBinding::from_unit(
@@ -2477,6 +3706,7 @@ pub fn correspond_pptx(
         strategy,
         plan: internal.plan,
         bindings,
+        anydoc_calls,
     })
 }
 
@@ -2499,8 +3729,9 @@ struct OdtUnitMeta {
     has_non_text_content: bool,
 }
 
-/// Internal ODT plan pairing public [`SourcePlan`] with per-unit metadata.
+/// Internal ODT plan pairing public [`SourcePlan`] with per-unit metadata and cached `content.xml` bytes.
 struct OdtInternalPlan {
+    content_xml: Vec<u8>,
     plan: SourcePlan,
     unit_meta: Vec<OdtUnitMeta>,
 }
@@ -2575,15 +3806,14 @@ fn odf_block_plain_signature(node: &Node) -> (String, bool) {
     (normalize_for_match(&out), has_non_text)
 }
 
-/// Builds the full internal ODT/OTT pre-selection plan in document order.
+/// Builds the full internal ODT/OTT pre-selection plan in document order from an already-open [`MemZip`].
 ///
-/// Accepts raw ODT/OTT ZIP bytes. Enumerates `<text:p>`, `<text:h>`, `<text:list>`,
+/// Accepts a mutable [`MemZip`]. Enumerates `<text:p>`, `<text:h>`, `<text:list>`,
 /// `<table:table>` (descending into `<text:section>`) and explicit page-break styles
 /// while ignoring `<text:soft-page-break/>`, counting tables and explicit page breaks
-/// independently (1-based) and enforcing [`ODT_UNIT_CAP`]. Returns [`OdtInternalPlan`]
-/// or an error if the ODF container or XML is invalid.
-fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
-    let mut archive = MemZip::open(bytes)?;
+/// independently (1-based) and enforcing [`ODT_UNIT_CAP`]. Caches `content.xml` bytes
+/// inside [`OdtInternalPlan`] so isolation never reopens the ZIP.
+fn plan_odt_from_archive(archive: &mut MemZip<'_>) -> Result<OdtInternalPlan, String> {
     if let Some(mime_bytes) = archive.read("mimetype")? {
         let mime = std::str::from_utf8(&mime_bytes)
             .map_err(|_| "ODF mimetype is not valid UTF-8".to_string())?
@@ -2602,7 +3832,11 @@ fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
     {
         collect_odf_page_break_styles(&styles_root, &mut break_styles);
     }
-    let root = archive.read_xml("content.xml")?;
+    let content_xml = archive
+        .read("content.xml")?
+        .ok_or_else(|| "missing package part content.xml".to_string())?;
+    let root =
+        xml::parse(&content_xml).map_err(|error| format!("invalid XML in content.xml: {error}"))?;
     if !root.is(crate::odf::O, "document-content") {
         return Err("invalid ODF content.xml root".into());
     }
@@ -2665,6 +3899,7 @@ fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(page_break_ordinal),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Ready,
             });
             unit_meta.push(OdtUnitMeta {
@@ -2701,6 +3936,7 @@ fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
             notes_part: None,
             marker_index,
             label,
+            list_context: None,
             status: PlannedUnitStatus::Ready,
         });
         unit_meta.push(OdtUnitMeta {
@@ -2723,6 +3959,7 @@ fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(page_break_ordinal),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Ready,
             });
             unit_meta.push(OdtUnitMeta {
@@ -2744,6 +3981,7 @@ fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
 
     let total_source_units = units.len();
     Ok(OdtInternalPlan {
+        content_xml,
         plan: SourcePlan {
             format: PlannedOfficeFormat::Odt,
             primary_unit_kind: NativeUnit::DocumentBlock,
@@ -2754,6 +3992,15 @@ fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
         },
         unit_meta,
     })
+}
+
+/// Builds the full internal ODT/OTT pre-selection plan in document order.
+///
+/// Accepts raw ODT/OTT ZIP bytes. Returns [`OdtInternalPlan`] or an error if the
+/// ODF container or XML is invalid.
+fn plan_odt_internal(bytes: &[u8]) -> Result<OdtInternalPlan, String> {
+    let mut archive = MemZip::open(bytes)?;
+    plan_odt_from_archive(&mut archive)
 }
 
 /// Enumerates ODT/OTT body blocks, tables, and explicit page breaks in source order.
@@ -2820,18 +4067,21 @@ fn verify_odt_whole_model_inner(internal: &OdtInternalPlan, doc: &Document) -> R
     Ok(())
 }
 
-/// Rewrites ODT `content.xml` to keep ONLY the `target_block_idx`-th block element
-/// (`text:p`, `text:h`, `text:list`, or `table:table`) inside `<office:text>`.
+/// Rewrites ODT `content.xml` using XML namespace URI resolution (`NsReader`) to keep
+/// ONLY the `target_block_idx`-th block element (`text:p`, `text:h`, `text:list`, or
+/// `table:table`) inside `<office:body>/<office:text>`, regardless of XML namespace prefix aliases.
 ///
 /// Accepts raw `content.xml` bytes and 0-based target block index. Preserves all
 /// namespaces, `<office:automatic-styles>`, and outer document structure. Returns
-/// rewritten XML bytes or an error if the target block is missing.
+/// rewritten XML bytes or an error if the target block is missing or XML is malformed.
 fn rewrite_odt_single_block(
     content_xml: &[u8],
     target_block_idx: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut reader = Reader::from_reader(content_xml);
+    let mut reader = NsReader::from_reader(content_xml);
     let mut writer = Writer::new(Vec::new());
+    let mut in_body = false;
+    let mut body_depth = 0usize;
     let mut in_text = false;
     let mut text_depth = 0usize;
     let mut block_idx = 0usize;
@@ -2843,16 +4093,27 @@ fn rewrite_odt_single_block(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                let local = local_name_bytes(e.name().as_ref()).to_vec();
                 if !in_text {
+                    let (is_body, is_text) = {
+                        let (ns, local) = reader.resolver().resolve_element(e.name());
+                        (
+                            ns_elem_is(&ns, local, crate::odf::O, "body"),
+                            ns_elem_is(&ns, local, crate::odf::O, "text"),
+                        )
+                    };
                     writer
-                        .write_event(Event::Start(e.clone()))
+                        .write_event(Event::Start(e))
                         .map_err(|err| format!("XML write error: {err}"))?;
-                    if local.as_slice() == b"text"
-                        && has_prefix_or_unprefixed(e.name().as_ref(), b"office")
-                    {
+                    if !in_body {
+                        if is_body {
+                            in_body = true;
+                            body_depth = 1;
+                        }
+                    } else if body_depth == 1 && is_text {
                         in_text = true;
                         text_depth = 1;
+                    } else {
+                        body_depth += 1;
                     }
                     continue;
                 }
@@ -2863,11 +4124,21 @@ fn rewrite_odt_single_block(
                         .map_err(|err| format!("XML write error: {err}"))?;
                     continue;
                 }
-                if local.as_slice() == b"section" {
+                let (is_section, is_block) = {
+                    let (ns, local) = reader.resolver().resolve_element(e.name());
+                    (
+                        ns_elem_is(&ns, local, crate::odf::T, "section"),
+                        ns_elem_is(&ns, local, crate::odf::T, "p")
+                            || ns_elem_is(&ns, local, crate::odf::T, "h")
+                            || ns_elem_is(&ns, local, crate::odf::T, "list")
+                            || ns_elem_is(&ns, local, crate::odf::TABLE, "table"),
+                    )
+                };
+                if is_section {
                     text_depth += 1;
                     continue;
                 }
-                if matches!(local.as_slice(), b"p" | b"h" | b"list" | b"table") {
+                if is_block {
                     if block_idx == target_block_idx {
                         capturing = true;
                         capture_depth = 1;
@@ -2876,15 +4147,14 @@ fn rewrite_odt_single_block(
                             .write_event(Event::Start(e))
                             .map_err(|err| format!("XML write error: {err}"))?;
                     } else {
-                        skip_element(&mut reader)?;
+                        skip_ns_element(&mut reader)?;
                     }
                     block_idx += 1;
                     continue;
                 }
-                skip_element(&mut reader)?;
+                skip_ns_element(&mut reader)?;
             }
             Ok(Event::Empty(e)) => {
-                let local = local_name_bytes(e.name().as_ref()).to_vec();
                 if !in_text {
                     writer
                         .write_event(Event::Empty(e))
@@ -2897,7 +4167,14 @@ fn rewrite_odt_single_block(
                         .map_err(|err| format!("XML write error: {err}"))?;
                     continue;
                 }
-                if matches!(local.as_slice(), b"p" | b"h" | b"list" | b"table") {
+                let is_block = {
+                    let (ns, local) = reader.resolver().resolve_element(e.name());
+                    ns_elem_is(&ns, local, crate::odf::T, "p")
+                        || ns_elem_is(&ns, local, crate::odf::T, "h")
+                        || ns_elem_is(&ns, local, crate::odf::T, "list")
+                        || ns_elem_is(&ns, local, crate::odf::TABLE, "table")
+                };
+                if is_block {
                     if block_idx == target_block_idx {
                         found = true;
                         writer
@@ -2909,6 +4186,12 @@ fn rewrite_odt_single_block(
             }
             Ok(Event::End(e)) => {
                 if !in_text {
+                    if in_body {
+                        body_depth -= 1;
+                        if body_depth == 0 {
+                            in_body = false;
+                        }
+                    }
                     writer
                         .write_event(Event::End(e))
                         .map_err(|err| format!("XML write error: {err}"))?;
@@ -2954,21 +4237,29 @@ fn rewrite_odt_single_block(
 /// Plans and verifies ODT/OTT correspondence using whole-model first, falling back
 /// to bounded single-block ODF isolation when explicit breaks or run coalescing occur.
 ///
-/// Accepts raw ODT/OTT bytes and a [`NativeSelection`]. Returns [`CorrespondenceReport`]
-/// preserving original 1-based ordinals and independent table/page-break counters.
+/// Accepts raw ODT/OTT bytes and a [`NativeSelection`]. Opens the source ZIP once,
+/// enforces [`MAX_CUMULATIVE_ISOLATION_BYTES`], tracks exact `anydoc_calls`, and returns
+/// [`CorrespondenceReport`] preserving original 1-based ordinals and independent
+/// table/page-break counters.
 pub fn correspond_odt(
     bytes: &[u8],
     selection: &NativeSelection,
 ) -> Result<CorrespondenceReport, String> {
-    let internal = plan_odt_internal(bytes)?;
+    let mut archive = MemZip::open(bytes)?;
+    let internal = plan_odt_from_archive(&mut archive)?;
     let selected_indices: Vec<usize> = internal
         .plan
         .select_units(selection)?
         .into_iter()
         .map(|u| u.unit_index)
         .collect();
+    let mut anydoc_calls = 0usize;
 
-    if let Ok(mut doc) = anydoc::to_document(bytes, anydoc::Format::Odt) {
+    if !selected_indices.is_empty()
+        && !internal.plan.capped
+        && internal.plan.explicit_page_break_count() == 0
+        && let Ok(mut doc) = invoke_anydoc(bytes, anydoc::Format::Odt, &mut anydoc_calls)
+    {
         suppress_document_anchors(&mut doc);
         if verify_odt_whole_model_inner(&internal, &doc).is_ok() {
             let mut bindings = Vec::with_capacity(selected_indices.len());
@@ -2989,15 +4280,23 @@ pub fn correspond_odt(
                 strategy: CorrespondenceStrategy::WholeModel,
                 plan: internal.plan,
                 bindings,
+                anydoc_calls,
             });
         }
     }
 
-    let mut archive = MemZip::open(bytes)?;
-    let orig_content = archive
-        .read("content.xml")?
-        .ok_or_else(|| "missing ODT content.xml".to_string())?;
-    let shared_entries = collect_odf_shared_entries(&mut archive)?;
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
+    let has_non_break = selected_indices.iter().any(|&idx| {
+        internal
+            .plan
+            .unit(idx)
+            .is_some_and(|u| u.unit_kind != NativeUnit::PageBreak)
+    });
+    let shared_cache = if has_non_break {
+        collect_odf_shared_entries(&mut archive, &budget)
+    } else {
+        Ok((Vec::new(), 0usize))
+    };
 
     let mut bindings = Vec::with_capacity(selected_indices.len());
     let mut first_ambiguity: Option<String> = None;
@@ -3015,8 +4314,23 @@ pub fn correspond_odt(
             ));
             continue;
         }
+        let (shared_entries, shared_bytes) = match &shared_cache {
+            Ok((entries, total)) => (entries.as_slice(), *total),
+            Err(reason) => {
+                if first_ambiguity.is_none() {
+                    first_ambiguity = Some(reason.clone());
+                }
+                bindings.push(CorrespondenceBinding::from_unit(
+                    unit,
+                    CorrespondenceOutcome::Ambiguous {
+                        reason: reason.clone(),
+                    },
+                ));
+                continue;
+            }
+        };
         let meta = &internal.unit_meta[idx - 1];
-        let rewritten = match rewrite_odt_single_block(&orig_content, meta.body_block_idx) {
+        let rewritten = match rewrite_odt_single_block(&internal.content_xml, meta.body_block_idx) {
             Ok(xml_bytes) => xml_bytes,
             Err(reason) => {
                 if first_ambiguity.is_none() {
@@ -3029,7 +4343,12 @@ pub fn correspond_odt(
                 continue;
             }
         };
-        let isolated = match assemble_odf_isolated_zip(&shared_entries, &rewritten) {
+        let isolated = match assemble_odf_isolated_zip(
+            shared_entries,
+            shared_bytes,
+            &rewritten,
+            &mut budget,
+        ) {
             Ok(zip_bytes) => zip_bytes,
             Err(reason) => {
                 if first_ambiguity.is_none() {
@@ -3042,7 +4361,7 @@ pub fn correspond_odt(
                 continue;
             }
         };
-        match anydoc::to_document(&isolated, anydoc::Format::Odt) {
+        match invoke_anydoc(&isolated, anydoc::Format::Odt, &mut anydoc_calls) {
             Ok(mut doc) => {
                 suppress_document_anchors(&mut doc);
                 let parsed_sig = blocks_plain_signature(&doc.blocks);
@@ -3101,6 +4420,7 @@ pub fn correspond_odt(
         strategy,
         plan: internal.plan,
         bindings,
+        anydoc_calls,
     })
 }
 
@@ -3108,13 +4428,13 @@ pub fn correspond_odt(
 // ODP / OTP planning and bounded single-slide isolation
 // ---------------------------------------------------------------------------
 
-/// Enumerates ODP/OTP `<draw:page>` slides in source order prior to selection.
+/// Enumerates ODP/OTP `<draw:page>` slides from an already-open [`MemZip`] and returns
+/// both the [`SourcePlan`] and cached `content.xml` bytes.
 ///
-/// Accepts raw ODP/OTP ZIP bytes. Preserves original 1-based slide ordinals,
-/// `draw:name` labels, and detects `<presentation:notes>` / `<draw:notes>` children
-/// owned by each `<draw:page>`. Returns [`SourcePlan`] or an error on invalid ODF.
-pub fn plan_odp(bytes: &[u8]) -> Result<SourcePlan, String> {
-    let mut archive = MemZip::open(bytes)?;
+/// Accepts a mutable [`MemZip`]. Preserves original 1-based slide ordinals, `draw:name`
+/// labels, and detects `<presentation:notes>` / `<draw:notes>` children owned by each
+/// `<draw:page>`. Returns `(SourcePlan, content_xml_bytes)` or an error on invalid ODF.
+fn plan_odp_from_archive(archive: &mut MemZip<'_>) -> Result<(SourcePlan, Vec<u8>), String> {
     if let Some(mime_bytes) = archive.read("mimetype")? {
         let mime = std::str::from_utf8(&mime_bytes)
             .map_err(|_| "ODF mimetype is not valid UTF-8".to_string())?
@@ -3127,7 +4447,11 @@ pub fn plan_odp(bytes: &[u8]) -> Result<SourcePlan, String> {
             return Err(format!("unexpected ODP/OTP mimetype: {mime}"));
         }
     }
-    let root = archive.read_xml("content.xml")?;
+    let content_xml = archive
+        .read("content.xml")?
+        .ok_or_else(|| "missing package part content.xml".to_string())?;
+    let root =
+        xml::parse(&content_xml).map_err(|error| format!("invalid XML in content.xml: {error}"))?;
     if !root.is(crate::odf::O, "document-content") {
         return Err("invalid ODF content.xml root".into());
     }
@@ -3161,24 +4485,39 @@ pub fn plan_odp(bytes: &[u8]) -> Result<SourcePlan, String> {
             notes_part,
             marker_index: Some(unit_index),
             label: draw_name,
+            list_context: None,
             status: PlannedUnitStatus::Ready,
         });
     }
 
     let total_source_units = units.len();
-    Ok(SourcePlan {
-        format: PlannedOfficeFormat::Odp,
-        primary_unit_kind: NativeUnit::Slide,
-        units,
-        total_source_units,
-        capped: false,
-        omissions: Vec::new(),
-    })
+    Ok((
+        SourcePlan {
+            format: PlannedOfficeFormat::Odp,
+            primary_unit_kind: NativeUnit::Slide,
+            units,
+            total_source_units,
+            capped: false,
+            omissions: Vec::new(),
+        },
+        content_xml,
+    ))
 }
 
-/// Rewrites ODP/OTP `content.xml` to retain ONLY the 1-based `slide_index`-th
-/// `<draw:page>` inside `<office:presentation>`, keeping its entire subtree
-/// (including `<presentation:notes>` and `<draw:notes>`) and all document styles.
+/// Enumerates ODP/OTP `<draw:page>` slides in source order prior to selection.
+///
+/// Accepts raw ODP/OTP ZIP bytes. Preserves original 1-based slide ordinals,
+/// `draw:name` labels, and detects `<presentation:notes>` / `<draw:notes>` children
+/// owned by each `<draw:page>`. Returns [`SourcePlan`] or an error on invalid ODF.
+pub fn plan_odp(bytes: &[u8]) -> Result<SourcePlan, String> {
+    let mut archive = MemZip::open(bytes)?;
+    Ok(plan_odp_from_archive(&mut archive)?.0)
+}
+
+/// Rewrites ODP/OTP `content.xml` using XML namespace URI resolution (`NsReader`) to retain
+/// ONLY the 1-based `slide_index`-th `<draw:page>` inside `<office:body>/<office:presentation>`,
+/// regardless of XML namespace prefix aliases, keeping its entire subtree (including speaker
+/// notes) and all document styles.
 ///
 /// Accepts raw `content.xml` bytes and 1-based `slide_index`. Returns rewritten
 /// XML bytes or an error if `slide_index` is missing or XML is malformed.
@@ -3186,8 +4525,10 @@ fn rewrite_odp_single_slide(content_xml: &[u8], slide_index: usize) -> Result<Ve
     if slide_index == 0 {
         return Err("ODP slide index must be 1-based".into());
     }
-    let mut reader = Reader::from_reader(content_xml);
+    let mut reader = NsReader::from_reader(content_xml);
     let mut writer = Writer::new(Vec::new());
+    let mut in_body = false;
+    let mut body_depth = 0usize;
     let mut in_pres = false;
     let mut pres_depth = 0usize;
     let mut page_counter = 0usize;
@@ -3197,20 +4538,37 @@ fn rewrite_odp_single_slide(content_xml: &[u8], slide_index: usize) -> Result<Ve
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                let local = local_name_bytes(e.name().as_ref()).to_vec();
                 if !in_pres {
+                    let (is_body, is_pres) = {
+                        let (ns, local) = reader.resolver().resolve_element(e.name());
+                        (
+                            ns_elem_is(&ns, local, crate::odf::O, "body"),
+                            ns_elem_is(&ns, local, crate::odf::O, "presentation"),
+                        )
+                    };
                     writer
-                        .write_event(Event::Start(e.clone()))
+                        .write_event(Event::Start(e))
                         .map_err(|err| format!("XML write error: {err}"))?;
-                    if local.as_slice() == b"presentation"
-                        && has_prefix_or_unprefixed(e.name().as_ref(), b"office")
-                    {
+                    if !in_body {
+                        if is_body {
+                            in_body = true;
+                            body_depth = 1;
+                        }
+                    } else if body_depth == 1 && is_pres {
                         in_pres = true;
                         pres_depth = 1;
+                    } else {
+                        body_depth += 1;
                     }
                     continue;
                 }
-                if pres_depth == 1 && local.as_slice() == b"page" {
+                let is_page = if pres_depth == 1 {
+                    let (ns, local) = reader.resolver().resolve_element(e.name());
+                    ns_elem_is(&ns, local, ODF_DRAW, "page")
+                } else {
+                    false
+                };
+                if is_page {
                     page_counter += 1;
                     if page_counter == slide_index {
                         found = true;
@@ -3219,7 +4577,7 @@ fn rewrite_odp_single_slide(content_xml: &[u8], slide_index: usize) -> Result<Ve
                             .write_event(Event::Start(e))
                             .map_err(|err| format!("XML write error: {err}"))?;
                     } else {
-                        skip_element(&mut reader)?;
+                        skip_ns_element(&mut reader)?;
                     }
                     continue;
                 }
@@ -3229,8 +4587,13 @@ fn rewrite_odp_single_slide(content_xml: &[u8], slide_index: usize) -> Result<Ve
                     .map_err(|err| format!("XML write error: {err}"))?;
             }
             Ok(Event::Empty(e)) => {
-                let local = local_name_bytes(e.name().as_ref()).to_vec();
-                if in_pres && pres_depth == 1 && local.as_slice() == b"page" {
+                let is_page = if in_pres && pres_depth == 1 {
+                    let (ns, local) = reader.resolver().resolve_element(e.name());
+                    ns_elem_is(&ns, local, ODF_DRAW, "page")
+                } else {
+                    false
+                };
+                if is_page {
                     page_counter += 1;
                     if page_counter == slide_index {
                         found = true;
@@ -3249,6 +4612,11 @@ fn rewrite_odp_single_slide(content_xml: &[u8], slide_index: usize) -> Result<Ve
                     pres_depth -= 1;
                     if pres_depth == 0 {
                         in_pres = false;
+                    }
+                } else if in_body {
+                    body_depth -= 1;
+                    if body_depth == 0 {
+                        in_body = false;
                     }
                 }
                 writer
@@ -3272,39 +4640,83 @@ fn rewrite_odp_single_slide(content_xml: &[u8], slide_index: usize) -> Result<Ve
     Ok(writer.into_inner())
 }
 
-/// Collects shared non-`content.xml` entries from an ODF archive (preserving
-/// `mimetype` uncompressed first, `META-INF/manifest.xml`, `styles.xml`, `meta.xml`,
-/// and bounded embedded media/objects).
+/// Collects shared non-`content.xml` entries from an ODF archive once after checking
+/// declared entry-count, per-isolate byte, and cumulative [`IsolationBudget`] limits
+/// BEFORE reading payloads (preserving `mimetype` uncompressed first).
 ///
-/// Accepts a mutable [`MemZip`]. Returns ordered `(name, bytes, store_uncompressed)`
-/// entries or an error on archive read failures.
+/// Accepts a mutable [`MemZip`] and active [`IsolationBudget`]. Returns ordered
+/// `((name, bytes, store_uncompressed)..., total_shared_bytes)` or a cap/read error.
 fn collect_odf_shared_entries(
     archive: &mut MemZip<'_>,
-) -> Result<Vec<(String, Vec<u8>, bool)>, String> {
-    let mut entries = Vec::new();
+    budget: &IsolationBudget,
+) -> Result<(SharedZipEntries, usize), String> {
+    let names: Vec<String> = archive
+        .names
+        .iter()
+        .filter(|name| name.as_str() != "content.xml")
+        .cloned()
+        .collect();
+    if names.len() + 1 > MAX_ISOLATED_ENTRIES {
+        return Err("isolated package entry cap exceeded".into());
+    }
+    let mut declared_bytes = 0usize;
+    for name in &names {
+        let sz = usize::try_from(archive.entry_size(name).unwrap_or(0))
+            .map_err(|_| "isolated package size overflow".to_string())?;
+        declared_bytes = declared_bytes
+            .checked_add(sz)
+            .ok_or_else(|| "isolated package size overflow".to_string())?;
+        if declared_bytes > MAX_ISOLATED_ZIP_BYTES {
+            return Err("isolated package byte cap exceeded".into());
+        }
+    }
+    budget.check_prospective(declared_bytes)?;
+
+    let mut entries = Vec::with_capacity(names.len());
+    let mut actual_bytes = 0usize;
     if let Some(mime) = archive.read("mimetype")? {
+        actual_bytes = actual_bytes
+            .checked_add(mime.len())
+            .ok_or_else(|| "isolated package size overflow".to_string())?;
         entries.push(("mimetype".into(), mime, true));
     }
-    let names = archive.names.clone();
     for name in names {
-        if name == "mimetype" || name == "content.xml" {
+        if name == "mimetype" {
             continue;
         }
         if let Some(data) = archive.read(&name)? {
+            actual_bytes = actual_bytes
+                .checked_add(data.len())
+                .ok_or_else(|| "isolated package size overflow".to_string())?;
+            if actual_bytes > MAX_ISOLATED_ZIP_BYTES {
+                return Err("isolated package byte cap exceeded".into());
+            }
             entries.push((name, data, false));
         }
     }
-    Ok(entries)
+    Ok((entries, actual_bytes))
 }
 
-/// Assembles a minimal isolated ODF ZIP combining `shared_entries` and rewritten `content.xml`.
+/// Assembles a minimal isolated ODF ZIP combining `shared_entries` and rewritten `content.xml`
+/// while enforcing per-isolate and cumulative [`IsolationBudget`] limits before writing.
 ///
-/// Accepts shared ODF entries (with `mimetype` first) and rewritten `content.xml` bytes.
-/// Returns bounded in-memory ODF ZIP bytes or an error.
+/// Accepts shared ODF entries (with `mimetype` first), precomputed shared byte total,
+/// rewritten `content.xml` bytes, and mutable [`IsolationBudget`]. Returns bounded
+/// in-memory ODF ZIP bytes or an error.
 fn assemble_odf_isolated_zip(
     shared_entries: &[(String, Vec<u8>, bool)],
+    shared_bytes: usize,
     rewritten_content_xml: &[u8],
+    budget: &mut IsolationBudget,
 ) -> Result<Vec<u8>, String> {
+    let prospective = shared_bytes
+        .checked_add(rewritten_content_xml.len())
+        .ok_or_else(|| "isolated package size overflow".to_string())?;
+    if prospective > MAX_ISOLATED_ZIP_BYTES {
+        return Err("isolated package byte cap exceeded".into());
+    }
+    budget.check_prospective(prospective)?;
+
     let mut refs: Vec<(&str, &[u8], bool)> = Vec::with_capacity(shared_entries.len() + 1);
     let mut inserted_content = false;
     for (name, data, stored) in shared_entries {
@@ -3317,7 +4729,7 @@ fn assemble_odf_isolated_zip(
     if !inserted_content {
         refs.push(("content.xml", rewritten_content_xml, false));
     }
-    build_isolated_zip(&refs)
+    build_isolated_zip_budgeted(&refs, budget)
 }
 
 /// Builds a minimal valid in-memory ODP/OTP ZIP isolating one 1-based `<draw:page>`
@@ -3331,40 +4743,60 @@ pub fn isolate_odp_slide(bytes: &[u8], slide_index: usize) -> Result<Vec<u8>, St
         .read("content.xml")?
         .ok_or_else(|| "missing ODP content.xml".to_string())?;
     let rewritten = rewrite_odp_single_slide(&content_xml, slide_index)?;
-    let shared = collect_odf_shared_entries(&mut archive)?;
-    assemble_odf_isolated_zip(&shared, &rewritten)
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
+    let (shared, shared_bytes) = collect_odf_shared_entries(&mut archive, &budget)?;
+    assemble_odf_isolated_zip(&shared, shared_bytes, &rewritten, &mut budget)
 }
 
 /// Plans ODP/OTP slides and binds selected slides via bounded single-slide isolation.
 ///
-/// Accepts raw ODP/OTP bytes and a [`NativeSelection`]. Preserves original 1-based
-/// slide ordinals, `draw:name` labels, and owning `<presentation:notes>` / `<draw:notes>`
-/// even when multiple slides share identical titles or labels. Returns [`CorrespondenceReport`].
+/// Accepts raw ODP/OTP bytes and a [`NativeSelection`]. Opens the source ZIP once,
+/// enforces [`MAX_CUMULATIVE_ISOLATION_BYTES`], tracks exact `anydoc_calls`, and preserves
+/// original 1-based slide ordinals, `draw:name` labels, and owning speaker notes across
+/// any equivalent XML namespace prefix aliases. Returns [`CorrespondenceReport`].
 pub fn correspond_odp(
     bytes: &[u8],
     selection: &NativeSelection,
 ) -> Result<CorrespondenceReport, String> {
-    let plan = plan_odp(bytes)?;
+    let mut archive = MemZip::open(bytes)?;
+    let (plan, orig_content) = plan_odp_from_archive(&mut archive)?;
     let selected_indices: Vec<usize> = plan
         .select_units(selection)?
         .into_iter()
         .map(|u| u.unit_index)
         .collect();
 
-    let mut archive = MemZip::open(bytes)?;
-    let orig_content = archive
-        .read("content.xml")?
-        .ok_or_else(|| "missing ODP content.xml".to_string())?;
-    let shared = collect_odf_shared_entries(&mut archive)?;
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
+    let shared_cache = if selected_indices.is_empty() {
+        Ok((Vec::new(), 0usize))
+    } else {
+        collect_odf_shared_entries(&mut archive, &budget)
+    };
 
     let mut bindings = Vec::with_capacity(selected_indices.len());
     let mut first_failure: Option<String> = None;
+    let mut anydoc_calls = 0usize;
 
     for idx in selected_indices {
         let unit = plan.unit(idx).expect("selected unit exists");
-        let isolated = match rewrite_odp_single_slide(&orig_content, idx)
-            .and_then(|rewritten| assemble_odf_isolated_zip(&shared, &rewritten))
-        {
+        let (shared, shared_bytes) = match &shared_cache {
+            Ok((entries, total)) => (entries.as_slice(), *total),
+            Err(reason) => {
+                if first_failure.is_none() {
+                    first_failure = Some(reason.clone());
+                }
+                bindings.push(CorrespondenceBinding::from_unit(
+                    unit,
+                    CorrespondenceOutcome::Ambiguous {
+                        reason: reason.clone(),
+                    },
+                ));
+                continue;
+            }
+        };
+        let isolated = match rewrite_odp_single_slide(&orig_content, idx).and_then(|rewritten| {
+            assemble_odf_isolated_zip(shared, shared_bytes, &rewritten, &mut budget)
+        }) {
             Ok(zip_bytes) => zip_bytes,
             Err(reason) => {
                 if first_failure.is_none() {
@@ -3377,7 +4809,7 @@ pub fn correspond_odp(
                 continue;
             }
         };
-        match anydoc::to_document(&isolated, anydoc::Format::Odp) {
+        match invoke_anydoc(&isolated, anydoc::Format::Odp, &mut anydoc_calls) {
             Ok(mut doc) => {
                 suppress_document_anchors(&mut doc);
                 bindings.push(CorrespondenceBinding::from_unit(
@@ -3410,6 +4842,7 @@ pub fn correspond_odp(
         strategy,
         plan,
         bindings,
+        anydoc_calls,
     })
 }
 
@@ -3472,14 +4905,17 @@ fn xhtml_body_has_visible_content(body: &Node) -> bool {
     walk(body)
 }
 
-/// Builds the full internal EPUB pre-selection plan in exact OPF `<spine>` order.
+/// Builds the full internal EPUB pre-selection plan in exact OPF `<spine>` order from an
+/// already-open [`MemZip`], populating `part_cache` with read spine chapters so isolation
+/// never reopens or re-decompresses the package.
 ///
-/// Accepts raw EPUB ZIP bytes. Records original 1-based chapter ordinals and raw
-/// `href` labels, marking empty, missing, unsupported-media, or unreadable spine
-/// items as explicit `Omitted` entries so later chapters keep their original ordinal.
-/// Returns [`EpubInternalPlan`] or an error when container/OPF XML is invalid.
-fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
-    let mut archive = MemZip::open(bytes)?;
+/// Accepts a mutable [`MemZip`] and shared part byte cache. Records original 1-based chapter
+/// ordinals and raw `href` labels, marking empty, missing, unsupported-media, or unreadable
+/// spine items as explicit `Omitted` entries so later chapters keep their original ordinal.
+fn plan_epub_from_archive(
+    archive: &mut MemZip<'_>,
+    part_cache: &mut HashMap<String, Vec<u8>>,
+) -> Result<EpubInternalPlan, String> {
     let container = archive.read_xml("META-INF/container.xml")?;
     if !container.is(EPUB_CONTAINER_NS, "container") {
         return Err("invalid EPUB container.xml root".into());
@@ -3579,6 +5015,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "epub_missing_idref".into(),
                     reason,
@@ -3603,6 +5040,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label: None,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "epub_missing_manifest_item".into(),
                     reason,
@@ -3635,6 +5073,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "epub_unsupported_media_type".into(),
                     reason,
@@ -3658,6 +5097,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "epub_invalid_href".into(),
                     reason,
@@ -3666,33 +5106,35 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
             continue;
         };
 
-        let raw_xhtml = match archive.read(&part_path)? {
-            Some(data) => data,
-            None => {
-                let reason = format!("missing EPUB spine part {part_path}");
-                omissions.push(PlanOmission {
-                    unit_index,
-                    source_part: Some(part_path.clone()),
+        let present = archive.ensure_cached(&part_path, part_cache)?;
+        if !present {
+            let reason = format!("missing EPUB spine part {part_path}");
+            omissions.push(PlanOmission {
+                unit_index,
+                source_part: Some(part_path.clone()),
+                code: "epub_missing_spine_part".into(),
+                reason: reason.clone(),
+            });
+            units.push(PlannedSourceUnit {
+                unit_index,
+                unit_kind: NativeUnit::SpineItem,
+                source_part: Some(part_path),
+                notes_part: None,
+                marker_index: Some(unit_index),
+                label,
+                list_context: None,
+                status: PlannedUnitStatus::Omitted {
                     code: "epub_missing_spine_part".into(),
-                    reason: reason.clone(),
-                });
-                units.push(PlannedSourceUnit {
-                    unit_index,
-                    unit_kind: NativeUnit::SpineItem,
-                    source_part: Some(part_path),
-                    notes_part: None,
-                    marker_index: Some(unit_index),
-                    label,
-                    status: PlannedUnitStatus::Omitted {
-                        code: "epub_missing_spine_part".into(),
-                        reason,
-                    },
-                });
-                continue;
-            }
-        };
+                    reason,
+                },
+            });
+            continue;
+        }
+        let raw_xhtml = part_cache
+            .get(&part_path)
+            .ok_or_else(|| format!("missing cached EPUB spine part {part_path}"))?;
 
-        let parsed = match xml::parse_xhtml(&raw_xhtml) {
+        let parsed = match xml::parse_xhtml(raw_xhtml) {
             Ok(node) => node,
             Err(error) => {
                 let reason = format!("unreadable EPUB spine part {part_path}: {error}");
@@ -3709,6 +5151,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                     notes_part: None,
                     marker_index: Some(unit_index),
                     label,
+                    list_context: None,
                     status: PlannedUnitStatus::Omitted {
                         code: "epub_unreadable_spine_part".into(),
                         reason,
@@ -3741,6 +5184,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "epub_missing_body".into(),
                     reason,
@@ -3764,6 +5208,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
                 notes_part: None,
                 marker_index: Some(unit_index),
                 label,
+                list_context: None,
                 status: PlannedUnitStatus::Omitted {
                     code: "epub_empty_spine_item".into(),
                     reason,
@@ -3779,6 +5224,7 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
             notes_part: None,
             marker_index: Some(unit_index),
             label,
+            list_context: None,
             status: PlannedUnitStatus::Ready,
         });
     }
@@ -3806,6 +5252,16 @@ fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
             omissions,
         },
     })
+}
+
+/// Builds the full internal EPUB pre-selection plan in exact OPF `<spine>` order.
+///
+/// Accepts raw EPUB ZIP bytes. Returns [`EpubInternalPlan`] or an error when
+/// container/OPF XML is invalid.
+fn plan_epub_internal(bytes: &[u8]) -> Result<EpubInternalPlan, String> {
+    let mut archive = MemZip::open(bytes)?;
+    let mut cache = HashMap::new();
+    plan_epub_from_archive(&mut archive, &mut cache)
 }
 
 /// Enumerates EPUB OPF `<spine>` items in exact spine order prior to selection.
@@ -3845,18 +5301,31 @@ fn escape_xml_attr(value: &str) -> String {
 /// bytes suitable for unambiguous `anydoc::to_document(..., Format::Epub)` parsing,
 /// or an error if the chapter is out of range or omitted.
 pub fn isolate_epub_chapter(bytes: &[u8], chapter_index: usize) -> Result<Vec<u8>, String> {
-    let internal = plan_epub_internal(bytes)?;
-    isolate_epub_chapter_with_plan(bytes, &internal, chapter_index)
+    let mut archive = MemZip::open(bytes)?;
+    let mut part_cache = HashMap::new();
+    let internal = plan_epub_from_archive(&mut archive, &mut part_cache)?;
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
+    isolate_epub_chapter_from_archive(
+        &mut archive,
+        &internal,
+        chapter_index,
+        &mut part_cache,
+        &mut budget,
+    )
 }
 
-/// Internal helper building an isolated EPUB ZIP from an already-computed [`EpubInternalPlan`].
+/// Internal helper building an isolated EPUB ZIP from an already-open [`MemZip`], shared
+/// part cache, and active [`IsolationBudget`], enforcing entry, per-isolate byte, and
+/// cumulative isolation byte caps BEFORE loading uncached assets or writing ZIP payloads.
 ///
-/// Accepts raw EPUB bytes, internal plan, and 1-based `chapter_index`. Returns
-/// isolated EPUB ZIP bytes or an error.
-fn isolate_epub_chapter_with_plan(
-    bytes: &[u8],
+/// Accepts mutable [`MemZip`], [`EpubInternalPlan`], 1-based `chapter_index`, shared part
+/// cache, and mutable [`IsolationBudget`]. Returns isolated EPUB ZIP bytes or an error.
+fn isolate_epub_chapter_from_archive(
+    archive: &mut MemZip<'_>,
     internal: &EpubInternalPlan,
     chapter_index: usize,
+    part_cache: &mut HashMap<String, Vec<u8>>,
+    budget: &mut IsolationBudget,
 ) -> Result<Vec<u8>, String> {
     let unit = internal
         .plan
@@ -3877,10 +5346,9 @@ fn isolate_epub_chapter_with_plan(
         .as_deref()
         .ok_or_else(|| format!("EPUB chapter {chapter_index} missing resolved path"))?;
 
-    let mut archive = MemZip::open(bytes)?;
-    let chapter_bytes = archive
-        .read(chapter_part)?
-        .ok_or_else(|| format!("missing EPUB chapter part {chapter_part}"))?;
+    if !archive.ensure_cached(chapter_part, part_cache)? {
+        return Err(format!("missing EPUB chapter part {chapter_part}"));
+    }
 
     // Build minimal OPF without `<dc:title>` so anydoc does not prepend a
     // book-level H1 heading to each isolated chapter.
@@ -3923,7 +5391,9 @@ fn isolate_epub_chapter_with_plan(
     }
 
     // Also include stylesheets/images referenced directly from the chapter XHTML.
-    if let Ok(xhtml) = xml::parse_xhtml(&chapter_bytes) {
+    if let Some(chapter_bytes) = part_cache.get(chapter_part)
+        && let Ok(xhtml) = xml::parse_xhtml(chapter_bytes)
+    {
         xhtml.visit(&mut |node| {
             let candidate = match node.name.as_str() {
                 "link" => node.attr("href"),
@@ -3945,48 +5415,76 @@ fn isolate_epub_chapter_with_plan(
     let opf_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="{EPUB_OPF_NS}" version="3.0"><metadata/><manifest>{manifest_xml}</manifest><spine><itemref idref="{}"/></spine></package>"#,
         escape_xml_attr(&entry.id),
-    );
+    )
+    .into_bytes();
     let container_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="{EPUB_CONTAINER_NS}"><rootfiles><rootfile full-path="{}" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
         escape_xml_attr(&internal.opf_path),
-    );
+    )
+    .into_bytes();
+    let mimetype_bytes: &[u8] = b"application/epub+zip";
 
-    let mut owned_entries: Vec<(String, Vec<u8>, bool)> = vec![
-        ("mimetype".into(), b"application/epub+zip".to_vec(), true),
-        (
-            "META-INF/container.xml".into(),
-            container_xml.into_bytes(),
-            false,
-        ),
-        (internal.opf_path.clone(), opf_xml.into_bytes(), false),
-        (chapter_part.to_string(), chapter_bytes, false),
-    ];
-
-    for aux_path in aux_paths {
-        if let Some(data) = archive.read(&aux_path)? {
-            owned_entries.push((aux_path, data, false));
+    if aux_paths.len() + 4 > MAX_ISOLATED_ENTRIES {
+        return Err("isolated package entry cap exceeded".into());
+    }
+    let chapter_len = part_cache.get(chapter_part).map_or(0, Vec::len);
+    let mut prospective_bytes = mimetype_bytes
+        .len()
+        .checked_add(container_xml.len())
+        .and_then(|v| v.checked_add(opf_xml.len()))
+        .and_then(|v| v.checked_add(chapter_len))
+        .ok_or_else(|| "isolated package size overflow".to_string())?;
+    for aux_path in &aux_paths {
+        let len = if let Some(data) = part_cache.get(aux_path) {
+            data.len()
+        } else {
+            usize::try_from(archive.entry_size(aux_path).unwrap_or(0))
+                .map_err(|_| "isolated package size overflow".to_string())?
+        };
+        prospective_bytes = prospective_bytes
+            .checked_add(len)
+            .ok_or_else(|| "isolated package size overflow".to_string())?;
+        if prospective_bytes > MAX_ISOLATED_ZIP_BYTES {
+            return Err("isolated package byte cap exceeded".into());
         }
     }
+    budget.check_prospective(prospective_bytes)?;
 
-    let refs: Vec<(&str, &[u8], bool)> = owned_entries
-        .iter()
-        .map(|(n, d, s)| (n.as_str(), d.as_slice(), *s))
-        .collect();
-    build_isolated_zip(&refs)
+    for aux_path in &aux_paths {
+        archive.ensure_cached(aux_path, part_cache)?;
+    }
+
+    let chapter_slice = part_cache
+        .get(chapter_part)
+        .ok_or_else(|| format!("missing cached EPUB chapter part {chapter_part}"))?
+        .as_slice();
+    let mut refs: Vec<(&str, &[u8], bool)> = Vec::with_capacity(aux_paths.len() + 4);
+    refs.push(("mimetype", mimetype_bytes, true));
+    refs.push(("META-INF/container.xml", container_xml.as_slice(), false));
+    refs.push((internal.opf_path.as_str(), opf_xml.as_slice(), false));
+    refs.push((chapter_part, chapter_slice, false));
+    for aux_path in &aux_paths {
+        if let Some(data) = part_cache.get(aux_path) {
+            refs.push((aux_path.as_str(), data.as_slice(), false));
+        }
+    }
+    build_isolated_zip_budgeted(&refs, budget)
 }
 
 /// Plans EPUB spine items and binds selected chapters via bounded single-chapter isolation.
 ///
-/// Accepts raw EPUB bytes and a [`NativeSelection`]. Empty, missing, or unreadable
-/// spine items emit explicit `CorrespondenceOutcome::Omitted` entries preserving
-/// holes so later chapters retain their original 1-based ordinal and `href`.
-/// Synthetic book headings and chapter-start anchors are suppressed. Returns
-/// [`CorrespondenceReport`] or a selection/container error.
+/// Accepts raw EPUB bytes and a [`NativeSelection`]. Opens the source ZIP once, reuses
+/// cached shared assets, enforces [`MAX_CUMULATIVE_ISOLATION_BYTES`], tracks exact
+/// `anydoc_calls`, suppresses synthetic book headings and chapter-start anchors, and
+/// emits explicit `CorrespondenceOutcome::Omitted` entries preserving ordinal holes.
+/// Returns [`CorrespondenceReport`] or a selection/container error.
 pub fn correspond_epub(
     bytes: &[u8],
     selection: &NativeSelection,
 ) -> Result<CorrespondenceReport, String> {
-    let internal = plan_epub_internal(bytes)?;
+    let mut archive = MemZip::open(bytes)?;
+    let mut part_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let internal = plan_epub_from_archive(&mut archive, &mut part_cache)?;
     let selected_indices: Vec<usize> = internal
         .plan
         .select_units(selection)?
@@ -3994,8 +5492,10 @@ pub fn correspond_epub(
         .map(|u| u.unit_index)
         .collect();
 
+    let mut budget = IsolationBudget::new(MAX_CUMULATIVE_ISOLATION_BYTES);
     let mut bindings = Vec::with_capacity(selected_indices.len());
     let mut first_failure: Option<String> = None;
+    let mut anydoc_calls = 0usize;
 
     for idx in selected_indices {
         let unit = internal.plan.unit(idx).expect("selected unit exists");
@@ -4009,7 +5509,13 @@ pub fn correspond_epub(
             ));
             continue;
         }
-        let isolated = match isolate_epub_chapter_with_plan(bytes, &internal, idx) {
+        let isolated = match isolate_epub_chapter_from_archive(
+            &mut archive,
+            &internal,
+            idx,
+            &mut part_cache,
+            &mut budget,
+        ) {
             Ok(zip_bytes) => zip_bytes,
             Err(reason) => {
                 if first_failure.is_none() {
@@ -4022,7 +5528,7 @@ pub fn correspond_epub(
                 continue;
             }
         };
-        match anydoc::to_document(&isolated, anydoc::Format::Epub) {
+        match invoke_anydoc(&isolated, anydoc::Format::Epub, &mut anydoc_calls) {
             Ok(mut doc) => {
                 suppress_document_anchors(&mut doc);
                 bindings.push(CorrespondenceBinding::from_unit(
@@ -4055,6 +5561,7 @@ pub fn correspond_epub(
         strategy,
         plan: internal.plan,
         bindings,
+        anydoc_calls,
     })
 }
 
@@ -4062,16 +5569,14 @@ pub fn correspond_epub(
 // DOC / RTF logical top-level block planning
 // ---------------------------------------------------------------------------
 
-/// Plans logical top-level blocks from an admitted binary `.doc` or `.rtf` input.
+/// Internal helper planning DOC/RTF blocks while counting observed `anydoc::to_document` calls.
 ///
-/// Accepts raw bytes and `format` (`PlannedOfficeFormat::Doc` or `Rtf`). Parses
-/// through `anydoc::to_document`, suppresses synthetic anchors, numbers `TableKind::Data`
-/// tables independently (1-based) as `NativeUnit::Table`, and emits all other
-/// top-level blocks as `NativeUnit::DocumentBlock`. Returns `(SourcePlan, Document)`
-/// or an error on unsupported format or parse failure.
-pub fn plan_doc_or_rtf(
+/// Accepts raw bytes, `format` (`Doc` or `Rtf`), and mutable invocation counter. Returns
+/// `(SourcePlan, Document)` or an error on unsupported format or parse failure.
+fn plan_doc_or_rtf_counted(
     bytes: &[u8],
     format: PlannedOfficeFormat,
+    anydoc_calls: &mut usize,
 ) -> Result<(SourcePlan, Document), String> {
     let (anydoc_fmt, part_prefix) = match format {
         PlannedOfficeFormat::Doc => (anydoc::Format::Doc, "WordDocument"),
@@ -4080,7 +5585,7 @@ pub fn plan_doc_or_rtf(
             return Err("plan_doc_or_rtf accepts only PlannedOfficeFormat::Doc or Rtf".into());
         }
     };
-    let mut doc = anydoc::to_document(bytes, anydoc_fmt)
+    let mut doc = invoke_anydoc(bytes, anydoc_fmt, anydoc_calls)
         .map_err(|error| format!("anydoc {part_prefix} parse failed: {error}"))?;
     suppress_document_anchors(&mut doc);
 
@@ -4102,6 +5607,7 @@ pub fn plan_doc_or_rtf(
             notes_part: None,
             marker_index,
             label: None,
+            list_context: None,
             status: PlannedUnitStatus::Ready,
         });
     }
@@ -4117,17 +5623,33 @@ pub fn plan_doc_or_rtf(
     Ok((plan, doc))
 }
 
+/// Plans logical top-level blocks from an admitted binary `.doc` or `.rtf` input.
+///
+/// Accepts raw bytes and `format` (`PlannedOfficeFormat::Doc` or `Rtf`). Parses
+/// through `anydoc::to_document`, suppresses synthetic anchors, numbers `TableKind::Data`
+/// tables independently (1-based) as `NativeUnit::Table`, and emits all other
+/// top-level blocks as `NativeUnit::DocumentBlock`. Returns `(SourcePlan, Document)`
+/// or an error on unsupported format or parse failure.
+pub fn plan_doc_or_rtf(
+    bytes: &[u8],
+    format: PlannedOfficeFormat,
+) -> Result<(SourcePlan, Document), String> {
+    let mut calls = 0usize;
+    plan_doc_or_rtf_counted(bytes, format, &mut calls)
+}
+
 /// Plans and binds logical top-level DOC or RTF blocks with independent 1-based data-table ordinals.
 ///
 /// Accepts raw `.doc` or `.rtf` bytes, `format`, and a [`NativeSelection`].
-/// Returns [`CorrespondenceReport`] with `CorrespondenceStrategy::WholeModel` and
-/// referenced notes attached to each bound unit, or a parse/selection error.
+/// Returns [`CorrespondenceReport`] with `CorrespondenceStrategy::WholeModel`, exact observed
+/// `anydoc_calls`, and referenced notes attached to each bound unit, or a parse/selection error.
 pub fn correspond_doc_or_rtf(
     bytes: &[u8],
     format: PlannedOfficeFormat,
     selection: &NativeSelection,
 ) -> Result<CorrespondenceReport, String> {
-    let (plan, doc) = plan_doc_or_rtf(bytes, format)?;
+    let mut anydoc_calls = 0usize;
+    let (plan, doc) = plan_doc_or_rtf_counted(bytes, format, &mut anydoc_calls)?;
     let selected_indices: Vec<usize> = plan
         .select_units(selection)?
         .into_iter()
@@ -4152,6 +5674,7 @@ pub fn correspond_doc_or_rtf(
         strategy: CorrespondenceStrategy::WholeModel,
         plan,
         bindings,
+        anydoc_calls,
     })
 }
 
@@ -4175,6 +5698,7 @@ pub fn plan_binary_ppt() -> SourcePlan {
             notes_part: None,
             marker_index: None,
             label: None,
+            list_context: None,
             status: PlannedUnitStatus::Ready,
         }],
         total_source_units: 1,
@@ -4233,7 +5757,8 @@ pub fn correspond_ppt(
 ) -> Result<CorrespondenceReport, String> {
     validate_binary_deck_selection(selection)?;
     let plan = plan_binary_ppt();
-    let mut doc = anydoc::to_document(bytes, anydoc::Format::Ppt)
+    let mut anydoc_calls = 0usize;
+    let mut doc = invoke_anydoc(bytes, anydoc::Format::Ppt, &mut anydoc_calls)
         .map_err(|error| format!("anydoc binary PPT parse failed: {error}"))?;
     suppress_document_anchors(&mut doc);
     let unit = plan.unit(1).expect("binary PPT always has unit 1");
@@ -4249,6 +5774,7 @@ pub fn correspond_ppt(
         strategy: CorrespondenceStrategy::WholeModel,
         plan,
         bindings: vec![binding],
+        anydoc_calls,
     })
 }
 
@@ -4725,16 +6251,38 @@ fn local_name_bytes(name: &str) -> &[u8] {
     }
 }
 
-/// Reports whether a raw XML name is either unprefixed or carries the expected prefix.
+/// Reports whether an `NsReader` resolved element matches `(expected_ns, expected_local)`.
 ///
-/// Accepts a UTF-8 element name slice and expected prefix bytes. Returns `true` when
-/// unprefixed or prefixed by `expected_prefix:`.
-fn has_prefix_or_unprefixed(name: &str, expected_prefix: &[u8]) -> bool {
-    let bytes = name.as_bytes();
-    match bytes.iter().position(|&b| b == b':') {
-        Some(pos) => &bytes[..pos] == expected_prefix,
-        None => true,
+/// Accepts the [`ResolveResult`] namespace and resolved [`LocalName`] from
+/// `NsReader::resolver()`, plus expected namespace URI and local-name slices. Returns
+/// `true` only on an exact namespace URI and local-name match. Performs no I/O.
+fn ns_elem_is(
+    ns: &ResolveResult<'_>,
+    local: LocalName<'_>,
+    expected_ns: &str,
+    expected_local: &str,
+) -> bool {
+    matches!(ns, ResolveResult::Bound(uri) if uri.as_ref() == expected_ns)
+        && local.as_ref() == expected_local
+}
+
+/// Skips the remaining balanced subtree of a just-opened XML element on a [`NsReader`],
+/// keeping the namespace resolver stack balanced.
+///
+/// Accepts a mutable `quick_xml` [`NsReader`]. Advances past the matching `Event::End`
+/// or returns an error on premature EOF or malformed XML.
+fn skip_ns_element(reader: &mut NsReader<&[u8]>) -> Result<(), String> {
+    let mut depth = 1usize;
+    while depth > 0 {
+        match reader.read_event() {
+            Ok(Event::Start(_)) => depth += 1,
+            Ok(Event::End(_)) => depth -= 1,
+            Ok(Event::Eof) => return Err("unexpected EOF while skipping XML element".into()),
+            Ok(_) => {}
+            Err(error) => return Err(format!("XML error while skipping element: {error}")),
+        }
     }
+    Ok(())
 }
 
 /// Reports whether a raw `quick_xml` `<w:br ...>` element has `type="page"` or `w:type="page"`.
@@ -4820,12 +6368,166 @@ fn capture_element_bytes(
     Ok(())
 }
 
-/// Writes one `quick_xml` [`Event`] directly into an owned byte buffer.
-///
-/// Accepts a mutable byte vector and owned XML event. Returns `Ok(())` or an error.
-fn write_event_to_buf(buf: &mut Vec<u8>, event: Event<'_>) -> Result<(), String> {
-    let mut writer = Writer::new(buf);
-    writer
-        .write_event(event)
-        .map_err(|err| format!("XML write error: {err}"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds an in-memory ZIP archive from `(name, bytes)` entries for unit tests.
+    ///
+    /// Accepts entry tuples. Returns serialized ZIP bytes. Panics only on in-memory ZIP error.
+    fn make_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, data) in entries {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .expect("start test zip entry");
+            writer.write_all(data).expect("write test zip data");
+        }
+        writer.finish().expect("finish test zip").into_inner()
+    }
+
+    /// Verifies that `correspond_docx_with_budget` enforces the cumulative isolation byte
+    /// budget BEFORE copying shared assets on later units, stops invoking `anydoc` once
+    /// capped, and emits a resource-cap diagnostic.
+    #[test]
+    fn docx_cumulative_isolation_budget_caps_reused_assets_before_copy() {
+        let ct = format!(
+            r#"<Types xmlns="{CT_NS}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+        );
+        let root_rels = format!(
+            r#"<Relationships xmlns="{}"><Relationship Id="rId1" Type="{OFFICE_DOC_REL_TYPE}" Target="word/document.xml"/></Relationships>"#,
+            office::PKG
+        );
+        let doc_xml = format!(
+            r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:t>Unit one</w:t><w:br w:type="page"/><w:t>Unit three</w:t></w:r></w:p><w:p><w:r><w:t>Unit four</w:t></w:r></w:p><w:p><w:r><w:t>Unit five</w:t></w:r></w:p></w:body></w:document>"#,
+            office::W
+        );
+        // Shared asset of 16 KiB copied into each isolated DOCX unit.
+        let shared_blob = vec![0x42u8; 16 * 1024];
+        let bytes = make_test_zip(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/media/shared.bin", &shared_blob),
+        ]);
+
+        // Allow room for 2 isolated units (~34 KiB), cap before the 3rd (~51 KiB).
+        let report = correspond_docx_with_budget(&bytes, &NativeSelection::All, 40 * 1024)
+            .expect("budgeted correspond_docx");
+        assert_eq!(report.plan.total_source_units, 5);
+        // Units: 1 (text, bound #1), 2 (PageBreak, 0 calls), 3 (text, bound #2), 4 (capped), 5 (capped).
+        assert_eq!(
+            report.anydoc_calls, 2,
+            "must stop invoking anydoc once cumulative cap is reached"
+        );
+        assert!(matches!(
+            report.bindings[0].outcome,
+            CorrespondenceOutcome::Bound { .. }
+        ));
+        assert!(matches!(
+            report.bindings[1].outcome,
+            CorrespondenceOutcome::Bound { .. }
+        ));
+        assert!(matches!(
+            report.bindings[2].outcome,
+            CorrespondenceOutcome::Bound { .. }
+        ));
+        for idx in [3usize, 4] {
+            match &report.bindings[idx].outcome {
+                CorrespondenceOutcome::Ambiguous { reason } => {
+                    assert!(
+                        reason.contains("cumulative isolation byte cap exceeded"),
+                        "expected cumulative cap reason on unit {}, got {reason}",
+                        idx + 1
+                    );
+                }
+                other => panic!("expected Ambiguous cap on unit {}, got {other:?}", idx + 1),
+            }
+        }
+        assert!(matches!(
+            report.strategy,
+            CorrespondenceStrategy::NativeFallbackRequired { ref reason }
+                if reason.contains("cumulative isolation byte cap exceeded")
+        ));
+    }
+
+    /// Verifies `AOE-15`: single-pass `DocxBodyIndex` spans match `<w:p>` and `<w:tbl>`
+    /// across `<w:sdt><w:sdtContent>` wrappers, and `correspond_docx_with_budget` stops
+    /// immediately once the cumulative isolation cap is reached without rescanning or
+    /// re-attempting isolation for dozens of trailing units.
+    #[test]
+    fn docx_single_pass_index_and_immediate_stop_on_cumulative_cap() {
+        let ct = format!(
+            r#"<Types xmlns="{CT_NS}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+        );
+        let root_rels = format!(
+            r#"<Relationships xmlns="{}"><Relationship Id="rId1" Type="{OFFICE_DOC_REL_TYPE}" Target="word/document.xml"/></Relationships>"#,
+            office::PKG
+        );
+        let mut body = String::from(
+            r#"<w:sdt><w:sdtContent><w:p><w:r><w:t>Wrapped lead</w:t><w:br w:type="page"/><w:t>Wrapped after</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+        );
+        for i in 1..=30 {
+            body.push_str(&format!(
+                "<w:p><w:r><w:t>Trailing paragraph {i}</w:t></w:r></w:p>"
+            ));
+        }
+        let doc_xml = format!(
+            r#"<w:document xmlns:w="{}"><w:body>{body}</w:body></w:document>"#,
+            office::W
+        );
+        let shared_blob = vec![0x5Au8; 16 * 1024];
+        let bytes = make_test_zip(&[
+            ("[Content_Types].xml", ct.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/media/shared.bin", &shared_blob),
+        ]);
+
+        let internal = plan_docx_internal(&bytes).expect("single-pass plan");
+        assert_eq!(internal.body_index.block_spans.len(), 31);
+        assert_eq!(internal.plan.total_source_units, 33);
+        let (first_start, first_end) = internal.body_index.block_spans[0];
+        let first_slice =
+            std::str::from_utf8(&internal.main_bytes[first_start..first_end]).unwrap();
+        assert!(first_slice.starts_with("<w:p>") && first_slice.ends_with("</w:p>"));
+        assert!(first_slice.contains("Wrapped lead"));
+
+        // Budget allows 2 isolated units (~34 KiB) then trips on unit 4 and immediately
+        // short-circuits all 30 trailing units with 0 further isolation/anydoc work.
+        let report = correspond_docx_with_budget(&bytes, &NativeSelection::All, 40 * 1024)
+            .expect("capped correspond_docx");
+        assert_eq!(report.anydoc_calls, 2);
+        assert_eq!(report.bindings.len(), 33);
+        assert!(matches!(
+            report.bindings[0].outcome,
+            CorrespondenceOutcome::Bound { .. }
+        ));
+        assert!(matches!(
+            report.bindings[1].outcome,
+            CorrespondenceOutcome::Bound { .. }
+        ));
+        assert!(matches!(
+            report.bindings[2].outcome,
+            CorrespondenceOutcome::Bound { .. }
+        ));
+        for binding in &report.bindings[3..] {
+            match &binding.outcome {
+                CorrespondenceOutcome::Ambiguous { reason } => {
+                    assert!(
+                        reason.contains("cumulative isolation byte cap exceeded"),
+                        "expected cap reason on unit {}, got {reason}",
+                        binding.unit_index
+                    );
+                }
+                other => panic!(
+                    "expected Ambiguous cap on unit {}, got {other:?}",
+                    binding.unit_index
+                ),
+            }
+        }
+    }
 }

@@ -1381,3 +1381,172 @@ fn xls_and_xlsb_directories_preserve_order_and_defer_legacy_multitable() {
     assert_eq!(xlsb_dir.entries[3].index, 4);
     assert_eq!(xlsb_dir.entries[3].name, "Details");
 }
+
+/// AOE-05: Verifies a corrupt/undecodable `BoundSheet8` (XLS) or `BrtBundleSh` (XLSB) at
+/// declaration #1 preserves ordinal 1 as unreadable and keeps `"SecondSheet"` at ordinal 2
+/// during metadata-only inspection without leaking body sentinels.
+///
+/// Accepts no parameters. Panics if ordinals shift or the unreadable entry is dropped.
+#[test]
+fn aoe_05_undecodable_directory_entry_preserves_second_sheet_ordinal_in_metadata() {
+    let dir = scratch();
+
+    // 1. BIFF8 XLS: corrupt BoundSheet8 #1 + valid "SecondSheet" #2.
+    let mut biff_stream = Vec::new();
+    biff_stream.extend(biff8_rec(0x0809, &[0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0]));
+    biff_stream.extend(biff8_rec(0x0085, &[0x00, 0x00, 0x00])); // truncated BoundSheet8 #1
+    let mut bs2 = vec![0, 0, 0, 0, 0x00, 0x00, 11, 0x00];
+    bs2.extend_from_slice(b"SecondSheet");
+    biff_stream.extend(biff8_rec(0x0085, &bs2));
+    biff_stream.extend(biff8_rec(0x000A, &[]));
+
+    let biff_dir = parse_biff8_workbook_directory(&biff_stream).unwrap();
+    assert_eq!(biff_dir.entries.len(), 2);
+    assert_eq!(biff_dir.entries[0].index, 1);
+    assert!(biff_dir.entries[0].is_undecodable_placeholder());
+    assert_eq!(biff_dir.entries[1].index, 2);
+    assert_eq!(biff_dir.entries[1].name, "SecondSheet");
+
+    let xls_path = fixture(
+        &dir,
+        "corrupt_first_sheet.xls",
+        &build_ole_bytes(&[("Workbook", &biff_stream)]),
+    );
+    let xls_report = inspect(&xls_path, &InspectOptions::default());
+    assert_common(&xls_path, &xls_report);
+    let xls_v3 = xls_report.to_v3(false);
+    assert_eq!(xls_v3.structure.counts.get("sheets"), Some(&2));
+    assert_eq!(
+        xls_v3.structure.names.as_ref().map(|n| n.sheets.as_slice()),
+        Some(&["SecondSheet".to_owned()][..])
+    );
+    assert!(
+        xls_report
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "sheet_directory_entry_unreadable" && d.unit_index == Some(1))
+    );
+
+    // 2. BIFF12 XLSB: corrupt BrtBundleSh #1 + valid "SecondSheet" #2.
+    let mut wb_bin = Vec::new();
+    wb_bin.extend(xlsb_rec(153, &0u32.to_le_bytes()));
+    wb_bin.extend(xlsb_rec(0x009C, &[0x00, 0x00, 0x00, 0x00])); // truncated BrtBundleSh #1
+    let mut sh2 = Vec::new();
+    sh2.extend_from_slice(&0u32.to_le_bytes());
+    sh2.extend_from_slice(&2u32.to_le_bytes());
+    sh2.extend(xlsb_wstr("rId2"));
+    sh2.extend(xlsb_wstr("SecondSheet"));
+    wb_bin.extend(xlsb_rec(0x009C, &sh2));
+
+    let xlsb_dir = parse_xlsb_workbook_directory(&wb_bin).unwrap();
+    assert_eq!(xlsb_dir.entries.len(), 2);
+    assert_eq!(xlsb_dir.entries[0].index, 1);
+    assert!(xlsb_dir.entries[0].is_undecodable_placeholder());
+    assert_eq!(xlsb_dir.entries[1].index, 2);
+    assert_eq!(xlsb_dir.entries[1].name, "SecondSheet");
+
+    let ct_xml = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/xl/workbook.bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/></Types>"#;
+    let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.bin"/></Relationships>"#;
+    let xlsb_path = zip_fixture(
+        &dir,
+        "corrupt_first_sheet.xlsb",
+        &[
+            ("[Content_Types].xml", ct_xml),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.bin", &wb_bin),
+        ],
+    );
+    let xlsb_report = inspect(&xlsb_path, &InspectOptions::default());
+    assert_common(&xlsb_path, &xlsb_report);
+    let xlsb_v3 = xlsb_report.to_v3(false);
+    assert_eq!(xlsb_v3.structure.counts.get("sheets"), Some(&2));
+    assert_eq!(
+        xlsb_v3
+            .structure
+            .names
+            .as_ref()
+            .map(|n| n.sheets.as_slice()),
+        Some(&["SecondSheet".to_owned()][..])
+    );
+    assert!(
+        xlsb_report
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "sheet_directory_entry_unreadable" && d.unit_index == Some(1))
+    );
+}
+
+/// Audit Follow-up #4: Verifies uppercase/mixed-case XLSX/XLSM content types and non-default
+/// XLSB workbook part path (`xl/custom_workbook.bin` via `_rels/.rels`) resolve canonically
+/// during metadata-only inspection.
+///
+/// Accepts no parameters. Panics if readiness or canonical sheet names diverge.
+#[test]
+fn follow_up_4_metadata_resolves_mixed_case_ooxml_and_canonical_xlsb_part() {
+    let dir = scratch();
+
+    // Uppercase XLSX content type + custom workbook path via `_rels/.rels`.
+    let xlsx_ct = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.SHEET.MAIN+XML"/></Types>"#;
+    let xlsx_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let xlsx_wb = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="CaseTest" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let xlsx_path = zip_fixture(
+        &dir,
+        "mixed_case.xlsx",
+        &[
+            ("[Content_Types].xml", xlsx_ct),
+            ("_rels/.rels", xlsx_rels),
+            ("xl/workbook.xml", xlsx_wb),
+        ],
+    );
+    let xlsx_v3 = inspect(&xlsx_path, &InspectOptions::default()).to_v3(false);
+    assert_eq!(xlsx_v3.readiness.extractable, "supported");
+    assert_eq!(xlsx_v3.structure.counts.get("sheets"), Some(&1));
+    assert_eq!(
+        xlsx_v3
+            .structure
+            .names
+            .as_ref()
+            .map(|n| n.sheets.as_slice()),
+        Some(&["CaseTest".to_owned()][..])
+    );
+
+    // Non-default XLSB workbook part (`xl/custom_workbook.bin`) winning over disagreeing decoy.
+    let make_wb = |name: &str| {
+        let mut wb = Vec::new();
+        wb.extend(xlsb_rec(153, &0u32.to_le_bytes()));
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend(xlsb_wstr("rId1"));
+        p.extend(xlsb_wstr(name));
+        wb.extend(xlsb_rec(0x009C, &p));
+        wb
+    };
+    let custom_wb = make_wb("CanonicalTab");
+    let decoy_wb = make_wb("DecoyTab");
+    let xlsb_ct = br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/xl/decoy.bin" ContentType="APPLICATION/VND.MS-EXCEL.SHEET.BINARY.MACROENABLED.MAIN"/></Types>"#;
+    let xlsb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/custom_workbook.bin"/></Relationships>"#;
+    let xlsb_path = zip_fixture(
+        &dir,
+        "custom_part.xlsb",
+        &[
+            ("[Content_Types].xml", xlsb_ct),
+            ("_rels/.rels", xlsb_rels),
+            ("xl/custom_workbook.bin", &custom_wb),
+            ("xl/decoy.bin", &decoy_wb),
+        ],
+    );
+    let xlsb_v3 = inspect(&xlsb_path, &InspectOptions::default()).to_v3(false);
+    assert_eq!(xlsb_v3.readiness.extractable, "supported");
+    assert_eq!(xlsb_v3.structure.counts.get("sheets"), Some(&1));
+    assert_eq!(
+        xlsb_v3
+            .structure
+            .names
+            .as_ref()
+            .map(|n| n.sheets.as_slice()),
+        Some(&["CanonicalTab".to_owned()][..])
+    );
+}

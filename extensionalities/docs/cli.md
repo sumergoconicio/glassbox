@@ -16,7 +16,7 @@ The runtime `--help` output of your build is the authoritative reference.
 | --- | --- |
 | `glassbox parse FILE [ARGS]` | Upstream LiteParse parsing, unchanged. |
 | `glassbox inspect PATH` | Schema v3 metadata-only inspection (file or directory). |
-| `glassbox extract PATH` | Schema v3 content and media extraction with `bodymatter:v1` Markdown. |
+| `glassbox extract PATH` | Offline schema v3 content and media extraction with rich GFM `bodymatter:v1` Markdown. |
 | `glassbox models SUBCOMMAND` | Manage persistent model endpoints and capability bindings (`models.json`). |
 | `glassbox calc SUBCOMMAND` | Estimate local LLM memory fit, context capacity, and inference speed (`modelfit`). |
 | `glassbox defaults` | Print the upstream library default configuration as JSON. |
@@ -93,10 +93,10 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `--thumbnail PATH` | Save a bounded thumbnail alongside extraction. |
 | `--thumbnail-max-edge N` | Thumbnail edge cap in pixels. Default 320. Range 1–4096. |
 | `--packet` | Deprecated. Schema v3 `content.units` carries the extracted payload. |
-| `--output-dir DIR` | Save Markdown content and a v3 JSON report per file. Never overwrites. |
+| `--output-dir DIR` | Save Markdown content (byte-for-byte identical to stdout `--format markdown`) and a v3 JSON report atomically (`0600`) without overwriting. Existing directories must have mode `0700` or stricter; missing directories are created with mode `0700`. |
 | `--full-hash` | Stream full SHA-256 for embedded metadata even above 128 MiB. |
 | `--verbose` | Include reader and extraction `provenance` in v3 JSON reports. |
-| `--no-markers` | Omit `bodymatter:v1` structure comments from stdout Markdown and saved `.md` artifacts. |
+| `--no-markers` | Suppress only generated `bodymatter:v1` comment lines from stdout Markdown and saved `.md` artifacts. Keeps anti-forgery escaping and rich Markdown formatting. |
 | `--no-frontmatter` | Omit `schema: "glassbox:v1"` YAML frontmatter from `--asr` Markdown stdout and saved `.md` files. |
 | `--imagegrid [MODE]` | Generate a video contact sheet: `default` (5x5), `adaptive` (1–10 rows), or `custom`. |
 | `--every-seconds N` | Fixed interval in seconds for `--imagegrid custom` (or bare `--imagegrid`). Capped at 250 tiles. |
@@ -114,21 +114,41 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `--asr-model-dir PATH` | Local Whisper ONNX model directory override. |
 | `--asr-device DEV` | Local Whisper ONNX device override: `cpu` (default) or `cuda`. |
 | `--asr-language LANG` | Optional BCP-47 or ISO language hint sent to the ASR backend. |
-| `--format FORMAT` | `json` (default, schema v3 extract report), `text` (coverage line plus `[unit N ...]` sections), or `markdown` (`bodymatter:v1` Markdown unless `--no-markers` is set). |
-| `--batch`, `--jobs N`, `--pretty` | Same behavior as `inspect`. |
+| `--format FORMAT` | `json` (default, schema v3 extract report), `text` (coverage line plus plain `[unit N ...]` blocks, preserving spatial layout for PDF), or `markdown` (offline rich GFM Markdown with `bodymatter:v1` markers unless `--no-markers` is set). |
+| `--batch`, `--jobs N`, `--pretty` | Same flags as `inspect`. `--batch` preserves pinned admission, rich Markdown rendering, `--output-dir` parity, and severity-ordered exit codes. |
 
-Selection indices are one-based, inclusive, deduplicated, and returned in source order.
-Place `PATH` before bare `--pages`, `--imagegrid`, `--asr`, or `--extract-audio` (or use `--flag=value`).
-Otherwise Glassbox parses `PATH` as a flag value.
-A bare count above the document total completes with all available units.
-An explicit range wholly past the document total fails with exit 1.
-Dataset outputs stay bounded previews.
-For inspect-only AI models and Arrow/Feather files, `glassbox extract` returns `status: "unsupported"` (exit 2) with `extract_unsupported_format` and empty content units.
-This applies whenever inspect-only routing succeeds, including warning-only `partial` metadata.
-Fatal input, hashing, detection, or metadata failures return `status: "failed"` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
-`--extract-audio` requires `--output-dir`. It runs standalone or with `--asr full` only, and exits 64 with `--asr short` or `--asr adaptive`.
-`glassbox inspect` rejects all media flags with exit 64.
-See [Formats and limits](formats.md) for native units per format and [Content extraction](extract.md#media-extraction) for media workflows.
+Selection, format, and limit rules:
+
+- Selection indices are one-based, inclusive, deduplicated, and returned in source order (preserving ordinal holes when earlier source parts are omitted).
+- Place `PATH` before bare `--pages`, `--imagegrid`, `--asr`, or `--extract-audio` (or use `--flag=value`). Otherwise Glassbox parses `PATH` as a flag value.
+- A bare count above the document total completes with all available units and exits 0. An explicit range wholly past the document total fails with exit 1.
+- **Binary presentation decks (`.ppt`, `.pps`, `.pot`)**: extract as one `document` unit without `<slide>` markers. A bare first-N count (`--pages 3`) saturates at 1 and exits 0; an explicit range reaching beyond unit 1 (`--pages 2-3`) fails with exit 1 (`unsupported_binary_deck_selection`).
+- **Workbook previews (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`)**: bounded to at most 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet with `derived_preview` provenance. Truncated rows or columns or omitted sheets return `status: "partial"` and exit 2.
+- **Unsupported templates and inspect-only formats**: Out-of-scope spreadsheet templates (`.xltx`, `.xltm`, `.ots`), AI models, and Arrow/Feather files return `status: "unsupported"` (exit 2) with empty content units.
+- **Terminal locks and caps**: Confirmed encryption (`readiness.encrypted: "locked"`), duplicate ZIP entries, and admission rejections fail immediately with `status: "failed"` (exit 1). Unit or resource caps return `status: "partial"` (exit 2) with verified units and no looser retry.
+- `--extract-audio` requires `--output-dir`. It runs standalone or with `--asr full` only, and exits 64 with `--asr short` or `--asr adaptive`.
+- `glassbox inspect` rejects all media flags with exit 64.
+- See [Formats and limits](formats.md) for native units per format and [Content extraction](extract.md) for rich Markdown, budgeting, recovery, and media workflows.
+
+### Common extraction examples
+
+```sh
+# Offline rich GFM Markdown from Word/ODF/RTF (zero LibreOffice) and save to a 0700 directory
+mkdir -m 0700 -p ./out
+"$GLASSBOX" extract /path/to/report.docx --format markdown --output-dir ./out
+"$GLASSBOX" extract /path/to/memo.rtf --format markdown --no-markers
+
+# Select specific slides from modern presentations; binary decks saturate bare first-N at 1
+"$GLASSBOX" extract /path/to/deck.pptx --pages 2-3 --format markdown
+"$GLASSBOX" extract /path/to/legacy.ppt --pages 3 --format markdown
+
+# Bounded 6x256 workbook preview across modern and binary workbooks (exit 2 when truncated)
+"$GLASSBOX" extract /path/to/budget.xlsb --format markdown
+
+# Rich PDF Markdown (links, headings, tables, OCR origins) vs preserved spatial text
+"$GLASSBOX" extract /path/to/paper.pdf --format markdown
+"$GLASSBOX" extract /path/to/paper.pdf --format text
+```
 
 ## Model configuration: `models`
 
@@ -238,8 +258,8 @@ See [Automation](automation.md#offline-and-ci-model-fit-checks-calc-modelfit) fo
 | Invalid invocation | 64 |
 
 Both `inspect` and `extract` map final status directly: `complete` exits 0, `partial` or `unsupported` exits 2, `failed` exits 1.
-Metadata readers or finalization can mark an `inspect` report `partial`.
-Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
+For `extract`, exit 2 covers truncated 6x256 workbook previews, omitted parts, resource or unit caps, and unsupported formats or templates (`.xltx`, `.xltm`, `.ots`).
+Exit 1 covers admission rejections, duplicate ZIP entries, confirmed encryption locks, invalid out-of-range or binary-deck selections (`unsupported_binary_deck_selection`), and fatal reader or cap errors (such as `metadata_cap_exceeded`).
 `glassbox calc modelfit` uses exit codes `0` (valid), `1` (invalid flags or registries), and `2` (target or geometry error).
 See [`calc modelfit` exit codes](#calc-modelfit-exit-codes-and-recovery).
 `glassbox parse` keeps upstream exit codes.

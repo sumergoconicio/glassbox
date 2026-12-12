@@ -4,16 +4,24 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH86QGN3TZXSRA2YETW"
-tags: ["content", "extraction", "requests", "ascend", "overlapping", "ranges", "merge", "sorted", "count", "wholly"]
+tags: ["content", "extraction", "libreoffice", "dependency", "synchronized", "github", "flavored", "opendocument", "emphasis", "checkboxes"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
 # Content extraction
 
-`glassbox extract` returns document content as native units.
-A native unit is a page, slide, sheet, table, chapter, block, line, record, or row defined by the format.
+`glassbox extract` returns document content offline (with zero LibreOffice dependency) as native units.
+A native unit is a page, slide, sheet, table, chapter, document, block, line, record, or row defined by the format.
 Each unit carries its source index and provenance.
 The report discloses what was returned and what was omitted.
+
+## Choose an output view
+
+`glassbox extract` supports three synchronized output views from the same admitted source and budget:
+
+- **Rich Markdown (`--format markdown`)**: emits offline GitHub Flavored Markdown (GFM) with trusted `bodymatter:v1` source markers for Office, OpenDocument, RTF, EPUB, and PDF. Preserves headings, emphasis, links, lists, checkboxes, quotes, code fences, math, footnotes, endnotes, and GFM tables (emitting each merged origin cell once and leaving covered slots empty).
+- **Plain text (`--format text`)**: emits one coverage line followed by `[unit N ...]` blocks. For PDF, `--format text` preserves spatial layout projection (`stages::project`).
+- **Schema v3 JSON (`--format json`, default)**: emits `ExtractReportV3` (`schema_version: 3`, `kind: "extract"`) with plain `text`, tabular `rows`, labels, provenance, and completeness. Rich Markdown fragments stay private and are never serialized into v3 JSON.
 
 ## Select units with `--pages`
 
@@ -34,6 +42,9 @@ Selector rules:
 - A bare count past the document total returns all available units, completes, and exits 0.
 - An explicit range wholly past the document total fails and exits 1.
 - Malformed, zero, descending, or overflowing values exit 64 before opening any file.
+- **Binary presentation decks (`.ppt`, `.pps`, `.pot`)**: extract as one `document` unit without `<slide>` markers. A bare first-N count (`--pages 3`) saturates at 1 and exits 0; an explicit range reaching beyond unit 1 (`--pages 2-3`) fails with exit 1 (`unsupported_binary_deck_selection`).
+- **Modern Word, presentations, and EPUB**: keep original one-based source ordinals under partial `--pages` selections. Skipped or unreadable source parts leave explicit ordinal holes in output numbering. Modern presentations keep speaker notes attached to their owning slide.
+- **PDF subsets**: preserve physical page identity, `/PageLabels`, and `native`/`ocr`/`mixed` origins. Subset selection may change document-wide heading inference on `--format markdown`.
 
 `--max-pages N` is deprecated.
 It maps to `--pages N` and prints a warning.
@@ -68,23 +79,24 @@ Each marker occupies one line and sits between blank lines:
 | Element | Source formats | Attributes | Notes |
 | --- | --- | --- | --- |
 | `page` | PDF | `number` (required), `label` (optional), `origin` (`native`\|`ocr`\|`mixed`, required), `completeness="partial"` (optional) | `label` comes from PDF `/PageLabels` when defined. |
-| `sheet` | XLSX, XLSM, ODS, CSV, TSV | `number` (required), `name` (optional) | `name` appears for named worksheets and is omitted for unnamed CSV or TSV tables. Followed by a GFM pipe table (`\| --- \|`). |
-| `slide` | PPTX, ODP | `number` (required) | Physical slide index. |
-| `table` | DOCX, ODT | `number` (required) | One-based document table index in source order. |
-| `chapter` | EPUB | `number` (required), `href` (optional) | `href` carries the container-relative spine path when known. |
-| `page-break` | DOCX | `number` (required) | Emitted only for explicit `<w:br w:type="page"/>` breaks; `<w:lastRenderedPageBreak/>` is ignored. |
+| `sheet` | XLSX, XLSM, ODS, XLS, XLSB, CSV, TSV | `number` (required), `name` (optional) | `name` carries the original worksheet name and is omitted for unnamed CSV or TSV tables. Followed by a bounded GFM pipe table (`\| --- \|`). |
+| `slide` | PPTX, PPTM, PPSX, PPSM, POTX, POTM, ODP, OTP | `number` (required) | Physical slide index in source order; speaker notes stay inside the owning slide. Binary `.ppt`, `.pps`, and `.pot` emit no `<slide>` marker. |
+| `table` | DOCX, DOCM, DOTX, DOTM, ODT, OTT, DOC, RTF | `number` (required) | Independent one-based data table index in source order. |
+| `chapter` | EPUB | `number` (required), `href` (optional) | `href` carries the container-relative spine path through selection, omissions, and recovery. |
+| `page-break` | DOCX, DOCM, DOTX, DOTM | `number` (required) | Independent one-based ordinal for explicit `<w:br w:type="page"/>` breaks (including mid-paragraph splits); soft `<w:lastRenderedPageBreak/>` breaks are ignored. |
 
-Other units (paragraphs, lines, JSON scalars, XML elements, archive entries, and images) emit no marker.
+Other units (paragraphs, binary deck `document` units, lines, JSON scalars, XML elements, archive entries, and images) emit no marker.
 
 ### Placement, escaping, and anti-forgery rules
 
 1. **Forward scope**: each marker starts a region. The region runs until the next same-element marker or end of output.
-2. **Source numbering**: Every `number` attribute keeps its original one-based source ordinal under partial `--pages` selections, matching full extraction. This includes DOCX `page-break` and DOCX or ODT `table` markers, which read `marker_index`. Glassbox never invents page numbers for reflowable formats.
-3. **Attribute escaping**: Glassbox XML-escapes `&`, `<`, `>`, `"`, `\r`, `\n`, `\t`, and Unicode line terminators (`U+0085`, `U+2028`, `U+2029`). It replaces XML 1.0 illegal control and noncharacter scalars with `U+FFFD`, and replaces every `--` with `&#45;&#45;`.
-4. **HTML, comment, and control neutralization**: Glassbox escapes every source `<` as `&lt;` in body text and table cells. This neutralizes `<!--` comments and raw HTML tags such as `<script>`. Extracted body text normalizes Unicode line terminators (`U+0085`, `U+2028`, `U+2029`, `\x0b`, `\x0c`) to newlines and replaces forbidden C0 controls (including `0x1B`) with `U+FFFD`. Generated `bodymatter:v1` comments and table `<br>` breaks stay intact.
-5. **Minimal Markdown escaping**: Glassbox escapes only line-leading block triggers after 0–3 spaces. These include `#`, `>`, `-`, `+`, `*`, ordered lists, thematic breaks, Setext underlines, and code fences. Ordinary inline prose stays clean.
-6. **GFM tables**: Row-bearing units render as GFM pipe tables with a `| --- |` separator row. Table cells escape `<` as `&lt;` and `|` as `\|`, and replace forbidden C0 controls (including `0x1B`) with `U+FFFD`. They map line breaks, Unicode line terminators (`U+0085`, `U+2028`, `U+2029`, `\x0b`, `\x0c`), and tabs to `<br>`. Duplicate TSV text stays omitted.
-7. **No synthetic headings**: Markdown output omits `# Glassbox extraction`, coverage headers, and `## Unit N (...)` headings. Coverage stays in the JSON report and plain-text output.
+2. **Source numbering**: Every `number` attribute keeps its original one-based source ordinal under partial `--pages` selections and after earlier omissions, matching full extraction. Independent table and explicit page-break counters read `marker_index`. Glassbox never invents page numbers for reflowable formats.
+3. **Indentation inside lists**: Top-level markers start at column 0. Explicit `<page-break/>` markers inside a list item indent with ASCII spaces to the open list item's content column so CommonMark preserves list hierarchy.
+4. **Strict XML 1.0 markers**: Glassbox inserts trusted `bodymatter:v1` comments last via `bodymatter::format_marker`. Attribute values XML-escape `&`, `<`, `>`, `"`, `\r`, `\n`, `\t`, and Unicode line terminators (`U+0085`, `U+2028`, `U+2029`), replace illegal XML 1.0 controls and noncharacters with `U+FFFD`, and rewrite `--` as `&#45;&#45;`.
+5. **Anti-forgery and control neutralization**: Glassbox escapes every literal source `<` as `&lt;` in body text and table cells, neutralizing forged `<!-- bodymatter:v1 ... -->` comments and raw HTML such as `<script>`. Source line separators normalize cleanly and forbidden C0 controls (including `0x1B`) become `U+FFFD`.
+6. **Context-aware Markdown escaping**: Glassbox escapes line-leading block triggers (such as `#`, `>`, `-`, `+`, `*`, ordered lists, thematic breaks, Setext underlines, and code fences), escapes link destinations by context, and sizes generated code fences beyond any retained source fence. Open inline, list, and table constructs close cleanly before a unit ends.
+7. **GFM tables**: Row-bearing and structured tables render as GFM pipe tables with a `| --- |` separator row. Merged origin cells emit once and leave covered slots empty. Cells escape `<` as `&lt;` and `|` as `\|`, replace forbidden controls with `U+FFFD`, and convert line breaks and tabs to `<br>`.
+8. **No synthetic headings or anchors**: Markdown output omits synthetic wrappers (`# Glassbox extraction`, coverage headers, `## Unit N`, and synthetic anchor links). Coverage stays in v3 JSON and plain-text output.
 
 ### Example Markdown output
 
@@ -102,14 +114,14 @@ Appendix A — scanned tables.
 
 Process extracted Markdown in three steps:
 
-1. Match lines against `^<!-- bodymatter:v1 (<.*/>) -->$`.
+1. Match lines against `^ *<!-- bodymatter:v1 (<.*/>) -->$`. Leading ASCII spaces occur only on explicit `<page-break/>` markers inside list items; anti-forgery `&lt;` escaping guarantees no literal source text can match.
 2. Parse capture group 1 with any standard XML parser.
 3. Remove the marker line before text chunking.
 
 ### Suppressing markers with `--no-markers`
 
-Pass `--no-markers` to omit every `bodymatter:v1` line from stdout Markdown and saved `--output-dir` `.md` files.
-Source `<` escaping, minimal block escaping, and clean GFM tables remain active.
+Pass `--no-markers` to omit only generated `bodymatter:v1` comment lines from stdout Markdown and saved `--output-dir` `.md` files.
+Anti-forgery escaping (such as `&lt;` for literal source comments), context-aware Markdown escaping, rich formatting, and clean GFM tables remain active.
 
 ## Shared metadata consumers
 
@@ -146,29 +158,38 @@ Glassbox emits the six document structure elements above and emits `<time start=
 Document extraction Markdown stays frontmatter-free.
 The reviewed historical import adapter emits `segment`; Glassbox does not emit `segment`.
 
-## Safety caps
+## Shared budgeting, safety caps, and recovery
 
-Extraction applies fixed safety caps to every request:
+Extraction applies shared source budgets and fixed safety caps to every request:
 
-- Characters: 67,108,864 by default (`--max-chars` lowers or changes this budget; fixed reader caps still apply).
-- Tokens: unlimited by default (`--max-tokens` bounds whitespace-delimited words, not model subword tokens).
-- Tabular headers and spreadsheet rows: CSV and TSV headers obey `--max-chars` and `--max-tokens` budgets alongside data rows. Spreadsheet first rows carry actual cell values (never clipped metadata profiles).
-- Dataset previews: five units by default (`--max-units` sets this limit).
-- PDF: 4096 pages, 64 MiB decoded text, and a 128 MiB shared OCR raster budget.
-- Container readers: 256 MiB physical input and 16 MiB per read range.
-- Plain text: 16 MiB read window and 65,536 emitted selected lines.
-- DOCX and PPTX: 65,536 characters per unit. Clipped units keep text, append `[unit text truncated]`, and turn `partial`.
+- **Shared source budgeting**: Glassbox applies `--max-chars` (default 67,108,864), `--max-tokens` (whitespace-delimited words, unlimited by default), and the 65,536-character per-unit ceiling to source content before rendering plain text or rich Markdown. Both views retain identical source content at truncation boundaries.
+- **Single-charge footnotes and endnotes**: Referenced footnotes and endnotes are charged once against the shared budget. Only retained definitions are emitted, and open constructs finish cleanly before unit close.
+- **Workbook 6x256 previews**: All five workbook formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) cap each worksheet preview at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns, with `origin: "derived_preview"`. Native `.xlsx`/`.xlsm`/`.ods` readers also enforce 200,000-node and 262,144-cell work limits. Truncated rows, truncated columns, or omitted worksheets return `status: "partial"` and exit 2.
+- **Tabular headers and dataset previews**: CSV and TSV headers obey `--max-chars` and `--max-tokens` budgets alongside data rows. Dataset previews default to five units (`--max-units` sets this limit).
+- **PDF**: 4,096 pages, 64 MiB decoded text, and a 128 MiB shared OCR raster budget.
+- **Container admission**: One pinned regular-file descriptor flows from admission through conversion and recovery, preserving no-follow symlink checks and post-read identity checks. ZIP packages enforce duplicate-name rejection, a 4,096-entry cap, and separate 256 MiB physical and 256 MiB declared-expansion caps.
+- **Plain text**: 16 MiB read window and 65,536 emitted selected lines.
+- **Office, ODF, and RTF**: 4,096-unit cap for DOCX and ODT; 65,536 characters per unit. Clipped units keep retained text, append `[unit text truncated]`, and turn `partial`.
+
+### Terminal locks, caps, and bounded recovery
+
+- **Admission rejection and confirmed encryption**: Duplicate ZIP entries, invalid containers, symlink rejections, and confirmed encrypted files (`readiness.encrypted: "locked"`) stop immediately with `status: "failed"` and exit 1 without invoking conversion or leaking prose.
+- **Terminal resource caps**: Hitting a unit, node, cell, or memory cap stops with `status: "partial"` and exit 2, returning verified units without retrying under looser limits.
+- **Bounded single native recovery (`native_fallback`)**: For an admitted modern package (`.docx`, `.odt`, `.pptx`, `.odp`, `.epub`, and supported variants), a conversion or correspondence failure permits at most one bounded native recovery attempt using the remaining character and token budgets. Recovery commits each source identity at most once and records the initial failure reason, `native_fallback` engine, recovered units, and omissions in report diagnostics.
 
 See [Formats and limits](formats.md) for full per-format caps.
 Glassbox discloses every cap hit through partial status, diagnostics, or truncation markers.
 
-## OCR
+## PDF rich Markdown and OCR
 
-Extraction runs local OCR only on pages that need it.
+For PDFs, extraction runs in-process LiteParse and selective local OCR only on pages that need it.
 OCR is enabled by default; pass `--no-ocr` to disable it.
 The default OCR language is English (`eng`).
 Pass `--ocr-language LANG` to choose another language (for example `en`, `eng`, or `deu+fra`).
-OCR failure never discards native text; the report retains native text and records a diagnostic.
+
+- `--format markdown` requests PDF links and word boxes, merges selective OCR before Markdown projection, and emits headings, lists, links, tables, `/PageLabels`, and `native`/`ocr`/`mixed` origins.
+- `--format text` preserves spatial layout projection.
+- OCR failure never discards native text; the report retains native text and records a diagnostic.
 See [OCR and troubleshooting](ocr-and-troubleshooting.md) for model lookup and errors.
 
 ## Media extraction
@@ -207,7 +228,7 @@ If one stage fails while another succeeds, Glassbox preserves the completed arti
 - **JSON (default)**: schema v3 extract report (`schema_version: 3`, `kind: "extract"`) with embedded v3 `metadata`, `selection`, and `content.units`. Add `--pretty` for indented output and `--verbose` for reader and extraction provenance.
 - **Text (`--format text`)**: prints one coverage line followed by `[unit N ...]` sections.
 - **Markdown (`--format markdown`)**: prints clean `bodymatter:v1` Markdown (or marker-free Markdown with `--no-markers`).
-- **Saved artifacts (`--output-dir DIR`)**: writes `.md` and v3 `.json` files without overwriting. See [Automation](automation.md#save-artifacts).
+- **Saved artifacts (`--output-dir DIR`)**: writes `.md` and v3 `.json` files atomically with mode `0600` without overwriting. Saved `.md` bytes match stdout `--format markdown` byte-for-byte within the same invocation (including `--no-markers` and `--batch`). Missing directories are created with mode `0700`; existing target directories must already have mode `0700` or stricter. See [Automation](automation.md#save-artifacts).
 
 File hashing follows the same 128 MiB threshold as `inspect`.
 Pass `--full-hash` to stream full SHA-256 above 128 MiB.

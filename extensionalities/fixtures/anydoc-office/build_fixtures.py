@@ -102,11 +102,14 @@ def build_zip_bytes(
 ) -> bytes:
     """Build a deterministic ZIP archive in memory with fixed timestamps and permissions.
 
+    Uses `ZIP_STORED` across all entries so generated archive bytes are bit-for-bit
+    identical across platforms and zlib implementations (`zlib` vs `zlib-ng`).
+
     Parameters:
       entries: Ordered sequence of `(arcname, payload)` pairs. String payloads are
         encoded as UTF-8. Duplicate entry names are preserved when explicitly passed.
-      store_first: When True, store the first entry uncompressed (`ZIP_STORED`), as
-        required by ODF and EPUB `mimetype` rules.
+      store_first: Preserved for call-site clarity (ODF/EPUB `mimetype` first entry is
+        always stored uncompressed via `ZIP_STORED`).
 
     Returns:
       Deterministic ZIP archive bytes.
@@ -116,16 +119,15 @@ def build_zip_bytes(
     """
     import io
 
+    _ = store_first
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for idx, (arcname, payload) in enumerate(entries):
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for arcname, payload in entries:
             data = payload.encode("utf-8") if isinstance(payload, str) else payload
             info = zipfile.ZipInfo(arcname, date_time=DETERMINISTIC_ZIP_DATE)
-            info.compress_type = (
-                zipfile.ZIP_STORED if (store_first and idx == 0) else zipfile.ZIP_DEFLATED
-            )
+            info.compress_type = zipfile.ZIP_STORED
             info.external_attr = 0o644 << 16
-            zf.writestr(info, data, compress_type=info.compress_type)
+            zf.writestr(info, data, compress_type=zipfile.ZIP_STORED)
     return buf.getvalue()
 
 
@@ -189,7 +191,7 @@ def build_png_from_text(text: str, scale: int = 8) -> bytes:
     for y in range(height):
         scanlines.append(0)
         scanlines.extend(pixels[y * width : (y + 1) * width])
-    compressed = zlib.compress(bytes(scanlines), level=9)
+    compressed = zlib.compress(bytes(scanlines), level=0)
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     phys = struct.pack(">IIB", 11811, 11811, 1)  # 300 DPI
     return (
@@ -1406,7 +1408,7 @@ def build_mixed_ocr_pdf_bytes() -> bytes:
       Propagates errors from `render_grayscale_text_raster`.
     """
     img_w, img_h, img_pixels = render_grayscale_text_raster("GLASSBOX OCR TWO", scale=6, margin=28)
-    compressed_img = zlib.compress(img_pixels, level=9)
+    compressed_img = zlib.compress(img_pixels, level=0)
 
     p1_stream = (
         b"BT /F2 18 Tf 72 720 Td (Mixed Document Native Page) Tj ET\n"
@@ -2041,11 +2043,16 @@ def fixture_definitions() -> list[dict]:
             "suffix": ".epub",
             "verification_ids": ["V-AOE-02", "V-AOE-03", "V-AOE-04", "V-AOE-09"],
             "expected_readiness": {"extractable": "supported", "encrypted": "none"},
-            "expected_exit_code": 0,
+            "expected_exit_code": 2,
+            "expected_status": "partial",
             "expected_units": {
                 "spine_total": 4,
                 "empty_spine_ordinals": [2],
-                "preserved_hrefs": ["chapters/ch1.xhtml", "chapters/ch3.xhtml", "chapters/ch4.xhtml"],
+                "preserved_hrefs": [
+                    "OEBPS/chapters/ch1.xhtml",
+                    "OEBPS/chapters/ch3.xhtml",
+                    "OEBPS/chapters/ch4.xhtml",
+                ],
             },
             "builder": build_epub_bytes,
         },
@@ -2179,8 +2186,9 @@ def fixture_definitions() -> list[dict]:
             "suffix": ".docx",
             "verification_ids": ["V-AOE-07", "V-AOE-09"],
             "expected_readiness": {"admission_rejected": True},
-            "expected_exit_code": 2,
-            "expected_units": {"boundary": "duplicate_zip_entry"},
+            "expected_exit_code": 1,
+            "expected_status": "failed",
+            "expected_units": {"boundary": "duplicate_zip_entry", "units": 0},
             "builder": build_duplicate_zip_docx_bytes,
         },
     ]
@@ -2206,20 +2214,25 @@ def build_corpus(out_dir: Path) -> list[dict]:
         data = item["builder"]()
         target = out_dir / item["filename"]
         target.write_bytes(data)
-        records.append(
+        rec = {
+            "id": item["id"],
+            "filename": item["filename"],
+            "format_family": item["format_family"],
+            "suffix": item["suffix"],
+            "verification_ids": list(item["verification_ids"]),
+            "expected_readiness": dict(item["expected_readiness"]),
+            "expected_exit_code": item["expected_exit_code"],
+        }
+        if "expected_status" in item:
+            rec["expected_status"] = item["expected_status"]
+        rec.update(
             {
-                "id": item["id"],
-                "filename": item["filename"],
-                "format_family": item["format_family"],
-                "suffix": item["suffix"],
-                "verification_ids": list(item["verification_ids"]),
-                "expected_readiness": dict(item["expected_readiness"]),
-                "expected_exit_code": item["expected_exit_code"],
                 "expected_units": dict(item["expected_units"]),
                 "size_bytes": len(data),
                 "sha256": sha256_hex(data),
             }
         )
+        records.append(rec)
     return records
 
 
