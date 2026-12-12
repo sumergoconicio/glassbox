@@ -111,7 +111,7 @@ Run downstream checks from the repository root:
 
 ```sh
 python3 -B extensionalities/scripts/sync_anydoc.py --check
-cargo fmt --manifest-path extensionalities/Cargo.toml -p glassbox-cli -p glassbox-inspect --check
+cargo fmt --manifest-path extensionalities/Cargo.toml -p glassbox-cli -p glassbox-inspect -p glassbox-calc --check
 cargo test --locked --manifest-path extensionalities/Cargo.toml --workspace
 python3 -B extensionalities/scripts/ci.py check
 ```

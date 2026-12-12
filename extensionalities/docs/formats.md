@@ -181,7 +181,7 @@ Zero-payload guarantees apply to detection and structural parsing; see [Digest a
 - PDF: 4,096 pages, 64 MiB decoded text, 128 MiB shared OCR staging. Bundled Glassbox PDFium uses native `FPDFPage_GetUserUnit` and inspects PDFs above 256 MiB in constant memory. Legacy `PDFIUM_LIB_PATH` builds without `FPDFPage_GetUserUnit` buffer up to 256 MiB and fail closed above that cap.
 - Container reader: 256 MiB physical input, separate 256 MiB declared ZIP expansion cap, 16 MiB per range, 64 MiB cumulative.
 - Archives: 4,096 entries, duplicate-name checks, 16 MiB per entry, 256 MiB total; zero per-entry local-header seeks during ZIP listing.
-- Spreadsheets: native `.xlsx`, `.xlsm`, and `.ods` readers bound work at 200,000 XML nodes, 262,144 cells, 1,048,576 rows, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers. Extraction across all five formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) caps previews at 6 non-empty rows and 256 columns per sheet.
+- Spreadsheets: native `.xlsx`, `.xlsm`, and `.ods` readers bound work at 200,000 XML nodes, 262,144 cells, 1,048,576 rows, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers. Binary `.xls` and `.xlsb` isolation enforces an 8 MiB aggregate retained preview-character cap, a 64 MiB cumulative isolation copy cap, and a 16-part VML drawing quota per XLSB sheet. Extraction across all five formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) caps previews at 6 non-empty rows and 256 columns per sheet.
 - Streaming shape scans (CSV, TSV, JSON, JSONL, NDJSON, YAML): 256 MiB scanned bytes per file. JSONL buffers up to 16 MiB per line.
 - CSV and TSV records: 16,384 columns, 1 MiB header cap, and 2 MiB per data row.
 - TOML slice reader: 16 MiB UTF-8 input.

@@ -17,7 +17,7 @@ The `--help` output of your build is the authoritative reference for that build.
 - [CLI reference and parsing](cli.md) — downstream commands, `calc modelfit` flags, upstream `parse`, and migration notes.
 - [Inference calculator (`calc modelfit`)](cli.md#inference-calculator-calc-modelfit) — check Hugging Face or local LLM memory fit, chat length, and speed before downloading ([report schema](reports.md#inference-calculator-reports-calc-modelfit)).
 - [Metadata inspection](inspect.md) — schema v3 reports, 24 format types, AI models (`ai_models`), Arrow/Feather (`tabular_data`), fingerprints, and thumbnails.
-- [Content extraction](extract.md) — native-unit selection, `bodymatter:v1` Markdown markers, OCR, and caps.
+- [Content extraction](extract.md) — offline Office, ODF, RTF, EPUB, and rich PDF Markdown extraction, `bodymatter:v1` markers, OCR, and caps.
 - [Formats and limits](formats.md) — 24 families, support matrix, and fixed caps. Includes `ai_models`, plus Arrow IPC and Feather under `tabular_data` alongside CSV, TSV, and Parquet.
 - [Automation and directory inventories](automation.md) — batch JSONL, directory scans, offline `calc modelfit` CI checks, saved artifacts, CI, sync, and build cleanup.
 - [Reports and programmatic use](reports.md) — schema v3 inspect/extract JSON, `ProjectionReport` schema v1 JSON, Rust API, and migrations.

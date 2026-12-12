@@ -91,7 +91,7 @@ export TESSDATA_PREFIX="$(brew --prefix)/share/tessdata"
 "$GLASSBOX" inspect extensionalities/fixtures/hello.txt --format text
 ```
 
-`--help` lists `parse`, `inspect`, `extract`, and `defaults`.
+`--help` lists `parse`, `inspect`, `extract`, `models`, `calc`, and `defaults`.
 `defaults` prints the upstream library default configuration as JSON.
 The fixture inspection exits 0 and prints a plain-text summary starting with `Schema: 3`.
 
@@ -100,7 +100,7 @@ The fixture inspection exits 0 and prints a plain-text summary starting with `Sc
 Use [the helper installer](../scripts/install-helpers.py) with Python 3 from the repository root to manage optional runtime tools.
 It handles 14 opt-in helpers in three tiers plus pinned `tessdata_fast` packs for OCR.
 
-- **Invoked by Glassbox:** `libreoffice`, `ffmpeg`, `imagemagick`, and Tesseract language packs.
+- **Invoked by Glassbox or upstream `parse`:** `libreoffice` (upstream `parse` only; `glassbox extract` needs no LibreOffice), `ffmpeg`, `imagemagick`, and Tesseract language packs.
 - **Document and PDF companions:** `chromium`, `qpdf`, and `poppler`.
 - **Companion and local-engine tools:** `typst`, `duckdb`, `pandoc`, `exiftool`, `7zz`, `yt-dlp`, `tree-sitter`, and `alpacacpp`.
 

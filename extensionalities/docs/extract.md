@@ -163,7 +163,7 @@ The reviewed historical import adapter emits `segment`; Glassbox does not emit `
 Extraction applies shared source budgets and fixed safety caps to every request:
 
 - **Shared source budgeting**: Glassbox applies `--max-chars` (default 67,108,864), `--max-tokens` (whitespace-delimited words, unlimited by default), and the 65,536-character per-unit ceiling to source content before rendering plain text or rich Markdown. Both views retain identical source content at truncation boundaries.
-- **Single-charge footnotes and endnotes**: Referenced footnotes and endnotes are charged once against the shared budget. Only retained definitions are emitted, and open constructs finish cleanly before unit close.
+- **Single-charge footnotes and endnotes**: Referenced footnotes and endnotes are charged once against the shared budget. Only retained definitions are emitted, and open constructs finish cleanly before unit close. Footnotes referenced inside DOCX list items flush at column 0 after the list closes so list nesting stays intact.
 - **Workbook 6x256 previews**: All five workbook formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) cap each worksheet preview at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns, with `origin: "derived_preview"`. Native `.xlsx`/`.xlsm`/`.ods` readers also enforce 200,000-node and 262,144-cell work limits. Truncated rows, truncated columns, or omitted worksheets return `status: "partial"` and exit 2.
 - **Tabular headers and dataset previews**: CSV and TSV headers obey `--max-chars` and `--max-tokens` budgets alongside data rows. Dataset previews default to five units (`--max-units` sets this limit).
 - **PDF**: 4,096 pages, 64 MiB decoded text, and a 128 MiB shared OCR raster budget.
@@ -240,8 +240,8 @@ Each entry in `content.units` records:
 - `unit_index`: one-based source position.
 - `unit`: native unit kind (for example `physical_page`, `worksheet`, `slide`, `table`, `spine_item`, `page_break`, `logical_line`, or `time_interval`).
 - `source_part`: internal part or page identifier, when present.
-- `label`: printed PDF page label from `/PageLabels`, when present.
-- `marker_index`: optional one-based source ordinal for DOCX `page-break` and DOCX or ODT `table` markers, omitted when absent.
+- `label`: printed PDF page label from `/PageLabels` or verified worksheet name, when present.
+- `marker_index`: optional one-based source ordinal for DOCX, DOCM, DOTX, and DOTM `page-break` markers and Word, ODT, or RTF `table` markers, omitted when absent.
 - `start_ms`, `end_ms`: optional inclusive start and exclusive end milliseconds for `time_interval` ASR units, omitted for non-media units.
 - `text` or `rows`: extracted payload.
 - `provenance`: reader, stage, fact source, and `origin` (`native`, `ocr`, `mixed`, or `derived_preview`).

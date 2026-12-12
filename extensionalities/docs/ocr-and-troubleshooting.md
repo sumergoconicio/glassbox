@@ -61,6 +61,7 @@ Both use upstream PDFium and OCR stages. Their selection, reports, output format
 | Exit 64 on `--pages 0`, `--pages 4-2`, or text like `not-a-range` | Selector is invalid. Use one-based positive ascending values. |
 | Exit 64 when `--pages` and `--max-pages` are both set | The flags conflict. Keep one. |
 | Exit 1 with `selection` diagnostic and no units | Every requested range index is past the total. Request an existing index. |
+| Exit 1 with `unsupported_binary_deck_selection` | Explicit `--pages` range reached past unit 1 on a binary `.ppt`, `.pps`, or `.pot` deck. Omit `--pages` or request unit 1. |
 | Exit 2 with `unsupported` on an identified file | The format has no content reader. See [formats and limits](formats.md). |
 | Exit 2 on DjVu or Parquet extraction | These formats are identification-only. Inspection completes; extraction does not. |
 | Exit 1 on `extract` of a directory | Extraction reads single files. Inventory directories with `inspect DIR`. |

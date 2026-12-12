@@ -182,14 +182,15 @@ The [Glassbox CI workflow](../../.github/workflows/glassbox-ci.yml) checks only 
 It builds upstream dependencies without running upstream tests or lints.
 Checks cover:
 
-- Formatting for `glassbox-cli` and `glassbox-inspect` without following upstream path dependencies.
+- Formatting for `glassbox-cli`, `glassbox-inspect`, and `glassbox-calc` without following upstream path dependencies.
 - Workflow syntax and expressions using pinned `actionlint`.
-- Clippy with warnings denied, full downstream workspace tests, and Python automation and helper-installer tests.
-- Release builds and smoke checks: schema v3 inspection, extraction, batch requests, and offline OCR failure behavior.
+- Offline custody verification of the pinned `firecrawl/anydoc` core (`python3 -B extensionalities/scripts/sync_anydoc.py --check`).
+- Clippy with warnings denied, full downstream workspace tests, and Python automation, `anydoc`-sync, verification-driver, and helper-installer tests.
+- Release builds and smoke checks: schema v3 inspection, extraction, batch requests, offline OCR failure behavior, and offline `calc modelfit`.
 - Blocking PR and `main` checks cover Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`) on GitHub-hosted runners.
 - macOS Apple Silicon (`macos-latest`) runs non-blocking on demand through the manual [Glassbox macOS CI workflow](../../.github/workflows/glassbox-macos-ci.yml) (`workflow_dispatch`) or local macOS verification.
 
-Upstream dependency changes also trigger downstream checks.
+Upstream dependency, `firecrawl/`, and `extensionalities/UPSTREAM.json` changes also trigger downstream checks.
 Change detection skips heavy jobs for unrelated changes while keeping `Glassbox downstream gate` reporting cleanly.
 Existing ignored Rust tests remain ignored; CI never replaces independent local audit clearance.
 
@@ -244,7 +245,9 @@ Resolve any open sync PR before starting another sync.
 Ownership boundaries preserved by sync:
 
 - `extensionalities/` keeps its exact Git tree and lockfile.
+- `firecrawl/` keeps its exact pinned MIT `anydoc` Git tree.
 - `.github/workflows/` keeps its exact Git tree.
+- `.github/README.md` and `.cargo/config.toml` keep their exact blobs.
 - Root `.gitignore` mirrors upstream while preserving `/extensionalities/dev/`.
 - All other tracked paths mirror `run-llama/liteparse`'s `main`, including upstream deletions.
 

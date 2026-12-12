@@ -71,157 +71,157 @@
           "anchors": [
             {
               "anchor": "optional-dependencies",
-              "title": "Optional dependencies",
-              "start_line": 1,
               "end_line": 291,
-              "parent": null
+              "parent": null,
+              "start_line": 1,
+              "title": "Optional dependencies"
             },
             {
               "anchor": "dependency-tiers",
-              "title": "Dependency tiers",
-              "start_line": 9,
               "end_line": 43,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 9,
+              "title": "Dependency tiers"
             },
             {
               "anchor": "invoked-by-glassbox",
-              "title": "Invoked by Glassbox",
-              "start_line": 13,
               "end_line": 21,
-              "parent": "dependency-tiers"
+              "parent": "dependency-tiers",
+              "start_line": 13,
+              "title": "Invoked by Glassbox"
             },
             {
               "anchor": "document--pdf-companions",
-              "title": "Document & PDF companions",
-              "start_line": 22,
               "end_line": 30,
-              "parent": "dependency-tiers"
+              "parent": "dependency-tiers",
+              "start_line": 22,
+              "title": "Document & PDF companions"
             },
             {
               "anchor": "companion--local-engine-tools",
-              "title": "Companion & local-engine tools",
-              "start_line": 31,
               "end_line": 43,
-              "parent": "dependency-tiers"
+              "parent": "dependency-tiers",
+              "start_line": 31,
+              "title": "Companion & local-engine tools"
             },
             {
               "anchor": "os-and-distro-source-matrix",
-              "title": "OS and distro source matrix",
-              "start_line": 44,
               "end_line": 75,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 44,
+              "title": "OS and distro source matrix"
             },
             {
               "anchor": "platform-caveats",
-              "title": "Platform caveats",
-              "start_line": 65,
               "end_line": 75,
-              "parent": "os-and-distro-source-matrix"
+              "parent": "os-and-distro-source-matrix",
+              "start_line": 65,
+              "title": "Platform caveats"
             },
             {
               "anchor": "cli-reference-and-examples",
-              "title": "CLI reference and examples",
-              "start_line": 76,
               "end_line": 168,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 76,
+              "title": "CLI reference and examples"
             },
             {
               "anchor": "cli-flags",
-              "title": "CLI flags",
-              "start_line": 84,
               "end_line": 104,
-              "parent": "cli-reference-and-examples"
+              "parent": "cli-reference-and-examples",
+              "start_line": 84,
+              "title": "CLI flags"
             },
             {
               "anchor": "common-examples",
-              "title": "Common examples",
-              "start_line": 105,
               "end_line": 142,
-              "parent": "cli-reference-and-examples"
+              "parent": "cli-reference-and-examples",
+              "start_line": 105,
+              "title": "Common examples"
             },
             {
               "anchor": "update-rules---update",
-              "title": "Update rules (--update)",
-              "start_line": 143,
               "end_line": 154,
-              "parent": "cli-reference-and-examples"
+              "parent": "cli-reference-and-examples",
+              "start_line": 143,
+              "title": "Update rules (--update)"
             },
             {
               "anchor": "prune-rules---prune",
-              "title": "Prune rules (--prune)",
-              "start_line": 155,
               "end_line": 168,
-              "parent": "cli-reference-and-examples"
+              "parent": "cli-reference-and-examples",
+              "start_line": 155,
+              "title": "Prune rules (--prune)"
             },
             {
               "anchor": "alpacacpp-builds-flavors-and-gpu-backends",
-              "title": "alpacacpp builds, flavors, and GPU backends",
-              "start_line": 169,
               "end_line": 209,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 169,
+              "title": "alpacacpp builds, flavors, and GPU backends"
             },
             {
               "anchor": "backend-auto-detection",
-              "title": "Backend auto-detection",
-              "start_line": 182,
               "end_line": 189,
-              "parent": "alpacacpp-builds-flavors-and-gpu-backends"
+              "parent": "alpacacpp-builds-flavors-and-gpu-backends",
+              "start_line": 182,
+              "title": "Backend auto-detection"
             },
             {
               "anchor": "missing-cuda-toolkit-and-vulkan-alternative",
-              "title": "Missing CUDA toolkit and Vulkan alternative",
-              "start_line": 190,
               "end_line": 202,
-              "parent": "alpacacpp-builds-flavors-and-gpu-backends"
+              "parent": "alpacacpp-builds-flavors-and-gpu-backends",
+              "start_line": 190,
+              "title": "Missing CUDA toolkit and Vulkan alternative"
             },
             {
               "anchor": "smoke-test",
-              "title": "Smoke test",
-              "start_line": 203,
               "end_line": 209,
-              "parent": "alpacacpp-builds-flavors-and-gpu-backends"
+              "parent": "alpacacpp-builds-flavors-and-gpu-backends",
+              "start_line": 203,
+              "title": "Smoke test"
             },
             {
               "anchor": "managed-layout-receipts-and-trust-boundary",
-              "title": "Managed layout, receipts, and trust boundary",
-              "start_line": 210,
               "end_line": 247,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 210,
+              "title": "Managed layout, receipts, and trust boundary"
             },
             {
               "anchor": "managed-tool-layout",
-              "title": "Managed tool layout",
-              "start_line": 212,
               "end_line": 222,
-              "parent": "managed-layout-receipts-and-trust-boundary"
+              "parent": "managed-layout-receipts-and-trust-boundary",
+              "start_line": 212,
+              "title": "Managed tool layout"
             },
             {
               "anchor": "receipt-v2-and---run-path-rules",
-              "title": "Receipt v2 and --run PATH rules",
-              "start_line": 223,
               "end_line": 234,
-              "parent": "managed-layout-receipts-and-trust-boundary"
+              "parent": "managed-layout-receipts-and-trust-boundary",
+              "start_line": 223,
+              "title": "Receipt v2 and --run PATH rules"
             },
             {
               "anchor": "trust-boundary-and-archive-safety",
-              "title": "Trust boundary and archive safety",
-              "start_line": 235,
               "end_line": 247,
-              "parent": "managed-layout-receipts-and-trust-boundary"
+              "parent": "managed-layout-receipts-and-trust-boundary",
+              "start_line": 235,
+              "title": "Trust boundary and archive safety"
             },
             {
               "anchor": "verification-status",
-              "title": "Verification status",
-              "start_line": 248,
               "end_line": 263,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 248,
+              "title": "Verification status"
             },
             {
               "anchor": "copyable-prompt-for-an-installation-agent",
-              "title": "Copyable prompt for an installation agent",
-              "start_line": 264,
               "end_line": 291,
-              "parent": "optional-dependencies"
+              "parent": "optional-dependencies",
+              "start_line": 264,
+              "title": "Copyable prompt for an installation agent"
             }
           ],
           "path_base": "collection-root",
@@ -250,15 +250,15 @@
       "content_type": "Other",
       "tags": [
         "glassbox",
-        "extracts",
         "parses",
+        "estimates",
         "adds",
         "holds",
         "workspace",
         "mib",
-        "cloud",
         "fingerprints",
-        "builds"
+        "parent",
+        "cloud"
       ],
       "domains": [],
       "systems": [],
@@ -267,9 +267,9 @@
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "9b78b52fb0048977396d8c87862c7cf899e5e8efe29abea180de5404fdcbe94d",
-      "size": 6004,
-      "body_sha256": "9b78b52fb0048977396d8c87862c7cf899e5e8efe29abea180de5404fdcbe94d",
+      "sha256": "924a3923385dcf6208051b1c7d919851ece63b3a6d5be00112ea1f5032653a33",
+      "size": 9224,
+      "body_sha256": "924a3923385dcf6208051b1c7d919851ece63b3a6d5be00112ea1f5032653a33",
       "extensions": {
         "docs": {
           "schema": "chai.docs-atlas/v1",
@@ -283,129 +283,143 @@
           "anchors": [
             {
               "anchor": "glassbox",
-              "title": "Glassbox",
+              "end_line": 155,
+              "parent": null,
               "start_line": 1,
-              "end_line": 122,
-              "parent": null
+              "title": "Glassbox"
             },
             {
               "anchor": "quickstart",
-              "title": "Quickstart",
-              "start_line": 15,
-              "end_line": 44,
-              "parent": "glassbox"
+              "end_line": 45,
+              "parent": "glassbox",
+              "start_line": 16,
+              "title": "Quickstart"
             },
             {
               "anchor": "prerequisites",
-              "title": "Prerequisites",
-              "start_line": 39,
-              "end_line": 44,
-              "parent": "quickstart"
+              "end_line": 45,
+              "parent": "quickstart",
+              "start_line": 40,
+              "title": "Prerequisites"
             },
             {
               "anchor": "usage",
-              "title": "Usage",
-              "start_line": 45,
-              "end_line": 68,
-              "parent": "glassbox"
+              "end_line": 88,
+              "parent": "glassbox",
+              "start_line": 46,
+              "title": "Usage"
+            },
+            {
+              "anchor": "check-local-llm-fit-before-downloading",
+              "end_line": 88,
+              "parent": "usage",
+              "start_line": 62,
+              "title": "Check local LLM fit before downloading"
             },
             {
               "anchor": "inspect-before-extracting",
-              "title": "inspect-before-extracting",
-              "start_line": 62,
-              "end_line": 62,
-              "parent": "usage"
+              "end_line": 82,
+              "parent": "check-local-llm-fit-before-downloading",
+              "start_line": 82,
+              "title": "inspect-before-extracting"
             },
             {
               "anchor": "extract-document-content",
-              "title": "extract-document-content",
-              "start_line": 63,
-              "end_line": 63,
-              "parent": "usage"
+              "end_line": 83,
+              "parent": "check-local-llm-fit-before-downloading",
+              "start_line": 83,
+              "title": "extract-document-content"
             },
             {
               "anchor": "preview-data",
-              "title": "preview-data",
-              "start_line": 64,
-              "end_line": 64,
-              "parent": "usage"
+              "end_line": 84,
+              "parent": "check-local-llm-fit-before-downloading",
+              "start_line": 84,
+              "title": "preview-data"
             },
             {
               "anchor": "save-markdown-and-json",
-              "title": "save-markdown-and-json",
-              "start_line": 65,
-              "end_line": 65,
-              "parent": "usage"
+              "end_line": 85,
+              "parent": "check-local-llm-fit-before-downloading",
+              "start_line": 85,
+              "title": "save-markdown-and-json"
             },
             {
               "anchor": "process-json-lines",
-              "title": "process-json-lines",
-              "start_line": 66,
-              "end_line": 66,
-              "parent": "usage"
+              "end_line": 86,
+              "parent": "check-local-llm-fit-before-downloading",
+              "start_line": 86,
+              "title": "process-json-lines"
             },
             {
               "anchor": "read-completeness-and-provenance",
-              "title": "read-completeness-and-provenance",
-              "start_line": 67,
-              "end_line": 67,
-              "parent": "usage"
+              "end_line": 87,
+              "parent": "check-local-llm-fit-before-downloading",
+              "start_line": 87,
+              "title": "read-completeness-and-provenance"
             },
             {
               "anchor": "format-support-and-limits",
-              "title": "Format support and limits",
-              "start_line": 69,
-              "end_line": 104,
-              "parent": "glassbox"
+              "end_line": 136,
+              "parent": "glassbox",
+              "start_line": 89,
+              "title": "Format support and limits"
+            },
+            {
+              "anchor": "pinned-upstream-custody-and-platform-coverage",
+              "end_line": 107,
+              "parent": "format-support-and-limits",
+              "start_line": 100,
+              "title": "Pinned upstream custody and platform coverage"
             },
             {
               "anchor": "development-checks",
-              "title": "Development checks",
-              "start_line": 77,
-              "end_line": 88,
-              "parent": "format-support-and-limits"
+              "end_line": 120,
+              "parent": "format-support-and-limits",
+              "start_line": 108,
+              "title": "Development checks"
             },
             {
               "anchor": "downstream-continuous-integration",
-              "title": "Downstream continuous integration",
-              "start_line": 89,
-              "end_line": 92,
-              "parent": "format-support-and-limits"
+              "end_line": 124,
+              "parent": "format-support-and-limits",
+              "start_line": 121,
+              "title": "Downstream continuous integration"
             },
             {
               "anchor": "branch-and-merge-policy",
-              "title": "Branch and merge policy",
-              "start_line": 93,
-              "end_line": 96,
-              "parent": "format-support-and-limits"
+              "end_line": 128,
+              "parent": "format-support-and-limits",
+              "start_line": 125,
+              "title": "Branch and merge policy"
             },
             {
               "anchor": "weekly-upstream-synchronization",
-              "title": "Weekly upstream synchronization",
-              "start_line": 97,
-              "end_line": 100,
-              "parent": "format-support-and-limits"
+              "end_line": 132,
+              "parent": "format-support-and-limits",
+              "start_line": 129,
+              "title": "Weekly upstream synchronization"
             },
             {
               "anchor": "activation-checklist",
-              "title": "Activation checklist",
-              "start_line": 101,
-              "end_line": 104,
-              "parent": "format-support-and-limits"
+              "end_line": 136,
+              "parent": "format-support-and-limits",
+              "start_line": 133,
+              "title": "Activation checklist"
             },
             {
               "anchor": "docs-and-support",
-              "title": "Docs and support",
-              "start_line": 105,
-              "end_line": 116,
-              "parent": "glassbox"
+              "end_line": 148,
+              "parent": "glassbox",
+              "start_line": 137,
+              "title": "Docs and support"
             },
             {
               "anchor": "license-and-attribution",
-              "title": "License and attribution",
-              "start_line": 117,
-              "end_line": 122,
-              "parent": "glassbox"
+              "end_line": 155,
+              "parent": "glassbox",
+              "start_line": 149,
+              "title": "License and attribution"
             }
           ],
           "path_base": "collection-root",
@@ -413,15 +427,15 @@
           "keyword_policy": "document-only/v1",
           "keywords": [
             "glassbox",
-            "extracts",
             "parses",
+            "estimates",
             "adds",
             "holds",
             "workspace",
             "mib",
-            "cloud",
             "fingerprints",
-            "builds"
+            "parent",
+            "cloud"
           ],
           "collection_root": "."
         }
@@ -433,7 +447,7 @@
       "schema": "chai.docs-atlas/v1",
       "native_index": "target/docs-index/docs-index.json",
       "native_navigation": "target/docs-index/index.md",
-      "snapshot": "9756ec133079a2a0f98155a0582393d95b7e91c94a98250e526b08e26adfcd1b",
+      "snapshot": "f4cfbc855744a7bacbd869198fdd942f3f47046c1f68ead9b2f23467ea5fd520",
       "include": [
         "DEPENDENCIES.md",
         "README.md",

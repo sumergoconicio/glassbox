@@ -294,7 +294,7 @@ An extract report embeds the v3 inspect report under `metadata` and adds `select
 
 Key extract fields and v3 stability rules:
 
-- **Schema v3 stability**: `content.units[].text` holds plain text, `content.units[].rows[].values` holds bounded tabular cells (up to 6 non-empty rows x 256 columns for workbooks), `content.units[].label` holds optional printed PDF page labels from `/PageLabels`, `provenance` carries `origin` (`native`, `ocr`, `mixed`, or `derived_preview`), and `completeness` distinguishes `exact` vs `partial`.
+- **Schema v3 stability**: `content.units[].text` holds plain text, `content.units[].rows[].values` holds bounded tabular cells (up to 6 non-empty rows x 256 columns for workbooks), `content.units[].label` holds optional printed PDF page labels from `/PageLabels` or verified worksheet names, `provenance` carries `origin` (`native`, `ocr`, `mixed`, or `derived_preview`), and `completeness` distinguishes `exact` vs `partial`.
 - **Private rich Markdown projection**: Rich GFM Markdown fragments stay internal to the extraction pipeline and are never serialized into v3 JSON. Reconstructing rich formatting from serialized JSON is outside scope.
 - `selection.omitted`: `none`, `selection`, `safety_limit`, `partial_failure`, or `unsupported`.
 - `selection.returned_indices`: exact one-based source positions of returned units (preserving ordinal holes when earlier source parts are skipped or omitted).
@@ -315,7 +315,7 @@ Offline Office, workbook, and recovery flows emit typed diagnostics without leak
 | --- | --- | --- |
 | Bounded native recovery | `native_fallback`, `native_fallback_failed`, `native_fallback_cap_exceeded`, `recovery_budget_cap` | Records at most one bounded native recovery attempt on an admitted modern package (initial reason, engine, recovered units, omissions) using remaining budgets. |
 | Binary deck selection | `unsupported_binary_deck_selection` | Explicit `--pages` range reaching beyond unit 1 on binary `.ppt`, `.pps`, or `.pot` decks (`status: "failed"`, exit 1). |
-| Caps and omissions | `modern_unit_cap_exceeded`, `plan_resource_cap_exceeded`, `correspondence_resource_cap`, `anydoc_resource_cap`, `anydoc_resource_limit`, `resource_cap_no_fallback`, `legacy_workbook_resource_cap` | Terminal cap hit or unmapped part omission (`status: "partial"`, exit 2) with verified units retained and no looser retry. |
+| Caps and omissions | `modern_unit_cap_exceeded`, `plan_resource_cap_exceeded`, `correspondence_resource_cap`, `anydoc_resource_cap`, `anydoc_resource_limit`, `resource_cap_no_fallback`, `legacy_workbook_resource_cap`, `legacy_workbook_retention_cap`, `legacy_workbook_isolation_cap`, `legacy_workbook_vml_cap`, `legacy_workbook_cell_cap`, `legacy_workbook_record_cap` | Terminal cap hit or unmapped part omission (`status: "partial"`, exit 2) with verified units retained and no looser retry. |
 | Encryption and admission | `confirmed_encrypted_package`, `confirmed_encrypted_workbook`, `confirmed_encrypted_odf`, `xlsb_invalid_container`, `legacy_workbook_admission_rejected`, `input_symlink_rejected` | Confirmed lock or admission rejection (`status: "failed"`, exit 1) before conversion with zero prose output. |
 
 ### Downstream exit codes (`inspect` and `extract`)
