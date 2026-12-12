@@ -1679,18 +1679,16 @@ fn cumulative_isolation_byte_cap_stops_shared_asset_amplification() {
         report.anydoc_calls, 17,
         "17 slides fit in 256 MiB (255 MiB); slides 18..20 must stop before anydoc"
     );
-    for idx in 0..17 {
+    assert_eq!(report.bindings.len(), 20);
+    for (idx, binding) in report.bindings.iter().enumerate().take(17) {
         assert!(
-            matches!(
-                report.bindings[idx].outcome,
-                CorrespondenceOutcome::Bound { .. }
-            ),
+            matches!(binding.outcome, CorrespondenceOutcome::Bound { .. }),
             "slide {} should bind before cumulative cap",
             idx + 1
         );
     }
-    for idx in 17..20 {
-        match &report.bindings[idx].outcome {
+    for (idx, binding) in report.bindings.iter().enumerate().take(20).skip(17) {
+        match &binding.outcome {
             CorrespondenceOutcome::Ambiguous { reason } => {
                 assert!(
                     reason.contains("cumulative isolation byte cap exceeded"),
