@@ -13,8 +13,9 @@ use glassbox_inspect::office_plan::{
 use glassbox_inspect::reports::{NativeRange, NativeSelection, NativeUnit};
 use glassbox_inspect::selection::parse_pages;
 use std::io::{Cursor, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -243,32 +244,33 @@ fn make_pptx(slides: &[(usize, &str, &str, Option<&str>, bool)]) -> Vec<u8> {
     build_zip(&entries)
 }
 
-/// Ensures the deterministic synthetic fixture corpus from `build_fixtures.py` exists
-/// on disk and returns the directory path holding all generated fixtures.
+/// Generates the deterministic synthetic fixture corpus from `build_fixtures.py`
+/// once per test binary under `extensionalities/target/tests/anydoc_correspondence_corpus`.
 ///
-/// Accepts no parameters. Reuses Wave 1 fixtures if present or invokes
-/// `extensionalities/fixtures/anydoc-office/build_fixtures.py` into an isolated
-/// scratch directory under `extensionalities/target/`. Panics if fixture generation fails.
-fn ensure_synthetic_corpus_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let w1_dir =
-        manifest_dir.join("../../target/verification/20261211_anydoc-office-extract/w1/fixtures");
-    if w1_dir.join("word_rich.docx").is_file() && w1_dir.join("book_multi.epub").is_file() {
-        return w1_dir;
-    }
-    let out_dir = manifest_dir.join(
-        "../../target/verification/20261211_anydoc-office-extract/correspondence-test-fixtures",
-    );
-    let script = manifest_dir.join("../../fixtures/anydoc-office/build_fixtures.py");
-    let status = Command::new("python3")
-        .arg("-B")
-        .arg(&script)
-        .arg("--out-dir")
-        .arg(&out_dir)
-        .status()
-        .expect("run build_fixtures.py");
-    assert!(status.success(), "build_fixtures.py failed with {status}");
-    out_dir
+/// Accepts no parameters. Returns the directory path holding all generated fixtures.
+/// Panics if `python3` or `build_fixtures.py` fails.
+fn ensure_synthetic_corpus_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = manifest_dir.join("../../fixtures/anydoc-office/build_fixtures.py");
+        let out_dir = manifest_dir.join("../../target/tests/anydoc_correspondence_corpus");
+        std::fs::create_dir_all(&out_dir).expect("create anydoc_correspondence corpus dir");
+        let output = Command::new("python3")
+            .arg("-B")
+            .arg(&script)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()
+            .expect("invoke build_fixtures.py");
+        assert!(
+            output.status.success(),
+            "build_fixtures.py failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        out_dir
+    })
 }
 
 /// Verifies DOCX mid-paragraph `<w:br w:type="page"/>` splitting vs ignored
