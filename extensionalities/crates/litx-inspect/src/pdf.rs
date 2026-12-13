@@ -1328,13 +1328,11 @@ fn is_invalid_page_label_char(ch: char) -> bool {
 fn decode_verified_page_label_prefix(resolved: &Object) -> Option<String> {
     let raw = resolved.as_str().ok()?;
     let decoded = if let Some(payload) = raw.strip_prefix(b"\xFE\xFF") {
-        if !payload.len().is_multiple_of(2) {
+        let (pairs, remainder) = payload.as_chunks::<2>();
+        if !remainder.is_empty() {
             return None;
         }
-        let units: Vec<u16> = payload
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect();
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_be_bytes).collect();
         String::from_utf16(&units).ok()?
     } else if let Some(payload) = raw.strip_prefix(b"\xEF\xBB\xBF") {
         std::str::from_utf8(payload).ok()?.to_owned()
@@ -1490,11 +1488,12 @@ fn walk_page_label_tree(
     if let Ok(nums_obj) = dict.get(b"Nums") {
         match doc.dereference(nums_obj).and_then(|(_, o)| o.as_array()) {
             Ok(nums) => {
-                if !nums.len().is_multiple_of(2) {
+                let (pairs, remainder) = nums.as_chunks::<2>();
+                if !remainder.is_empty() {
                     *malformed = true;
                     *tree_ambiguous = true;
                 }
-                for pair in nums.chunks_exact(2) {
+                for pair in pairs {
                     if segments.len() >= MAX_PAGE_LABEL_SEGMENTS {
                         *malformed = true;
                         *tree_ambiguous = true;
