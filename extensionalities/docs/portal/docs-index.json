@@ -1,0 +1,2833 @@
+{
+  "index": {
+    "backlinks": {
+      "extensionalities/crates/litx-wasm/README.md": [
+        {
+          "line": 22,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 206,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 29,
+          "path": "extensionalities/docs/installation.md"
+        },
+        {
+          "line": 141,
+          "path": "extensionalities/docs/installation.md"
+        },
+        {
+          "line": 591,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary": [
+        {
+          "line": 278,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 363,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/automation.md": [
+        {
+          "line": 24,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 304,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 333,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 101,
+          "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+        },
+        {
+          "line": 610,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/automation.md#continuous-integration": [
+        {
+          "line": 133,
+          "path": "extensionalities/crates/litx-wasm/README.md"
+        }
+      ],
+      "extensionalities/docs/automation.md#local-build-cleanup": [
+        {
+          "line": 58,
+          "path": "extensionalities/docs/installation.md"
+        }
+      ],
+      "extensionalities/docs/automation.md#offline-and-ci-model-fit-checks-calc-modelfit": [
+        {
+          "line": 261,
+          "path": "extensionalities/docs/cli.md"
+        }
+      ],
+      "extensionalities/docs/automation.md#save-artifacts": [
+        {
+          "line": 248,
+          "path": "extensionalities/docs/extract.md"
+        }
+      ],
+      "extensionalities/docs/cli.md": [
+        {
+          "line": 18,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 28,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 331,
+          "path": "extensionalities/docs/automation.md"
+        },
+        {
+          "line": 287,
+          "path": "extensionalities/docs/extract.md"
+        },
+        {
+          "line": 213,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 331,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 98,
+          "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+        },
+        {
+          "line": 608,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/cli.md#calc-modelfit-exit-codes-and-recovery": [
+        {
+          "line": 280,
+          "path": "extensionalities/docs/cli.md"
+        }
+      ],
+      "extensionalities/docs/cli.md#inference-calculator-calc-modelfit": [
+        {
+          "line": 19,
+          "path": "extensionalities/docs/README.md"
+        }
+      ],
+      "extensionalities/docs/cli.md#migrations": [
+        {
+          "line": 324,
+          "path": "extensionalities/docs/inspect.md"
+        }
+      ],
+      "extensionalities/docs/cli.md#model-configuration-models": [
+        {
+          "line": 234,
+          "path": "extensionalities/docs/extract.md"
+        }
+      ],
+      "extensionalities/docs/extract.md": [
+        {
+          "line": 21,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 333,
+          "path": "extensionalities/docs/automation.md"
+        },
+        {
+          "line": 141,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 131,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 215,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 16,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 118,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 100,
+          "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+        },
+        {
+          "line": 609,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/extract.md#media-extraction": [
+        {
+          "line": 104,
+          "path": "extensionalities/docs/formats.md"
+        }
+      ],
+      "extensionalities/docs/formats.md": [
+        {
+          "line": 23,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 141,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 181,
+          "path": "extensionalities/docs/extract.md"
+        },
+        {
+          "line": 289,
+          "path": "extensionalities/docs/extract.md"
+        },
+        {
+          "line": 332,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 66,
+          "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+        }
+      ],
+      "extensionalities/docs/inspect.md": [
+        {
+          "line": 20,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 333,
+          "path": "extensionalities/docs/automation.md"
+        },
+        {
+          "line": 288,
+          "path": "extensionalities/docs/extract.md"
+        },
+        {
+          "line": 214,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 99,
+          "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+        },
+        {
+          "line": 249,
+          "path": "extensionalities/docs/reports.md"
+        },
+        {
+          "line": 609,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/inspect.md#ai-model-metadata-structuremodel": [
+        {
+          "line": 247,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/inspect.md#content-flags-are-rejected": [
+        {
+          "line": 528,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint": [
+        {
+          "line": 29,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 181,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 44,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 172,
+          "path": "extensionalities/docs/inspect.md"
+        },
+        {
+          "line": 75,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/inspect.md#format-classification": [
+        {
+          "line": 76,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/inspect.md#structural-shape-structureshape": [
+        {
+          "line": 162,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/installation.md": [
+        {
+          "line": 16,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 28,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 604,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/installation.md#build": [
+        {
+          "line": 214,
+          "path": "extensionalities/docs/automation.md"
+        }
+      ],
+      "extensionalities/docs/installation.md#build-the-cli-without-liteparse": [
+        {
+          "line": 25,
+          "path": "extensionalities/docs/cli.md"
+        }
+      ],
+      "extensionalities/docs/installation.md#optional-helper-dependencies": [
+        {
+          "line": 24,
+          "path": "extensionalities/docs/installation.md"
+        }
+      ],
+      "extensionalities/docs/ocr-and-troubleshooting.md": [
+        {
+          "line": 26,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 334,
+          "path": "extensionalities/docs/automation.md"
+        },
+        {
+          "line": 306,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 210,
+          "path": "extensionalities/docs/extract.md"
+        },
+        {
+          "line": 216,
+          "path": "extensionalities/docs/formats.md"
+        },
+        {
+          "line": 335,
+          "path": "extensionalities/docs/inspect.md"
+        }
+      ],
+      "extensionalities/docs/reports.md": [
+        {
+          "line": 133,
+          "path": "extensionalities/crates/litx-wasm/README.md"
+        },
+        {
+          "line": 25,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 332,
+          "path": "extensionalities/docs/automation.md"
+        },
+        {
+          "line": 301,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 305,
+          "path": "extensionalities/docs/cli.md"
+        },
+        {
+          "line": 290,
+          "path": "extensionalities/docs/extract.md"
+        },
+        {
+          "line": 334,
+          "path": "extensionalities/docs/inspect.md"
+        }
+      ],
+      "extensionalities/docs/reports.md#browser-webassembly-api-glassbox-wasm": [
+        {
+          "line": 363,
+          "path": "extensionalities/docs/reports.md"
+        }
+      ],
+      "extensionalities/docs/reports.md#downstream-exit-codes-inspect-and-extract": [
+        {
+          "line": 278,
+          "path": "extensionalities/docs/cli.md"
+        }
+      ],
+      "extensionalities/docs/reports.md#inference-calculator-reports-calc-modelfit": [
+        {
+          "line": 19,
+          "path": "extensionalities/docs/README.md"
+        },
+        {
+          "line": 260,
+          "path": "extensionalities/docs/cli.md"
+        }
+      ],
+      "extensionalities/docs/reports.md#projectionreport-json-schema_version-1": [
+        {
+          "line": 158,
+          "path": "extensionalities/docs/automation.md"
+        }
+      ]
+    },
+    "config_digest": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+    "documents": {
+      "extensionalities/crates/litx-wasm/README.md": {
+        "anchors": [
+          {
+            "anchor": "glassbox-wasm",
+            "end_line": 133,
+            "parent": null,
+            "start_line": 1,
+            "title": "glassbox-wasm"
+          },
+          {
+            "anchor": "supported-inputs",
+            "end_line": 21,
+            "parent": "glassbox-wasm",
+            "start_line": 10,
+            "title": "Supported inputs"
+          },
+          {
+            "anchor": "browser-versus-native-boundary",
+            "end_line": 30,
+            "parent": "glassbox-wasm",
+            "start_line": 22,
+            "title": "Browser versus native boundary"
+          },
+          {
+            "anchor": "quick-start-web-worker",
+            "end_line": 59,
+            "parent": "glassbox-wasm",
+            "start_line": 31,
+            "title": "Quick start (Web Worker)"
+          },
+          {
+            "anchor": "api-reference",
+            "end_line": 116,
+            "parent": "glassbox-wasm",
+            "start_line": 60,
+            "title": "API reference"
+          },
+          {
+            "anchor": "initialization",
+            "end_line": 75,
+            "parent": "api-reference",
+            "start_line": 62,
+            "title": "Initialization"
+          },
+          {
+            "anchor": "inspectbytes-filename-options",
+            "end_line": 89,
+            "parent": "api-reference",
+            "start_line": 76,
+            "title": "inspect(bytes, filename, options?)"
+          },
+          {
+            "anchor": "extractbytes-filename-options",
+            "end_line": 101,
+            "parent": "api-reference",
+            "start_line": 90,
+            "title": "extract(bytes, filename, options?)"
+          },
+          {
+            "anchor": "return-types-and-error-boundary",
+            "end_line": 116,
+            "parent": "api-reference",
+            "start_line": 102,
+            "title": "Return types and error boundary"
+          },
+          {
+            "anchor": "measured-footprint-and-resource-bounds",
+            "end_line": 122,
+            "parent": "glassbox-wasm",
+            "start_line": 117,
+            "title": "Measured footprint and resource bounds"
+          },
+          {
+            "anchor": "local-build-and-verification",
+            "end_line": 133,
+            "parent": "glassbox-wasm",
+            "start_line": 123,
+            "title": "Local build and verification"
+          }
+        ],
+        "body_sha256": "8424de4375b3b7e63f0541c8f0b3ab3e7401449f30e82f0d79eee959c85f20dd",
+        "body_start_line": 1,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": null,
+        "content_type": null,
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": null,
+        "keywords": [
+          "glassbox",
+          "wasm",
+          "runs",
+          "exposing",
+          "extracts",
+          "digital",
+          "bundler",
+          "declarations",
+          "pdfium",
+          "tesseract"
+        ],
+        "parent_doc": null,
+        "primary_feature": null,
+        "section_tags": {},
+        "sha256": "8424de4375b3b7e63f0541c8f0b3ab3e7401449f30e82f0d79eee959c85f20dd",
+        "size": 12195,
+        "snippet": "`glassbox-wasm` runs pure-Rust Glassbox document inspection and content extraction inside a local browser Web Worker.",
+        "systems": [],
+        "tags": [],
+        "title": "glassbox-wasm",
+        "type": null
+      },
+      "extensionalities/docs/README.md": {
+        "anchors": [
+          {
+            "anchor": "glassbox-user-documentation",
+            "end_line": 29,
+            "parent": null,
+            "start_line": 8,
+            "title": "Glassbox user documentation"
+          }
+        ],
+        "body_sha256": "a2592eca8200a54778b799a2d43c67c9aa1eec7f708a787eac6f07011152ba4b",
+        "body_start_line": 8,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": null,
+        "content_type": null,
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "keywords": [
+          "glassbox",
+          "documentation",
+          "output",
+          "authoritative",
+          "html",
+          "checkout",
+          "browse",
+          "search",
+          "prerequisites",
+          "toolchains"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": null,
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "0f6b9a1668a0e0f5bd934b6c442ce0ddb7191aab474858cc10aeb9d2d00d4d12",
+        "size": 2878,
+        "snippet": "Glassbox provides local parsing, metadata inspection, content extraction, and local LLM fit calculation.",
+        "systems": [],
+        "tags": [
+          "glassbox",
+          "documentation",
+          "guides",
+          "pure-rust",
+          "pdf",
+          "ocr",
+          "wasm",
+          "glassbox-wasm",
+          "alpacacpp",
+          "cli"
+        ],
+        "title": "Glassbox user documentation",
+        "type": "documentation"
+      },
+      "extensionalities/docs/automation.md": {
+        "anchors": [
+          {
+            "anchor": "automation-and-directory-inventories",
+            "end_line": 334,
+            "parent": null,
+            "start_line": 11,
+            "title": "Automation and directory inventories"
+          },
+          {
+            "anchor": "jsonl-batch-mode",
+            "end_line": 55,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 18,
+            "title": "JSONL batch mode"
+          },
+          {
+            "anchor": "directory-inventory",
+            "end_line": 101,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 56,
+            "title": "Directory inventory"
+          },
+          {
+            "anchor": "save-artifacts",
+            "end_line": 116,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 102,
+            "title": "Save artifacts"
+          },
+          {
+            "anchor": "concurrency-and-backpressure",
+            "end_line": 128,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 117,
+            "title": "Concurrency and backpressure"
+          },
+          {
+            "anchor": "exit-codes",
+            "end_line": 140,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 129,
+            "title": "Exit codes"
+          },
+          {
+            "anchor": "offline-and-ci-model-fit-checks-calc-modelfit",
+            "end_line": 180,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 141,
+            "title": "Offline and CI model-fit checks (calc modelfit)"
+          },
+          {
+            "anchor": "origin-restricted-hugging-face-authentication",
+            "end_line": 170,
+            "parent": "offline-and-ci-model-fit-checks-calc-modelfit",
+            "start_line": 162,
+            "title": "Origin-restricted Hugging Face authentication"
+          },
+          {
+            "anchor": "scripted-exit-code-handling-calc-modelfit",
+            "end_line": 180,
+            "parent": "offline-and-ci-model-fit-checks-calc-modelfit",
+            "start_line": 171,
+            "title": "Scripted exit-code handling (calc modelfit)"
+          },
+          {
+            "anchor": "continuous-integration",
+            "end_line": 211,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 181,
+            "title": "Continuous integration"
+          },
+          {
+            "anchor": "local-build-cleanup",
+            "end_line": 226,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 212,
+            "title": "Local build cleanup"
+          },
+          {
+            "anchor": "branch-and-merge-policy",
+            "end_line": 240,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 227,
+            "title": "Branch and merge policy"
+          },
+          {
+            "anchor": "weekly-upstream-synchronization",
+            "end_line": 261,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 241,
+            "title": "Weekly upstream synchronization"
+          },
+          {
+            "anchor": "one-time-activation-checklist",
+            "end_line": 284,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 262,
+            "title": "One-time activation checklist"
+          },
+          {
+            "anchor": "drive-glassbox-from-python",
+            "end_line": 328,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 285,
+            "title": "Drive Glassbox from Python"
+          },
+          {
+            "anchor": "where-to-go-next",
+            "end_line": 334,
+            "parent": "automation-and-directory-inventories",
+            "start_line": 329,
+            "title": "Where to go next"
+          }
+        ],
+        "body_sha256": "d84de33fd6525260900dd5bef47014b5f13f43e3b9daa7387c056b40d886d94b",
+        "body_start_line": 10,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "content_type": "Runbook",
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH84ZF509VHFNJB9PZT",
+        "keywords": [
+          "automation",
+          "directory",
+          "inventories",
+          "dircompanioncache",
+          "command",
+          "scoped",
+          "directories",
+          "optional",
+          "duplicated",
+          "carrying"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": "extensionalities/docs/README.md",
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "d5d1d6d9f1d1275d8bffe7aaf9ea1cfcfc5969cffdc75b92bf436fb9f6d321f6",
+        "size": 19859,
+        "snippet": "Glassbox supports three scripted flows: JSONL batch mode, directory inventory, and offline `calc modelfit` checks.",
+        "systems": [],
+        "tags": [
+          "automation",
+          "batch",
+          "inventory",
+          "ci",
+          "wasm",
+          "glassbox-wasm",
+          "playwright",
+          "anydoc",
+          "modelfit",
+          "cleanup"
+        ],
+        "title": "Automation and directory inventories",
+        "type": "documentation"
+      },
+      "extensionalities/docs/cli.md": {
+        "anchors": [
+          {
+            "anchor": "cli-reference-and-parsing",
+            "end_line": 306,
+            "parent": null,
+            "start_line": 8,
+            "title": "CLI reference and parsing"
+          },
+          {
+            "anchor": "command-surface",
+            "end_line": 26,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 13,
+            "title": "Command surface"
+          },
+          {
+            "anchor": "upstream-parsing-and-rendering-parse-and-screenshot",
+            "end_line": 44,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 27,
+            "title": "Upstream parsing and rendering: parse and screenshot"
+          },
+          {
+            "anchor": "inspection-inspect",
+            "end_line": 84,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 45,
+            "title": "Inspection: inspect"
+          },
+          {
+            "anchor": "extraction-extract",
+            "end_line": 164,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 85,
+            "title": "Extraction: extract"
+          },
+          {
+            "anchor": "common-extraction-examples",
+            "end_line": 164,
+            "parent": "extraction-extract",
+            "start_line": 143,
+            "title": "Common extraction examples"
+          },
+          {
+            "anchor": "model-configuration-models",
+            "end_line": 204,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 165,
+            "title": "Model configuration: models"
+          },
+          {
+            "anchor": "media-and-asr-environment-variables",
+            "end_line": 204,
+            "parent": "model-configuration-models",
+            "start_line": 185,
+            "title": "Media and ASR environment variables"
+          },
+          {
+            "anchor": "inference-calculator-calc-modelfit",
+            "end_line": 262,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 205,
+            "title": "Inference calculator: calc modelfit"
+          },
+          {
+            "anchor": "calc-modelfit-exit-codes-and-recovery",
+            "end_line": 262,
+            "parent": "inference-calculator-calc-modelfit",
+            "start_line": 252,
+            "title": "calc modelfit exit codes and recovery"
+          },
+          {
+            "anchor": "exit-statuses",
+            "end_line": 285,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 263,
+            "title": "Exit statuses"
+          },
+          {
+            "anchor": "command-and-file-collisions",
+            "end_line": 290,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 286,
+            "title": "Command and file collisions"
+          },
+          {
+            "anchor": "migrations",
+            "end_line": 306,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 291,
+            "title": "Migrations"
+          }
+        ],
+        "body_sha256": "47bca321e28b9421e1fbaff2ac388ce546eaf5cc9b433a16a0a563e17d9f1981",
+        "body_start_line": 8,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": null,
+        "content_type": null,
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH8J8GPJAW1JN0BTZ9S",
+        "keywords": [
+          "cli",
+          "reference",
+          "parsing",
+          "args",
+          "authoritative",
+          "libreoffice",
+          "manage",
+          "opt",
+          "estimate",
+          "persistent"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": null,
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "88f6cf31e66df33fda81ea876f8ae0a4570a141cc2625c1c9946f2aefd9bf46c",
+        "size": 28453,
+        "snippet": "`glassbox` is one executable with six top-level commands.",
+        "systems": [],
+        "tags": [
+          "cli",
+          "reference",
+          "parsing",
+          "inspect",
+          "extract",
+          "screenshot",
+          "ocr",
+          "thumbnails",
+          "migrations",
+          "modelfit"
+        ],
+        "title": "CLI reference and parsing",
+        "type": "documentation"
+      },
+      "extensionalities/docs/extract.md": {
+        "anchors": [
+          {
+            "anchor": "content-extraction",
+            "end_line": 290,
+            "parent": null,
+            "start_line": 11,
+            "title": "Content extraction"
+          },
+          {
+            "anchor": "choose-an-output-view",
+            "end_line": 25,
+            "parent": "content-extraction",
+            "start_line": 18,
+            "title": "Choose an output view"
+          },
+          {
+            "anchor": "select-units-with---pages",
+            "end_line": 52,
+            "parent": "content-extraction",
+            "start_line": 26,
+            "title": "Select units with --pages"
+          },
+          {
+            "anchor": "coverage-is-disclosed-never-guessed",
+            "end_line": 63,
+            "parent": "content-extraction",
+            "start_line": 53,
+            "title": "Coverage is disclosed, never guessed"
+          },
+          {
+            "anchor": "bodymatterv1-markdown-structure-markers",
+            "end_line": 126,
+            "parent": "content-extraction",
+            "start_line": 64,
+            "title": "bodymatter:v1 Markdown structure markers"
+          },
+          {
+            "anchor": "marker-syntax",
+            "end_line": 76,
+            "parent": "bodymatterv1-markdown-structure-markers",
+            "start_line": 69,
+            "title": "Marker syntax"
+          },
+          {
+            "anchor": "elements",
+            "end_line": 89,
+            "parent": "bodymatterv1-markdown-structure-markers",
+            "start_line": 77,
+            "title": "Elements"
+          },
+          {
+            "anchor": "placement-escaping-and-anti-forgery-rules",
+            "end_line": 100,
+            "parent": "bodymatterv1-markdown-structure-markers",
+            "start_line": 90,
+            "title": "Placement, escaping, and anti-forgery rules"
+          },
+          {
+            "anchor": "example-markdown-output",
+            "end_line": 113,
+            "parent": "bodymatterv1-markdown-structure-markers",
+            "start_line": 101,
+            "title": "Example Markdown output"
+          },
+          {
+            "anchor": "consumer-recipe",
+            "end_line": 121,
+            "parent": "bodymatterv1-markdown-structure-markers",
+            "start_line": 114,
+            "title": "Consumer recipe"
+          },
+          {
+            "anchor": "suppressing-markers-with---no-markers",
+            "end_line": 126,
+            "parent": "bodymatterv1-markdown-structure-markers",
+            "start_line": 122,
+            "title": "Suppressing markers with --no-markers"
+          },
+          {
+            "anchor": "shared-metadata-consumers",
+            "end_line": 161,
+            "parent": "content-extraction",
+            "start_line": 127,
+            "title": "Shared metadata consumers"
+          },
+          {
+            "anchor": "registered-chai-bodymatter-extensions",
+            "end_line": 161,
+            "parent": "shared-metadata-consumers",
+            "start_line": 143,
+            "title": "Registered ChAI bodymatter extensions"
+          },
+          {
+            "anchor": "shared-budgeting-safety-caps-and-recovery",
+            "end_line": 183,
+            "parent": "content-extraction",
+            "start_line": 162,
+            "title": "Shared budgeting, safety caps, and recovery"
+          },
+          {
+            "anchor": "terminal-locks-caps-and-bounded-recovery",
+            "end_line": 183,
+            "parent": "shared-budgeting-safety-caps-and-recovery",
+            "start_line": 175,
+            "title": "Terminal locks, caps, and bounded recovery"
+          },
+          {
+            "anchor": "pdf-extraction-blank-pages-and-ocr-recovery",
+            "end_line": 211,
+            "parent": "content-extraction",
+            "start_line": 184,
+            "title": "PDF extraction, blank pages, and OCR recovery"
+          },
+          {
+            "anchor": "stderr-summary-and-exit-codes",
+            "end_line": 204,
+            "parent": "pdf-extraction-blank-pages-and-ocr-recovery",
+            "start_line": 193,
+            "title": "Stderr summary and exit codes"
+          },
+          {
+            "anchor": "deprecated-ocr-flags-and-thumbnail-boundary",
+            "end_line": 211,
+            "parent": "pdf-extraction-blank-pages-and-ocr-recovery",
+            "start_line": 205,
+            "title": "Deprecated OCR flags and thumbnail boundary"
+          },
+          {
+            "anchor": "media-extraction",
+            "end_line": 242,
+            "parent": "content-extraction",
+            "start_line": 212,
+            "title": "Media extraction"
+          },
+          {
+            "anchor": "video-contact-sheets---imagegrid",
+            "end_line": 225,
+            "parent": "media-extraction",
+            "start_line": 217,
+            "title": "Video contact sheets (--imagegrid)"
+          },
+          {
+            "anchor": "piped-asr---asr-and-audio-export---extract-audio",
+            "end_line": 237,
+            "parent": "media-extraction",
+            "start_line": 226,
+            "title": "Piped ASR (--asr) and audio export (--extract-audio)"
+          },
+          {
+            "anchor": "combined-triage",
+            "end_line": 242,
+            "parent": "media-extraction",
+            "start_line": 238,
+            "title": "Combined triage"
+          },
+          {
+            "anchor": "output-forms-and-hashing",
+            "end_line": 252,
+            "parent": "content-extraction",
+            "start_line": 243,
+            "title": "Output forms and hashing"
+          },
+          {
+            "anchor": "provenance-per-unit",
+            "end_line": 270,
+            "parent": "content-extraction",
+            "start_line": 253,
+            "title": "Provenance per unit"
+          },
+          {
+            "anchor": "example",
+            "end_line": 284,
+            "parent": "content-extraction",
+            "start_line": 271,
+            "title": "Example"
+          },
+          {
+            "anchor": "where-to-go-next",
+            "end_line": 290,
+            "parent": "content-extraction",
+            "start_line": 285,
+            "title": "Where to go next"
+          }
+        ],
+        "body_sha256": "682155ddaeace5b67b5650cca3c9dbbb2080af57a8715551ddae7b14cc7032a7",
+        "body_start_line": 10,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "content_type": "Runbook",
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH86QGN3TZXSRA2YETW",
+        "keywords": [
+          "content",
+          "extraction",
+          "anydoc",
+          "mit",
+          "synchronized",
+          "libreoffice",
+          "github",
+          "flavored",
+          "opendocument",
+          "emphasis"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": "extensionalities/docs/README.md",
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "57eb65f0f23831ace0418d406403fa6e152712ab1033a822b5fd357de069efe3",
+        "size": 26829,
+        "snippet": "`glassbox extract` returns document content offline in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency.",
+        "systems": [],
+        "tags": [
+          "content",
+          "extraction",
+          "pure-rust",
+          "pdf",
+          "ocr",
+          "bodymatter",
+          "markdown",
+          "anydoc",
+          "thumbnails",
+          "limits"
+        ],
+        "title": "Content extraction",
+        "type": "documentation"
+      },
+      "extensionalities/docs/formats.md": {
+        "anchors": [
+          {
+            "anchor": "formats-and-limits",
+            "end_line": 216,
+            "parent": null,
+            "start_line": 11,
+            "title": "Formats and limits"
+          },
+          {
+            "anchor": "canonical-formattype-families",
+            "end_line": 62,
+            "parent": "formats-and-limits",
+            "start_line": 17,
+            "title": "Canonical format.type families"
+          },
+          {
+            "anchor": "support-matrix",
+            "end_line": 113,
+            "parent": "formats-and-limits",
+            "start_line": 63,
+            "title": "Support matrix"
+          },
+          {
+            "anchor": "dataset-and-workbook-outputs-stay-previews",
+            "end_line": 132,
+            "parent": "formats-and-limits",
+            "start_line": 114,
+            "title": "Dataset and workbook outputs stay previews"
+          },
+          {
+            "anchor": "schema-path-budgets",
+            "end_line": 141,
+            "parent": "formats-and-limits",
+            "start_line": 133,
+            "title": "Schema-path budgets"
+          },
+          {
+            "anchor": "encryption",
+            "end_line": 160,
+            "parent": "formats-and-limits",
+            "start_line": 142,
+            "title": "Encryption"
+          },
+          {
+            "anchor": "unsupported-and-identification-only-inputs",
+            "end_line": 177,
+            "parent": "formats-and-limits",
+            "start_line": 161,
+            "title": "Unsupported and identification-only inputs"
+          },
+          {
+            "anchor": "safety-cap-inventory",
+            "end_line": 210,
+            "parent": "formats-and-limits",
+            "start_line": 178,
+            "title": "Safety cap inventory"
+          },
+          {
+            "anchor": "where-to-go-next",
+            "end_line": 216,
+            "parent": "formats-and-limits",
+            "start_line": 211,
+            "title": "Where to go next"
+          }
+        ],
+        "body_sha256": "39bc0ee771208f23c0c24f528077d8c7f48fe3631330abfe9176ed1302538dcf",
+        "body_start_line": 10,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "content_type": "Guide",
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH859QZ4H83EXA9HRA7",
+        "keywords": [
+          "formats",
+          "limits",
+          "identifies",
+          "implies",
+          "lists",
+          "classifies",
+          "overrides",
+          "signatures",
+          "ollama",
+          "runs"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": "extensionalities/docs/README.md",
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "569de2bb08e655a6c76ddfc66405347a509354c84e7adde00ce9bfdc55f2c83b",
+        "size": 26846,
+        "snippet": "Glassbox identifies files from bounded header probes and their filename suffix.",
+        "systems": [],
+        "tags": [
+          "formats",
+          "limits",
+          "pdf",
+          "pure-rust",
+          "anydoc",
+          "iwork",
+          "wasm",
+          "glassbox-wasm",
+          "encryption",
+          "caps"
+        ],
+        "title": "Formats and limits",
+        "type": "documentation"
+      },
+      "extensionalities/docs/inspect.md": {
+        "anchors": [
+          {
+            "anchor": "metadata-inspection",
+            "end_line": 335,
+            "parent": null,
+            "start_line": 11,
+            "title": "Metadata inspection"
+          },
+          {
+            "anchor": "report-structure-schema-v3",
+            "end_line": 32,
+            "parent": "metadata-inspection",
+            "start_line": 18,
+            "title": "Report structure (schema v3)"
+          },
+          {
+            "anchor": "format-classification",
+            "end_line": 88,
+            "parent": "metadata-inspection",
+            "start_line": 33,
+            "title": "Format classification"
+          },
+          {
+            "anchor": "description-and-date-normalization",
+            "end_line": 100,
+            "parent": "metadata-inspection",
+            "start_line": 89,
+            "title": "Description and date normalization"
+          },
+          {
+            "anchor": "structure-and-readiness",
+            "end_line": 238,
+            "parent": "metadata-inspection",
+            "start_line": 101,
+            "title": "Structure and readiness"
+          },
+          {
+            "anchor": "structural-shape-structureshape",
+            "end_line": 168,
+            "parent": "structure-and-readiness",
+            "start_line": 124,
+            "title": "Structural shape (structure.shape)"
+          },
+          {
+            "anchor": "ai-model-metadata-structuremodel",
+            "end_line": 215,
+            "parent": "structure-and-readiness",
+            "start_line": 169,
+            "title": "AI model metadata (structure.model)"
+          },
+          {
+            "anchor": "extraction-readiness-readiness",
+            "end_line": 238,
+            "parent": "structure-and-readiness",
+            "start_line": 216,
+            "title": "Extraction readiness (readiness)"
+          },
+          {
+            "anchor": "digest-and-sampled-fingerprint",
+            "end_line": 256,
+            "parent": "metadata-inspection",
+            "start_line": 239,
+            "title": "Digest and sampled fingerprint"
+          },
+          {
+            "anchor": "status-and-exit-codes",
+            "end_line": 286,
+            "parent": "metadata-inspection",
+            "start_line": 257,
+            "title": "Status and exit codes"
+          },
+          {
+            "anchor": "model-and-arrow-diagnostic-codes",
+            "end_line": 286,
+            "parent": "status-and-exit-codes",
+            "start_line": 276,
+            "title": "Model and Arrow diagnostic codes"
+          },
+          {
+            "anchor": "read-a-report",
+            "end_line": 304,
+            "parent": "metadata-inspection",
+            "start_line": 287,
+            "title": "Read a report"
+          },
+          {
+            "anchor": "thumbnails-are-opt-in",
+            "end_line": 314,
+            "parent": "metadata-inspection",
+            "start_line": 305,
+            "title": "Thumbnails are opt-in"
+          },
+          {
+            "anchor": "privacy",
+            "end_line": 320,
+            "parent": "metadata-inspection",
+            "start_line": 315,
+            "title": "Privacy"
+          },
+          {
+            "anchor": "content-flags-are-rejected",
+            "end_line": 328,
+            "parent": "metadata-inspection",
+            "start_line": 321,
+            "title": "Content flags are rejected"
+          },
+          {
+            "anchor": "where-to-go-next",
+            "end_line": 335,
+            "parent": "metadata-inspection",
+            "start_line": 329,
+            "title": "Where to go next"
+          }
+        ],
+        "body_sha256": "4f9998e2e63a43b89e615e181549cfb0df3293a64f0a8fd835dc66028f660c39",
+        "body_start_line": 10,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "content_type": "Runbook",
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH87VDMX2AY8PF3JAYG",
+        "keywords": [
+          "metadata",
+          "inspection",
+          "subject",
+          "keywords",
+          "serializes",
+          "properties",
+          "advice",
+          "hop",
+          "routing",
+          "block"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": "extensionalities/docs/README.md",
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "c1b44713f112f060a77e42ce2ab9e6838bf2746e552585ec6799ea5ad3647411",
+        "size": 25597,
+        "snippet": "`glassbox inspect` reports what a file is without exposing content.",
+        "systems": [],
+        "tags": [
+          "metadata",
+          "inspection",
+          "pure-rust",
+          "pdf",
+          "thumbnails",
+          "iwork",
+          "readiness",
+          "shape",
+          "ai-models",
+          "fingerprints"
+        ],
+        "title": "Metadata inspection",
+        "type": "documentation"
+      },
+      "extensionalities/docs/installation.md": {
+        "anchors": [
+          {
+            "anchor": "installation",
+            "end_line": 154,
+            "parent": null,
+            "start_line": 8,
+            "title": "Installation"
+          },
+          {
+            "anchor": "prerequisites",
+            "end_line": 30,
+            "parent": "installation",
+            "start_line": 13,
+            "title": "Prerequisites"
+          },
+          {
+            "anchor": "native-cli-glassbox-cli-including-parse-ocr-and-screenshot",
+            "end_line": 25,
+            "parent": "prerequisites",
+            "start_line": 15,
+            "title": "Native CLI (glassbox-cli, including parse OCR and screenshot)"
+          },
+          {
+            "anchor": "pure-rust-core-glassbox-inspect-and-webassembly-package-glassbox-wasm",
+            "end_line": 30,
+            "parent": "prerequisites",
+            "start_line": 26,
+            "title": "Pure-Rust core (glassbox-inspect) and WebAssembly package (glassbox-wasm)"
+          },
+          {
+            "anchor": "build",
+            "end_line": 78,
+            "parent": "installation",
+            "start_line": 31,
+            "title": "Build"
+          },
+          {
+            "anchor": "build-the-cli-without-liteparse",
+            "end_line": 78,
+            "parent": "build",
+            "start_line": 63,
+            "title": "Build the CLI without LiteParse"
+          },
+          {
+            "anchor": "offline-builds",
+            "end_line": 86,
+            "parent": "installation",
+            "start_line": 79,
+            "title": "Offline builds"
+          },
+          {
+            "anchor": "optional-ffmpeg-linking",
+            "end_line": 93,
+            "parent": "installation",
+            "start_line": 87,
+            "title": "Optional FFmpeg linking"
+          },
+          {
+            "anchor": "platform-coverage",
+            "end_line": 108,
+            "parent": "installation",
+            "start_line": 94,
+            "title": "Platform coverage"
+          },
+          {
+            "anchor": "verify-the-build",
+            "end_line": 120,
+            "parent": "installation",
+            "start_line": 109,
+            "title": "Verify the build"
+          },
+          {
+            "anchor": "optional-helper-dependencies",
+            "end_line": 137,
+            "parent": "installation",
+            "start_line": 121,
+            "title": "Optional helper dependencies"
+          },
+          {
+            "anchor": "distribution",
+            "end_line": 144,
+            "parent": "installation",
+            "start_line": 138,
+            "title": "Distribution"
+          },
+          {
+            "anchor": "optional-magika-2-detector",
+            "end_line": 154,
+            "parent": "installation",
+            "start_line": 145,
+            "title": "Optional Magika 2 detector"
+          }
+        ],
+        "body_sha256": "1928582ab659b06e602146a90bbd272d1d63bf018302f19893d176036c0edc8a",
+        "body_start_line": 8,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": null,
+        "content_type": null,
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH8ZRM84SE24T1C5X0E",
+        "keywords": [
+          "installation",
+          "ships",
+          "stable",
+          "toolchain",
+          "linker",
+          "languages",
+          "inherited",
+          "contributing",
+          "disable",
+          "lopdf"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": null,
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "7d2ff001ea21e6f87b355a1556f583eb0cae04031d129505bfe9b5b534238203",
+        "size": 8702,
+        "snippet": "Glassbox ships from source.",
+        "systems": [],
+        "tags": [
+          "installation",
+          "rust",
+          "pure-rust",
+          "wasm",
+          "glassbox-wasm",
+          "toolchain",
+          "tesseract",
+          "platforms",
+          "ci-artifact",
+          "helpers"
+        ],
+        "title": "Installation",
+        "type": "documentation"
+      },
+      "extensionalities/docs/ocr-and-troubleshooting.md": {
+        "anchors": [
+          {
+            "anchor": "ocr-and-troubleshooting",
+            "end_line": 101,
+            "parent": null,
+            "start_line": 11,
+            "title": "OCR and troubleshooting"
+          },
+          {
+            "anchor": "choose-the-right-command-or-api",
+            "end_line": 24,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 16,
+            "title": "Choose the right command or API"
+          },
+          {
+            "anchor": "why-ocr-or-rendering-recovery-is-required",
+            "end_line": 37,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 25,
+            "title": "Why OCR or rendering recovery is required"
+          },
+          {
+            "anchor": "native-ocr-models-and-languages-glassbox-parse",
+            "end_line": 51,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 38,
+            "title": "Native OCR models and languages (glassbox parse)"
+          },
+          {
+            "anchor": "resource-limits",
+            "end_line": 56,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 52,
+            "title": "Resource limits"
+          },
+          {
+            "anchor": "troubleshooting",
+            "end_line": 91,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 57,
+            "title": "Troubleshooting"
+          },
+          {
+            "anchor": "diagnostics-first",
+            "end_line": 95,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 92,
+            "title": "Diagnostics first"
+          },
+          {
+            "anchor": "where-to-go-next",
+            "end_line": 101,
+            "parent": "ocr-and-troubleshooting",
+            "start_line": 96,
+            "title": "Where to go next"
+          }
+        ],
+        "body_sha256": "80ef10a319cd536c833308ade1d119573e494e0f74f5190be619bf3992e652c2",
+        "body_start_line": 10,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "content_type": "Runbook",
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH8M69K2NE0T5R7MFDH",
+        "keywords": [
+          "ocr",
+          "troubleshooting",
+          "upstream",
+          "http",
+          "servers",
+          "explicitly",
+          "configured",
+          "renders",
+          "structure",
+          "encryption"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": "extensionalities/docs/README.md",
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "a90f14a993cf5bd73e91aa3fec5474cad1dcc27818671141eeab514d3f16c508",
+        "size": 12151,
+        "snippet": "Pure-Rust `glassbox inspect`, `glassbox extract`, and browser `glassbox-wasm` never run OCR or render PDF pages.",
+        "systems": [],
+        "tags": [
+          "ocr",
+          "troubleshooting",
+          "parse",
+          "screenshot",
+          "pdf",
+          "thumbnails",
+          "iwork",
+          "wasm",
+          "deprecated-flags",
+          "recovery"
+        ],
+        "title": "OCR and troubleshooting",
+        "type": "documentation"
+      },
+      "extensionalities/docs/reports.md": {
+        "anchors": [
+          {
+            "anchor": "reports-and-programmatic-use",
+            "end_line": 610,
+            "parent": null,
+            "start_line": 11,
+            "title": "Reports and programmatic use"
+          },
+          {
+            "anchor": "inspect-report-schema-v3",
+            "end_line": 250,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 22,
+            "title": "Inspect report (schema v3)"
+          },
+          {
+            "anchor": "structured-shape-example-structureshape",
+            "end_line": 163,
+            "parent": "inspect-report-schema-v3",
+            "start_line": 82,
+            "title": "Structured shape example (structure.shape)"
+          },
+          {
+            "anchor": "ai-model-example-structuremodel",
+            "end_line": 250,
+            "parent": "inspect-report-schema-v3",
+            "start_line": 164,
+            "title": "AI model example (structure.model)"
+          },
+          {
+            "anchor": "extract-report-schema-v3",
+            "end_line": 373,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 251,
+            "title": "Extract report (schema v3)"
+          },
+          {
+            "anchor": "office-workbook-and-recovery-diagnostics",
+            "end_line": 350,
+            "parent": "extract-report-schema-v3",
+            "start_line": 339,
+            "title": "Office, workbook, and recovery diagnostics"
+          },
+          {
+            "anchor": "downstream-exit-codes-inspect-and-extract",
+            "end_line": 364,
+            "parent": "extract-report-schema-v3",
+            "start_line": 351,
+            "title": "Downstream exit codes (inspect and extract)"
+          },
+          {
+            "anchor": "media-extraction-receipts-media",
+            "end_line": 373,
+            "parent": "extract-report-schema-v3",
+            "start_line": 365,
+            "title": "Media extraction receipts (media)"
+          },
+          {
+            "anchor": "inference-calculator-reports-calc-modelfit",
+            "end_line": 518,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 374,
+            "title": "Inference calculator reports (calc modelfit)"
+          },
+          {
+            "anchor": "default-text-layout-99-column-jargon-firewall",
+            "end_line": 423,
+            "parent": "inference-calculator-reports-calc-modelfit",
+            "start_line": 380,
+            "title": "Default text layout (99-column Jargon Firewall)"
+          },
+          {
+            "anchor": "projectionreport-json-schema_version-1",
+            "end_line": 518,
+            "parent": "inference-calculator-reports-calc-modelfit",
+            "start_line": 424,
+            "title": "ProjectionReport JSON (schema_version: 1)"
+          },
+          {
+            "anchor": "migration-from-v2-and-legacy-shapes",
+            "end_line": 529,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 519,
+            "title": "Migration from v2 and legacy shapes"
+          },
+          {
+            "anchor": "rust-api",
+            "end_line": 580,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 530,
+            "title": "Rust API"
+          },
+          {
+            "anchor": "browser-webassembly-api-glassbox-wasm",
+            "end_line": 592,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 581,
+            "title": "Browser WebAssembly API (glassbox-wasm)"
+          },
+          {
+            "anchor": "build-from-source",
+            "end_line": 605,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 593,
+            "title": "Build from source"
+          },
+          {
+            "anchor": "where-to-go-next",
+            "end_line": 610,
+            "parent": "reports-and-programmatic-use",
+            "start_line": 606,
+            "title": "Where to go next"
+          }
+        ],
+        "body_sha256": "e1588dbb29c9321faeab6ee3e09d8ddc3899f4ed638ac69cf2f6142e9c05c3c0",
+        "body_start_line": 10,
+        "canonical_tags": [],
+        "classification": {},
+        "container_id": "01M8A8KCH8CGBADTAZR9N6G7K9",
+        "content_type": "API Reference",
+        "description": null,
+        "domains": [],
+        "features": [],
+        "id": "01M8A8KCH9J3719VX2989Q1VKD",
+        "keywords": [
+          "reports",
+          "programmatic",
+          "separates",
+          "liteparse",
+          "upstream",
+          "examples",
+          "placeholders",
+          "lopdf",
+          "leaves",
+          "unsubstantiated"
+        ],
+        "metadata_profile": "docs",
+        "parent_doc": "extensionalities/docs/README.md",
+        "primary_feature": null,
+        "schema": "chai.metadata/v2",
+        "section_tags": {},
+        "sha256": "f739ca72c9ba1707dabebd62d5179beade848af05c39797784112a7264be224b",
+        "size": 41358,
+        "snippet": "Downstream inspection and extraction emit schema version 3 JSON reports (`schema_version: 3`).",
+        "systems": [],
+        "tags": [
+          "reports",
+          "schema-v3",
+          "pdf",
+          "ocr",
+          "bodymatter",
+          "byte-api",
+          "wasm",
+          "glassbox-wasm",
+          "rust-api",
+          "modelfit"
+        ],
+        "title": "Reports and programmatic use",
+        "type": "documentation"
+      }
+    },
+    "edges": [
+      {
+        "from": "extensionalities/crates/litx-wasm/README.md",
+        "line": 133,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/crates/litx-wasm/README.md",
+        "line": 133,
+        "to": "extensionalities/docs/automation.md#continuous-integration"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 16,
+        "to": "extensionalities/docs/installation.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 18,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 19,
+        "to": "extensionalities/docs/cli.md#inference-calculator-calc-modelfit"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 19,
+        "to": "extensionalities/docs/reports.md#inference-calculator-reports-calc-modelfit"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 20,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 21,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 22,
+        "to": "extensionalities/crates/litx-wasm/README.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 23,
+        "to": "extensionalities/docs/formats.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 24,
+        "to": "extensionalities/docs/automation.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 25,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 26,
+        "to": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 28,
+        "to": "extensionalities/docs/installation.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 28,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 158,
+        "to": "extensionalities/docs/reports.md#projectionreport-json-schema_version-1"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 214,
+        "to": "extensionalities/docs/installation.md#build"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 331,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 332,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 333,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 333,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/automation.md",
+        "line": 334,
+        "to": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 25,
+        "to": "extensionalities/docs/installation.md#build-the-cli-without-liteparse"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 141,
+        "to": "extensionalities/docs/formats.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 141,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 260,
+        "to": "extensionalities/docs/reports.md#inference-calculator-reports-calc-modelfit"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 261,
+        "to": "extensionalities/docs/automation.md#offline-and-ci-model-fit-checks-calc-modelfit"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 278,
+        "to": "extensionalities/docs/reports.md#downstream-exit-codes-inspect-and-extract"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 278,
+        "to": "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 280,
+        "to": "extensionalities/docs/cli.md#calc-modelfit-exit-codes-and-recovery"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 301,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 304,
+        "to": "extensionalities/docs/automation.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 305,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 306,
+        "to": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 181,
+        "to": "extensionalities/docs/formats.md"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 210,
+        "to": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 234,
+        "to": "extensionalities/docs/cli.md#model-configuration-models"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 248,
+        "to": "extensionalities/docs/automation.md#save-artifacts"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 287,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 288,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 289,
+        "to": "extensionalities/docs/formats.md"
+      },
+      {
+        "from": "extensionalities/docs/extract.md",
+        "line": 290,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 29,
+        "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 104,
+        "to": "extensionalities/docs/extract.md#media-extraction"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 131,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 181,
+        "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 206,
+        "to": "extensionalities/crates/litx-wasm/README.md"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 213,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 214,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 215,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/formats.md",
+        "line": 216,
+        "to": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 16,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 44,
+        "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 118,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 172,
+        "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 324,
+        "to": "extensionalities/docs/cli.md#migrations"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 331,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 332,
+        "to": "extensionalities/docs/formats.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 333,
+        "to": "extensionalities/docs/automation.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 334,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/inspect.md",
+        "line": 335,
+        "to": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "from": "extensionalities/docs/installation.md",
+        "line": 24,
+        "to": "extensionalities/docs/installation.md#optional-helper-dependencies"
+      },
+      {
+        "from": "extensionalities/docs/installation.md",
+        "line": 29,
+        "to": "extensionalities/crates/litx-wasm/README.md"
+      },
+      {
+        "from": "extensionalities/docs/installation.md",
+        "line": 58,
+        "to": "extensionalities/docs/automation.md#local-build-cleanup"
+      },
+      {
+        "from": "extensionalities/docs/installation.md",
+        "line": 141,
+        "to": "extensionalities/crates/litx-wasm/README.md"
+      },
+      {
+        "from": "extensionalities/docs/ocr-and-troubleshooting.md",
+        "line": 66,
+        "to": "extensionalities/docs/formats.md"
+      },
+      {
+        "from": "extensionalities/docs/ocr-and-troubleshooting.md",
+        "line": 98,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/ocr-and-troubleshooting.md",
+        "line": 99,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/ocr-and-troubleshooting.md",
+        "line": 100,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/ocr-and-troubleshooting.md",
+        "line": 101,
+        "to": "extensionalities/docs/automation.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 75,
+        "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 76,
+        "to": "extensionalities/docs/inspect.md#format-classification"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 162,
+        "to": "extensionalities/docs/inspect.md#structural-shape-structureshape"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 247,
+        "to": "extensionalities/docs/inspect.md#ai-model-metadata-structuremodel"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 249,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 363,
+        "to": "extensionalities/docs/reports.md#browser-webassembly-api-glassbox-wasm"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 363,
+        "to": "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 528,
+        "to": "extensionalities/docs/inspect.md#content-flags-are-rejected"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 591,
+        "to": "extensionalities/crates/litx-wasm/README.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 604,
+        "to": "extensionalities/docs/installation.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 608,
+        "to": "extensionalities/docs/cli.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 609,
+        "to": "extensionalities/docs/inspect.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 609,
+        "to": "extensionalities/docs/extract.md"
+      },
+      {
+        "from": "extensionalities/docs/reports.md",
+        "line": 610,
+        "to": "extensionalities/docs/automation.md"
+      }
+    ],
+    "findings": [
+      {
+        "detail": "glassbox",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "documentation",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "guides",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "pure-rust",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "pdf",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "ocr",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "glassbox-wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "alpacacpp",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "cli",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "automation",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "batch",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "inventory",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "ci",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "glassbox-wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "playwright",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "anydoc",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "modelfit",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "cleanup",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "cli",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "reference",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "parsing",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "inspect",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "extract",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "screenshot",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "ocr",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "thumbnails",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "migrations",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "modelfit",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/cli.md"
+      },
+      {
+        "detail": "content",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "extraction",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "pure-rust",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "pdf",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "ocr",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "bodymatter",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "markdown",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "anydoc",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "thumbnails",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "limits",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/extract.md"
+      },
+      {
+        "detail": "formats",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "limits",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "pdf",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "pure-rust",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "anydoc",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "iwork",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "glassbox-wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "encryption",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "caps",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/formats.md"
+      },
+      {
+        "detail": "metadata",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "inspection",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "pure-rust",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "pdf",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "thumbnails",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "iwork",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "readiness",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "shape",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "ai-models",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "fingerprints",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/inspect.md"
+      },
+      {
+        "detail": "installation",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "rust",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "pure-rust",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "glassbox-wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "toolchain",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "tesseract",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "platforms",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "ci-artifact",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "helpers",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "ocr",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "troubleshooting",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "parse",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "screenshot",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "pdf",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "thumbnails",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "iwork",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "deprecated-flags",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "recovery",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "reports",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "schema-v3",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "pdf",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "ocr",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "bodymatter",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "byte-api",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "glassbox-wasm",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "rust-api",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "modelfit",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/reports.md"
+      },
+      {
+        "detail": "extensionalities/docs/portal/index.html",
+        "kind": "outside-scope",
+        "line": 14,
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "extensionalities/DEPENDENCIES.md",
+        "kind": "outside-scope",
+        "line": 17,
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "extensionalities/README.md",
+        "kind": "outside-scope",
+        "line": 29,
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": ".github/workflows/glassbox-ci.yml",
+        "kind": "outside-scope",
+        "line": 183,
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": ".github/workflows/glassbox-macos-ci.yml",
+        "kind": "outside-scope",
+        "line": 195,
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "extensionalities/AGENTS.md#local-build-cleanup",
+        "kind": "outside-scope",
+        "line": 225,
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": ".github/workflows/glassbox-upstream-sync.yml",
+        "kind": "outside-scope",
+        "line": 243,
+        "path": "extensionalities/docs/automation.md"
+      },
+      {
+        "detail": "CONTRIBUTING.md#development-prerequisites",
+        "kind": "outside-scope",
+        "line": 22,
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "extensionalities/scripts/install-helpers.py",
+        "kind": "outside-scope",
+        "line": 123,
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "extensionalities/DEPENDENCIES.md",
+        "kind": "outside-scope",
+        "line": 136,
+        "path": "extensionalities/docs/installation.md"
+      },
+      {
+        "detail": "extensionalities/DEPENDENCIES.md",
+        "kind": "outside-scope",
+        "line": 50,
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "extensionalities/DEPENDENCIES.md",
+        "kind": "outside-scope",
+        "line": 78,
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      },
+      {
+        "detail": "extensionalities/DEPENDENCIES.md",
+        "kind": "outside-scope",
+        "line": 85,
+        "path": "extensionalities/docs/ocr-and-troubleshooting.md"
+      }
+    ],
+    "folders": {
+      ".": {
+        "direct": 0,
+        "subtree": 10
+      },
+      "extensionalities": {
+        "direct": 0,
+        "subtree": 10
+      },
+      "extensionalities/crates": {
+        "direct": 0,
+        "subtree": 1
+      },
+      "extensionalities/crates/litx-wasm": {
+        "direct": 1,
+        "subtree": 1
+      },
+      "extensionalities/docs": {
+        "direct": 9,
+        "subtree": 9
+      }
+    },
+    "ids": {
+      "01M8A8KCH84ZF509VHFNJB9PZT": [
+        "extensionalities/docs/automation.md"
+      ],
+      "01M8A8KCH859QZ4H83EXA9HRA7": [
+        "extensionalities/docs/formats.md"
+      ],
+      "01M8A8KCH86QGN3TZXSRA2YETW": [
+        "extensionalities/docs/extract.md"
+      ],
+      "01M8A8KCH87VDMX2AY8PF3JAYG": [
+        "extensionalities/docs/inspect.md"
+      ],
+      "01M8A8KCH8CGBADTAZR9N6G7K9": [
+        "extensionalities/docs/README.md"
+      ],
+      "01M8A8KCH8J8GPJAW1JN0BTZ9S": [
+        "extensionalities/docs/cli.md"
+      ],
+      "01M8A8KCH8M69K2NE0T5R7MFDH": [
+        "extensionalities/docs/ocr-and-troubleshooting.md"
+      ],
+      "01M8A8KCH8ZRM84SE24T1C5X0E": [
+        "extensionalities/docs/installation.md"
+      ],
+      "01M8A8KCH9J3719VX2989Q1VKD": [
+        "extensionalities/docs/reports.md"
+      ]
+    },
+    "inputs": {
+      "config": null,
+      "entry": [
+        "extensionalities/docs/README.md"
+      ],
+      "include": [
+        "extensionalities/crates/litx-wasm/README.md",
+        "extensionalities/docs/README.md",
+        "extensionalities/docs/automation.md",
+        "extensionalities/docs/cli.md",
+        "extensionalities/docs/extract.md",
+        "extensionalities/docs/formats.md",
+        "extensionalities/docs/inspect.md",
+        "extensionalities/docs/installation.md",
+        "extensionalities/docs/ocr-and-troubleshooting.md",
+        "extensionalities/docs/reports.md"
+      ],
+      "read_only_folders": [
+        "extensionalities/crates/litx-wasm",
+        "extensionalities/docs"
+      ],
+      "taxonomy": "docs/taxonomy.json"
+    },
+    "keyword_source": "atlas",
+    "redirects": {},
+    "schema_version": 5,
+    "skipped": [],
+    "taxonomy_digest": "b0ecc1f7d688448c4e7d292fd2370395c1686a30b90f387fd5b16038958c4269",
+    "unreachable": [],
+    "untagged": [
+      "extensionalities/crates/litx-wasm/README.md",
+      "extensionalities/docs/README.md",
+      "extensionalities/docs/automation.md",
+      "extensionalities/docs/cli.md",
+      "extensionalities/docs/extract.md",
+      "extensionalities/docs/formats.md",
+      "extensionalities/docs/inspect.md",
+      "extensionalities/docs/installation.md",
+      "extensionalities/docs/ocr-and-troubleshooting.md",
+      "extensionalities/docs/reports.md"
+    ]
+  },
+  "navigation_sha256": "250b9eec89ecfe86e863bba1e78b45895af47a0ccb7820893d139974814aaca1",
+  "snapshot": "df6849769c2898a39e4ab331da621bf70671134b9fcc17989274ea1c873e0960"
+}

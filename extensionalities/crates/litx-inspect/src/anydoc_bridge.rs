@@ -1,17 +1,17 @@
 //! Module: glassbox-inspect admitted Office/ODF/RTF/EPUB/legacy-workbook extraction orchestrator.
 //! File: anydoc_bridge.rs.
-//! Responsibility: Gate `anydoc::to_document` strictly to assigned formats over a single pinned
-//! regular-file descriptor, enforce ADR-004 confirmed-encryption and ZIP-admission stops before
-//! parsing, plan and preserve original 1-based ordinals under ADR-002, execute at most one
-//! bounded native recovery on admitted modern packages, apply shared plain/rich source budgeting
-//! under ADR-003, and expose a clean integration entry point for report population.
+//! Responsibility: Gate `anydoc::to_document` strictly to assigned formats over a single admitted
+//! source (pinned regular-file descriptor or validated byte slice), enforce ADR-004 confirmed-encryption
+//! and ZIP-admission stops before parsing, plan and preserve original 1-based ordinals under ADR-002,
+//! execute at most one bounded native recovery on admitted modern packages, apply shared plain/rich
+//! source budgeting under ADR-003, and expose a clean integration entry point for report population.
 
 use crate::anydoc_render::{bounded_sheet_preview_to_fragment, convert_anydoc_unit_to_fragment};
-use crate::archive::{Archive, ArchiveError, ArchiveErrorClass};
 use crate::legacy_office::{self, EncryptionState, OLE_MAGIC};
 use crate::legacy_sheet::{self, BoundedSheetPreview, LegacyWorkbookFormat};
 use crate::office_admission::{
-    PinnedSource, TerminalOutcome, check_encryption_readiness, sanitize_diagnostic_message,
+    AdmittedSource, PinnedSource, TerminalOutcome, check_encryption_readiness,
+    sanitize_diagnostic_message,
 };
 use crate::office_plan::{
     self, CorrespondenceOutcome, CorrespondenceReport, CorrespondenceStrategy,
@@ -29,7 +29,6 @@ use crate::rich_projection::{
 use crate::selection::SelectionPlan;
 use crate::{InspectOptions, InspectReport};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
 
 /// Engine identifier recorded on primary `anydoc`-extracted units.
 pub const ANYDOC_ENGINE: &str = "anydoc";
@@ -373,6 +372,55 @@ impl<'a> AnydocExtractRequest<'a> {
     }
 }
 
+/// Transport-neutral extraction request backed by either a pinned native descriptor or a
+/// validated borrowed byte slice via [`AdmittedSource`].
+pub struct AdmittedAnydocExtractRequest<'a> {
+    /// Admitted document source (pinned native file descriptor or borrowed byte slice).
+    pub source: AdmittedSource<'a>,
+    /// Assigned Office/ODF/RTF/EPUB/legacy-workbook format.
+    pub format: AssignedAnydocFormat,
+    /// Requested native-unit selection (`All`, `FirstN`, or explicit 1-based `Ranges`).
+    pub selection: NativeSelection,
+    /// Caller total character limit (applied alongside the 65,536-char per-unit ceiling).
+    pub max_chars: usize,
+    /// Optional caller whitespace-word token limit.
+    pub max_tokens: Option<usize>,
+    /// Metadata-stage encryption observation; `EncryptedInaccessible` stops immediately with 0 calls.
+    pub encryption_status: EncryptionStatus,
+}
+
+impl<'a> AdmittedAnydocExtractRequest<'a> {
+    /// Creates a transport-neutral request with standard full-document defaults (`All`, 64 MiB chars,
+    /// no token cap).
+    ///
+    /// Accepts an [`AdmittedSource`] and [`AssignedAnydocFormat`]. Returns an
+    /// [`AdmittedAnydocExtractRequest`] ready for [`extract_anydoc_admitted`]. Performs no I/O.
+    pub fn new(source: AdmittedSource<'a>, format: AssignedAnydocFormat) -> Self {
+        Self {
+            source,
+            format,
+            selection: NativeSelection::All,
+            max_chars: 64 << 20,
+            max_tokens: None,
+            encryption_status: EncryptionStatus::Unknown,
+        }
+    }
+
+    /// Admits a borrowed byte slice and logical filename and builds a default extraction request.
+    ///
+    /// Accepts `bytes`, logical `filename`, and [`AssignedAnydocFormat`]. Validates filename and
+    /// physical byte ceiling via [`AdmittedSource::from_bytes`]. Returns
+    /// [`AdmittedAnydocExtractRequest`] or [`TerminalOutcome`].
+    pub fn from_bytes(
+        bytes: &'a [u8],
+        filename: &'a str,
+        format: AssignedAnydocFormat,
+    ) -> Result<Self, TerminalOutcome> {
+        let source = AdmittedSource::from_bytes(bytes, filename)?;
+        Ok(Self::new(source, format))
+    }
+}
+
 /// Complete extraction outcome produced by [`extract_anydoc`], keeping all `anydoc` types private.
 #[derive(Debug, Clone)]
 pub struct AnydocExtractOutcome {
@@ -466,12 +514,29 @@ impl AnydocExtractOutcome {
 /// Runs the complete ADR-002 / ADR-003 / ADR-004 extraction flow for an admitted regular file
 /// assigned to `anydoc`.
 ///
-/// Accepts an [`AnydocExtractRequest`] carrying a descriptor-pinned [`PinnedSource`].
-/// Enforces:
+/// Accepts an [`AnydocExtractRequest`] carrying a descriptor-pinned [`PinnedSource`]. Delegates
+/// directly to [`extract_anydoc_admitted`] over [`AdmittedSource::from_pinned`]. Returns
+/// [`AnydocExtractOutcome`]; never panics and never reopens the filesystem pathname.
+pub fn extract_anydoc(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcome {
+    let admitted = AdmittedAnydocExtractRequest {
+        source: AdmittedSource::from_pinned(request.source),
+        format: request.format,
+        selection: request.selection.clone(),
+        max_chars: request.max_chars,
+        max_tokens: request.max_tokens,
+        encryption_status: request.encryption_status,
+    };
+    extract_anydoc_admitted(&admitted)
+}
+
+/// Runs the complete ADR-002 / ADR-003 / ADR-004 extraction flow for any transport-neutral
+/// [`AdmittedSource`] (pinned regular file descriptor or borrowed byte slice) assigned to `anydoc`.
+///
+/// Accepts an [`AdmittedAnydocExtractRequest`]. Enforces:
 /// 1. Immediate stop on confirmed encryption (`encryption_status`, OLE2 `EncryptedPackage`,
 ///    Word FIB `fEncrypted`, PPT `EncryptedSummary`/`Current User`, BIFF `FILEPASS`, and ODF
 ///    `manifest:encryption-data`) with zero `anydoc::to_document` calls.
-/// 2. Immediate stop on ZIP admission violations or caps via [`PinnedSource::audit_zip`] with
+/// 2. Immediate stop on ZIP admission violations or caps via [`AdmittedSource::audit_zip`] with
 ///    zero `anydoc::to_document` calls.
 /// 3. Pre-selection source planning and verified correspondence for modern packages (`DOCX`,
 ///    `PPTX`, `ODT`, `ODP`, `EPUB`), with at most one bounded native recovery on conversion or
@@ -482,8 +547,8 @@ impl AnydocExtractOutcome {
 ///    `XLS`/`XLSB`.
 /// 5. Unified plain-text and rich-Markdown source budgeting with single-charge referenced notes.
 ///
-/// Returns [`AnydocExtractOutcome`]; never panics and never reopens the filesystem pathname.
-pub fn extract_anydoc(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcome {
+/// Returns [`AnydocExtractOutcome`]; never panics and never reopens any filesystem pathname.
+pub fn extract_anydoc_admitted(request: &AdmittedAnydocExtractRequest<'_>) -> AnydocExtractOutcome {
     // 1. Metadata-stage confirmed encryption check stops before any I/O or parser invocation.
     if let Err(terminal) = check_encryption_readiness(request.encryption_status) {
         return AnydocExtractOutcome::stopped(terminal, 0);
@@ -494,7 +559,7 @@ pub fn extract_anydoc(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
         return extract_legacy_workbook(request);
     }
 
-    // 3. Container-level encryption and ZIP admission checks on the pinned descriptor.
+    // 3. Container-level encryption and ZIP admission checks on the admitted source.
     if request.format.may_be_ole_encrypted_ooxml()
         && let Some(terminal) = check_ole_encrypted_ooxml(request.source)
     {
@@ -527,7 +592,7 @@ pub fn extract_anydoc(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
         return extract_binary_ppt(request);
     }
 
-    // 5. Read bounded admitted bytes directly from the pinned descriptor.
+    // 5. Read bounded admitted bytes (zero-copy for byte slices, descriptor-verified for files).
     let bytes = match request.source.read_admitted_bytes() {
         Ok(bytes) => bytes,
         Err(terminal) => return AnydocExtractOutcome::stopped(terminal, 0),
@@ -549,21 +614,28 @@ pub fn extract_anydoc(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
     }
 }
 
-/// Applies pinned `anydoc` extraction directly onto a transitional [`InspectReport`] for
-/// Wave 5 integration in `lib.rs`.
+/// Applies pinned `anydoc` extraction directly onto a transitional [`InspectReport`].
 ///
 /// Accepts an admitted `&PinnedSource`, mutable `&mut InspectReport` (with `report.format`
-/// already detected), and `&InspectOptions`.
-/// - Returns `Ok(false)` immediately when the detected format is NOT assigned to `anydoc`
-///   (such as PDF, raster images, XLSX, XLSM, ODS, XLTX, XLTM, OTS, CSV, JSON, XML, text).
-/// - Returns `Err(TerminalOutcome)` when admission fails, confirmed encryption locks the
-///   document, an admission resource cap fires with zero verified units, or a legacy reader
-///   fails with zero verified units.
-/// - Returns `Ok(true)` when handled, populating `report.native_unit`, `report.native_available`,
-///   `report.native_units`, `report.rich_companion`, `report.counts`, `report.text`, and any
-///   non-fatal selection, omission, cap, or `native_fallback` diagnostics in `report.errors`.
+/// already detected), and `&InspectOptions`. Delegates directly to
+/// [`apply_anydoc_extraction_to_report_admitted`]. Returns `Ok(true)` when handled, `Ok(false)`
+/// when the format is not assigned to `anydoc`, or `Err(TerminalOutcome)`.
 pub fn apply_anydoc_extraction_to_report(
     pinned: &PinnedSource,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> Result<bool, TerminalOutcome> {
+    apply_anydoc_extraction_to_report_admitted(AdmittedSource::from_pinned(pinned), report, options)
+}
+
+/// Applies transport-neutral `anydoc` extraction directly onto a transitional [`InspectReport`].
+///
+/// Accepts an [`AdmittedSource`], mutable `&mut InspectReport` (with `report.format` already
+/// detected), and `&InspectOptions`. Returns `Ok(false)` when the format is not assigned to
+/// `anydoc`, `Err(TerminalOutcome)` on fatal admission/encryption/cap/legacy failures with zero
+/// verified units, or `Ok(true)` when handled.
+pub fn apply_anydoc_extraction_to_report_admitted(
+    source: AdmittedSource<'_>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> Result<bool, TerminalOutcome> {
@@ -575,8 +647,8 @@ pub fn apply_anydoc_extraction_to_report(
         .native_selection
         .clone()
         .unwrap_or(NativeSelection::All);
-    let request = AnydocExtractRequest {
-        source: pinned,
+    let request = AdmittedAnydocExtractRequest {
+        source,
         format,
         selection,
         max_chars: options.max_chars,
@@ -584,7 +656,7 @@ pub fn apply_anydoc_extraction_to_report(
         encryption_status: EncryptionStatus::Unknown,
     };
 
-    let outcome = extract_anydoc(&request);
+    let outcome = extract_anydoc_admitted(&request);
 
     if let Some(terminal) = outcome.terminal.clone()
         && (terminal.is_confirmed_encrypted()
@@ -687,39 +759,31 @@ fn diagnostic_stage_tag(diag: &Diagnostic) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Pre-conversion encryption checks on pinned descriptors (ADR-004)
+// Pre-conversion encryption checks on admitted sources (ADR-004)
 // ---------------------------------------------------------------------------
 
-/// Checks whether a pinned descriptor starts with the 8-byte OLE2 CFB signature.
+/// Checks whether an admitted source starts with the 8-byte OLE2 CFB signature.
 ///
-/// Accepts `&PinnedSource`. Clones and rewinds the descriptor without reopening any path.
-/// Returns `true` when the first 8 bytes equal [`OLE_MAGIC`], `false` otherwise.
-fn pinned_starts_with_ole_magic(source: &PinnedSource) -> bool {
-    let Ok(mut file) = source.try_clone() else {
-        return false;
-    };
-    let mut magic = [0u8; 8];
-    let matched = file.seek(SeekFrom::Start(0)).is_ok()
-        && file.read_exact(&mut magic).is_ok()
-        && magic == OLE_MAGIC;
-    let _ = file.seek(SeekFrom::Start(0));
-    matched
+/// Accepts [`AdmittedSource`]. Returns `true` when the first 8 bytes equal [`OLE_MAGIC`],
+/// `false` otherwise. Never reopens any filesystem pathname.
+fn source_starts_with_ole_magic(source: AdmittedSource<'_>) -> bool {
+    source.starts_with_prefix(&OLE_MAGIC).unwrap_or(false)
 }
 
 /// Inspects an OLE2-wrapped OOXML candidate (`Docx`, `Pptx`, `Xlsb`) for `EncryptedPackage`.
 ///
-/// Accepts `&PinnedSource`. Returns `Some(TerminalOutcome::ConfirmedEncrypted)` when OLE2
+/// Accepts [`AdmittedSource`]. Returns `Some(TerminalOutcome::ConfirmedEncrypted)` when OLE2
 /// encryption is confirmed, `Some(TerminalOutcome::AdmissionRejected)` on descriptor failure,
-/// or `None` when the file is not OLE2-wrapped. Never calls `anydoc`.
-fn check_ole_encrypted_ooxml(source: &PinnedSource) -> Option<TerminalOutcome> {
-    if !pinned_starts_with_ole_magic(source) {
+/// or `None` when the source is not OLE2-wrapped. Never calls `anydoc`.
+fn check_ole_encrypted_ooxml(source: AdmittedSource<'_>) -> Option<TerminalOutcome> {
+    if !source_starts_with_ole_magic(source) {
         return None;
     }
-    let mut cloned = match source.try_clone() {
-        Ok(file) => file,
+    let mut reader = match source.open_reader() {
+        Ok(reader) => reader,
         Err(terminal) => return Some(terminal),
     };
-    match legacy_office::inspect_ole_file(&mut cloned, source.len()) {
+    match legacy_office::inspect_ole_from_reader(&mut reader, source.len()) {
         Ok(ole) => match ole.encrypted {
             EncryptionState::Locked(reason) => Some(TerminalOutcome::ConfirmedEncrypted {
                 code: "confirmed_encrypted_package",
@@ -735,19 +799,19 @@ fn check_ole_encrypted_ooxml(source: &PinnedSource) -> Option<TerminalOutcome> {
 
 /// Inspects a legacy OLE2 document (`Doc`, `Ppt`) for confirmed encryption before conversion.
 ///
-/// Accepts `&PinnedSource`. Returns `Some(TerminalOutcome::ConfirmedEncrypted)` on confirmed
+/// Accepts [`AdmittedSource`]. Returns `Some(TerminalOutcome::ConfirmedEncrypted)` on confirmed
 /// Word FIB `fEncrypted`, `EncryptedPackage`, or PowerPoint encryption,
 /// `Some(TerminalOutcome::ResourceCap)` on physical cap overflow, or `None` to proceed.
 /// Never calls `anydoc`.
-fn check_legacy_ole_encryption(source: &PinnedSource) -> Option<TerminalOutcome> {
-    let mut cloned = match source.try_clone() {
-        Ok(file) => file,
+fn check_legacy_ole_encryption(source: AdmittedSource<'_>) -> Option<TerminalOutcome> {
+    let mut reader = match source.open_reader() {
+        Ok(reader) => reader,
         Err(terminal) => return Some(terminal),
     };
-    if !pinned_starts_with_ole_magic(source) {
+    if !source_starts_with_ole_magic(source) {
         return None;
     }
-    match legacy_office::inspect_ole_file(&mut cloned, source.len()) {
+    match legacy_office::inspect_ole_from_reader(&mut reader, source.len()) {
         Ok(ole) => match ole.encrypted {
             EncryptionState::Locked(reason) => Some(TerminalOutcome::ConfirmedEncrypted {
                 code: "confirmed_encrypted_package",
@@ -768,17 +832,13 @@ fn check_legacy_ole_encryption(source: &PinnedSource) -> Option<TerminalOutcome>
 /// Inspects an already-audited ODF ZIP package's `META-INF/manifest.xml` for
 /// `<manifest:encryption-data>` before calling `anydoc`.
 ///
-/// Accepts `&PinnedSource`. Returns `Some(TerminalOutcome::ConfirmedEncrypted)` when the ODF
+/// Accepts [`AdmittedSource`]. Returns `Some(TerminalOutcome::ConfirmedEncrypted)` when the ODF
 /// manifest declares encrypted entries, or `None` when unencrypted or absent. Never calls `anydoc`.
-fn check_odf_manifest_encryption(source: &PinnedSource) -> Option<TerminalOutcome> {
+fn check_odf_manifest_encryption(source: AdmittedSource<'_>) -> Option<TerminalOutcome> {
     const MANIFEST_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
-    let cloned = match source.try_clone() {
-        Ok(file) => file,
-        Err(terminal) => return Some(terminal),
-    };
-    let (mut archive, _summary) = match Archive::audit_file(cloned, source.len()) {
+    let (mut archive, _summary) = match source.open_audited_archive() {
         Ok(pair) => pair,
-        Err(err) => return Some(map_archive_audit_error(err)),
+        Err(terminal) => return Some(terminal),
     };
     if !archive
         .names
@@ -819,7 +879,7 @@ fn check_odf_manifest_encryption(source: &PinnedSource) -> Option<TerminalOutcom
 /// [`AnydocExtractOutcome`] preserving original 1-based ordinals, independent table/page-break
 /// counters, speaker notes on owning slides, and the first diagnostic whenever recovery runs.
 fn extract_modern_package(
-    request: &AnydocExtractRequest<'_>,
+    request: &AdmittedAnydocExtractRequest<'_>,
     bytes: &[u8],
 ) -> AnydocExtractOutcome {
     let planned_format = request
@@ -1038,6 +1098,7 @@ fn extract_modern_package(
                             marker_index: binding.marker_index.map(|m| m as u64),
                             start_ms: None,
                             end_ms: None,
+                            status: None,
                             text: None,
                             rows: Vec::new(),
                             provenance: vec![anydoc_provenance("rich-ast-extract")],
@@ -1074,6 +1135,7 @@ fn extract_modern_package(
                         marker_index: binding.marker_index.map(|m| m as u64),
                         start_ms: None,
                         end_ms: None,
+                        status: None,
                         text: Some(plain_text),
                         rows: Vec::new(),
                         provenance: vec![anydoc_provenance("rich-ast-extract")],
@@ -1279,7 +1341,7 @@ fn extract_modern_package(
 /// 100% of requested units recover, and returns [`AnydocExtractOutcome`].
 #[allow(clippy::too_many_arguments)]
 fn run_single_modern_recovery(
-    request: &AnydocExtractRequest<'_>,
+    request: &AdmittedAnydocExtractRequest<'_>,
     planned_format: PlannedOfficeFormat,
     plan: &SourcePlan,
     primary_unit: NativeUnit,
@@ -1303,7 +1365,7 @@ fn run_single_modern_recovery(
         per_unit_char_cap: MAX_UNIT_CHARS,
     };
 
-    match office_plan::recover_modern_units(
+    match office_plan::recover_modern_units_from_admitted(
         planned_format,
         request.source,
         plan,
@@ -1346,6 +1408,7 @@ fn run_single_modern_recovery(
                     marker_index: recovered.marker_index.map(|m| m as u64),
                     start_ms: None,
                     end_ms: None,
+                    status: None,
                     text,
                     rows: Vec::new(),
                     provenance: vec![ExtractionProvenance {
@@ -1503,7 +1566,10 @@ fn run_single_modern_recovery(
 /// with [`TerminalOutcome::ResourceCap`] and `anydoc_calls == 0`. Never attempts modern
 /// native recovery on failure; returns `TerminalOutcome::LegacyFailure` (or
 /// `ConfirmedEncrypted`/`ResourceCap` if classified) with observed `anydoc_calls`.
-fn extract_doc_or_rtf(request: &AnydocExtractRequest<'_>, bytes: &[u8]) -> AnydocExtractOutcome {
+fn extract_doc_or_rtf(
+    request: &AdmittedAnydocExtractRequest<'_>,
+    bytes: &[u8],
+) -> AnydocExtractOutcome {
     let planned_format = request
         .format
         .to_planned_format()
@@ -1588,6 +1654,7 @@ fn extract_doc_or_rtf(request: &AnydocExtractRequest<'_>, bytes: &[u8]) -> Anydo
                 marker_index: binding.marker_index.map(|m| m as u64),
                 start_ms: None,
                 end_ms: None,
+                status: None,
                 text: Some(plain_text),
                 rows: Vec::new(),
                 provenance: vec![anydoc_provenance("rich-ast-extract")],
@@ -1633,7 +1700,7 @@ fn extract_doc_or_rtf(request: &AnydocExtractRequest<'_>, bytes: &[u8]) -> Anydo
 /// [`office_plan::validate_binary_deck_selection`]: bare positive `FirstN` saturates at 1,
 /// explicit `1..=1` selects unit 1, and any explicit range addressing units beyond 1 returns
 /// an unsupported-selection diagnostic with zero `anydoc::to_document` calls.
-fn extract_binary_ppt(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcome {
+fn extract_binary_ppt(request: &AdmittedAnydocExtractRequest<'_>) -> AnydocExtractOutcome {
     let available = QualifiedCount {
         unit: NativeUnit::Document,
         value: Some(1),
@@ -1695,6 +1762,7 @@ fn extract_binary_ppt(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
             marker_index: None,
             start_ms: None,
             end_ms: None,
+            status: None,
             text: Some(plain_text),
             rows: Vec::new(),
             provenance: vec![anydoc_provenance("rich-ast-extract")],
@@ -1745,21 +1813,24 @@ fn extract_binary_ppt(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcom
 /// budget is exhausted, preserves verified earlier worksheets and exact observed `anydoc_calls`
 /// across later worksheet safety caps, and propagates any mid-workbook `ResourceCap` diagnostic
 /// and terminal outcome. Returns [`AnydocExtractOutcome`]; never panics or reopens pathnames.
-fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractOutcome {
+fn extract_legacy_workbook(request: &AdmittedAnydocExtractRequest<'_>) -> AnydocExtractOutcome {
     let legacy_fmt = match request.format {
         AssignedAnydocFormat::Xls => LegacyWorkbookFormat::Xls,
         AssignedAnydocFormat::Xlsb => LegacyWorkbookFormat::Xlsb,
         _ => unreachable!(),
     };
 
-    // Inspect directory and encryption through the pinned descriptor BEFORE calling anydoc.
+    // Inspect directory and encryption through the admitted source BEFORE calling anydoc.
     let dir_inspection = match legacy_fmt {
         LegacyWorkbookFormat::Xls => {
-            let mut cloned = match request.source.try_clone() {
-                Ok(file) => file,
+            let mut reader = match request.source.open_reader() {
+                Ok(reader) => reader,
                 Err(terminal) => return AnydocExtractOutcome::stopped(terminal, 0),
             };
-            match legacy_office::inspect_xls_directory_file(&mut cloned, request.source.len()) {
+            match legacy_office::inspect_xls_directory_from_reader(
+                &mut reader,
+                request.source.len(),
+            ) {
                 Ok(insp) => insp,
                 Err(err) => {
                     let terminal = classify_legacy_error(&err, "xls_directory_inspect_failed");
@@ -1771,7 +1842,7 @@ fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractO
             if let Some(terminal) = check_ole_encrypted_ooxml(request.source) {
                 return AnydocExtractOutcome::stopped(terminal, 0);
             }
-            if pinned_starts_with_ole_magic(request.source) {
+            if source_starts_with_ole_magic(request.source) {
                 return AnydocExtractOutcome::stopped(
                     TerminalOutcome::LegacyFailure {
                         code: "xlsb_invalid_container",
@@ -1780,15 +1851,9 @@ fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractO
                     0,
                 );
             }
-            let cloned = match request.source.try_clone() {
-                Ok(file) => file,
-                Err(terminal) => return AnydocExtractOutcome::stopped(terminal, 0),
-            };
-            let (mut archive, _summary) = match Archive::audit_file(cloned, request.source.len()) {
+            let (mut archive, _summary) = match request.source.open_audited_archive() {
                 Ok(pair) => pair,
-                Err(err) => {
-                    return AnydocExtractOutcome::stopped(map_archive_audit_error(err), 0);
-                }
+                Err(terminal) => return AnydocExtractOutcome::stopped(terminal, 0),
             };
             match legacy_office::inspect_xlsb_directory_from_archive(&mut archive) {
                 Ok(insp) => insp,
@@ -1855,7 +1920,7 @@ fn extract_legacy_workbook(request: &AnydocExtractRequest<'_>) -> AnydocExtractO
         }
     };
 
-    let preview_result = match legacy_sheet::extract_legacy_workbook_preview_pinned_budgeted(
+    let preview_result = match legacy_sheet::extract_legacy_workbook_preview_admitted_budgeted(
         legacy_fmt,
         request.source,
         selected_ordinals.as_deref(),
@@ -2168,39 +2233,289 @@ fn classify_legacy_error(err: &str, default_code: &'static str) -> TerminalOutco
     }
 }
 
-/// Maps an [`ArchiveError`] from [`Archive::audit_file`] into a content-free [`TerminalOutcome`].
-///
-/// Accepts an [`ArchiveError`]. Returns [`TerminalOutcome::ResourceCap`] for archive caps and
-/// [`TerminalOutcome::AdmissionRejected`] for structural or duplicate-entry violations.
-fn map_archive_audit_error(error: ArchiveError) -> TerminalOutcome {
-    match (error.classify(), &error) {
-        (ArchiveErrorClass::ResourceCap(code), ArchiveError::Limit(msg)) => {
-            TerminalOutcome::ResourceCap {
-                code,
-                message: (*msg).to_owned(),
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use std::path::PathBuf;
+
+    /// Builds a valid ZIP package in memory from `(entry_name, bytes)` pairs.
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in entries {
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(body).unwrap();
             }
+            writer.finish().unwrap();
         }
-        (ArchiveErrorClass::ResourceCap(code), _) => TerminalOutcome::ResourceCap {
-            code,
-            message: "ZIP resource cap exceeded during admission".to_owned(),
-        },
-        (ArchiveErrorClass::AdmissionRejected(code), ArchiveError::Limit(msg)) => {
-            TerminalOutcome::AdmissionRejected {
-                code,
-                message: (*msg).to_owned(),
-            }
+        buf
+    }
+
+    /// Asserts that `extract_anydoc` (pinned `File`) and `extract_anydoc_admitted` (borrowed
+    /// `&[u8]`) produce identical units, availability, completeness, truncation, terminal
+    /// outcomes, and `anydoc_calls`.
+    fn assert_pinned_and_bytes_parity(
+        dir: &std::path::Path,
+        filename: &str,
+        bytes: &[u8],
+        format: AssignedAnydocFormat,
+    ) -> AnydocExtractOutcome {
+        let path = dir.join(filename);
+        std::fs::write(&path, bytes).unwrap();
+        let pinned = PinnedSource::open(&path).unwrap();
+        let file_out = extract_anydoc(&AnydocExtractRequest::new(&pinned, format));
+        let bytes_req = AdmittedAnydocExtractRequest::from_bytes(bytes, filename, format).unwrap();
+        let bytes_out = extract_anydoc_admitted(&bytes_req);
+
+        assert_eq!(file_out.primary_unit, bytes_out.primary_unit, "{filename}");
+        assert_eq!(file_out.available, bytes_out.available, "{filename}");
+        assert_eq!(file_out.units.len(), bytes_out.units.len(), "{filename}");
+        for (fu, bu) in file_out.units.iter().zip(bytes_out.units.iter()) {
+            assert_eq!(fu.unit_index, bu.unit_index, "{filename}");
+            assert_eq!(fu.unit, bu.unit, "{filename}");
+            assert_eq!(fu.source_part, bu.source_part, "{filename}");
+            assert_eq!(fu.label, bu.label, "{filename}");
+            assert_eq!(fu.text, bu.text, "{filename}");
+            assert_eq!(fu.rows, bu.rows, "{filename}");
+            assert_eq!(fu.completeness, bu.completeness, "{filename}");
         }
-        (ArchiveErrorClass::AdmissionRejected(code), ArchiveError::Zip(_)) => {
-            TerminalOutcome::AdmissionRejected {
-                code,
-                message: "ZIP container is malformed or unreadable".to_owned(),
-            }
+        assert_eq!(file_out.completeness, bytes_out.completeness, "{filename}");
+        assert_eq!(file_out.truncated, bytes_out.truncated, "{filename}");
+        assert_eq!(file_out.terminal, bytes_out.terminal, "{filename}");
+        assert_eq!(file_out.anydoc_calls, bytes_out.anydoc_calls, "{filename}");
+
+        let _ = std::fs::remove_file(&path);
+        bytes_out
+    }
+
+    /// V-PWA-04 / V-PWA-05: verifies transport-neutral `AdmittedSource::Bytes` matches pinned
+    /// `File` extraction across DOCX, PPTX, ODT, ODP, EPUB, RTF, encrypted OLE2 DOC, and
+    /// iWork QuickLook preview archives.
+    #[test]
+    fn admitted_bytes_and_pinned_file_parity_across_office_odf_epub_rtf_and_iwork() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests/anydoc-bridge-bytes-parity");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. DOCX
+        let docx = build_zip(&[
+            (
+                "[Content_Types].xml",
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+            ),
+            (
+                "word/document.xml",
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello Maya from DOCX</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+        ]);
+        let docx_out =
+            assert_pinned_and_bytes_parity(&dir, "memo.docx", &docx, AssignedAnydocFormat::Docx);
+        assert_eq!(docx_out.units.len(), 1);
+        assert!(
+            docx_out.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Hello Maya from DOCX")
+        );
+
+        // 2. PPTX
+        let pptx = build_zip(&[
+            (
+                "[Content_Types].xml",
+                br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+            ),
+            (
+                "ppt/presentation.xml",
+                br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide One Content</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+        ]);
+        let pptx_out =
+            assert_pinned_and_bytes_parity(&dir, "deck.pptx", &pptx, AssignedAnydocFormat::Pptx);
+        assert_eq!(pptx_out.units.len(), 1);
+        assert!(
+            pptx_out.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Slide One Content")
+        );
+
+        // 3. ODT
+        let odt = build_zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            (
+                "content.xml",
+                br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>ODT Paragraph One</text:p></office:text></office:body></office:document-content>"#,
+            ),
+        ]);
+        let odt_out =
+            assert_pinned_and_bytes_parity(&dir, "doc.odt", &odt, AssignedAnydocFormat::Odt);
+        assert_eq!(odt_out.units.len(), 1);
+        assert!(
+            odt_out.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("ODT Paragraph One")
+        );
+
+        // 4. ODP
+        let odp = build_zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.presentation",
+            ),
+            (
+                "content.xml",
+                br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:presentation><draw:page draw:name="Intro"><draw:frame><draw:text-box><text:p>ODP Slide Text</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document-content>"#,
+            ),
+        ]);
+        let odp_out =
+            assert_pinned_and_bytes_parity(&dir, "deck.odp", &odp, AssignedAnydocFormat::Odp);
+        assert_eq!(odp_out.units.len(), 1);
+        assert!(
+            odp_out.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("ODP Slide Text")
+        );
+
+        // 5. EPUB
+        let epub = build_zip(&[
+            ("mimetype", b"application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Book</dc:title></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#,
+            ),
+            (
+                "OEBPS/ch1.xhtml",
+                br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Chapter One Text</p></body></html>"#,
+            ),
+        ]);
+        let epub_out =
+            assert_pinned_and_bytes_parity(&dir, "book.epub", &epub, AssignedAnydocFormat::Epub);
+        assert_eq!(epub_out.units.len(), 1);
+        assert!(
+            epub_out.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Chapter One Text")
+        );
+
+        // 6. RTF
+        let rtf = br"{\rtf1\ansi Hello from RTF bytes!}";
+        let rtf_out =
+            assert_pinned_and_bytes_parity(&dir, "note.rtf", rtf, AssignedAnydocFormat::Rtf);
+        assert_eq!(rtf_out.units.len(), 1);
+        assert!(
+            rtf_out.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Hello from RTF bytes")
+        );
+
+        // 7. Encrypted OLE2 .doc stops with ConfirmedEncrypted and 0 anydoc_calls on both transports.
+        let mut fib_locked = vec![0u8; 64];
+        fib_locked[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        fib_locked[0x0A..0x0C].copy_from_slice(&0x0100u16.to_le_bytes());
+        let mut locked_doc = Vec::new();
+        {
+            let mut cfb = cfb::CompoundFile::create(Cursor::new(&mut locked_doc)).unwrap();
+            let mut stream = cfb.create_stream("/WordDocument").unwrap();
+            stream.write_all(&fib_locked).unwrap();
+            cfb.flush().unwrap();
         }
-        (ArchiveErrorClass::AdmissionRejected(code), ArchiveError::Io(_)) => {
-            TerminalOutcome::AdmissionRejected {
-                code,
-                message: "ZIP descriptor I/O failed during admission".to_owned(),
-            }
-        }
+        let doc_out = assert_pinned_and_bytes_parity(
+            &dir,
+            "locked.doc",
+            &locked_doc,
+            AssignedAnydocFormat::Doc,
+        );
+        assert_eq!(doc_out.anydoc_calls, 0);
+        assert!(
+            doc_out
+                .terminal
+                .as_ref()
+                .is_some_and(TerminalOutcome::is_confirmed_encrypted)
+        );
+
+        // 8. iWork QuickLook/Preview.txt via Archive::open_bytes vs Archive::open_file.
+        let iwork_zip = build_zip(&[
+            ("Index/Document.iwa", b"stub"),
+            ("QuickLook/Preview.txt", b"iWork preview text line"),
+        ]);
+        let iwork_path = dir.join("sample.pages");
+        std::fs::write(&iwork_path, &iwork_zip).unwrap();
+
+        let opts = InspectOptions {
+            native_selection: Some(NativeSelection::All),
+            ..Default::default()
+        };
+        let mut file_rep = InspectReport::default();
+        file_rep.format.extension = "pages".to_owned();
+        let mut file_arc = crate::archive::Archive::open_file(
+            std::fs::File::open(&iwork_path).unwrap(),
+            iwork_zip.len() as u64,
+            &mut file_rep,
+        )
+        .unwrap();
+        assert!(crate::iwork::inspect(&mut file_arc, &mut file_rep, &opts));
+
+        let mut bytes_rep = InspectReport::default();
+        bytes_rep.format.extension = "pages".to_owned();
+        let mut bytes_arc =
+            crate::archive::Archive::open_bytes(&iwork_zip, &mut bytes_rep).unwrap();
+        assert!(crate::iwork::inspect(&mut bytes_arc, &mut bytes_rep, &opts));
+
+        assert_eq!(file_rep.native_units.len(), 1);
+        assert_eq!(bytes_rep.native_units.len(), 1);
+        assert_eq!(
+            file_rep.native_units[0].text,
+            bytes_rep.native_units[0].text
+        );
+        assert_eq!(
+            bytes_rep.native_units[0].text.as_deref(),
+            Some("iWork preview text line")
+        );
+
+        // Also check metadata::inspect_archive_bytes parity on DOCX & iWork.
+        let mut meta_docx = crate::reports::DocumentMetadata::default();
+        meta_docx.format.extension = "docx".to_owned();
+        crate::metadata::inspect_archive_bytes(
+            &docx,
+            &crate::reports::InspectOptions::default(),
+            &mut meta_docx,
+        )
+        .unwrap();
+        assert_eq!(
+            meta_docx.format.detected_mime.as_deref(),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        );
+
+        let _ = std::fs::remove_file(&iwork_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -2,8 +2,11 @@
 //! File: text.rs.
 //! Responsibility: Extract UTF-8 logical lines with native-unit selection or legacy whole-text compatibility.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::binary::Source;
 use crate::reports::{Completeness, ContentOrigin, NativeUnit};
-use crate::{InspectOptions, InspectReport, binary::Source, xml};
+use crate::{InspectOptions, InspectReport, xml};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 /// Bounded whole-text read window; matches the shared per-range byte cap so
@@ -38,79 +41,102 @@ const TEXT_UNIT_CAP: u64 = 2_048;
 /// at the explicit unit cap and any withheld selected unit is disclosed as
 /// truncated coverage. A trailing newline does not invent another line; a
 /// final unterminated line counts only when the window holds it completely.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn inspect(path: &Path, report: &mut InspectReport, options: &InspectOptions) {
     let result = (|| -> xml::Result<()> {
         let mut source = Source::open(path)?;
         let total = source.len as usize;
         let window = total.min(TEXT_WINDOW_BYTES);
         let bytes = source.range(0, window)?;
-        let capped = total > window;
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            // The bounded window can split a multi-byte character at its end;
-            // only an incomplete trailing sequence backs off to the last
-            // complete boundary so genuinely invalid bytes fail honestly.
-            Err(error) if capped && error.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..error.valid_up_to()])?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // Keep only whole logical lines inside the window so a cut line is
-        // disclosed as partial coverage rather than emitted as a whole line.
-        let text = if capped {
-            match text.rfind('\n') {
-                Some(position) => &text[..position + 1],
-                None => "",
-            }
-        } else {
-            text
-        };
-        let text = text.trim_start_matches('\u{feff}');
-        if let Some(selection) = &options.native_selection {
-            // Count every logical line without materializing them, so
-            // availability stays exact for the window and allocation stays
-            // bounded by the explicit unit cap below.
-            let lines = text.lines().count() as u64;
-            let plan = crate::selection::begin(report, selection, NativeUnit::LogicalLine, lines)?;
-            if capped {
-                report.native_available.completeness = Completeness::Partial;
-            }
-            let mut emitted: u64 = 0;
-            for (index, line) in text.lines().enumerate() {
-                let number = index as u64 + 1;
-                if !plan.contains(number) {
-                    continue;
-                }
-                if emitted >= TEXT_UNIT_CAP {
-                    // The unit cap bounds allocation; only a withheld selected
-                    // unit discloses truncated coverage, never an unselected
-                    // line after a satisfiable selection has already finished.
-                    report.text.truncated = true;
-                    break;
-                }
-                report.native_units.push(crate::selection::text_unit(
-                    number,
-                    NativeUnit::LogicalLine,
-                    None,
-                    line.to_string(),
-                    ContentOrigin::Native,
-                ));
-                emitted += 1;
-            }
-        } else {
-            report.append_text(text, options.max_chars);
-            if report.format.extension == "md" {
-                crate::markdown::append(report, text, options, "native_structure");
-            }
-        }
-        if capped {
-            report.text.truncated = true;
-        }
-        Ok(())
+        inspect_window(&bytes, total > window, report, options)
     })();
     if let Err(error) = result {
         report.error("text", error);
     }
+}
+
+/// Reads UTF-8 text from borrowed bytes and emits selected logical lines or legacy content.
+///
+/// Enforces the same 256 MiB physical cap and [`TEXT_WINDOW_BYTES`] read window as [`inspect`].
+pub(crate) fn inspect_bytes(bytes: &[u8], report: &mut InspectReport, options: &InspectOptions) {
+    if bytes.len() as u64 > crate::binary::MAX_PHYSICAL_BYTES {
+        report.error("text", "container physical byte cap exceeded");
+        return;
+    }
+    let window = bytes.len().min(TEXT_WINDOW_BYTES);
+    if let Err(error) = inspect_window(&bytes[..window], bytes.len() > window, report, options) {
+        report.error("text", error);
+    }
+}
+
+fn inspect_window(
+    bytes: &[u8],
+    capped: bool,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // The bounded window can split a multi-byte character at its end;
+        // only an incomplete trailing sequence backs off to the last
+        // complete boundary so genuinely invalid bytes fail honestly.
+        Err(error) if capped && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Keep only whole logical lines inside the window so a cut line is
+    // disclosed as partial coverage rather than emitted as a whole line.
+    let text = if capped {
+        match text.rfind('\n') {
+            Some(position) => &text[..position + 1],
+            None => "",
+        }
+    } else {
+        text
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    if let Some(selection) = &options.native_selection {
+        // Count every logical line without materializing them, so
+        // availability stays exact for the window and allocation stays
+        // bounded by the explicit unit cap below.
+        let lines = text.lines().count() as u64;
+        let plan = crate::selection::begin(report, selection, NativeUnit::LogicalLine, lines)?;
+        if capped {
+            report.native_available.completeness = Completeness::Partial;
+        }
+        let mut emitted: u64 = 0;
+        for (index, line) in text.lines().enumerate() {
+            let number = index as u64 + 1;
+            if !plan.contains(number) {
+                continue;
+            }
+            if emitted >= TEXT_UNIT_CAP {
+                // The unit cap bounds allocation; only a withheld selected
+                // unit discloses truncated coverage, never an unselected
+                // line after a satisfiable selection has already finished.
+                report.text.truncated = true;
+                break;
+            }
+            report.native_units.push(crate::selection::text_unit(
+                number,
+                NativeUnit::LogicalLine,
+                None,
+                line.to_string(),
+                ContentOrigin::Native,
+            ));
+            emitted += 1;
+        }
+    } else {
+        report.append_text(text, options.max_chars);
+        if report.format.extension == "md" {
+            crate::markdown::append(report, text, options, "native_structure");
+        }
+    }
+    if capped {
+        report.text.truncated = true;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

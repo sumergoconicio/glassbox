@@ -127,6 +127,7 @@ fn extract_fixture() -> ExtractReport {
                 marker_index: None,
                 start_ms: None,
                 end_ms: None,
+                status: None,
                 text: Some("SENTINEL_BODY SENTINEL_OCR".to_owned()),
                 rows: vec![ContentRow {
                     row_index: 1,

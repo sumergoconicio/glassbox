@@ -1,0 +1,1152 @@
+{
+  "schema": "glassbox.wasm-corpus/v1",
+  "work_id": "20261213_pure-wasm-anydoc-extract",
+  "provenance": "synthetic-offline",
+  "license": "Apache-2.0",
+  "driver": "extensionalities/scripts/wasm/fixtures.py",
+  "default_staging_template": "extensionalities/target/verification/20261213_pure-wasm-anydoc-extract/<run-id>/fixtures",
+  "storyline": "extensionalities/sandbox/tests/e2e/storylines/frank/20261213_pure-wasm-anydoc-extract.json",
+  "resource_envelopes": {
+    "native_max_input_bytes": 268435456,
+    "browser_default_max_input_bytes": 67108864,
+    "browser_override_max_input_bytes": 268435456,
+    "archive_max_entries": 4096,
+    "archive_max_declared_expansion_bytes": 268435456,
+    "workbook_max_preview_rows": 6,
+    "workbook_max_preview_cols": 256
+  },
+  "fixtures": [
+    {
+      "id": "pdf_digital_small",
+      "filename": "pdf_digital_small.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_digital_small",
+      "verification_ids": ["V-PWA-02", "V-PWA-03", "V-PWA-05", "V-PWA-06"],
+      "suites": ["smoke", "acceptance", "dogfood", "benchmark"],
+      "description": "Small 3-page clean digital PDF with headings, bullet list, metrics table, and Info metadata for citable locators and warm latency checks.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "pdf_version": "1.4",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 3,
+          "title": "Synthetic Policy Handbook",
+          "author": "Glassbox Fixtures",
+          "prose_sentinels_forbidden": [
+            "Synthetic Policy Overview",
+            "Regional Resilience Budget",
+            "Closing Verification Clause"
+          ],
+          "thumbnail_warning": "pdf_thumbnail_unsupported",
+          "thumbnail_exit_code": 2
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 3,
+          "pages_needing_ocr": [],
+          "unit_states": [
+            {"page": 1, "status": "ok"},
+            {"page": 2, "status": "ok"},
+            {"page": 3, "status": "ok"}
+          ],
+          "contains": [
+            "<!-- bodymatter:v1 <page number=\"1\" origin=\"native\"/> -->",
+            "<!-- bodymatter:v1 <page number=\"2\" origin=\"native\"/> -->",
+            "<!-- bodymatter:v1 <page number=\"3\" origin=\"native\"/> -->",
+            "Synthetic Policy Overview",
+            "Regional Resilience Budget",
+            "Closing Verification Clause"
+          ]
+        }
+      }
+    },
+    {
+      "id": "pdf_catalog_version_override",
+      "filename": "pdf_catalog_version_override.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_catalog_version_override",
+      "verification_ids": ["V-PWA-03", "V-PWA-05"],
+      "suites": ["smoke", "acceptance"],
+      "description": "1-page PDF 1.4 file with catalog /Version /1.7 override verifying canonical structure.pdf.version reports effective 1.7 without leaking body prose.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "pdf_version": "1.7",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 1,
+          "title": "Catalog Version Override Fixture",
+          "prose_sentinels_forbidden": [
+            "Catalog Version Override Sentinel"
+          ]
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 1,
+          "pages_needing_ocr": [],
+          "contains": ["Catalog Version Override Sentinel"]
+        }
+      }
+    },
+    {
+      "id": "pdf_labeled_digital",
+      "filename": "pdf_labeled_digital.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_labeled_digital",
+      "verification_ids": ["V-PWA-02", "V-PWA-03", "V-PWA-05"],
+      "suites": ["smoke", "acceptance", "dogfood"],
+      "description": "5-page digital PDF with /PageLabels number tree (i, ii, 1, 2, 3), inherited MediaBox, /Rotate 90 on page 3, and /UserUnit 2.0 on page 4.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 5,
+          "labels": ["i", "ii", "1", "2", "3"],
+          "rotated_pages": {"3": 90},
+          "user_unit_pages": {"4": 2.0},
+          "prose_sentinels_forbidden": [
+            "Front Matter Cover",
+            "Executive Preface",
+            "Chapter One Landscape"
+          ]
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 5,
+          "pages_needing_ocr": [],
+          "labels": ["i", "ii", "1", "2", "3"],
+          "contains": [
+            "<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->",
+            "<!-- bodymatter:v1 <page number=\"2\" label=\"ii\" origin=\"native\"/> -->",
+            "<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->",
+            "<!-- bodymatter:v1 <page number=\"4\" label=\"2\" origin=\"native\"/> -->",
+            "<!-- bodymatter:v1 <page number=\"5\" label=\"3\" origin=\"native\"/> -->"
+          ]
+        }
+      }
+    },
+    {
+      "id": "pdf_mixed_scan_p4_of_5",
+      "filename": "pdf_mixed_scan_p4_of_5.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_mixed_scan_p4_of_5",
+      "verification_ids": ["V-PWA-02", "V-PWA-03", "V-PWA-04", "V-PWA-05"],
+      "suites": ["smoke", "acceptance", "dogfood"],
+      "description": "5-page mixed digital+scanned PDF with /PageLabels (i, ii, iii, iv, 1) where physical page 4 (label iv) is a full-page raster scan with legible OCR text and zero PDF text operators.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 5,
+          "labels": ["i", "ii", "iii", "iv", "1"],
+          "prose_sentinels_forbidden": [
+            "Appendix Introduction",
+            "Methodology Summary",
+            "Closing Digital Page"
+          ]
+        },
+        "extract": {
+          "status": "partial",
+          "exit_code": 2,
+          "page_count": 5,
+          "pages_needing_ocr": [4],
+          "returned_indices": [1, 2, 3, 4, 5],
+          "labels": ["i", "ii", "iii", "iv", "1"],
+          "unit_states": [
+            {"page": 1, "label": "i", "status": "ok"},
+            {"page": 2, "label": "ii", "status": "ok"},
+            {"page": 3, "label": "iii", "status": "ok"},
+            {"page": 4, "label": "iv", "status": "ocr_needed", "text": null},
+            {"page": 5, "label": "1", "status": "ok"}
+          ],
+          "ocr_marker_page_4": "<!-- bodymatter:v1 <page number=\"4\" label=\"iv\" origin=\"native\" completeness=\"partial\" status=\"ocr_needed\" placeholder=\"OCR needed.\"/> -->",
+          "stderr_summary": "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.",
+          "clean_slice_1_3": {
+            "pages": "1-3",
+            "status": "complete",
+            "exit_code": 0,
+            "page_count": 5,
+            "pages_needing_ocr": [],
+            "returned_indices": [1, 2, 3]
+          },
+          "native_parse_ocr_target_text": "SCANNED EXHIBIT PAGE FOUR"
+        }
+      }
+    },
+    {
+      "id": "pdf_all_scanned",
+      "filename": "pdf_all_scanned.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_all_scanned",
+      "verification_ids": ["V-PWA-02", "V-PWA-04", "V-PWA-05"],
+      "suites": ["smoke", "acceptance"],
+      "description": "2-page fully scanned PDF with full-page raster image XObjects on both pages and zero PDF text operators.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 2
+        },
+        "extract": {
+          "status": "partial",
+          "exit_code": 2,
+          "page_count": 2,
+          "pages_needing_ocr": [1, 2],
+          "returned_indices": [1, 2],
+          "unit_states": [
+            {"page": 1, "status": "ocr_needed", "text": null},
+            {"page": 2, "status": "ocr_needed", "text": null}
+          ],
+          "stderr_summary": "OCR needed on PDF pages 1, 2 of 2. Use glassbox parse or external OCR.",
+          "native_parse_ocr_target_text": "SCANNED PAGE ONE"
+        }
+      }
+    },
+    {
+      "id": "pdf_short_text_digital",
+      "filename": "pdf_short_text_digital.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_short_text_digital",
+      "verification_ids": ["V-PWA-02"],
+      "suites": ["acceptance"],
+      "description": "2-page sparse legitimate digital PDF with short identifiers/sentences that must not be misclassified as blank or OCR-needed.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 2
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 2,
+          "pages_needing_ocr": [],
+          "unit_states": [
+            {"page": 1, "status": "ok"},
+            {"page": 2, "status": "ok"}
+          ],
+          "contains": ["Policy ID: GB-2026-01.", "Approved."]
+        }
+      }
+    },
+    {
+      "id": "pdf_verified_blank",
+      "filename": "pdf_verified_blank.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_verified_blank",
+      "verification_ids": ["V-PWA-02"],
+      "suites": ["acceptance"],
+      "description": "3-page PDF where page 2 has absent /Contents and zero /Annots (verified blank page).",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 3
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 3,
+          "pages_needing_ocr": [],
+          "unit_states": [
+            {"page": 1, "status": "ok"},
+            {"page": 2, "status": "blank", "text": "", "completeness": "exact"},
+            {"page": 3, "status": "ok"}
+          ],
+          "contains": [
+            "<!-- bodymatter:v1 <page number=\"2\" origin=\"native\"/> -->",
+            "Page One Before Blank",
+            "Page Three After Blank"
+          ]
+        }
+      }
+    },
+    {
+      "id": "pdf_suspect_annotated_blank",
+      "filename": "pdf_suspect_annotated_blank.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_suspect_annotated_blank",
+      "verification_ids": ["V-PWA-02", "V-PWA-03"],
+      "suites": ["acceptance"],
+      "description": "2-page PDF where page 2 has absent /Contents but includes an annotation with an /AP appearance stream, so it must not be falsely declared verified blank.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 2
+        },
+        "extract": {
+          "status": "partial",
+          "exit_code": 2,
+          "page_count": 2,
+          "pages_needing_ocr": [2],
+          "unit_states": [
+            {"page": 1, "status": "ok"},
+            {"page": 2, "status": "ocr_needed", "text": null}
+          ],
+          "stderr_summary": "OCR needed on PDF pages 2 of 2. Use glassbox parse or external OCR."
+        }
+      }
+    },
+    {
+      "id": "pdf_hostile_gfm",
+      "filename": "pdf_hostile_gfm.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_hostile_gfm",
+      "verification_ids": ["V-PWA-02", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "2-page digital PDF containing raw HTML tags, literal bodymatter:v1 marker lookalikes, safe links (https, http, mailto, #fragment), and unsafe links (javascript, mixed-case JaVaScRiPt, data, vbscript, file).",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 2
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 2,
+          "pages_needing_ocr": [],
+          "safe_links_retained": [
+            "https://example.com/docs",
+            "http://example.com/report",
+            "mailto:test@example.com",
+            "#sec1"
+          ],
+          "unsafe_links_stripped": [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(2)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd"
+          ],
+          "contains": [
+            "&lt;script&gt;alert(1)&lt;/script&gt;",
+            "&lt;!-- bodymatter:v1"
+          ],
+          "not_contains": [
+            "<script>alert(1)</script>",
+            "<!-- bodymatter:v1 <page number=\"99\"",
+            "](javascript:",
+            "](JaVaScRiPt:",
+            "](data:",
+            "](vbscript:",
+            "](file:"
+          ]
+        }
+      }
+    },
+    {
+      "id": "pdf_encrypted_locked",
+      "filename": "pdf_encrypted_locked.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_encrypted_locked",
+      "verification_ids": ["V-PWA-03"],
+      "suites": ["acceptance"],
+      "description": "User-password-locked RC4-128 (Standard Security Handler V=2 R=3) PDF encrypting an embedded prose sentinel.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "encrypted": "locked",
+          "prose_sentinels_forbidden": [
+            "SECRET_PDF_LOCKED_SENTINEL_9021"
+          ]
+        },
+        "extract": {
+          "status": "failed",
+          "exit_code": 1,
+          "prose_sentinels_forbidden": [
+            "SECRET_PDF_LOCKED_SENTINEL_9021"
+          ]
+        }
+      }
+    },
+    {
+      "id": "pdf_encrypted_empty_password",
+      "filename": "pdf_encrypted_empty_password.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_encrypted_empty_password",
+      "verification_ids": ["V-PWA-03"],
+      "suites": ["acceptance"],
+      "description": "Owner-restricted RC4-128 (V=2 R=3) encrypted PDF with empty user password so inspection establishes accessible encryption state and verified metadata without leaking body prose.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "encrypted": "accessible",
+          "page_count": 1,
+          "title": "Accessible Encrypted Report",
+          "prose_sentinels_forbidden": [
+            "ACCESSIBLE_ENCRYPTED_PROSE_SENTINEL_3141"
+          ]
+        }
+      }
+    },
+    {
+      "id": "pdf_cyclic_pages",
+      "filename": "pdf_cyclic_pages.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_cyclic_pages",
+      "verification_ids": ["V-PWA-03"],
+      "suites": ["acceptance"],
+      "description": "Malformed PDF containing a direct cycle in the /Pages /Kids hierarchy (2 0 R -> 3 0 R -> 2 0 R) to verify bounded cycle detection without hanging or misreporting lock state.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "encrypted": "none",
+          "expects_cycle_or_parse_diagnostic": true
+        },
+        "extract": {
+          "status": "failed",
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "id": "pdf_malformed_truncated",
+      "filename": "pdf_malformed_truncated.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "reused",
+      "source_ref": "extensionalities/fixtures/broken.pdf",
+      "verification_ids": ["V-PWA-03", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Reused truncated/broken PDF fixture verifying parse failure is distinguished from encryption lock state.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "encrypted_not": "locked",
+          "expects_parse_diagnostic": true
+        },
+        "extract": {
+          "status": "failed",
+          "exit_code": 1
+        }
+      }
+    },
+    {
+      "id": "pdf_incremental_update",
+      "filename": "pdf_incremental_update.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_incremental_update",
+      "verification_ids": ["V-PWA-03"],
+      "suites": ["acceptance"],
+      "description": "Incrementally updated PDF whose appended /Prev xref revision adds page 3 and updates /Info /Title.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "pdf_version": "1.4",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 3,
+          "title": "Incrementally Updated Title",
+          "prose_sentinels_forbidden": [
+            "Incremental Revision Page Three"
+          ]
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 3,
+          "pages_needing_ocr": [],
+          "contains": ["Incremental Revision Page Three"]
+        }
+      }
+    },
+    {
+      "id": "pdf_compressed_objstm",
+      "filename": "pdf_compressed_objstm.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_compressed_objstm",
+      "verification_ids": ["V-PWA-03", "V-PWA-06"],
+      "suites": ["smoke", "acceptance", "benchmark"],
+      "description": "PDF 1.5+ document storing Catalog, Pages, Page, Font, and Info objects inside a FlateDecode /ObjStm with a FlateDecode /XRef stream and /PageLabels.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "pdf_version": "1.5",
+          "page_count": 5,
+          "labels": ["i", "ii", "1", "2", "3"],
+          "title": "Compressed Object Stream Report"
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 5,
+          "pages_needing_ocr": [],
+          "contains": ["Compressed Object Stream Page One", "Compressed Object Stream Page Five"]
+        }
+      }
+    },
+    {
+      "id": "pdf_compressed_stress",
+      "filename": "pdf_compressed_stress.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "stress",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_compressed_stress",
+      "verification_ids": ["V-PWA-03", "V-PWA-06"],
+      "suites": ["acceptance", "benchmark"],
+      "description": "PDF 1.5+ compressed object-stream and FlateDecode content-stream stress fixture (24 pages, high compression ratio) for R4 expansion and memory ceiling telemetry.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "pdf_version": "1.5",
+          "page_count": 24
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 24,
+          "pages_needing_ocr": [],
+          "single_page_slice": "12-12"
+        },
+        "stress_limits": {
+          "page_count": 24,
+          "approx_expanded_stream_bytes": 2400000,
+          "purpose": "R4 compressed object-stream and FlateDecode expansion telemetry"
+        }
+      }
+    },
+    {
+      "id": "pdf_long_50p",
+      "filename": "pdf_long_50p.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "stress",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_long_50p",
+      "verification_ids": ["V-PWA-03", "V-PWA-06"],
+      "suites": ["acceptance", "benchmark"],
+      "description": "50-page digital PDF for single-page slice benchmarking (--pages 25-25) and warm p50/p95 memory/latency comparison.",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 50
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 50,
+          "pages_needing_ocr": [],
+          "single_page_slice": "25-25",
+          "slice_25_contains": ["Section 25 Benchmark Marker"]
+        },
+        "stress_limits": {
+          "page_count": 50,
+          "purpose": "V-PWA-06 long multi-page single-slice benchmark"
+        }
+      }
+    },
+    {
+      "id": "pdf_quality_oracle",
+      "filename": "pdf_quality_oracle.pdf",
+      "category": "pdf",
+      "format_family": "pdf",
+      "suffix": ".pdf",
+      "role": "oracle",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_pdf_quality_oracle",
+      "verification_ids": ["V-PWA-02", "V-PWA-06"],
+      "suites": ["acceptance", "benchmark"],
+      "description": "3-page quality comparison oracle PDF with two-column layout (page 1), structured metrics table and links (page 2), and WinAnsi-encoded non-ASCII accented characters and currency symbols (page 3).",
+      "expected": {
+        "inspect": {
+          "format_type": "pdf",
+          "extractable": "supported",
+          "encrypted": "none",
+          "page_count": 3
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "page_count": 3,
+          "pages_needing_ocr": [],
+          "contains": [
+            "Left Column Overview",
+            "Right Column Findings",
+            "Climate Exposure Matrix",
+            "https://example.com/climate-table",
+            "Caf\u00e9",
+            "r\u00e9sum\u00e9",
+            "na\u00efve"
+          ]
+        }
+      }
+    },
+    {
+      "id": "iwork_raster_only",
+      "filename": "iwork_raster_only.pages",
+      "category": "iwork",
+      "format_family": "office_docs",
+      "suffix": ".pages",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_iwork_raster_only",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance", "dogfood"],
+      "description": "Synthetic Apple Pages archive with Index/Document.iwa, QuickLook/Preview.txt, and raster QuickLook/Thumbnail.jpg (no Preview.pdf).",
+      "expected": {
+        "inspect": {
+          "format_type": "office_docs",
+          "extractable": "supported",
+          "thumbnail_supported": true,
+          "thumbnail_exit_code": 0
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "derived_preview_source": "QuickLook/Preview.txt",
+          "contains": ["Synthetic Pages text preview content"]
+        }
+      }
+    },
+    {
+      "id": "iwork_pdf_only",
+      "filename": "iwork_pdf_only.pages",
+      "category": "iwork",
+      "format_family": "office_docs",
+      "suffix": ".pages",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_iwork_pdf_only",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance", "dogfood"],
+      "description": "B1 fixture: Apple Pages archive whose sole preview/thumbnail source is QuickLook/Preview.pdf (no raster thumbnail).",
+      "expected": {
+        "inspect": {
+          "format_type": "office_docs",
+          "extractable": "supported",
+          "thumbnail_supported": false,
+          "thumbnail_warning": "pdf_thumbnail_unsupported",
+          "thumbnail_status": "partial",
+          "thumbnail_exit_code": 2,
+          "destination_untouched": true
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "derived_preview_source": "QuickLook/Preview.pdf",
+          "contains": ["Pages Embedded PDF Preview Text"],
+          "pdf_fields_omitted_on_outer_iwork": true
+        }
+      }
+    },
+    {
+      "id": "iwork_both_present",
+      "filename": "iwork_both_present.key",
+      "category": "iwork",
+      "format_family": "presentations",
+      "suffix": ".key",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_iwork_both_present",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance", "dogfood"],
+      "description": "B1 fixture: Apple Keynote archive containing both QuickLook/Thumbnail.jpg and QuickLook/Preview.pdf; thumbnail prefers raster while extract reads Preview.pdf.",
+      "expected": {
+        "inspect": {
+          "format_type": "presentations",
+          "extractable": "supported",
+          "thumbnail_supported": true,
+          "thumbnail_preferred_source": "QuickLook/Thumbnail.jpg",
+          "thumbnail_exit_code": 0
+        },
+        "extract": {
+          "status": "complete",
+          "exit_code": 0,
+          "derived_preview_source": "QuickLook/Preview.pdf",
+          "contains": ["Keynote Embedded PDF Preview Slide"],
+          "pdf_fields_omitted_on_outer_iwork": true
+        }
+      }
+    },
+    {
+      "id": "iwork_image_only",
+      "filename": "iwork_image_only.numbers",
+      "category": "iwork",
+      "format_family": "spreadsheets",
+      "suffix": ".numbers",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_iwork_image_only",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance"],
+      "description": "Apple Numbers archive with only a raster preview.jpg (no Preview.pdf or Preview.txt): extract returns unsupported + needs_ocr (exit 2) while inspect thumbnail succeeds.",
+      "expected": {
+        "inspect": {
+          "format_type": "spreadsheets",
+          "thumbnail_supported": true,
+          "thumbnail_exit_code": 0
+        },
+        "extract": {
+          "status": "unsupported",
+          "completeness": "unavailable",
+          "diagnostic_code": "needs_ocr",
+          "exit_code": 2
+        }
+      }
+    },
+    {
+      "id": "iwork_corrupt_preview",
+      "filename": "iwork_corrupt_preview.pages",
+      "category": "iwork",
+      "format_family": "office_docs",
+      "suffix": ".pages",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_iwork_corrupt_preview",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance"],
+      "description": "Apple Pages archive with a truncated/corrupt QuickLook/Preview.pdf payload for corrupt-preview error handling.",
+      "expected": {
+        "inspect": {
+          "format_type": "office_docs"
+        },
+        "extract": {
+          "expects_error": true
+        }
+      }
+    },
+    {
+      "id": "raster_control_png",
+      "filename": "raster_control_png.png",
+      "category": "raster",
+      "format_family": "images",
+      "suffix": ".png",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_raster_control_png",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["smoke", "acceptance", "dogfood"],
+      "description": "300-DPI grayscale PNG rendering crisp uppercase text for extract unsupported+needs_ocr, inspect metadata/thumbnail, and native glassbox parse OCR recovery.",
+      "expected": {
+        "inspect": {
+          "format_type": "images",
+          "thumbnail_supported": true,
+          "thumbnail_exit_code": 0
+        },
+        "extract": {
+          "status": "unsupported",
+          "completeness": "unavailable",
+          "diagnostic_code": "needs_ocr",
+          "exit_code": 2,
+          "native_parse_ocr_target_text": "GLASSBOX OCR CONTROL"
+        }
+      }
+    },
+    {
+      "id": "raster_control_jpg",
+      "filename": "raster_control_jpg.jpg",
+      "category": "raster",
+      "format_family": "images",
+      "suffix": ".jpg",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_raster_control_jpg",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance"],
+      "description": "Valid baseline JPEG raster image for JPEG inspect metadata/thumbnail and extract unsupported+needs_ocr.",
+      "expected": {
+        "inspect": {
+          "format_type": "images",
+          "width": 128,
+          "height": 96,
+          "thumbnail_supported": true,
+          "thumbnail_exit_code": 0
+        },
+        "extract": {
+          "status": "unsupported",
+          "completeness": "unavailable",
+          "diagnostic_code": "needs_ocr",
+          "exit_code": 2
+        }
+      }
+    },
+    {
+      "id": "parity_docx",
+      "filename": "parity_word_rich.docx",
+      "category": "office_parity",
+      "format_family": "office_docs",
+      "suffix": ".docx",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#word_rich_docx",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance", "dogfood"],
+      "description": "Prior Office corpus rich DOCX (tables, page break, footnotes, math, hostile literals) for native/browser parity.",
+      "expected": {
+        "inspect": {"format_type": "office_docs", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["Rich Office Extraction Title"]}
+      }
+    },
+    {
+      "id": "parity_doc",
+      "filename": "parity_legacy_word.doc",
+      "category": "office_parity",
+      "format_family": "office_docs",
+      "suffix": ".doc",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#word_legacy_doc",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus legacy binary Word .doc for native/browser OLE parity.",
+      "expected": {
+        "inspect": {"format_type": "office_docs", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["Legacy Contract Heading"]}
+      }
+    },
+    {
+      "id": "parity_xlsx",
+      "filename": "parity_workbook_multi.xlsx",
+      "category": "office_parity",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsx",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#sheet_multi_xlsx",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus multi-sheet XLSX testing >6 rows and 257-column (>256 col) bounded workbook previews.",
+      "expected": {
+        "inspect": {"format_type": "spreadsheets", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "partial", "exit_code": 2, "max_preview_rows": 6, "max_preview_cols": 256}
+      }
+    },
+    {
+      "id": "parity_xls",
+      "filename": "parity_workbook_multi.xls",
+      "category": "office_parity",
+      "format_family": "spreadsheets",
+      "suffix": ".xls",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#sheet_multi_xls",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus legacy BIFF8 multi-sheet XLS preserving sheet ordinals [1, 5] under 6-row preview bounds.",
+      "expected": {
+        "inspect": {"format_type": "spreadsheets", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "partial", "exit_code": 2, "emitted_sheet_ordinals": [1, 5], "max_preview_rows": 6}
+      }
+    },
+    {
+      "id": "parity_pptx",
+      "filename": "parity_deck_modern.pptx",
+      "category": "office_parity",
+      "format_family": "presentations",
+      "suffix": ".pptx",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#pres_modern_pptx",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus 3-slide PPTX with speaker notes for native/browser parity.",
+      "expected": {
+        "inspect": {"format_type": "presentations", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "slides": 3, "contains": ["Slide Two Findings"]}
+      }
+    },
+    {
+      "id": "parity_odt",
+      "filename": "parity_word_odf.odt",
+      "category": "office_parity",
+      "format_family": "office_docs",
+      "suffix": ".odt",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#word_odf_odt",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus ODF text document (.odt) with table for native/browser parity.",
+      "expected": {
+        "inspect": {"format_type": "office_docs", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["OpenDocument Heading"]}
+      }
+    },
+    {
+      "id": "parity_ods",
+      "filename": "parity_workbook_odf.ods",
+      "category": "office_parity",
+      "format_family": "spreadsheets",
+      "suffix": ".ods",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#sheet_odf_ods",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus ODF spreadsheet (.ods) with >6-row preview bound.",
+      "expected": {
+        "inspect": {"format_type": "spreadsheets", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "partial", "exit_code": 2, "max_preview_rows": 6}
+      }
+    },
+    {
+      "id": "parity_odp",
+      "filename": "parity_deck_odf.odp",
+      "category": "office_parity",
+      "format_family": "presentations",
+      "suffix": ".odp",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#pres_odf_odp",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus ODF presentation (.odp) with 3 slides.",
+      "expected": {
+        "inspect": {"format_type": "presentations", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "slides": 3, "contains": ["ODP Slide One"]}
+      }
+    },
+    {
+      "id": "parity_rtf",
+      "filename": "parity_rich_memo.rtf",
+      "category": "office_parity",
+      "format_family": "office_docs",
+      "suffix": ".rtf",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#word_rich_rtf",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus rich RTF with table and hostile marker literals.",
+      "expected": {
+        "inspect": {"format_type": "office_docs", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["Synthetic RTF Briefing"]}
+      }
+    },
+    {
+      "id": "parity_epub",
+      "filename": "parity_book_multi.epub",
+      "category": "office_parity",
+      "format_family": "ebooks",
+      "suffix": ".epub",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#book_multi_epub",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus 4-spine EPUB with empty spine 2 preserving ordinals [1, 3, 4] and hrefs.",
+      "expected": {
+        "inspect": {"format_type": "ebooks", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "partial", "exit_code": 2, "returned_indices": [1, 3, 4]}
+      }
+    },
+    {
+      "id": "parity_csv",
+      "filename": "parity_sample.csv",
+      "category": "structured_parity",
+      "format_family": "structured_data",
+      "suffix": ".csv",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_parity_csv",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Synthetic UTF-8 CSV with header, quoted commas, numeric columns, and accented names for native/browser admission and projection parity.",
+      "expected": {
+        "inspect": {"extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["station_id", "Z\u00fcrich North"]}
+      }
+    },
+    {
+      "id": "parity_json",
+      "filename": "parity_sample.json",
+      "category": "structured_parity",
+      "format_family": "structured_data",
+      "suffix": ".json",
+      "role": "input",
+      "source": "reused",
+      "source_ref": "extensionalities/fixtures/prose-reference.json",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Reused checked-in synthetic JSON fixture for native/browser structured admission and shape projection parity.",
+      "expected": {
+        "inspect": {"extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["unicode_version"]}
+      }
+    },
+    {
+      "id": "parity_tsv",
+      "filename": "parity_sample.tsv",
+      "category": "structured_parity",
+      "format_family": "structured_data",
+      "suffix": ".tsv",
+      "role": "input",
+      "source": "generated",
+      "source_ref": "extensionalities/scripts/wasm/fixtures.py#build_parity_tsv",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Synthetic UTF-8 TSV with accented names for native/browser tabular admission and projection parity.",
+      "expected": {
+        "inspect": {"extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "partial", "exit_code": 2, "contains": ["station_id", "Z\u00fcrich North"]}
+      }
+    },
+    {
+      "id": "parity_txt",
+      "filename": "parity_sample.txt",
+      "category": "text_parity",
+      "format_family": "plain_text",
+      "suffix": ".txt",
+      "role": "input",
+      "source": "reused",
+      "source_ref": "extensionalities/fixtures/hello.txt",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Reused checked-in synthetic plain-text fixture for native/browser metadata and line-extraction parity.",
+      "expected": {
+        "inspect": {"extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "complete", "exit_code": 0, "contains": ["inspection fixture"]}
+      }
+    },
+    {
+      "id": "adversarial_duplicate_zip_docx",
+      "filename": "adversarial_duplicate_zip.docx",
+      "category": "adversarial",
+      "format_family": "office_docs",
+      "suffix": ".docx",
+      "role": "stress",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#rejected_duplicate_zip_docx",
+      "verification_ids": ["V-PWA-04", "V-PWA-05"],
+      "suites": ["acceptance"],
+      "description": "Adversarial DOCX containing duplicate word/document.xml entries to verify duplicate-entry admission rejection.",
+      "expected": {
+        "inspect": {"admission_rejected": true},
+        "extract": {"status": "failed", "exit_code": 1},
+        "stress_limits": {"boundary": "duplicate_zip_entry"}
+      }
+    },
+    {
+      "id": "adversarial_entry_cap_zip",
+      "filename": "adversarial_entry_cap.zip",
+      "category": "adversarial",
+      "format_family": "archives",
+      "suffix": ".zip",
+      "role": "stress",
+      "source": "reused",
+      "source_ref": "extensionalities/fixtures/entry-cap.zip",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance"],
+      "description": "Reused adversarial ZIP with 4,097 entries exceeding the 4,096 archive-entry cap.",
+      "expected": {
+        "inspect": {"admission_rejected": true},
+        "stress_limits": {"boundary": "archive_entry_cap", "entries": 4097, "limit": 4096}
+      }
+    },
+    {
+      "id": "adversarial_zip_bomb",
+      "filename": "adversarial_zip_bomb.zip",
+      "category": "adversarial",
+      "format_family": "archives",
+      "suffix": ".zip",
+      "role": "stress",
+      "source": "reused",
+      "source_ref": "extensionalities/fixtures/bomb.zip",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance"],
+      "description": "Reused adversarial ZIP declaring 257 MiB uncompressed payload exceeding the 256 MiB expansion bound.",
+      "expected": {
+        "inspect": {"admission_rejected": true},
+        "stress_limits": {"boundary": "declared_expansion_cap", "declared_bytes": 269484032, "limit_bytes": 268435456}
+      }
+    },
+    {
+      "id": "adversarial_workbook_wide_xlsb",
+      "filename": "adversarial_workbook_wide.xlsb",
+      "category": "adversarial",
+      "format_family": "spreadsheets",
+      "suffix": ".xlsb",
+      "role": "stress",
+      "source": "generated",
+      "source_ref": "extensionalities/fixtures/anydoc-office/build_fixtures.py#sheet_wide_xlsb",
+      "verification_ids": ["V-PWA-04"],
+      "suites": ["acceptance"],
+      "description": "Prior Office corpus wide binary workbook (257 columns > 256 cap, >6 rows) verifying workbook column and row preview bounds.",
+      "expected": {
+        "inspect": {"format_type": "spreadsheets", "extractable": "supported", "encrypted": "none"},
+        "extract": {"status": "partial", "exit_code": 2, "max_preview_rows": 6, "max_preview_cols": 256},
+        "stress_limits": {"boundary": "workbook_preview_cap", "columns": 257, "max_preview_cols": 256, "max_preview_rows": 6}
+      }
+    }
+  ]
+}

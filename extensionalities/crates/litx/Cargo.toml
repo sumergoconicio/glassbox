@@ -19,8 +19,9 @@ name = "litx"
 path = "src/bin/litx.rs"
 
 [features]
-default = ["ocria-nano", "whisper-onnx"]
-ocria-nano = ["liteparse/ocria-nano"]
+default = ["native-parse", "ocria-nano", "whisper-onnx"]
+native-parse = ["dep:liteparse"]
+ocria-nano = ["native-parse", "liteparse/ocria-nano"]
 ocr-serve = ["ocria-nano", "liteparse/ocr-serve"]
 whisper-onnx = ["dep:ort", "dep:rustfft"]
 whisper-onnx-cuda = ["whisper-onnx", "ort/cuda"]
@@ -30,7 +31,7 @@ ffmpeg-link = ["glassbox-inspect/ffmpeg-link"]
 [dependencies]
 glassbox-calc = { path = "../litx-calc" }
 glassbox-inspect = { path = "../litx-inspect" }
-liteparse = { path = "../../../crates/liteparse", features = ["tesseract"] }
+liteparse = { path = "../../../crates/liteparse", features = ["tesseract"], optional = true }
 base64 = "0.22"
 clap = { version = "4.5.55", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

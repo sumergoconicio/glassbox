@@ -1,289 +1,41 @@
-//! Module: glassbox-inspect integration tests.
+//! Module: glassbox-inspect pure-Rust PDF integration tests (`V-PWA-02`, `V-PWA-03`).
 //! File: pdf.rs.
-//! Responsibility: Exercise PDF inspection, extraction, `/PageLabels` propagation, spatial text parity,
-//! and rich PDF Markdown projection with OCR provenance and anti-forgery escaping (V-AOE-05).
-use glassbox_inspect::reports::{ExtractOptions, OcrOptions, OperationStatus};
-use glassbox_inspect::{InspectOptions, extract, extract_transitional as inspect};
+//! Responsibility: Verify pure-Rust PDF structural inspection (`lopdf`), ADR-002 OCR-needed
+//! physical slots and verified blank vs annotated blank classification, ADR-003 contentless
+//! metadata inspection (encryption states, geometry/rotation/UserUnit, `/PageLabels`, cyclic
+//! trees, `/ObjStm`), hostile GFM and link allowlist safety, and unsupported PDF thumbnail
+//! no-write guarantees.
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use glassbox_inspect::bodymatter::{ParsedBodymatterMarker, parse_strict_marker_line};
+use glassbox_inspect::reports::{
+    Completeness, ContentOrigin, ContentUnitStatus, DiagnosticSeverity, DiagnosticStage,
+    EmbeddedMetadataField, EncryptionStatus, ExtractOptions,
+    InspectOptions as MetadataInspectOptions, NativeRange, NativeSelection, NativeUnit, OcrOptions,
+    OcrRecommendation, OperationStatus, SupportStatus, TextLayerStatus, ThumbnailOptions,
+};
+use glassbox_inspect::selection::render_text;
+use glassbox_inspect::{
+    ByteExtractOptions, ByteInspectOptions, InspectOptions, extract, extract_bytes, extract_output,
+    extract_transitional, inspect, inspect_bytes,
+};
+use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::PathBuf;
 
+/// Returns a checked-in fixture path under `extensionalities/fixtures/`.
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(name)
 }
 
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn identify_pdf_samples_five_pages_and_distinguishes_text_layers_from_scans() {
-    let r = inspect(
-        &fixture("multipage.pdf"),
-        &InspectOptions {
-            identify: true,
-            max_tokens: Some(10_000),
-            max_chars: 100_000,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.counts.pages, Some(6));
-    assert_eq!(r.preflight.len(), 5);
-    let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(v["pdf"]["digital_signal"], "mixed");
-    assert_eq!(v["pdf"]["preview_complete"], true);
-    assert_eq!(v["pdf"]["text_complete"], false);
-    let pages = v["pdf"]["identification_pages"].as_array().unwrap();
-    assert_eq!(pages.len(), 5);
-    assert_eq!(pages[0]["text_layer"], "digital");
-    assert_eq!(pages[1]["text_layer"], "scanned");
-    assert_eq!(pages[1]["ocr_status"], "no_text_detected");
-    assert_eq!(pages[2]["text_layer"], "digital");
-    assert_eq!(pages[2]["ocr_status"], "not_needed");
-    assert_eq!(pages[3]["text_layer"], "no_text_layer");
-    assert!(
-        !r.text
-            .content
-            .contains("Final page confirms full-document extraction.")
-    );
-    assert_eq!(r.pdf.unwrap().geometry.len(), 5);
-}
-
-#[test]
-fn native_pdf_keeps_full_page_counts_and_normalizes_upstream_preflight() {
-    let r = inspect(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            max_chars: 12,
-            max_units: 2,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.counts.pages, Some(2));
-    assert!(r.quick_look().contains("2 pages"));
-    assert_eq!(r.text.chars, 12);
-    assert!(r.text.content.starts_with("Native PDF"));
-    assert!(r.text.truncated);
-    assert!(r.counts.chars > 12);
-    assert_eq!(r.preflight.len(), 2);
-    assert!(r.preflight[0].needs_ocr);
-    assert_eq!(r.preflight[0].reasons, ["sparse-text"]);
-    assert!(r.preflight[1].needs_ocr);
-    assert!(r.preflight[1].coverage_available);
-    let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(v["pdf"]["complexity"][1]["full_page_image"], true);
-    assert_eq!(v["pdf"]["text_complete"], true);
-    assert!(
-        r.claims.iter().any(|c| c.key == "title"
-            && c.value == "Native PDF"
-            && c.source == "container_metadata")
-    );
-}
-
-#[test]
-fn pdf_thumbnail_is_opt_in_bounded_and_refuses_to_overwrite() {
-    let path = fixture("../target/tests").join(format!(
-        "pdf-preview-{}.png",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let options = InspectOptions {
-        thumbnail: Some(path.clone()),
-        thumbnail_max_edge: 160,
-        max_units: 0,
-        ..Default::default()
-    };
-    let r = inspect(&fixture("native.pdf"), &options);
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    let thumb = r.thumbnail.unwrap();
-    assert_eq!((thumb.width, thumb.height), (120, 160));
-    assert_eq!(thumb.basis, "rendered");
-    assert_eq!(r.counts.pages, Some(2));
-    assert!(r.preflight.is_empty());
-    let first = std::fs::read(&path).unwrap();
-    let repeated = inspect(&fixture("native.pdf"), &options);
-    assert!(repeated.errors.iter().any(|e| e.stage == "thumbnail"));
-    assert_eq!(first, std::fs::read(path).unwrap());
-}
-
-/// Renders the native fixture's first page to a JPEG text image and returns
-/// the encoded bytes with pixel dimensions.
-fn text_jpeg(directory: &std::path::Path) -> (Vec<u8>, u32, u32) {
-    let rendered = directory.join("text-source.png");
-    let r = inspect(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(rendered.clone()),
-            thumbnail_max_edge: 1200,
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    let decoded = image::open(&rendered).unwrap().to_rgb8();
-    let (width, height) = (decoded.width(), decoded.height());
-    let mut jpeg = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(decoded)
-        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
-        .unwrap();
-    (jpeg.into_inner(), width, height)
-}
-
-/// Builds a synthetic PDF from per-page specs: `Some(text)` draws a native
-/// Helvetica text line, `None` draws the shared JPEG as a full-page scan.
-fn synthetic_pdf(
-    output: &std::path::Path,
-    pages: &[Option<String>],
-    jpeg: Option<&(Vec<u8>, u32, u32)>,
-) {
-    std::fs::write(output, build_pdf(pages, jpeg, b"", false)).unwrap();
-}
-
-/// Assemble the synthetic PDF bytes. `prefix` prepends raw bytes ahead of
-/// the header (xref offsets are computed after it, so the file stays valid);
-/// `dangling_kid` appends a page-tree kid reference to a missing object so
-/// that page's extraction fails.
-fn build_pdf(
-    pages: &[Option<String>],
-    jpeg: Option<&(Vec<u8>, u32, u32)>,
-    prefix: &[u8],
-    dangling_kid: bool,
-) -> Vec<u8> {
-    let mut objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        Vec::new(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-    ];
-    let mut image_object = 0;
-    if let Some((bytes, width, height)) = jpeg {
-        objects.push(format!("<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n", bytes.len()).into_bytes());
-        image_object = objects.len();
-        objects[image_object - 1].extend_from_slice(bytes);
-        objects[image_object - 1].extend_from_slice(b"\nendstream");
-    }
-    let mut kids = Vec::new();
-    for spec in pages {
-        let (content, resources) = match (spec, jpeg) {
-            (Some(text), _) => (
-                format!("BT /F1 20 Tf 50 700 Td ({text}) Tj ET").into_bytes(),
-                "<< /Font << /F1 3 0 R >> >>".to_string(),
-            ),
-            (None, Some(_)) => (
-                b"q 600 0 0 800 0 0 cm /Scan Do Q".to_vec(),
-                format!("<< /XObject << /Scan {image_object} 0 R >> >>"),
-            ),
-            (None, None) => (Vec::new(), "<< >>".to_string()),
-        };
-        objects.push(format!("<< /Length {} >>\nstream\n", content.len()).into_bytes());
-        let content_object = objects.len();
-        objects[content_object - 1].extend_from_slice(&content);
-        objects[content_object - 1].extend_from_slice(b"\nendstream");
-        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents {content_object} 0 R >>").into_bytes());
-        kids.push(objects.len());
-    }
-    if dangling_kid {
-        kids.push(999);
-    }
-    objects[1] = format!(
-        "<< /Type /Pages /Kids [{}] /Count {} >>",
-        kids.iter()
-            .map(|n| format!("{n} 0 R"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        kids.len()
-    )
-    .into_bytes();
-    let mut data = prefix.to_vec();
-    data.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
-    let mut offsets = vec![0];
-    for (n, object) in objects.iter().enumerate() {
-        offsets.push(data.len());
-        data.extend(format!("{} 0 obj\n", n + 1).into_bytes());
-        data.extend(object);
-        data.extend(b"\nendobj\n");
-    }
-    let xref = data.len();
-    data.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
-    for offset in &offsets[1..] {
-        data.extend(format!("{offset:010} 00000 n \n").into_bytes());
-    }
-    data.extend(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len()
-        )
-        .into_bytes(),
-    );
-    data
-}
-
-#[test]
-fn page_extraction_error_marks_the_text_payload_partial() {
-    // LITX-AUD-014: a page whose extraction fails must mark the text payload
-    // partial (text.truncated), not only pdf.text_complete.
-    let directory = scratch("extract-error");
-    let path = directory.join("broken.pdf");
-    std::fs::write(
-        &path,
-        build_pdf(&[Some("First page text".to_string())], None, b"", true),
-    )
-    .unwrap();
-    let r = inspect(
-        &path,
-        &InspectOptions {
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert_eq!(r.counts.pages, Some(2), "{:?}", r.errors);
-    assert!(
-        r.errors.iter().any(|e| e.stage == "pdf_text"),
-        "{:?}",
-        r.errors
-    );
-    assert!(!r.pdf.as_ref().unwrap().text_complete);
-    assert!(r.text.truncated);
-}
-
-#[test]
-fn space_prefixed_pdf_bytes_inspect_without_conversion_fallback() {
-    // LITX-AUD-014: the default (!identify, max_units > 0) path must compute
-    // complexity from the byte-verified document it already parsed, never
-    // through the upstream conversion fallback. A 16-space prefix defeats the
-    // detector, so extension routing (.pdf) delivers the file to the PDF
-    // inspector, where the upstream byte sniff would misread the spaced
-    // payload as ".bin" and fail conversion (the audit's live repro).
-    let directory = scratch("prefixed-pdf");
-    let path = directory.join("prefixed.pdf");
-    std::fs::write(
-        &path,
-        build_pdf(
-            &[Some("Hello native text".to_string())],
-            None,
-            b"                ",
-            false,
-        ),
-    )
-    .unwrap();
-    let r = inspect(
-        &path,
-        &InspectOptions {
-            max_units: 8,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.counts.pages, Some(1));
-    assert!(r.text.content.contains("Hello native text"));
-    assert_eq!(r.pdf.as_ref().unwrap().complexity.len(), 1);
-    assert_eq!(r.preflight.len(), 1);
-}
-
+/// Creates a unique scratch directory under the ignored `extensionalities/target/tests/` tree.
 fn scratch(tag: &str) -> PathBuf {
     let directory = fixture("../target/tests").join(format!(
-        "pdf-{tag}-{}",
+        "pdf-{tag}-{}-{}",
+        std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -293,494 +45,14 @@ fn scratch(tag: &str) -> PathBuf {
     directory
 }
 
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn pure_scan_pdf_reports_ocr_provenance() {
-    // LITX-AUD-019: a PDF whose text comes only from OCR must say so.
-    let directory = scratch("pure-scan");
-    let path = directory.join("scan.pdf");
-    synthetic_pdf(&path, &[None, None], Some(&text_jpeg(&directory)));
-    let r = inspect(
-        &path,
-        &InspectOptions {
-            identify: true,
-            max_pages: None,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert!(r.text.content.contains("Native PDF"));
-    assert_eq!(r.text.origin, "ocr");
-    assert_eq!(r.markdown.basis, "ocr_text_fallback");
-    let pdf = r.pdf.as_ref().unwrap();
-    assert!(pdf.text_complete);
-    for page in &pdf.identification_pages {
-        assert_eq!(page.text_layer, "scanned");
-        assert_eq!(page.ocr_status, "text_detected");
-    }
-}
-
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn mixed_pdf_reports_native_and_ocr_provenance() {
-    // LITX-AUD-019: native text pages plus OCR'd scans are native_and_ocr.
-    let directory = scratch("mixed");
-    let path = directory.join("mixed.pdf");
-    let dense = |page: usize| {
-        format!("Native page {page} provides digital evidence for the mixed provenance check. ")
-            .repeat(9)
-    };
-    let pages = [Some(dense(1)), None, Some(dense(3)), None];
-    synthetic_pdf(&path, &pages, Some(&text_jpeg(&directory)));
-    let r = inspect(
-        &path,
-        &InspectOptions {
-            identify: true,
-            max_pages: None,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert!(
-        r.text.content.contains("Native page 1"),
-        "{}",
-        r.text.content
-    );
-    assert!(r.text.content.contains("Native PDF"));
-    assert_eq!(r.text.origin, "native_and_ocr");
-    assert_eq!(r.markdown.basis, "mixed");
-    let pdf = r.pdf.as_ref().unwrap();
-    assert_eq!(pdf.identification_pages[0].text_layer, "digital");
-    assert_eq!(pdf.identification_pages[0].ocr_status, "not_needed");
-    assert_eq!(pdf.identification_pages[1].text_layer, "scanned");
-    assert_eq!(pdf.identification_pages[1].ocr_status, "text_detected");
-}
-
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn pdf_ocr_continues_beyond_page_five() {
-    // LITX-AUD-019: full extraction OCRs every scanned page, not just the
-    // first identification preview window.
-    let directory = scratch("seven");
-    let path = directory.join("seven.pdf");
-    synthetic_pdf(&path, &vec![None; 7], Some(&text_jpeg(&directory)));
-    let full = inspect(
-        &path,
-        &InspectOptions {
-            identify: true,
-            max_pages: None,
-            ..Default::default()
-        },
-    );
-    assert!(full.errors.is_empty(), "{:?}", full.errors);
-    let pdf = full.pdf.as_ref().unwrap();
-    assert!(pdf.text_complete);
-    assert_eq!(pdf.identification_pages.len(), 7);
-    for page in &pdf.identification_pages {
-        assert_eq!(page.ocr_status, "text_detected");
-    }
-    assert!(full.markdown.content.contains("## Page 7"));
-    let preview = inspect(
-        &path,
-        &InspectOptions {
-            identify: true,
-            ..Default::default()
-        },
-    );
-    assert!(preview.errors.is_empty(), "{:?}", preview.errors);
-    let pdf = preview.pdf.as_ref().unwrap();
-    assert!(!pdf.text_complete);
-    assert_eq!(pdf.identification_pages.len(), 5);
-    assert!(preview.text.truncated);
-}
-
-#[test]
-fn byte_verified_pdf_works_inside_an_existing_async_runtime() {
-    let path = fixture("../target/tests").join(format!(
-        "renamed-pdf-{}.bin",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, std::fs::read(fixture("native.pdf")).unwrap()).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let r = runtime.block_on(async {
-        inspect(
-            &path,
-            &InspectOptions {
-                max_units: 0,
-                ..Default::default()
-            },
-        )
-    });
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.counts.pages, Some(2));
-    assert!(r.preflight.is_empty());
-    assert!(r.pdf.unwrap().text_complete);
-    assert!(r.text.content.contains("Native PDF"));
-    let broken = inspect(&fixture("broken.pdf"), &Default::default());
-    assert!(broken.errors.iter().any(|e| e.stage == "pdf"));
-}
-
-#[test]
-fn at_least_five_pages_are_checked_while_full_six_page_counts_survive_preview_limits() {
-    let r = inspect(
-        &fixture("multipage.pdf"),
-        &InspectOptions {
-            max_chars: 12,
-            max_pages: None,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert_eq!(r.counts.pages, Some(6));
-    assert_eq!(r.preflight.len(), 5);
-    for (index, page) in r.preflight.iter().enumerate() {
-        assert_eq!(page.page_number, index + 1);
-        assert!(page.coverage_available);
-    }
-    assert_eq!(r.preflight[1].reasons, ["scanned"]);
-    assert!(!r.preflight[2].needs_ocr);
-    assert_eq!(r.preflight[3].reasons, ["no-text"]);
-    assert_eq!(r.text.chars, 12);
-    assert!(r.text.truncated);
-    let pdf = r.pdf.as_ref().unwrap();
-    assert!(pdf.text_complete);
-    assert_eq!(pdf.geometry.len(), 6);
-    assert_eq!(pdf.complexity.len(), 5);
-    assert_eq!(pdf.geometry[5].width_points, 800.0);
-    assert_eq!(pdf.geometry[5].height_points, 600.0);
-    let full = inspect(
-        &fixture("multipage.pdf"),
-        &InspectOptions {
-            max_chars: 4096,
-            max_pages: None,
-            max_units: usize::MAX,
-            ..Default::default()
-        },
-    );
-    assert!(full.errors.is_empty(), "{:?}", full.errors);
-    assert_eq!(full.preflight.len(), 6);
-    assert_eq!(r.counts.chars, full.counts.chars);
-    assert!(
-        full.text
-            .content
-            .contains("Final page confirms full-document extraction.")
-    );
-}
-
-/// Writes one minimal single-page PDF with a caller-supplied `/Info` string.
-///
-/// Accepts the output path, the raw `/Info` dictionary body, and an optional
-/// marker placed in the content stream. Returns unit. PDF construction or
-/// write failures panic; cross-reference offsets are computed exactly.
-fn info_pdf(path: &std::path::Path, info_body: &str, marker: &str) {
-    let objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] >>".to_vec(),
-        format!("BT /F1 12 Tf 50 700 Td ({marker}) Tj ET").into_bytes(),
-        format!("<< /Title ({info_body}) >>").into_bytes(),
-    ];
-    let mut pdf = b"%PDF-1.7\n".to_vec();
-    let mut offsets = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-        pdf.extend_from_slice(object);
-        pdf.extend_from_slice(b"\nendobj\n");
-    }
-    let xref = pdf.len();
-    pdf.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for offset in offsets {
-        pdf.extend_from_slice(format!("{offset:010} 000000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    std::fs::write(path, pdf).unwrap();
-}
-
-/// Verifies bounded, sourced `/Info` properties are published for PDFs.
-///
-/// Accepts no parameters. Returns unit after v2 inspection of the native PDF
-/// fixture. Missing title/author properties, wrong source, or body-text
-/// leakage into the metadata report panics.
-#[test]
-fn pdf_info_dictionary_publishes_bounded_embedded_properties() {
-    let path = fixture("native.pdf");
-    let report =
-        glassbox_inspect::inspect(&path, &glassbox_inspect::reports::InspectOptions::default());
-    assert_eq!(
-        report.metadata.status,
-        glassbox_inspect::reports::OperationStatus::Complete
-    );
-    let value = |field: glassbox_inspect::reports::EmbeddedMetadataField| {
-        report
-            .metadata
-            .embedded_metadata
-            .iter()
-            .find(|property| property.field == field)
-            .map(|property| property.value.clone())
-    };
-    assert_eq!(
-        value(glassbox_inspect::reports::EmbeddedMetadataField::Title),
-        Some("Native PDF".to_owned())
-    );
-    assert_eq!(
-        value(glassbox_inspect::reports::EmbeddedMetadataField::Author),
-        Some("Example Author".to_owned())
-    );
-    for property in &report.metadata.embedded_metadata {
-        assert_eq!(
-            property.completeness,
-            glassbox_inspect::reports::Completeness::Exact
-        );
-    }
-    // Body text stays out of the metadata-only report.
-    assert!(
-        !serde_json::to_string(&report)
-            .unwrap()
-            .contains("bounded preview")
-    );
-}
-
-/// Verifies oversized `/Info` values are clipped and disclosed as partial.
-///
-/// Accepts no parameters. Returns unit after v2 inspection of a generated PDF
-/// with an oversized title. Retaining the whole value, missing cap diagnostic,
-/// or a complete status for a clipped property panics.
-#[test]
-fn oversized_pdf_info_values_are_clipped_and_disclosed() {
-    let directory = scratch("oversized-info");
-    let long_title = "T".repeat(5000);
-    let path = directory.join("oversized-info.pdf");
-    info_pdf(&path, &long_title, "BODY_SENTINEL_x9f2");
-    let report =
-        glassbox_inspect::inspect(&path, &glassbox_inspect::reports::InspectOptions::default());
-    let title = report
-        .metadata
-        .embedded_metadata
-        .iter()
-        .find(|property| property.field == glassbox_inspect::reports::EmbeddedMetadataField::Title)
-        .expect("clipped title property");
-    assert_eq!(title.value.chars().count(), 1024);
-    assert_eq!(title.value, "T".repeat(1024));
-    assert_eq!(
-        title.completeness,
-        glassbox_inspect::reports::Completeness::Partial
-    );
-    assert!(
-        report
-            .metadata
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "metadata_cap_exceeded"),
-        "{:#?}",
-        report.metadata.diagnostics
-    );
-    assert_eq!(
-        report.metadata.status,
-        glassbox_inspect::reports::OperationStatus::Partial
-    );
-    assert!(
-        !serde_json::to_string(&report)
-            .unwrap()
-            .contains("BODY_SENTINEL_x9f2")
-    );
-}
-
-/// Verifies an invalid OCR language keeps v2 PDF extraction partial with native text.
-///
-/// Accepts no parameters. Returns unit after v2 extraction of a synthetic
-/// text PDF with an invalid OCR language expression. A failed status,
-/// discarded native text, a missing `pdf_ocr` diagnostic, or fabricated OCR
-/// provenance panics. No model lookup, tessdata directory, or network access
-/// is required because normalization rejects the expression first.
-#[test]
-fn pdf_extract_with_invalid_ocr_language_keeps_native_text_partial() {
-    // COND-10: the PDF path normalizes the requested language before any model
-    // lookup, so an invalid expression keeps the established partial
-    // semantics: native text is retained, the report stays partial, and no
-    // OCR claim is fabricated.
-    let directory = scratch("invalid-ocr-language");
-    let path = directory.join("native.pdf");
-    synthetic_pdf(&path, &[Some("Native PDF text line".to_owned())], None);
-    let extracted = extract(
-        &path,
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: true,
-                language: "eñ".to_owned(),
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    assert_eq!(extracted.status, OperationStatus::Partial);
-    assert_eq!(extracted.metadata.status, OperationStatus::Complete);
-    assert!(
-        extracted
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "pdf_ocr"
-                && diagnostic
-                    .message
-                    .contains("invalid local OCR language model name")),
-        "{:#?}",
-        extracted.diagnostics
-    );
-    assert_eq!(extracted.content.units.len(), 1);
-    let unit = &extracted.content.units[0];
-    assert!(
-        unit.text
-            .as_deref()
-            .is_some_and(|text| text.contains("Native PDF text line"))
-    );
-    assert!(
-        unit.provenance
-            .iter()
-            .all(|provenance| provenance.ocr.is_none())
-    );
-}
-
-/// Verifies an OCR alias initializes and reports the canonical model language.
-///
-/// Accepts no parameters. Returns unit after v2 extraction of a synthetic
-/// scanned PDF with the alias language `en`. A `pdf_ocr` diagnostic, a status
-/// below complete, non-canonical provenance language, or missing recognized
-/// text panics.
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn pdf_ocr_alias_language_inits_and_reports_the_canonical_model() {
-    // COND-10: the recognizer and the reported provenance share one canonical
-    // model expression, so `en` initializes `eng` and provenance says `eng`
-    // instead of failing against a missing non-canonical model.
-    let directory = scratch("alias-language");
-    let path = directory.join("scan.pdf");
-    synthetic_pdf(&path, &[None, None], Some(&text_jpeg(&directory)));
-    let extracted = extract(
-        &path,
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: true,
-                language: "en".to_owned(),
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    assert!(
-        extracted
-            .diagnostics
-            .iter()
-            .all(|diagnostic| diagnostic.code != "pdf_ocr"),
-        "{:#?}",
-        extracted.diagnostics
-    );
-    assert_eq!(extracted.status, OperationStatus::Complete);
-    assert_eq!(extracted.metadata.status, OperationStatus::Complete);
-    let languages: Vec<&str> = extracted
-        .content
-        .units
-        .iter()
-        .flat_map(|unit| unit.provenance.iter())
-        .filter_map(|provenance| provenance.ocr.as_ref())
-        .map(|ocr| ocr.language.as_str())
-        .collect();
-    assert!(!languages.is_empty());
-    for language in &languages {
-        assert_eq!(language, &"eng");
-    }
-    assert!(
-        extracted.content.units.iter().any(|unit| unit
-            .text
-            .as_deref()
-            .is_some_and(|text| text.contains("Native PDF"))),
-        "{:#?}",
-        extracted.content.units
-    );
-}
-
-/// Verifies `extract` copies PDF `/PageLabels` printed labels onto `ContentUnit.label`
-/// and leaves `label` as `None` when the catalog defines no `/PageLabels` tree.
-#[test]
-fn pdf_extract_populates_page_labels_from_catalog() {
-    let directory = scratch("page-labels");
-    let labeled = directory.join("labeled.pdf");
-    let objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [ 0 << /S /r /St 4 >> 1 << /S /D /St 1 >> ] >> >>".to_vec(),
-        b"<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-        b"<< /Length 44 >>\nstream\nBT /F1 18 Tf 50 700 Td (Roman page iv) Tj ET\nendstream".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>".to_vec(),
-        b"<< /Length 45 >>\nstream\nBT /F1 18 Tf 50 700 Td (Decimal page 1) Tj ET\nendstream".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>".to_vec(),
-    ];
-    let mut raw = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
-    let mut offsets = vec![0usize];
-    for (idx, obj) in objects.iter().enumerate() {
-        offsets.push(raw.len());
-        raw.extend(format!("{} 0 obj\n", idx + 1).into_bytes());
-        raw.extend(obj);
-        raw.extend(b"\nendobj\n");
-    }
-    let xref = raw.len();
-    raw.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
-    for offset in &offsets[1..] {
-        raw.extend(format!("{offset:010} 00000 n \n").into_bytes());
-    }
-    raw.extend(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len()
-        )
-        .into_bytes(),
-    );
-    std::fs::write(&labeled, &raw).unwrap();
-
-    let report = extract(
-        &labeled,
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    assert_eq!(report.status, OperationStatus::Complete);
-    assert_eq!(report.metadata.status, OperationStatus::Complete);
-    assert_eq!(report.content.units.len(), 2);
-    assert_eq!(report.content.units[0].label.as_deref(), Some("iv"));
-    assert_eq!(report.content.units[1].label.as_deref(), Some("1"));
-
-    let unlabeled = extract(
-        &fixture("native.pdf"),
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    assert!(unlabeled.content.units.iter().all(|u| u.label.is_none()));
+/// Computes lowercase SHA-256 hex digest of a byte slice.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
 }
 
 /// Escapes parentheses and backslashes inside a PDF literal string `(...)`.
-///
-/// Accepts raw ASCII text. Returns a PDF-literal-safe string. Cannot fail.
 fn pdf_escape_literal(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -788,670 +60,1788 @@ fn pdf_escape_literal(value: &str) -> String {
         .replace(')', "\\)")
 }
 
-/// Builds a rich 3-page synthetic PDF exercising `/PageLabels`, `/Outlines`,
-/// a `/Link` annotation with a spaced/parenthesized URI, a 3-column table,
-/// monospace code containing triple backticks, a repeating running header,
-/// and hostile Markdown/HTML/marker literals.
+/// Page specification for synthetic PDF generation.
+#[derive(Clone)]
+enum PageSpec<'a> {
+    /// Digital page with Helvetica text lines.
+    Digital(&'a [&'a str]),
+    /// Verified blank page: absent `/Contents` and no annotations.
+    VerifiedBlank,
+    /// Suspect blank page: absent `/Contents` WITH an annotation carrying `/AP`.
+    SuspectAnnotatedBlank,
+    /// Image-only scanned page referencing the shared 1x1 `/Scan` XObject.
+    Scanned,
+}
+
+/// Assembles a deterministic PDF 1.7 with customizable pages, `/PageLabels`, `/Info`, and prefix.
+fn build_custom_pdf(
+    pages: &[PageSpec<'_>],
+    page_labels_nums: Option<&str>,
+    info_dict: Option<&str>,
+    prefix: &[u8],
+) -> Vec<u8> {
+    let mut pdf = prefix.to_vec();
+    let base = pdf.len();
+    pdf.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    let mut offsets: Vec<usize> = vec![0];
+    let mut push_obj = |body: &[u8]| -> usize {
+        let num = offsets.len();
+        offsets.push(pdf.len() - base);
+        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+        num
+    };
+
+    // Fixed header objects:
+    // 1: Catalog, 2: Pages, 3: Font Helvetica, 4: Image XObject /Scan, 5: Info (optional)
+    let labels_entry = page_labels_nums
+        .map(|nums| format!(" /PageLabels << /Nums [{nums}] >>"))
+        .unwrap_or_default();
+    let _catalog = push_obj(format!("<< /Type /Catalog /Pages 2 0 R{labels_entry} >>").as_bytes());
+
+    let first_page_obj = if info_dict.is_some() { 6usize } else { 5usize };
+    let mut next_obj = first_page_obj;
+    let mut kids = Vec::new();
+    let mut content_ids: Vec<Option<usize>> = Vec::new();
+    let mut annot_ids: Vec<Option<usize>> = Vec::new();
+    for spec in pages {
+        let pid = next_obj;
+        next_obj += 1;
+        kids.push(format!("{pid} 0 R"));
+        match spec {
+            PageSpec::Digital(_) | PageSpec::Scanned => {
+                content_ids.push(Some(next_obj));
+                next_obj += 1;
+                annot_ids.push(None);
+            }
+            PageSpec::VerifiedBlank => {
+                content_ids.push(None);
+                annot_ids.push(None);
+            }
+            PageSpec::SuspectAnnotatedBlank => {
+                content_ids.push(None);
+                annot_ids.push(Some(next_obj));
+                next_obj += 1;
+            }
+        }
+    }
+
+    let _pages = push_obj(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} /MediaBox [0 0 600 800] >>",
+            kids.join(" "),
+            pages.len()
+        )
+        .as_bytes(),
+    );
+    let _font = push_obj(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    );
+    let _scan_img = push_obj(
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\xff\xff\nendstream",
+    );
+    let info_obj_num = info_dict.map(|dict| push_obj(dict.as_bytes()));
+
+    for (idx, spec) in pages.iter().enumerate() {
+        let contents_ref = content_ids[idx]
+            .map(|cid| format!(" /Contents {cid} 0 R"))
+            .unwrap_or_default();
+        let annots_ref = annot_ids[idx]
+            .map(|aid| format!(" /Annots [{aid} 0 R]"))
+            .unwrap_or_default();
+        let resources = match spec {
+            PageSpec::Digital(_) => " /Resources << /Font << /F1 3 0 R >> >>",
+            PageSpec::Scanned => " /Resources << /XObject << /Scan 4 0 R >> >>",
+            PageSpec::VerifiedBlank | PageSpec::SuspectAnnotatedBlank => "",
+        };
+        let _page = push_obj(
+            format!("<< /Type /Page /Parent 2 0 R{resources}{contents_ref}{annots_ref} >>")
+                .as_bytes(),
+        );
+        match spec {
+            PageSpec::Digital(lines) => {
+                let mut stream_body = String::new();
+                for (li, line) in lines.iter().enumerate() {
+                    let y = 740_i32 - (li as i32 * 22);
+                    stream_body.push_str(&format!(
+                        "BT /F1 12 Tf 50 {y} Td ({}) Tj ET\n",
+                        pdf_escape_literal(line)
+                    ));
+                }
+                let obj = format!(
+                    "<< /Length {} >>\nstream\n{stream_body}endstream",
+                    stream_body.len()
+                );
+                let _c = push_obj(obj.as_bytes());
+            }
+            PageSpec::Scanned => {
+                let body = b"q 600 0 0 800 0 0 cm /Scan Do Q";
+                let mut obj = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
+                obj.extend_from_slice(body);
+                obj.extend_from_slice(b"\nendstream");
+                let _c = push_obj(&obj);
+            }
+            PageSpec::VerifiedBlank => {}
+            PageSpec::SuspectAnnotatedBlank => {
+                let _a = push_obj(
+                    b"<< /Type /Annot /Subtype /Stamp /Rect [20 20 180 80] /AP << /N << >> >> >>",
+                );
+            }
+        }
+    }
+
+    let xref = pdf.len() - base;
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for offset in &offsets[1..] {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    let info_entry = info_obj_num
+        .map(|n| format!(" /Info {n} 0 R"))
+        .unwrap_or_default();
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R{info_entry} >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Rust MD5 + RC4 for Standard PDF V=2 R=3 Encrypted Test Fixtures
+// ---------------------------------------------------------------------------
+
+/// Minimal RFC 1321 MD5 implementation used solely to synthesize Standard PDF V=2 R=3 test PDFs.
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(word);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// RC4 stream cipher for ISO 32000-1 Standard Security Handler V=2 R=3 test fixtures.
+fn rc4_crypt(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s = [0u8; 256];
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    let mut j: u8 = 0;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, j as usize);
+    }
+    let mut i: u8 = 0;
+    let mut j: u8 = 0;
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[i as usize]);
+        s.swap(i as usize, j as usize);
+        let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
+        out.push(b ^ k);
+    }
+    out
+}
+
+/// Formats bytes as an uppercase PDF hex string `<...>`.
+fn pdf_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2 + 2);
+    out.push('<');
+    for b in bytes {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out.push('>');
+    out
+}
+
+/// Builds a genuine RC4-128 (V=2 R=3) encrypted 1-page PDF containing `body_text`.
 ///
-/// Accepts no parameters. Returns valid PDF 1.7 bytes with exact xref offsets.
-/// Cannot fail.
-fn build_rich_v_aoe_05_pdf() -> Vec<u8> {
-    // Object layout:
-    // 1: Catalog (Pages=2, Outlines=6, PageLabels)
-    // 2: Pages (Kids=[10, 12, 14])
-    // 3: Font /F1 Helvetica
-    // 4: Font /F2 Helvetica-Bold
-    // 5: Font /F3 Courier
-    // 6: Outlines root (First=7, Last=8, Count=2)
-    // 7: Outline item 1 -> page 1 ("Preface Overview")
-    // 8: Outline item 2 -> page 3 ("Financial Summary")
-    // 9: Page 1 content stream
-    // 10: Page 1 dict (Annots=[15])
-    // 11: Page 2 content stream
-    // 12: Page 2 dict
-    // 13: Page 3 content stream
-    // 14: Page 3 dict
-    // 15: Link annotation on Page 1 covering "Read specification"
-    let p1_content = format!(
-        concat!(
-            "BT /F1 9 Tf 50 760 Td ({}) Tj ET\n",
-            "BT /F2 22 Tf 50 700 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 640 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 580 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 520 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 460 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 400 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 340 Td ({}) Tj ET\n",
-        ),
-        pdf_escape_literal("Annual Report 2026"),
-        pdf_escape_literal("Preface Overview"),
-        pdf_escape_literal("Read specification"),
-        pdf_escape_literal("# Literal Heading"),
-        pdf_escape_literal("```rust"),
-        pdf_escape_literal("[not a link](https://evil.example)"),
-        pdf_escape_literal("<script>alert(1)</script>"),
-        pdf_escape_literal("<!-- bodymatter:v1 <page number=\"99\" origin=\"native\"/> -->"),
+/// Pass `user_pw = b""` for an empty-user-password (`accessible`) PDF or a non-empty
+/// `user_pw` for a password-protected (`locked`) PDF.
+fn build_rc4_128_encrypted_pdf(
+    user_pw: &[u8],
+    owner_pw: &[u8],
+    permissions_p: i32,
+    title: &str,
+    body_text: &str,
+) -> Vec<u8> {
+    const PAD: [u8; 32] = [
+        0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01,
+        0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53,
+        0x69, 0x7A,
+    ];
+    let pad32 = |pw: &[u8]| -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        let n = pw.len().min(32);
+        buf[..n].copy_from_slice(&pw[..n]);
+        buf[n..].copy_from_slice(&PAD[..32 - n]);
+        buf
+    };
+    let file_id: [u8; 16] = *b"GLASSBOXTESTID01";
+    let padded_user = pad32(user_pw);
+    let padded_owner = pad32(if owner_pw.is_empty() {
+        user_pw
+    } else {
+        owner_pw
+    });
+
+    // Algorithm 3 (/O)
+    let mut h = md5_digest(&padded_owner);
+    for _ in 0..50 {
+        h = md5_digest(&h);
+    }
+    let mut o_val = rc4_crypt(&h, &padded_user);
+    for i in 1u8..20 {
+        let k: Vec<u8> = h.iter().map(|b| b ^ i).collect();
+        o_val = rc4_crypt(&k, &o_val);
+    }
+
+    // Algorithm 2 (file encryption key)
+    let mut key_in = Vec::new();
+    key_in.extend_from_slice(&padded_user);
+    key_in.extend_from_slice(&o_val);
+    key_in.extend_from_slice(&permissions_p.to_le_bytes());
+    key_in.extend_from_slice(&file_id);
+    let mut enc_key = md5_digest(&key_in);
+    for _ in 0..50 {
+        enc_key = md5_digest(&enc_key);
+    }
+
+    // Algorithm 5 (/U)
+    let mut u_in = Vec::new();
+    u_in.extend_from_slice(&PAD);
+    u_in.extend_from_slice(&file_id);
+    let u_hash = md5_digest(&u_in);
+    let mut u_val = rc4_crypt(&enc_key, &u_hash);
+    for i in 1u8..20 {
+        let k: Vec<u8> = enc_key.iter().map(|b| b ^ i).collect();
+        u_val = rc4_crypt(&k, &u_val);
+    }
+    u_val.extend_from_slice(&[0u8; 16]);
+
+    let encrypt_obj = |obj_num: u32, plaintext: &[u8]| -> Vec<u8> {
+        let mut obj_key_in = Vec::with_capacity(21);
+        obj_key_in.extend_from_slice(&enc_key);
+        obj_key_in.extend_from_slice(&obj_num.to_le_bytes()[..3]);
+        obj_key_in.extend_from_slice(&[0, 0]);
+        let obj_key = md5_digest(&obj_key_in);
+        rc4_crypt(&obj_key, plaintext)
+    };
+
+    // Objects:
+    // 1: Catalog, 2: Pages, 3: Font, 4: Page, 5: Encrypted Content stream, 6: Encrypted Info, 7: Encrypt dict
+    let plain_stream = format!(
+        "BT /F1 14 Tf 50 700 Td ({}) Tj ET",
+        pdf_escape_literal(body_text)
     );
+    let enc_stream = encrypt_obj(5, plain_stream.as_bytes());
+    let enc_title = encrypt_obj(6, title.as_bytes());
 
-    let p2_content = concat!(
-        "BT /F1 9 Tf 50 760 Td (Annual Report 2026) Tj ET\n",
-        "BT /F2 12 Tf 50 650 Td (Metric) Tj ET\n",
-        "BT /F2 12 Tf 220 650 Td (Region) Tj ET\n",
-        "BT /F2 12 Tf 390 650 Td (Value) Tj ET\n",
-        "BT /F1 12 Tf 50 625 Td (Revenue) Tj ET\n",
-        "BT /F1 12 Tf 220 625 Td (North) Tj ET\n",
-        "BT /F1 12 Tf 390 625 Td (120) Tj ET\n",
-        "BT /F1 12 Tf 50 600 Td (Margin) Tj ET\n",
-        "BT /F1 12 Tf 220 600 Td (South) Tj ET\n",
-        "BT /F1 12 Tf 390 600 Td (45) Tj ET\n",
-    )
-    .to_owned();
+    let mut stream_obj = format!("<< /Length {} >>\nstream\n", enc_stream.len()).into_bytes();
+    stream_obj.extend_from_slice(&enc_stream);
+    stream_obj.extend_from_slice(b"\nendstream");
 
-    let p3_content = format!(
-        concat!(
-            "BT /F1 9 Tf 50 760 Td ({}) Tj ET\n",
-            "BT /F2 18 Tf 50 700 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 640 Td ({}) Tj ET\n",
-            "BT /F3 11 Tf 50 560 Td ({}) Tj ET\n",
-            "BT /F3 11 Tf 50 542 Td ({}) Tj ET\n",
-            "BT /F3 11 Tf 50 524 Td ({}) Tj ET\n",
-        ),
-        pdf_escape_literal("Annual Report 2026"),
-        pdf_escape_literal("Financial Summary"),
-        pdf_escape_literal("Quarterly findings confirm steady expansion across all regions."),
-        pdf_escape_literal("fn ok() -> i32 {"),
-        pdf_escape_literal("    // ``` fence inside code"),
-        pdf_escape_literal("    42 }"),
-    );
-
-    let resources = "<< /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >>";
     let objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /PageLabels << /Nums [ 0 << /S /r /St 1 >> 2 << /S /D /St 1 >> ] >> >>".to_vec(),
-        b"<< /Type /Pages /Kids [10 0 R 12 0 R 14 0 R] /Count 3 >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec(),
-        b"<< /Type /Outlines /First 7 0 R /Last 8 0 R /Count 2 >>".to_vec(),
-        b"<< /Title (Preface Overview) /Parent 6 0 R /Next 8 0 R /Dest [10 0 R /XYZ 0 720 0] >>".to_vec(),
-        b"<< /Title (Financial Summary) /Parent 6 0 R /Prev 7 0 R /Dest [14 0 R /XYZ 0 720 0] >>".to_vec(),
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        stream_obj,
+        format!("<< /Title {} >>", pdf_hex(&enc_title)).into_bytes(),
         format!(
-            "<< /Length {} >>\nstream\n{p1_content}endstream",
-            p1_content.len()
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 9 0 R /Annots [15 0 R] >>"
-        )
-        .into_bytes(),
-        format!(
-            "<< /Length {} >>\nstream\n{p2_content}endstream",
-            p2_content.len()
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 11 0 R >>"
-        )
-        .into_bytes(),
-        format!(
-            "<< /Length {} >>\nstream\n{p3_content}endstream",
-            p3_content.len()
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 13 0 R >>"
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Annot /Subtype /Link /Rect [45 635 210 658] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
-            pdf_escape_literal("https://example.com/spec v1 (draft).pdf")
+            "<< /Filter /Standard /V 2 /R 3 /Length 128 /P {permissions_p} /O {} /U {} >>",
+            pdf_hex(&o_val),
+            pdf_hex(&u_val)
         )
         .into_bytes(),
     ];
 
-    let mut raw = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
     let mut offsets = vec![0usize];
-    for (idx, obj) in objects.iter().enumerate() {
-        offsets.push(raw.len());
-        raw.extend(format!("{} 0 obj\n", idx + 1).into_bytes());
-        raw.extend(obj);
-        raw.extend(b"\nendobj\n");
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
     }
-    let xref = raw.len();
-    raw.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
-    for offset in &offsets[1..] {
-        raw.extend(format!("{offset:010} 00000 n \n").into_bytes());
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
-    raw.extend(
+    pdf.extend_from_slice(
         format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len()
+            "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R /Encrypt 7 0 R /ID [{} {}] >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len(),
+            pdf_hex(&file_id),
+            pdf_hex(&file_id)
         )
-        .into_bytes(),
+        .as_bytes(),
     );
-    raw
+    pdf
 }
 
-/// Computes the exact upstream `liteparse::stages::project` baseline spatial text
-/// for `target_pages` of `pdf_bytes`.
-///
-/// Accepts raw PDF bytes and optional 1-based target page slice. Returns
-/// `(page_number, spatial_text)` pairs in source order. Panics on PDFium open
-/// or extraction failure.
-fn liteparse_spatial_baseline(
-    pdf_bytes: &[u8],
-    target_pages: Option<&[u32]>,
-) -> Vec<(usize, String)> {
-    use liteparse::{extract::ExtractionOutputOptions, stages, types::PdfInput};
+/// Builds a valid PDF 1.5 using compressed `/ObjStm` and `/XRef` streams.
+fn build_compressed_objstm_pdf(text: &str) -> Vec<u8> {
+    // Compressed non-stream objects: 1 (Catalog), 2 (Pages), 3 (Font), 4 (Page), 6 (Info).
+    // Uncompressed stream object: 5 (Content stream).
+    // ObjStm: 7, XRef stream: 8.
+    let compressed_objs: &[(usize, &[u8])] = &[
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (
+            2,
+            b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        ),
+        (
+            3,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+        (
+            4,
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+        ),
+        (6, b"<< /Title (Compressed ObjStm Fixture) >>"),
+    ];
 
-    let input = PdfInput::Bytes(pdf_bytes.to_vec());
-    let library = stages::Library::init();
-    let document = stages::open(&library, &input, None, &[]).expect("open baseline pdf");
-    let max_pages = target_pages.map_or(usize::MAX, <[u32]>::len);
-    let extracted = stages::extract(
-        &document,
-        &stages::ExtractRequest {
-            target_pages,
-            max_pages,
-            extract_links: true,
-            output: ExtractionOutputOptions {
-                continue_on_page_error: true,
-                emit_word_boxes: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .expect("extract baseline pdf");
-    drop(document);
-    stages::project(extracted.pages)
-        .into_iter()
-        .map(|page| (page.page_number, page.text))
-        .collect()
+    let mut header_tokens = Vec::new();
+    let mut bodies = Vec::new();
+    for &(obj_num, body) in compressed_objs {
+        header_tokens.push(format!("{obj_num} {}", bodies.len()));
+        bodies.extend_from_slice(body);
+        bodies.push(b'\n');
+    }
+    let header_str = format!("{}\n", header_tokens.join(" "));
+    let mut objstm_plain = header_str.as_bytes().to_vec();
+    objstm_plain.extend_from_slice(&bodies);
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&objstm_plain).unwrap();
+    let objstm_flate = enc.finish().unwrap();
+
+    let content_body = format!(
+        "BT /F1 14 Tf 50 700 Td ({}) Tj ET",
+        pdf_escape_literal(text)
+    );
+
+    let mut pdf = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let off_5 = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{content_body}\nendstream\nendobj\n",
+            content_body.len()
+        )
+        .as_bytes(),
+    );
+
+    let off_7 = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "7 0 obj\n<< /Type /ObjStm /N {} /First {} /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_objs.len(),
+            header_str.len(),
+            objstm_flate.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&objstm_flate);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let off_8 = pdf.len();
+    // Build XRef entries 0..9 with /W [1 4 2]
+    let mut xref_raw = Vec::new();
+    let mut push_entry = |kind: u8, f2: u32, f3: u16| {
+        xref_raw.push(kind);
+        xref_raw.extend_from_slice(&f2.to_be_bytes());
+        xref_raw.extend_from_slice(&f3.to_be_bytes());
+    };
+    push_entry(0, 0, 65535); // 0
+    push_entry(2, 7, 0); // 1 -> ObjStm 7 idx 0
+    push_entry(2, 7, 1); // 2 -> ObjStm 7 idx 1
+    push_entry(2, 7, 2); // 3 -> ObjStm 7 idx 2
+    push_entry(2, 7, 3); // 4 -> ObjStm 7 idx 3
+    push_entry(1, off_5 as u32, 0); // 5 -> uncompressed
+    push_entry(2, 7, 4); // 6 -> ObjStm 7 idx 4
+    push_entry(1, off_7 as u32, 0); // 7 -> ObjStm itself
+    push_entry(1, off_8 as u32, 0); // 8 -> XRef stream itself
+
+    let mut enc_xref = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc_xref.write_all(&xref_raw).unwrap();
+    let xref_flate = enc_xref.finish().unwrap();
+
+    pdf.extend_from_slice(
+        format!(
+            "8 0 obj\n<< /Type /XRef /Size 9 /W [1 4 2] /Root 1 0 R /Info 6 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+            xref_flate.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&xref_flate);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(format!("startxref\n{off_8}\n%%EOF\n").as_bytes());
+    pdf
 }
 
-/// Verifies V-AOE-05 full-document native rich PDF Markdown projection:
-/// - spatial `ContentUnit.text` matches `stages::project` baseline verbatim;
-/// - `/PageLabels`, physical page ordinals, and `origin="native"` survive;
-/// - authentic headings (including outline-backed), context-escaped spaced/parenthesized
-///   hyperlinks, GFM pipe tables, and collision-safe code fences are emitted;
-/// - hostile literals (`#`, ```` ``` ````, `[not a link](...)`, `<script>`,
-///   `<!-- bodymatter:v1 ... -->`) are escaped and never forge markup or markers;
-/// - `--no-markers` strips only trusted `bodymatter:v1` comments.
+/// Verifies ADR-002 digital, verified blank, suspect annotated blank, mixed-scan (page 4 of 5,
+/// labels `i,ii,iii,iv,1`), clean subset, all-scanned, `--no-markers`, and text outputs (`V-PWA-02`).
 #[test]
-fn pdf_rich_markdown_preserves_headings_links_tables_labels_spatial_text_and_escapes_hostile_literals()
- {
-    use glassbox_inspect::extract_output;
-    use glassbox_inspect::reports::ContentOrigin;
+fn pdf_digital_blank_suspect_blank_mixed_subset_and_all_scanned_follow_adr002() {
+    let dir = scratch("adr002-full");
 
-    let directory = scratch("rich-v-aoe-05");
-    let path = directory.join("rich.pdf");
-    let pdf_bytes = build_rich_v_aoe_05_pdf();
-    std::fs::write(&path, &pdf_bytes).unwrap();
+    // 1. Digital + verified blank + suspect annotated blank (absent /Contents WITH /AP).
+    let blank_vs_suspect = build_custom_pdf(
+        &[
+            PageSpec::Digital(&["Verified digital page one."]),
+            PageSpec::VerifiedBlank,
+            PageSpec::SuspectAnnotatedBlank,
+        ],
+        Some("0 << /S /r /St 1 >>"),
+        Some("<< /Title (Blank Check) >>"),
+        b"",
+    );
+    let bvs_path = dir.join("blank_vs_suspect.pdf");
+    std::fs::write(&bvs_path, &blank_vs_suspect).unwrap();
 
-    let baseline = liteparse_spatial_baseline(&pdf_bytes, None);
-    let output = extract_output(
-        &path,
+    let bvs_out = extract_output(&bvs_path, &ExtractOptions::default());
+    let bvs = &bvs_out.report;
+    assert_eq!(bvs.status, OperationStatus::Partial);
+    assert_eq!(bvs.completeness, Completeness::Partial);
+    assert_eq!(bvs.pdf_page_count(), Some(3));
+    assert_eq!(bvs.pdf_pages_needing_ocr(), Some(vec![3]));
+    assert_eq!(bvs.selection.returned_indices, vec![1, 2, 3]);
+
+    // Unit 1: digital
+    assert_eq!(bvs.content.units[0].unit, NativeUnit::PhysicalPage);
+    assert_eq!(bvs.content.units[0].unit_index, 1);
+    assert_eq!(bvs.content.units[0].source_part.as_deref(), Some("page 1"));
+    assert_eq!(bvs.content.units[0].label.as_deref(), Some("i"));
+    assert_eq!(bvs.content.units[0].status, None);
+    assert_eq!(
+        bvs.content.units[0].provenance[0].origin,
+        ContentOrigin::Native
+    );
+    assert!(
+        bvs.content.units[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Verified digital page one.")
+    );
+
+    // Unit 2: verified blank -> status == Blank, text == "", completeness == Exact, ordinary native marker
+    assert_eq!(bvs.content.units[1].unit_index, 2);
+    assert_eq!(bvs.content.units[1].label.as_deref(), Some("ii"));
+    assert_eq!(bvs.content.units[1].status, Some(ContentUnitStatus::Blank));
+    assert_eq!(bvs.content.units[1].text.as_deref(), Some(""));
+    assert_eq!(bvs.content.units[1].completeness, Completeness::Exact);
+    assert_eq!(
+        bvs.content.units[1].provenance[0].origin,
+        ContentOrigin::Native
+    );
+
+    // Unit 3: suspect annotated blank -> MUST NOT be classified as Blank; must be OcrNeeded!
+    assert_eq!(bvs.content.units[2].unit_index, 3);
+    assert_eq!(bvs.content.units[2].label.as_deref(), Some("iii"));
+    assert_ne!(bvs.content.units[2].status, Some(ContentUnitStatus::Blank));
+    assert_eq!(
+        bvs.content.units[2].status,
+        Some(ContentUnitStatus::OcrNeeded)
+    );
+    assert_eq!(bvs.content.units[2].text, None);
+    assert!(bvs.content.units[2].rows.is_empty());
+    assert!(bvs.content.units[2].provenance.is_empty());
+    assert_eq!(bvs.content.units[2].completeness, Completeness::Partial);
+    assert!(bvs.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+            && d.unit_index == Some(3)
+    }));
+
+    // Clean slice covering only pages 1-2 (digital + verified blank) -> Complete, pages_needing_ocr == [].
+    let clean_blank_slice = extract_output(
+        &bvs_path,
         &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 1, end: 2 }],
             },
             ..ExtractOptions::default()
         },
     );
-    let report = &output.report;
-    assert_eq!(report.status, OperationStatus::Complete);
-    assert_eq!(report.metadata.status, OperationStatus::Complete);
-    assert_eq!(report.content.units.len(), 3);
+    assert_eq!(clean_blank_slice.report.status, OperationStatus::Complete);
+    assert_eq!(clean_blank_slice.report.completeness, Completeness::Partial);
+    assert_eq!(clean_blank_slice.report.pdf_page_count(), Some(3));
+    assert_eq!(
+        clean_blank_slice.report.pdf_pages_needing_ocr(),
+        Some(vec![])
+    );
+    let clean_blank_md = clean_blank_slice.render_markdown_full(true, true);
+    assert!(
+        clean_blank_md
+            .contains(r#"<!-- bodymatter:v1 <page number="2" label="ii" origin="native"/> -->"#),
+        "verified blank must emit ordinary native marker:\n{clean_blank_md}"
+    );
+    assert!(!clean_blank_md.contains("ocr_needed"));
 
-    // Physical page numbers, `/PageLabels`, `origin`, and spatial `stages::project` parity.
-    let expected_labels = [Some("i"), Some("ii"), Some("1")];
-    for (idx, unit) in report.content.units.iter().enumerate() {
-        assert_eq!(unit.unit_index, (idx + 1) as u64);
-        assert_eq!(unit.label.as_deref(), expected_labels[idx]);
-        assert_eq!(unit.provenance[0].origin, ContentOrigin::Native);
-        assert_eq!(
-            (
-                unit.unit_index as usize,
-                unit.text.as_deref().unwrap_or("").to_owned()
-            ),
-            baseline[idx],
-            "spatial ContentUnit.text must match stages::project baseline on page {}",
-            idx + 1
+    // 2. Mixed 5-page PDF: physical page 4 scanned, labels `i, ii, iii, iv, 1`.
+    let mixed = build_custom_pdf(
+        &[
+            PageSpec::Digital(&["Front matter page one."]),
+            PageSpec::Digital(&["Front matter page two."]),
+            PageSpec::Digital(&["Front matter page three."]),
+            PageSpec::Scanned,
+            PageSpec::Digital(&["Main body page five."]),
+        ],
+        Some("0 << /S /r /St 1 >> 4 << /S /D /St 1 >>"),
+        None,
+        b"",
+    );
+    let mixed_path = dir.join("mixed_5p.pdf");
+    std::fs::write(&mixed_path, &mixed).unwrap();
+
+    let full_out = extract_output(&mixed_path, &ExtractOptions::default());
+    let full = &full_out.report;
+    assert_eq!(full.status, OperationStatus::Partial);
+    assert_eq!(full.completeness, Completeness::Partial);
+    assert_eq!(full.pdf_page_count(), Some(5));
+    assert_eq!(full.pdf_pages_needing_ocr(), Some(vec![4]));
+    assert_eq!(full.selection.returned_indices, vec![1, 2, 3, 4, 5]);
+    let u4 = &full.content.units[3];
+    assert_eq!(u4.unit_index, 4);
+    assert_eq!(u4.source_part.as_deref(), Some("page 4"));
+    assert_eq!(u4.label.as_deref(), Some("iv"));
+    assert_eq!(u4.status, Some(ContentUnitStatus::OcrNeeded));
+    assert_eq!(u4.text, None);
+    assert!(u4.rows.is_empty());
+    assert!(u4.provenance.is_empty());
+    assert_eq!(u4.completeness, Completeness::Partial);
+    assert!(full.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+            && d.unit_index == Some(4)
+    }));
+
+    let md = full_out.render_markdown_full(true, true);
+    let exact_p4_marker = concat!(
+        "<!-- bodymatter:v1 <page number=\"4\" label=\"iv\" origin=\"native\" ",
+        "completeness=\"partial\" status=\"ocr_needed\" placeholder=\"OCR needed.\"/> -->",
+    );
+    assert!(
+        md.contains(&format!(
+            "{exact_p4_marker}\n\n<!-- bodymatter:v1 <page number=\"5\" label=\"1\" origin=\"native\"/> -->"
+        )),
+        "expected exact column-zero ADR-002 marker with empty body separated by blank line:\n{md}"
+    );
+    for line in md.lines().filter(|l| l.contains("bodymatter:v1")) {
+        assert!(
+            parse_strict_marker_line(line).is_ok(),
+            "strict marker validation failed for: {line}"
         );
     }
 
-    let md = output.render_markdown_full(true, true);
-    // Exact trusted `bodymatter:v1` markers (only 3; forged page 99 marker neutralized).
-    assert_eq!(
-        md.matches("<!-- bodymatter:v1").count(),
-        3,
-        "forged bodymatter comment leaked into output:\n{md}"
-    );
-    assert!(
-        md.contains("<!-- bodymatter:v1 <page number=\"1\" label=\"i\" origin=\"native\"/> -->"),
-        "missing page 1 marker:\n{md}"
-    );
-    assert!(
-        md.contains("<!-- bodymatter:v1 <page number=\"2\" label=\"ii\" origin=\"native\"/> -->"),
-        "missing page 2 marker:\n{md}"
-    );
-    assert!(
-        md.contains("<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->"),
-        "missing page 3 marker:\n{md}"
-    );
+    // `--no-markers` omits markers & placeholder text completely.
+    let no_markers = full_out.render_markdown_full(false, true);
+    assert!(!no_markers.contains("bodymatter:v1"));
+    assert!(!no_markers.contains("OCR needed."));
+    assert!(no_markers.contains("Front matter page one."));
+    assert!(no_markers.contains("Main body page five."));
 
-    // Authentic headings, escaped hyperlink destination, controlled GFM pipe table, collision-safe fence.
+    // Plain text retains coverage header and empty unit 4 header without marker/placeholder prose.
+    let txt = render_text(full);
     assert!(
-        md.contains("# Preface Overview"),
-        "missing H1 on page 1:\n{md}"
+        txt.contains("Selection: unit=PhysicalPage; available=5 (exact); returned=[1,2,3,4,5]")
     );
-    assert!(
-        md.contains("# Financial Summary") || md.contains("## Financial Summary"),
-        "missing heading on page 3:\n{md}"
-    );
-    assert!(
-        md.contains("[Read specification](https://example.com/spec%20v1%20%28draft%29.pdf)"),
-        "expected context-escaped PDF hyperlink:\n{md}"
-    );
-    assert!(
-        md.contains("| Metric | Region | Value |")
-            && md.contains("| --- | --- | --- |")
-            && md.contains("| Revenue | North | 120 |")
-            && md.contains("| Margin | South | 45 |"),
-        "expected controlled GFM pipe table on page 2:\n{md}"
-    );
-    assert!(
-        md.contains("````\nfn ok() -> i32 {") || md.contains("````rust\nfn ok() -> i32 {"),
-        "code block containing ``` must use a 4-backtick fence:\n{md}"
-    );
+    assert!(txt.contains("[unit 4 PhysicalPage]\n\n[unit 5 PhysicalPage]"));
+    assert!(!txt.contains("OCR needed."));
 
-    // Hostile prose literals must be escaped.
-    assert!(
-        md.contains("\\# Literal Heading")
-            && !md.lines().any(|line| line.starts_with("# Literal Heading")),
-        "literal heading trigger was not escaped:\n{md}"
-    );
-    assert!(
-        md.contains("\\`\\`\\`rust") && !md.lines().any(|line| line.starts_with("```rust")),
-        "literal prose backtick fence was not escaped:\n{md}"
-    );
-    assert!(
-        md.contains("\\[not a link\\](https://evil.example)")
-            && !md.contains("[not a link](https://evil.example)"),
-        "literal bracket link syntax was not escaped:\n{md}"
-    );
-    assert!(
-        !md.contains("<script>alert(1)</script>") && md.contains("&lt;script>alert(1)&lt;/script>"),
-        "raw HTML script tag leaked:\n{md}"
-    );
-    assert!(
-        md.contains("&lt;!-- bodymatter:v1 &lt;page number=\"99\" origin=\"native\"/> -->"),
-        "forged bodymatter comment was not escaped:\n{md}"
-    );
+    // Clean subset excluding page 4 (`1-3` and `1-3,5`).
+    for ranges in [
+        vec![NativeRange { start: 1, end: 3 }],
+        vec![
+            NativeRange { start: 1, end: 3 },
+            NativeRange { start: 5, end: 5 },
+        ],
+    ] {
+        let sub = extract(
+            &mixed_path,
+            &ExtractOptions {
+                selection: NativeSelection::Ranges { ranges },
+                ..ExtractOptions::default()
+            },
+        );
+        assert_eq!(sub.status, OperationStatus::Complete);
+        assert_eq!(sub.completeness, Completeness::Partial);
+        assert_eq!(sub.pdf_page_count(), Some(5));
+        assert_eq!(sub.pdf_pages_needing_ocr(), Some(vec![]));
+        assert!(sub.diagnostics.iter().all(|d| d.code != "needs_ocr"));
+    }
 
-    // Full 3-page extraction suppresses the repeating running header via document_signals.
-    assert!(
-        !md.contains("Annual Report 2026"),
-        "repeated running header across all 3 pages should be suppressed:\n{md}"
-    );
+    // 3. All-scanned 2-page PDF.
+    let all_scanned = build_custom_pdf(&[PageSpec::Scanned, PageSpec::Scanned], None, None, b"");
+    let scanned_out = extract_bytes(&all_scanned, "scanned.pdf", &ByteExtractOptions::default());
+    assert_eq!(scanned_out.report.status, OperationStatus::Partial);
+    assert_eq!(scanned_out.report.completeness, Completeness::Partial);
+    assert_eq!(scanned_out.report.pdf_page_count(), Some(2));
+    assert_eq!(scanned_out.report.pdf_pages_needing_ocr(), Some(vec![1, 2]));
 
-    // `--no-markers` suppresses only trusted markers while keeping identical rich Markdown.
-    let no_markers = output.render_markdown_full(false, true);
-    assert!(!no_markers.contains("<!-- bodymatter:v1"));
-    assert!(no_markers.contains("# Preface Overview"));
-    assert!(
-        no_markers
-            .contains("[Read specification](https://example.com/spec%20v1%20%28draft%29.pdf)")
-    );
-    assert!(no_markers.contains("| Metric | Region | Value |"));
-    assert!(no_markers.contains("\\# Literal Heading"));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Verifies V-AOE-05 subset page selection (`--pages 3` and `--pages 2-3`) and
-/// `--max-chars` budgeting: physical page ordinals, `/PageLabels`, `origin`,
-/// outline-backed headings, and spatial text parity survive subset selection,
-/// while `document_signals` runs once over the admitted pages.
+/// Verifies ADR-003 contentless metadata-only inspection (`V-PWA-03`):
+/// - verified page count, effective version (`/Version`), allowlisted `/Info` + 1024-char clipping,
+///   inherited `/MediaBox`, `/Rotate`, `/UserUnit` scaling, `/PageLabels` (and malformed labels warning),
+/// - independent `readiness.encrypted`: `none`, `accessible` (empty user password), `locked` (password-protected),
+/// - locked PDF preserves verified facts, omits inaccessible facts, leaks ZERO body sentinel,
+/// - malformed PDF and cyclic `/Pages` tree fail as parse errors (distinguished from `locked`),
+/// - compressed PDF 1.5 `/ObjStm` + `/XRef` works within bounds on inspect and extract.
 #[test]
-fn pdf_subset_selection_preserves_physical_page_identity_signals_and_limits() {
-    use glassbox_inspect::extract_output;
-    use glassbox_inspect::reports::{Completeness, ContentOrigin, NativeRange, NativeSelection};
+fn pdf_contentless_metadata_inspection_encryption_geometry_cycles_and_objstm() {
+    let dir = scratch("v-pwa-03-meta");
 
-    let directory = scratch("subset-v-aoe-05");
-    let path = directory.join("rich.pdf");
-    let pdf_bytes = build_rich_v_aoe_05_pdf();
-    std::fs::write(&path, &pdf_bytes).unwrap();
+    // 1. Inherited geometry, `/Rotate 90`, `/UserUnit 2.0`, `/Version /1.7` override, and malformed `/PageLabels`.
+    let geom_pdf = {
+        let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = vec![0usize];
+        let mut push_obj = |body: &[u8]| {
+            let n = offsets.len();
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        // 1: Catalog with /Version /1.7 and malformed /PageLabels (/Nums has odd count / bad entry)
+        push_obj(
+            b"<< /Type /Catalog /Version /1.7 /Pages 2 0 R /PageLabels << /Nums [ 0 << /S /r >> (bad_entry) ] >> >>",
+        );
+        // 2: Pages inheriting MediaBox [0 0 600 800] and Rotate 90
+        push_obj(
+            b"<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 /MediaBox [0 0 600 800] /Rotate 90 >>",
+        );
+        // 3: Info with allowlisted fields
+        push_obj(
+            b"<< /Title (Geometry Spec) /Author (Frank) /Subject (V-PWA-03) /Producer (PureRustTest) >>",
+        );
+        // 4: Page 1 inherits MediaBox & Rotate 90
+        push_obj(b"<< /Type /Page /Parent 2 0 R >>");
+        // 5: Page 2 overrides UserUnit 2.0 and Rotate 0 (effective 1200 x 1600 points)
+        push_obj(b"<< /Type /Page /Parent 2 0 R /Rotate 0 /UserUnit 2.0 >>");
 
-    // Single-page subset `--pages 3`: physical ordinal 3, label "1", outline heading intact.
-    let page3_baseline = liteparse_spatial_baseline(&pdf_bytes, Some(&[3]));
-    let page3_out = extract_output(
-        &path,
-        &ExtractOptions {
-            selection: NativeSelection::Ranges {
-                ranges: vec![NativeRange { start: 3, end: 3 }],
-            },
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    let page3 = &page3_out.report;
-    assert_eq!(page3.status, OperationStatus::Complete);
-    assert_eq!(page3.content.units.len(), 1);
-    assert_eq!(page3.content.units[0].unit_index, 3);
-    assert_eq!(page3.content.units[0].label.as_deref(), Some("1"));
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    };
+    let geom_meta = inspect_bytes(&geom_pdf, "geom.pdf", &ByteInspectOptions::default());
     assert_eq!(
-        page3.content.units[0].provenance[0].origin,
-        ContentOrigin::Native
+        geom_meta.metadata.encryption,
+        EncryptionStatus::NotEncrypted
     );
+    assert_eq!(geom_meta.metadata.text_layer, TextLayerStatus::Unknown);
     assert_eq!(
-        page3.content.units[0].text.as_deref(),
-        Some(page3_baseline[0].1.as_str())
+        geom_meta.metadata.ocr_recommended,
+        OcrRecommendation::Unknown
     );
-    let page3_md = page3_out.render_markdown_full(true, true);
+    assert_eq!(geom_meta.metadata.native_page_signals.len(), 2);
+    // Page 1: MediaBox 600x800 rotated 90 degrees -> 800x600 points, 1 quarter-turn.
+    let p1_sig = &geom_meta.metadata.native_page_signals[0];
+    assert_eq!(p1_sig.rotation_quarter_turns, Some(1));
+    assert_eq!(p1_sig.width_points, Some(800.0));
+    assert_eq!(p1_sig.height_points, Some(600.0));
+    // Page 2: MediaBox 600x800 * UserUnit 2.0, Rotate 0 -> 1200x1600 points.
+    let p2_sig = &geom_meta.metadata.native_page_signals[1];
+    assert_eq!(p2_sig.rotation_quarter_turns, Some(0));
+    assert_eq!(p2_sig.width_points, Some(1200.0));
+    assert_eq!(p2_sig.height_points, Some(1600.0));
     assert!(
-        page3_md
-            .contains("<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->"),
-        "subset page 3 marker drifted:\n{page3_md}"
+        geom_meta
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "pdf_page_labels_malformed"),
+        "expected malformed /PageLabels warning: {:?}",
+        geom_meta.metadata.diagnostics
     );
-    assert!(
-        page3_md.contains("# Financial Summary") || page3_md.contains("## Financial Summary"),
-        "outline heading missing on subset page 3:\n{page3_md}"
+    let geom_v3 = geom_meta.to_v3(false);
+    assert_eq!(geom_v3.readiness.encrypted, "none");
+    assert_eq!(geom_v3.readiness.text_layer, "unknown");
+    assert_eq!(geom_v3.readiness.ocr, "unknown");
+    assert_eq!(geom_v3.description.title.as_deref(), Some("Geometry Spec"));
+    assert_eq!(geom_v3.structure.counts.get("pages"), Some(&2));
+    assert_eq!(
+        geom_v3
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.uniform_page_size),
+        Some(false)
     );
-    // On a 1-page admitted subset, cross-page repetition does not trigger, confirming
-    // document_signals runs over the admitted pages while physical identity stays stable.
-    assert!(
-        page3_md.contains("Annual Report 2026"),
-        "expected single-page subset signals to retain non-repeating header line:\n{page3_md}"
+    // Verify effective version override (/Version /1.7) on extraction summary too.
+    let geom_path = dir.join("geom.pdf");
+    std::fs::write(&geom_path, &geom_pdf).unwrap();
+    let geom_legacy = extract_transitional(&geom_path, &InspectOptions::default());
+    assert_eq!(
+        geom_legacy
+            .pdf
+            .as_ref()
+            .and_then(|p| p.metadata.version.as_deref()),
+        Some("1.7")
     );
 
-    // Multi-page subset `--pages 2-3`: document_signals runs once across pages 2..=3.
-    let subset23_baseline = liteparse_spatial_baseline(&pdf_bytes, Some(&[2, 3]));
-    let subset23_out = extract_output(
-        &path,
-        &ExtractOptions {
-            selection: NativeSelection::Ranges {
-                ranges: vec![NativeRange { start: 2, end: 3 }],
-            },
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
+    // 2. Empty-user-password RC4-128 PDF -> readiness.encrypted == "accessible", body sentinel NOT leaked in inspect.
+    let accessible_sentinel = "ACCESSIBLE_PROSE_SENTINEL_3141";
+    let accessible_pdf = build_rc4_128_encrypted_pdf(
+        b"",
+        b"owner-only",
+        -4,
+        "Accessible Title",
+        accessible_sentinel,
     );
-    let subset23 = &subset23_out.report;
-    assert_eq!(subset23.status, OperationStatus::Complete);
-    assert_eq!(subset23.content.units.len(), 2);
-    assert_eq!(subset23.content.units[0].unit_index, 2);
-    assert_eq!(subset23.content.units[0].label.as_deref(), Some("ii"));
-    assert_eq!(subset23.content.units[1].unit_index, 3);
-    assert_eq!(subset23.content.units[1].label.as_deref(), Some("1"));
-    assert_eq!(
-        subset23.content.units[0].text.as_deref(),
-        Some(subset23_baseline[0].1.as_str())
+    let accessible_meta = inspect_bytes(
+        &accessible_pdf,
+        "accessible.pdf",
+        &ByteInspectOptions::default(),
     );
     assert_eq!(
-        subset23.content.units[1].text.as_deref(),
-        Some(subset23_baseline[1].1.as_str())
+        accessible_meta.metadata.encryption,
+        EncryptionStatus::EncryptedAccessible
     );
-    let subset23_md = subset23_out.render_markdown_full(true, true);
-    assert!(
-        subset23_md
-            .contains("<!-- bodymatter:v1 <page number=\"2\" label=\"ii\" origin=\"native\"/> -->")
-            && subset23_md.contains(
-                "<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\"/> -->"
-            ),
-        "subset 2-3 markers drifted:\n{subset23_md}"
+    assert_eq!(
+        accessible_meta.metadata.extraction_support,
+        SupportStatus::Supported
     );
-    assert!(
-        subset23_md.contains("| Metric | Region | Value |"),
-        "table missing in subset 2-3:\n{subset23_md}"
+    let acc_v3 = accessible_meta.to_v3(false);
+    assert_eq!(acc_v3.readiness.encrypted, "accessible");
+    assert_eq!(acc_v3.structure.counts.get("pages"), Some(&1));
+    assert_eq!(
+        acc_v3
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.security_handler_revision),
+        Some(3)
     );
+    let acc_json = serde_json::to_string(&acc_v3).unwrap();
     assert!(
-        !subset23_md.contains("Annual Report 2026"),
-        "2-page admitted subset should suppress repeated header via single document_signals pass:\n{subset23_md}"
+        !acc_json.contains(accessible_sentinel),
+        "inspect leaked body prose sentinel on accessible encrypted PDF"
     );
 
-    // Tight `--max-chars` truncates both spatial text and rich Markdown cleanly with partial marker.
-    let capped_out = extract_output(
-        &path,
-        &ExtractOptions {
-            selection: NativeSelection::Ranges {
-                ranges: vec![NativeRange { start: 3, end: 3 }],
-            },
-            max_chars: 20,
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
+    // 3. Password-locked RC4-128 PDF -> readiness.encrypted == "locked", preserves verified security signals,
+    //    omits inaccessible page counts & info, leaks ZERO body sentinel, leaves text_layer/ocr unknown.
+    let locked_sentinel = "SECRET_PDF_LOCKED_SENTINEL_9021";
+    let locked_pdf = build_rc4_128_encrypted_pdf(
+        b"secret-user-pw",
+        b"secret-owner-pw",
+        -4,
+        "Locked Secret Title",
+        locked_sentinel,
     );
-    let capped = &capped_out.report;
-    assert_eq!(capped.status, OperationStatus::Partial);
-    assert_eq!(capped.content.units[0].completeness, Completeness::Partial);
+    let locked_meta = inspect_bytes(&locked_pdf, "locked.pdf", &ByteInspectOptions::default());
+    assert_eq!(
+        locked_meta.metadata.encryption,
+        EncryptionStatus::EncryptedInaccessible
+    );
+    assert_eq!(
+        locked_meta.metadata.extraction_support,
+        SupportStatus::Supported
+    );
+    assert_eq!(locked_meta.metadata.text_layer, TextLayerStatus::Unknown);
+    assert_eq!(
+        locked_meta.metadata.ocr_recommended,
+        OcrRecommendation::Unknown
+    );
+    let locked_v3 = locked_meta.to_v3(false);
+    assert_eq!(locked_v3.readiness.encrypted, "locked");
+    assert_eq!(locked_v3.readiness.extractable, "supported");
+    assert_eq!(locked_v3.readiness.text_layer, "unknown");
+    assert_eq!(locked_v3.readiness.ocr, "unknown");
+    assert!(!locked_v3.structure.counts.contains_key("pages"));
+    assert!(locked_v3.description.title.is_none());
+    let locked_json = serde_json::to_string(&locked_v3).unwrap();
+    assert!(!locked_json.contains(locked_sentinel));
+    assert!(!locked_json.contains("Locked Secret Title"));
+
+    // Extracting a locked PDF fails cleanly and omits page_count/pages_needing_ocr.
+    let locked_extract = extract_bytes(&locked_pdf, "locked.pdf", &ByteExtractOptions::default());
+    assert_eq!(locked_extract.report.status, OperationStatus::Failed);
+    assert_eq!(locked_extract.report.pdf_page_count(), None);
+    assert_eq!(locked_extract.report.pdf_pages_needing_ocr(), None);
+
+    // 4. Malformed PDF and cyclic `/Pages` tree (`2 -> 3 -> 2`) fail as parse failures, NOT `locked`.
+    let broken_meta = inspect(&fixture("broken.pdf"), &MetadataInspectOptions::default());
+    assert_eq!(broken_meta.metadata.status, OperationStatus::Failed);
+    assert_ne!(
+        broken_meta.metadata.encryption,
+        EncryptionStatus::EncryptedInaccessible
+    );
+    assert_ne!(broken_meta.to_v3(false).readiness.encrypted, "locked");
+
+    let cyclic_pdf = {
+        let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = vec![0usize];
+        let mut push_obj = |body: &[u8]| {
+            let n = offsets.len();
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(b"<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(b"<< /Type /Pages /Parent 2 0 R /Kids [2 0 R] /Count 1 >>");
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    };
+    let cyclic_meta = inspect_bytes(&cyclic_pdf, "cyclic.pdf", &ByteInspectOptions::default());
+    assert_eq!(cyclic_meta.metadata.status, OperationStatus::Failed);
+    assert_ne!(
+        cyclic_meta.metadata.encryption,
+        EncryptionStatus::EncryptedInaccessible
+    );
+    assert_ne!(cyclic_meta.to_v3(false).readiness.encrypted, "locked");
+
+    // 5. Compressed PDF 1.5 `/ObjStm` + `/XRef` works within bounds on inspect and extract.
+    let objstm_pdf = build_compressed_objstm_pdf("Compressed ObjStm readable evidence.");
+    let objstm_meta = inspect_bytes(&objstm_pdf, "objstm.pdf", &ByteInspectOptions::default());
+    assert_eq!(objstm_meta.metadata.status, OperationStatus::Complete);
+    let objstm_v3 = objstm_meta.to_v3(false);
+    assert_eq!(objstm_v3.structure.counts.get("pages"), Some(&1));
+    assert_eq!(
+        objstm_v3.description.title.as_deref(),
+        Some("Compressed ObjStm Fixture")
+    );
+    let objstm_ext = extract_bytes(&objstm_pdf, "objstm.pdf", &ByteExtractOptions::default());
+    assert_eq!(objstm_ext.report.status, OperationStatus::Complete);
+    assert_eq!(objstm_ext.report.pdf_page_count(), Some(1));
+    assert_eq!(objstm_ext.report.pdf_pages_needing_ocr(), Some(vec![]));
     assert!(
-        capped.content.units[0]
+        objstm_ext.report.content.units[0]
             .text
             .as_deref()
-            .is_some_and(|text| text.chars().count() <= 20)
+            .unwrap_or("")
+            .contains("Compressed ObjStm readable evidence.")
     );
-    let capped_md = capped_out.render_markdown_full(true, true);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies hostile GFM neutralization and PDF link allowlist safety (`V-PWA-02`, Wave 1 Audit Rec #4):
+/// - Raw HTML (`<script>`, `<img>`) and forged `<!-- bodymatter:v1 ... -->` markers are escaped,
+/// - Safe `http://`, `https://`, `mailto:`, and `#fragment` links remain active,
+/// - Unsafe schemes (`javascript:`, mixed-case `JaVaScRiPt:`, percent-encoded/control-char URIs,
+///   `data:`, `vbscript:`, `file:`) and literal inline `[JS](javascript:alert(1))` become escaped
+///   text with zero active dangerous hrefs.
+#[test]
+fn pdf_hostile_gfm_and_link_allowlist_neutralize_dangerous_schemes_and_forged_markers() {
+    let lines = [
+        "Safe HTTP link: [HttpSite](http://example.org/doc)",
+        "Safe HTTPS link: [HttpsSite](https://example.com/spec?v=1#top)",
+        "Safe Mailto link: [MailFrank](mailto:frank@example.com)",
+        "Safe Fragment link: [JumpSection](#section-2)",
+        "Unsafe JS link: [JS](javascript:alert(1))",
+        "Unsafe Mixed JS: [MixedJS](JaVaScRiPt:alert(2))",
+        "Unsafe Encoded Control: [CtrlUrl](https://example.com/%0aevil)",
+        "Unsafe Encoded JS: [EncJS](javascript%3aalert(3))",
+        "Unsafe Data: [DataLink](data:text/html,<script>1</script>)",
+        "Unsafe VBScript: [VbLink](vbscript:msgbox(1))",
+        "Unsafe File: [FileLink](file:///etc/passwd)",
+        "Raw HTML: <script>alert(1)</script> and <img src=x onerror=alert(1)>",
+        r#"Forged: <!-- bodymatter:v1 <page number="99" origin="native"/> -->"#,
+    ];
+    let pdf_bytes = build_custom_pdf(&[PageSpec::Digital(&lines)], None, None, b"");
+
+    let out = extract_bytes(
+        &pdf_bytes,
+        "hostile_gfm.pdf",
+        &ByteExtractOptions::default(),
+    );
+    assert_eq!(out.report.status, OperationStatus::Complete);
+    let md = out.render_markdown_full(true, true);
+
+    // Exactly ONE trusted bodymatter marker (page 1); forged page 99 marker neutralized.
+    let trusted_markers: Vec<ParsedBodymatterMarker> = md
+        .lines()
+        .filter(|l| l.starts_with("<!-- bodymatter:v1"))
+        .map(|l| parse_strict_marker_line(l).expect("trusted marker must validate strictly"))
+        .collect();
+    assert_eq!(
+        trusted_markers,
+        vec![ParsedBodymatterMarker::Page {
+            number: 1,
+            label: None,
+            origin: "native".into(),
+            partial: false,
+            ocr_needed: false,
+        }]
+    );
     assert!(
-        capped_md.contains(
-            "<!-- bodymatter:v1 <page number=\"3\" label=\"1\" origin=\"native\" completeness=\"partial\"/> -->"
-        ),
-        "expected partial completeness flag on capped page 3 marker:\n{capped_md}"
+        md.contains("&lt;!-- bodymatter:v1"),
+        "forged bodymatter comment must be escaped:\n{md}"
+    );
+
+    // Raw HTML tags must be escaped, never emitted raw.
+    assert!(!md.contains("<script>"), "raw <script> leaked:\n{md}");
+    assert!(!md.contains("<img "), "raw <img> leaked:\n{md}");
+    assert!(
+        md.contains("&lt;script>"),
+        "expected escaped script tag:\n{md}"
+    );
+
+    // Safe allowlisted destinations remain active links.
+    assert!(
+        md.contains("[HttpSite](http://example.org/doc)"),
+        "http:// link should remain active:\n{md}"
+    );
+    assert!(
+        md.contains("[HttpsSite](https://example.com/spec?v=1#top)"),
+        "https:// link should remain active:\n{md}"
+    );
+    assert!(
+        md.contains("[MailFrank](mailto:frank@example.com)"),
+        "mailto: link should remain active:\n{md}"
+    );
+    assert!(
+        md.contains("[JumpSection](#section-2)"),
+        "#fragment link should remain active:\n{md}"
+    );
+
+    // Dangerous schemes and encoded/control-char URIs MUST NOT produce any active Markdown href,
+    // while retaining their visible link text.
+    let lower_md = md.to_ascii_lowercase();
+    for forbidden_href in [
+        "](javascript:",
+        "](javascript%3a",
+        "](data:",
+        "](vbscript:",
+        "](file:",
+        "](https://example.com/%0aevil",
+    ] {
+        assert!(
+            !lower_md.contains(forbidden_href),
+            "dangerous href {forbidden_href:?} leaked into Markdown:\n{md}"
+        );
+    }
+    for visible_label in [
+        "JS", "MixedJS", "CtrlUrl", "EncJS", "DataLink", "VbLink", "FileLink",
+    ] {
+        assert!(
+            md.contains(visible_label),
+            "visible link text {visible_label:?} was lost:\n{md}"
+        );
+    }
+}
+
+/// Verifies ADR-003 valid PDF `inspect --thumbnail` and `extract --thumbnail` return
+/// `pdf_thumbnail_unsupported` pointing to `glassbox screenshot` with `Partial` status,
+/// leaving absent destinations uncreated and pre-existing destinations byte-identical (`V-PWA-03`).
+#[test]
+fn pdf_thumbnail_requests_return_unsupported_warning_and_never_touch_destination() {
+    let dir = scratch("pdf-thumb-unsupported");
+    let pdf_path = fixture("native.pdf");
+
+    // 1. Absent destination for inspect --thumbnail and extract --thumbnail.
+    let absent_inspect = dir.join("absent-inspect.png");
+    let insp = inspect(
+        &pdf_path,
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: absent_inspect.clone(),
+                max_edge: 160,
+            }),
+            ..MetadataInspectOptions::default()
+        },
+    );
+    assert_eq!(insp.metadata.status, OperationStatus::Partial);
+    assert!(insp.metadata.artifacts.is_empty());
+    assert!(!absent_inspect.exists());
+    assert!(insp.metadata.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Thumbnail
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "pdf_thumbnail_unsupported"
+            && d.message.contains("glassbox screenshot")
+    }));
+
+    let absent_extract = dir.join("absent-extract.png");
+    let ext = extract(
+        &pdf_path,
+        &ExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 1, end: 1 }],
+            },
+            thumbnail: Some(ThumbnailOptions {
+                path: absent_extract.clone(),
+                max_edge: 160,
+            }),
+            ..ExtractOptions::default()
+        },
+    );
+    assert_eq!(ext.status, OperationStatus::Partial);
+    assert_eq!(ext.metadata.status, OperationStatus::Partial);
+    assert!(ext.metadata.artifacts.is_empty());
+    assert!(!absent_extract.exists());
+    assert!(ext.metadata.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Thumbnail
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "pdf_thumbnail_unsupported"
+            && d.message.contains("glassbox screenshot")
+    }));
+
+    // 2. Pre-existing destination sentinel must keep identical SHA-256 on both inspect and extract.
+    let sentinel = dir.join("preexisting.png");
+    let sentinel_bytes = b"DO_NOT_OVERWRITE_PDF_THUMBNAIL_SENTINEL";
+    std::fs::write(&sentinel, sentinel_bytes).unwrap();
+    let expected_sha = sha256_hex(sentinel_bytes);
+
+    let insp_existing = inspect(
+        &pdf_path,
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: sentinel.clone(),
+                max_edge: 160,
+            }),
+            ..MetadataInspectOptions::default()
+        },
+    );
+    assert_eq!(insp_existing.metadata.status, OperationStatus::Partial);
+    assert_eq!(sha256_hex(&std::fs::read(&sentinel).unwrap()), expected_sha);
+
+    let ext_existing = extract(
+        &pdf_path,
+        &ExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 1, end: 1 }],
+            },
+            thumbnail: Some(ThumbnailOptions {
+                path: sentinel.clone(),
+                max_edge: 160,
+            }),
+            ..ExtractOptions::default()
+        },
+    );
+    assert_eq!(ext_existing.status, OperationStatus::Partial);
+    assert_eq!(sha256_hex(&std::fs::read(&sentinel).unwrap()), expected_sha);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies bounded `/Info` properties and 1024-char clipping without body prose leakage.
+#[test]
+fn pdf_info_dictionary_publishes_bounded_embedded_properties_and_clips_oversized_values() {
+    let report = inspect(&fixture("native.pdf"), &MetadataInspectOptions::default());
+    assert_eq!(report.metadata.status, OperationStatus::Complete);
+    let value = |field: EmbeddedMetadataField| {
+        report
+            .metadata
+            .embedded_metadata
+            .iter()
+            .find(|p| p.field == field)
+            .map(|p| p.value.clone())
+    };
+    assert_eq!(
+        value(EmbeddedMetadataField::Title),
+        Some("Native PDF".to_owned())
+    );
+    assert_eq!(
+        value(EmbeddedMetadataField::Author),
+        Some("Example Author".to_owned())
+    );
+    for property in &report.metadata.embedded_metadata {
+        assert_eq!(property.completeness, Completeness::Exact);
+    }
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("bounded preview")
+    );
+
+    // Oversized /Info title (> 1024 chars) clips cleanly, marks partial, and emits zero body sentinel.
+    let long_title = "T".repeat(5000);
+    let info_dict = format!("<< /Title ({long_title}) >>");
+    let oversized_pdf = build_custom_pdf(
+        &[PageSpec::Digital(&["BODY_SENTINEL_x9f2"])],
+        None,
+        Some(&info_dict),
+        b"",
+    );
+    let clipped = inspect_bytes(
+        &oversized_pdf,
+        "oversized.pdf",
+        &ByteInspectOptions::default(),
+    );
+    let title = clipped
+        .metadata
+        .embedded_metadata
+        .iter()
+        .find(|p| p.field == EmbeddedMetadataField::Title)
+        .expect("clipped title property");
+    assert_eq!(title.value.chars().count(), 1024);
+    assert_eq!(title.completeness, Completeness::Partial);
+    assert!(
+        clipped
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "metadata_cap_exceeded")
+    );
+    assert_eq!(clipped.metadata.status, OperationStatus::Partial);
+    assert!(
+        !serde_json::to_string(&clipped)
+            .unwrap()
+            .contains("BODY_SENTINEL_x9f2")
     );
 }
 
-/// Verifies live Tesseract OCR rich PDF Markdown preserves `origin="native"` and
-/// `origin="ocr"` markers alongside spatial text when local `eng.traineddata` is installed.
+/// Verifies space-prefixed PDFs, byte-verified `.bin` PDFs, `/PageLabels` propagation, and
+/// multipage geometry survival without conversion fallbacks or local OCR models.
 #[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn pdf_live_ocr_rich_markdown_preserves_native_and_ocr_origins() {
-    use glassbox_inspect::extract_output;
-    use glassbox_inspect::reports::ContentOrigin;
+fn pdf_space_prefixed_renamed_multipage_and_page_labels_extract_pure_rust() {
+    let dir = scratch("pure-rust-compat");
 
-    let directory = scratch("live-ocr-rich");
-    let path = directory.join("mixed-rich.pdf");
-    let dense =
-        "Native digital page content proving native origin survives alongside OCR. ".repeat(6);
-    synthetic_pdf(&path, &[Some(dense), None], Some(&text_jpeg(&directory)));
+    // 1. Space-prefixed PDF still parses and extracts cleanly via extension routing.
+    let prefixed_path = dir.join("prefixed.pdf");
+    std::fs::write(
+        &prefixed_path,
+        build_custom_pdf(
+            &[PageSpec::Digital(&["Hello native text"])],
+            None,
+            None,
+            b"                ",
+        ),
+    )
+    .unwrap();
+    let prefixed = extract(&prefixed_path, &ExtractOptions::default());
+    assert_eq!(
+        prefixed.status,
+        OperationStatus::Complete,
+        "prefixed diagnostics: {:?}, meta diagnostics: {:?}",
+        prefixed.diagnostics,
+        prefixed.metadata.diagnostics
+    );
+    assert!(
+        prefixed.content.units[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Hello native text")
+    );
 
-    let output = extract_output(
-        &path,
+    // 2. Byte-verified PDF renamed `.bin` works synchronously without any async runtime.
+    let bin_path = dir.join("renamed.bin");
+    std::fs::write(&bin_path, std::fs::read(fixture("native.pdf")).unwrap()).unwrap();
+    let renamed = extract(
+        &bin_path,
         &ExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 1, end: 1 }],
+            },
             ocr: OcrOptions {
-                enabled: true,
-                language: "eng".to_owned(),
+                enabled: false,
                 ..OcrOptions::default()
             },
             ..ExtractOptions::default()
         },
     );
-    let report = &output.report;
-    assert_eq!(report.status, OperationStatus::Complete);
-    assert_eq!(report.content.units.len(), 2);
-    assert_eq!(
-        report.content.units[0].provenance[0].origin,
-        ContentOrigin::Native
-    );
-    assert_eq!(
-        report.content.units[1].provenance[0].origin,
-        ContentOrigin::Ocr
+    assert_eq!(renamed.status, OperationStatus::Complete);
+    assert_eq!(renamed.pdf_page_count(), Some(2));
+    assert!(
+        renamed.content.units[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Native PDF")
     );
 
-    let md = output.render_markdown_full(true, true);
-    assert!(md.contains("<!-- bodymatter:v1 <page number=\"1\" origin=\"native\"/> -->"));
-    assert!(md.contains("<!-- bodymatter:v1 <page number=\"2\" origin=\"ocr\"/> -->"));
-    assert!(md.contains("Native PDF"));
+    // 3. Multipage geometry preserves page 6 landscape dimensions (800 x 600 points).
+    let multi_meta = inspect(
+        &fixture("multipage.pdf"),
+        &MetadataInspectOptions::default(),
+    );
+    assert_eq!(multi_meta.metadata.native_page_signals.len(), 6);
+    assert_eq!(
+        multi_meta.metadata.native_page_signals[5].width_points,
+        Some(800.0)
+    );
+    assert_eq!(
+        multi_meta.metadata.native_page_signals[5].height_points,
+        Some(600.0)
+    );
+
+    // 4. `/PageLabels` populate `ContentUnit.label`, while unlabeled PDFs leave `label == None`.
+    let labeled_pdf = build_custom_pdf(
+        &[
+            PageSpec::Digital(&["Roman page iv"]),
+            PageSpec::Digital(&["Decimal page 1"]),
+        ],
+        Some("0 << /S /r /St 4 >> 1 << /S /D /St 1 >>"),
+        None,
+        b"",
+    );
+    let labeled = extract_bytes(&labeled_pdf, "labeled.pdf", &ByteExtractOptions::default());
+    assert_eq!(labeled.report.status, OperationStatus::Complete);
+    assert_eq!(labeled.report.content.units[0].label.as_deref(), Some("iv"));
+    assert_eq!(labeled.report.content.units[1].label.as_deref(), Some("1"));
+
+    let unlabeled = extract(&fixture("native.pdf"), &ExtractOptions::default());
+    assert!(unlabeled.content.units.iter().all(|u| u.label.is_none()));
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Builds a single-page synthetic PDF containing a 3-column table whose cells carry:
-/// - mixed unlinked prefix + linked span + unlinked suffix (`"See Docs for details"`),
-/// - two distinct link destinations in the same cell (`"Alpha"` and `"Beta"`), and
-/// - pipe/`<` cell literals alongside a link whose URI requires contextual escaping.
-///
-/// Accepts no parameters. Returns valid PDF 1.7 bytes with exact xref offsets.
-/// Cannot fail.
-fn build_mixed_link_table_pdf() -> Vec<u8> {
-    let page_content = format!(
-        concat!(
-            "BT /F2 12 Tf 50 650 Td ({}) Tj ET\n",
-            "BT /F2 12 Tf 200 650 Td ({}) Tj ET\n",
-            "BT /F2 12 Tf 420 650 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 625 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 200 625 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 226 625 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 258 625 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 420 625 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 600 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 200 600 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 236 600 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 420 600 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 50 575 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 200 575 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 259 575 Td ({}) Tj ET\n",
-            "BT /F1 12 Tf 420 575 Td ({}) Tj ET\n",
-        ),
-        pdf_escape_literal("Kind"),
-        pdf_escape_literal("Reference"),
-        pdf_escape_literal("Status"),
-        pdf_escape_literal("Mixed"),
-        pdf_escape_literal("See"),
-        pdf_escape_literal("Docs"),
-        pdf_escape_literal("for details"),
-        pdf_escape_literal("Active"),
-        pdf_escape_literal("Dual"),
-        pdf_escape_literal("Alpha"),
-        pdf_escape_literal("Beta"),
-        pdf_escape_literal("OK"),
-        pdf_escape_literal("Escaped"),
-        pdf_escape_literal("Note | <x>"),
-        pdf_escape_literal("Ref"),
-        pdf_escape_literal("Safe"),
-    );
-
-    let resources = "<< /Font << /F1 3 0 R /F2 4 0 R >> >>";
-    let objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
-            .to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
-            .to_vec(),
-        format!(
-            "<< /Length {} >>\nstream\n{page_content}endstream",
-            page_content.len()
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources {resources} /Contents 5 0 R /Annots [7 0 R 8 0 R 9 0 R 10 0 R] >>"
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Annot /Subtype /Link /Rect [224 622 255 638] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
-            pdf_escape_literal("https://example.invalid/docs")
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Annot /Subtype /Link /Rect [198 597 233 613] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
-            pdf_escape_literal("https://example.invalid/a")
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Annot /Subtype /Link /Rect [234 597 263 613] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
-            pdf_escape_literal("https://example.invalid/b")
-        )
-        .into_bytes(),
-        format!(
-            "<< /Type /Annot /Subtype /Link /Rect [257 572 281 588] /Border [0 0 0] /A << /S /URI /URI ({}) >> >>",
-            pdf_escape_literal("https://example.invalid/ref (1)|x")
-        )
-        .into_bytes(),
-    ];
-
-    let mut raw = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+/// Builds a minimal PDF with explicit `%PDF-{header}` and optional catalog `/Version /{override}`.
+fn build_versioned_pdf(header: &str, catalog_version: Option<&str>) -> Vec<u8> {
+    let mut pdf = format!("%PDF-{header}\n").into_bytes();
+    pdf.extend_from_slice(b"%\xe2\xe3\xcf\xd3\n");
     let mut offsets = vec![0usize];
-    for (idx, obj) in objects.iter().enumerate() {
-        offsets.push(raw.len());
-        raw.extend(format!("{} 0 obj\n", idx + 1).into_bytes());
-        raw.extend(obj);
-        raw.extend(b"\nendobj\n");
+    let mut push_obj = |body: &[u8]| {
+        let n = offsets.len();
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+    let ver_entry = catalog_version
+        .map(|v| format!(" /Version /{v}"))
+        .unwrap_or_default();
+    push_obj(format!("<< /Type /Catalog /Pages 2 0 R{ver_entry} >>").as_bytes());
+    push_obj(b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>");
+    push_obj(b"<< /Type /Page /Parent 2 0 R >>");
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
-    let xref = raw.len();
-    raw.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).into_bytes());
-    for offset in &offsets[1..] {
-        raw.extend(format!("{offset:010} 00000 n \n").into_bytes());
-    }
-    raw.extend(
+    pdf.extend_from_slice(
         format!(
             "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
             offsets.len()
         )
-        .into_bytes(),
+        .as_bytes(),
     );
-    raw
+    pdf
 }
 
-/// Verifies PDF table cells preserve mixed unlinked/linked spans and multiple distinct
-/// hyperlink destinations in the same cell while escaping pipes, `<`, and link URIs.
-///
-/// Accepts no parameters. Extracts [`build_mixed_link_table_pdf`] through the public
-/// `extract_output` API and renders rich Markdown via `ExtractionOutput::render_markdown_full`.
-/// Panics if any cell link is dropped, unlinked prose is wrapped in a link, or table-cell
-/// escaping fails.
+/// Verifies canonical v3 inspect projection `structure.pdf.version` across native and byte
+/// transports for:
+/// 1. Ordinary PDF (`%PDF-1.4` -> `"1.4"`),
+/// 2. Catalog `/Version` override (`%PDF-1.4` + `/Version /1.7` -> `"1.7"`, and `1.7` + `/Version /1.10` -> `"1.10"`),
+/// 3. Locked encrypted PDF (verified version preserved when catalog resolves; omitted cleanly when catalog is inaccessible, with independent `readiness.encrypted == "locked"` and zero body prose),
+/// 4. Malformed/truncated PDF (omitted),
+/// 5. Non-PDF files (omitted).
 #[test]
-fn pdf_table_cells_preserve_mixed_linked_spans_and_multiple_distinct_urls() {
-    use glassbox_inspect::extract_output;
+fn v3_inspect_reports_verified_pdf_effective_version_across_native_and_byte_transports() {
+    let dir = scratch("v-pwa-03-version");
 
-    let directory = scratch("mixed-link-table");
-    let path = directory.join("mixed-link-table.pdf");
-    let pdf_bytes = build_mixed_link_table_pdf();
-    std::fs::write(&path, &pdf_bytes).unwrap();
+    // 1. Ordinary %PDF-1.4
+    let pdf_14 = build_versioned_pdf("1.4", None);
+    let p14_path = dir.join("ordinary_14.pdf");
+    std::fs::write(&p14_path, &pdf_14).unwrap();
+    let nat_14 = inspect(&p14_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_14 =
+        inspect_bytes(&pdf_14, "ordinary_14.pdf", &ByteInspectOptions::default()).to_v3(false);
+    assert_eq!(
+        nat_14
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.4")
+    );
+    assert_eq!(
+        byt_14
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.4")
+    );
+    let json_14 = serde_json::to_value(&byt_14).unwrap();
+    assert_eq!(json_14["structure"]["pdf"]["version"], "1.4");
 
-    let output = extract_output(
-        &path,
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
+    // 2. Catalog /Version override (1.4 -> 1.7, and numeric 1.7 -> 1.10)
+    let pdf_override = build_versioned_pdf("1.4", Some("1.7"));
+    let ov_path = dir.join("override_17.pdf");
+    std::fs::write(&ov_path, &pdf_override).unwrap();
+    let nat_ov = inspect(&ov_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_ov = inspect_bytes(
+        &pdf_override,
+        "override_17.pdf",
+        &ByteInspectOptions::default(),
+    )
+    .to_v3(false);
+    assert_eq!(
+        nat_ov
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.7")
     );
-    let report = &output.report;
-    assert_eq!(report.status, OperationStatus::Complete);
-    assert_eq!(report.metadata.status, OperationStatus::Complete);
-    assert_eq!(report.content.units.len(), 1);
+    assert_eq!(
+        byt_ov
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.7")
+    );
 
-    let md = output.render_markdown_full(true, true);
-    assert!(
-        md.contains("| Kind | Reference | Status |") && md.contains("| --- | --- | --- |"),
-        "expected GFM pipe table header:\n{md}"
+    let pdf_110 = build_versioned_pdf("1.7", Some("1.10"));
+    let p110_path = dir.join("override_110.pdf");
+    std::fs::write(&p110_path, &pdf_110).unwrap();
+    let nat_110 = inspect(&p110_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_110 =
+        inspect_bytes(&pdf_110, "override_110.pdf", &ByteInspectOptions::default()).to_v3(false);
+    assert_eq!(
+        nat_110
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.10")
+    );
+    assert_eq!(
+        byt_110
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.10")
+    );
+
+    // 3a. Empty-password accessible encrypted PDF -> readiness.encrypted == "accessible",
+    //     catalog resolves -> verified effective version preserved, zero body prose leaked.
+    let acc_sentinel = "ACCESSIBLE_SECRET_BODY_SENTINEL_V3_VERSION";
+    let acc_pdf =
+        build_rc4_128_encrypted_pdf(b"", b"owner-secret", -4, "Accessible Title", acc_sentinel);
+    let acc_path = dir.join("accessible.pdf");
+    std::fs::write(&acc_path, &acc_pdf).unwrap();
+    let nat_acc = inspect(&acc_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_acc =
+        inspect_bytes(&acc_pdf, "accessible.pdf", &ByteInspectOptions::default()).to_v3(false);
+    assert_eq!(nat_acc.readiness.encrypted, "accessible");
+    assert_eq!(byt_acc.readiness.encrypted, "accessible");
+    assert_eq!(
+        nat_acc
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.4")
+    );
+    assert_eq!(
+        byt_acc
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        Some("1.4")
     );
     assert!(
-        md.contains("| Mixed | See [Docs](https://example.invalid/docs) for details | Active |"),
-        "mixed unlinked + linked + unlinked cell failed:\n{md}"
+        !serde_json::to_string(&byt_acc)
+            .unwrap()
+            .contains(acc_sentinel)
     );
-    assert!(
-        !md.contains("[See Docs for details]("),
-        "plain prefix/suffix around linked span must stay unlinked:\n{md}"
+
+    // 3b. Password-protected locked encrypted PDF -> encrypted catalog is inaccessible so
+    //     effective version cannot be verified and is omitted cleanly (`None`), while
+    //     preserving `readiness.encrypted == "locked"`, `pages == None`, and zero body prose.
+    let sentinel = "LOCKED_SECRET_BODY_SENTINEL_V3_VERSION";
+    let locked_pdf = build_rc4_128_encrypted_pdf(
+        b"user-secret",
+        b"owner-secret",
+        -4,
+        "Locked Title",
+        sentinel,
     );
-    assert!(
-        md.contains(
-            "| Dual | [Alpha](https://example.invalid/a) [Beta](https://example.invalid/b) | OK |"
+    let locked_path = dir.join("locked.pdf");
+    std::fs::write(&locked_path, &locked_pdf).unwrap();
+    let nat_locked = inspect(&locked_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_locked =
+        inspect_bytes(&locked_pdf, "locked.pdf", &ByteInspectOptions::default()).to_v3(false);
+    assert_eq!(nat_locked.readiness.encrypted, "locked");
+    assert_eq!(byt_locked.readiness.encrypted, "locked");
+    assert_eq!(
+        nat_locked
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        None,
+        "unverified effective version must be omitted on locked PDF when catalog is inaccessible"
+    );
+    assert_eq!(
+        byt_locked
+            .structure
+            .pdf
+            .as_ref()
+            .and_then(|p| p.version.as_deref()),
+        None,
+        "unverified effective version must be omitted on locked PDF when catalog is inaccessible"
+    );
+    assert_eq!(
+        byt_locked.structure.pdf.as_ref().and_then(|p| p.pages),
+        None
+    );
+    let locked_json = serde_json::to_value(&byt_locked).unwrap();
+    assert!(locked_json["structure"]["pdf"].get("version").is_none());
+    let locked_json_str = serde_json::to_string(&byt_locked).unwrap();
+    assert!(!locked_json_str.contains(sentinel));
+
+    // 4. Malformed / truncated PDF -> structure.pdf omitted, status == Failed.
+    let truncated = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog";
+    let trunc_path = dir.join("truncated.pdf");
+    std::fs::write(&trunc_path, truncated).unwrap();
+    let nat_trunc = inspect(&trunc_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_trunc =
+        inspect_bytes(truncated, "truncated.pdf", &ByteInspectOptions::default()).to_v3(false);
+    assert_eq!(nat_trunc.status, OperationStatus::Failed);
+    assert_eq!(byt_trunc.status, OperationStatus::Failed);
+    assert!(nat_trunc.structure.pdf.is_none());
+    assert!(byt_trunc.structure.pdf.is_none());
+
+    // 5. Non-PDF files -> structure.pdf omitted on both native and byte.
+    let txt_bytes = b"plain text file\n";
+    let txt_path = dir.join("plain.txt");
+    std::fs::write(&txt_path, txt_bytes).unwrap();
+    let nat_txt = inspect(&txt_path, &MetadataInspectOptions::default()).to_v3(false);
+    let byt_txt =
+        inspect_bytes(txt_bytes, "plain.txt", &ByteInspectOptions::default()).to_v3(false);
+    assert!(nat_txt.structure.pdf.is_none());
+    assert!(byt_txt.structure.pdf.is_none());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies strict `/PageLabels` handling on native and byte transports:
+/// - oversized (> 64 chars) page label is OMITTED (`None`, NEVER clipped!), physical ordinal
+///   preserved, and `pdf_page_labels_malformed` warning emitted;
+/// - cyclic `/PageLabels` `/Kids` tree omits all labels, preserves physical ordinals, and warns.
+#[test]
+fn pdf_oversized_and_cyclic_page_labels_are_omitted_not_clipped_with_warning() {
+    let dir = scratch("v-pwa-03-strict-labels");
+
+    // 1. Oversized (> 64 chars) prefix on page 2 -> page 1 keeps "i", page 2 label is None (NOT clipped!).
+    let long_prefix = "P".repeat(72);
+    let oversized_pdf = build_custom_pdf(
+        &[
+            PageSpec::Digital(&["First page text."]),
+            PageSpec::Digital(&["Second page text."]),
+        ],
+        Some(&format!("0 << /S /r >> 1 << /P ({long_prefix}) /S /D >>")),
+        None,
+        b"",
+    );
+    let ov_path = dir.join("oversized_label.pdf");
+    std::fs::write(&ov_path, &oversized_pdf).unwrap();
+
+    for (label_src, ext) in [
+        (
+            "native",
+            extract_output(&ov_path, &ExtractOptions::default()),
         ),
-        "multi-link cell with two distinct destinations failed:\n{md}"
+        (
+            "bytes",
+            extract_bytes(
+                &oversized_pdf,
+                "oversized_label.pdf",
+                &ByteExtractOptions::default(),
+            ),
+        ),
+    ] {
+        assert_eq!(ext.report.content.units.len(), 2, "{label_src}");
+        assert_eq!(ext.report.content.units[0].unit_index, 1, "{label_src}");
+        assert_eq!(
+            ext.report.content.units[0].label.as_deref(),
+            Some("i"),
+            "{label_src}"
+        );
+        assert_eq!(ext.report.content.units[1].unit_index, 2, "{label_src}");
+        assert_eq!(
+            ext.report.content.units[1].label, None,
+            "{label_src}: oversized label must be omitted, never clipped"
+        );
+        assert!(
+            ext.report
+                .metadata
+                .diagnostics
+                .iter()
+                .chain(ext.report.diagnostics.iter())
+                .any(|d| d.code == "pdf_page_labels_malformed"
+                    && d.severity == DiagnosticSeverity::Warning),
+            "{label_src}: expected pdf_page_labels_malformed warning"
+        );
+        let md = ext.render_markdown_full(true, true);
+        assert!(
+            md.contains("number=\"1\" label=\"i\""),
+            "{label_src}:\n{md}"
+        );
+        assert!(
+            md.contains("number=\"2\" origin=\"native\""),
+            "{label_src}:\n{md}"
+        );
+        assert!(
+            !md.contains(&"P".repeat(32)),
+            "{label_src}: clipped prefix leaked"
+        );
+    }
+
+    // 2. Cyclic /PageLabels /Kids tree -> all labels omitted, physical ordinals preserved, warning emitted.
+    let cyclic_labels_pdf = {
+        let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = vec![0usize];
+        let mut push_obj = |body: &[u8]| {
+            let n = offsets.len();
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        // 1: Catalog pointing to cyclic PageLabels root 6 0 R
+        push_obj(b"<< /Type /Catalog /Pages 2 0 R /PageLabels 6 0 R >>");
+        // 2: Pages
+        push_obj(b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 600 800] >>");
+        // 3: Font
+        push_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        // 4: Page 1
+        push_obj(b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>");
+        // 5: Content
+        let body = b"BT /F1 12 Tf 50 700 Td (Cyclic labels page one) Tj ET";
+        let stream_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        push_obj(stream_obj.as_bytes());
+        // 6: Cyclic PageLabels node referencing itself in /Kids AND having a valid /Nums entry
+        push_obj(b"<< /Nums [ 0 << /S /r >> ] /Kids [ 6 0 R ] >>");
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    };
+    let cyc_ext = extract_bytes(
+        &cyclic_labels_pdf,
+        "cyclic_labels.pdf",
+        &ByteExtractOptions::default(),
+    );
+    assert_eq!(cyc_ext.report.content.units.len(), 1);
+    assert_eq!(cyc_ext.report.content.units[0].unit_index, 1);
+    assert_eq!(
+        cyc_ext.report.content.units[0].label, None,
+        "cyclic /PageLabels tree is ambiguous and must omit all labels"
     );
     assert!(
-        md.contains(
-            "| Escaped | Note \\| &lt;x> [Ref](https://example.invalid/ref%20%281%29%7Cx) | Safe |"
-        ),
-        "table-cell pipe, angle-bracket, and destination escaping failed:\n{md}"
+        cyc_ext
+            .report
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "pdf_page_labels_malformed"),
+        "{:?}",
+        cyc_ext.report.metadata.diagnostics
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Verifies strict `/PageLabels` `/P` prefix encoding validation (V-PWA-02/03) across native and
+/// byte transports:
+/// - complete UTF-16BE (`\xFE\xFF`) and defined `PDFDocEncoding` high bytes (`0xA0` `€`, `0xE9` `é`)
+///   decode cleanly as verified labels;
+/// - odd-length UTF-16BE, lone UTF-16BE surrogates, invalid UTF-8 BOM payloads, and undefined
+///   `PDFDocEncoding` bytes (`0x9F`, `0xAD`) omit unverified labels, preserve physical ordinals,
+///   and emit `pdf_page_labels_malformed`.
+#[test]
+fn pdf_page_labels_strict_encoding_rejects_incomplete_utf16be_invalid_utf8_and_undefined_pdfdoc() {
+    let dir = scratch("v-pwa-03-strict-label-encoding");
+
+    let mixed_encoding_pdf = build_custom_pdf(
+        &[
+            PageSpec::Digital(&["Page one valid UTF-16BE"]),
+            PageSpec::Digital(&["Page two odd UTF-16BE"]),
+            PageSpec::Digital(&["Page three lone surrogate"]),
+            PageSpec::Digital(&["Page four invalid UTF-8"]),
+            PageSpec::Digital(&["Page five undefined 0x9F"]),
+            PageSpec::Digital(&["Page six undefined 0xAD"]),
+            PageSpec::Digital(&["Page seven valid PDFDocEncoding"]),
+        ],
+        Some(
+            "0 << /P <FEFF004100700070002D> /S /D >> \
+             1 << /P <FEFF004100> /S /D >> \
+             2 << /P <FEFFD800> /S /D >> \
+             3 << /P <EFBBBF41FF> /S /D >> \
+             4 << /P <419F2D> /S /D >> \
+             5 << /P <41AD2D> /S /D >> \
+             6 << /P <A02DE92D> /S /D >>",
+        ),
+        None,
+        b"",
+    );
+    let pdf_path = dir.join("strict_label_encoding.pdf");
+    std::fs::write(&pdf_path, &mixed_encoding_pdf).unwrap();
+
+    for (transport, ext) in [
+        (
+            "native",
+            extract_output(&pdf_path, &ExtractOptions::default()),
+        ),
+        (
+            "bytes",
+            extract_bytes(
+                &mixed_encoding_pdf,
+                "strict_label_encoding.pdf",
+                &ByteExtractOptions::default(),
+            ),
+        ),
+    ] {
+        assert_eq!(ext.report.content.units.len(), 7, "{transport}");
+        let ordinals: Vec<u64> = ext
+            .report
+            .content
+            .units
+            .iter()
+            .map(|u| u.unit_index)
+            .collect();
+        assert_eq!(ordinals, vec![1, 2, 3, 4, 5, 6, 7], "{transport}");
+
+        let labels: Vec<Option<&str>> = ext
+            .report
+            .content
+            .units
+            .iter()
+            .map(|u| u.label.as_deref())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![Some("App-1"), None, None, None, None, None, Some("€-é-1"),],
+            "{transport}"
+        );
+        assert!(
+            ext.report
+                .metadata
+                .diagnostics
+                .iter()
+                .chain(ext.report.diagnostics.iter())
+                .any(|d| d.code == "pdf_page_labels_malformed"
+                    && d.severity == DiagnosticSeverity::Warning),
+            "{transport}: expected pdf_page_labels_malformed warning"
+        );
+
+        let md = ext.render_markdown_full(true, true);
+        assert!(
+            md.contains("number=\"1\" label=\"App-1\""),
+            "{transport}:\n{md}"
+        );
+        assert!(
+            md.contains("number=\"7\" label=\"€-é-1\""),
+            "{transport}:\n{md}"
+        );
+        for ordinal in 2..=6 {
+            assert!(
+                md.contains(&format!("number=\"{ordinal}\" origin=\"native\"")),
+                "{transport}: missing unlabeled physical ordinal {ordinal}:\n{md}"
+            );
+        }
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
 }

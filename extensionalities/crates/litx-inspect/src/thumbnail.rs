@@ -1,16 +1,24 @@
-use crate::{InspectOptions, InspectReport, Thumbnail};
-use image::{ImageFormat, ImageReader, Limits};
-use std::{
-    fs::OpenOptions,
-    io::{BufRead, Read, Seek, Write},
-};
+//! Module: glassbox-inspect transitional thumbnail writer (native-only).
+//! File: thumbnail.rs.
+//! Responsibility: Write bounded raster thumbnails with create-new semantics on native targets.
 
+use crate::{InspectOptions, InspectReport};
+use std::io::{BufRead, Seek};
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write<R: BufRead + Seek>(
     input: R,
     basis: &'static str,
     options: &InspectOptions,
     report: &mut InspectReport,
 ) {
+    use crate::Thumbnail;
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::{
+        fs::OpenOptions,
+        io::{Read, Write},
+    };
+
     let Some(path) = &options.thumbnail else {
         return;
     };
@@ -59,4 +67,13 @@ pub(crate) fn write<R: BufRead + Seek>(
         Ok(thumbnail) => report.thumbnail = Some(thumbnail),
         Err(error) => report.error("thumbnail", error),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write<R: BufRead + Seek>(
+    _input: R,
+    _basis: &'static str,
+    _options: &InspectOptions,
+    _report: &mut InspectReport,
+) {
 }

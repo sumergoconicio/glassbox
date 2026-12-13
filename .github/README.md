@@ -20,13 +20,14 @@ Read the [Glassbox workspace overview and quickstart](../extensionalities/README
 | --- | --- | --- |
 | Parse documents like upstream LiteParse | `glassbox parse FILE [ARGS]` | Complete upstream behavior: commands, options, statuses, and files. |
 | Triage a file without exposing content | `glassbox inspect PATH` | Schema v3 identity, SHA-256 or sampled fingerprint, 24 format types (including AI models and Arrow/Feather), metadata, structure, and readiness. Zero body, row, weight, or OCR output. |
-| Extract document content offline | `glassbox extract PATH [--pages ...]` | Offline extraction (zero LibreOffice) for Office, ODF, RTF, EPUB, and PDF into rich GFM `bodymatter:v1` Markdown, spatial/plain text, or v3 JSON, plus bounded 6x256 workbook previews. Local OCR runs only where needed. |
+| Extract document content offline | `glassbox extract PATH [--pages ...]` | Pure-Rust extraction for Office, ODF, RTF, EPUB, and PDF into GFM `bodymatter:v1` Markdown, plain text, or v3 JSON. The report identifies scanned PDF pages that need OCR. Run `glassbox parse` for native OCR. |
 | Estimate local LLM fit | `glassbox calc modelfit TARGET` | 6-column memory fit, chat length, and speed table (or schema v1 JSON) for Hugging Face or local models without a local runtime. |
 
 ## Navigation
 
 - [Glassbox workspace overview and quickstart](../extensionalities/README.md) — build instructions, quickstart command, and development checks.
 - [User guides](../extensionalities/docs/README.md) — installation, CLI reference, metadata inspection, content extraction, formats, reports, automation, and troubleshooting.
+- [Browser package](../extensionalities/crates/litx-wasm/README.md) — inspect and extract document bytes locally in a Web Worker.
 - [Optional dependencies](../extensionalities/DEPENDENCIES.md) — cross-platform helper installer (`install-helpers.py`) for 14 opt-in tools, OCR language packs, and `alpacacpp`.
 - [Upstream LiteParse documentation](../README.md) — untouched upstream repository README.
 - [License](../LICENSE) — Apache License 2.0 (with pinned MIT [`anydoc`](../firecrawl/anydoc/LICENSE) attribution).

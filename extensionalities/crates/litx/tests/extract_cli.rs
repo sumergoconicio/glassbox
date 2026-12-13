@@ -413,10 +413,20 @@ fn extract_markdown_markers_default_on_and_no_markers_strips_stdout_and_saved_md
         "--format",
         "markdown",
     ]);
-    assert_eq!(default_pdf.status.code(), Some(0));
+    assert_eq!(default_pdf.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(default_pdf.stderr).unwrap(),
+        "OCR needed on PDF pages 2 of 6. Use glassbox parse or external OCR.\n"
+    );
     let pdf_md = String::from_utf8(default_pdf.stdout).unwrap();
     assert!(
         pdf_md.contains("<!-- bodymatter:v1 <page number=\"1\" origin=\"native\"/> -->"),
+        "{pdf_md}"
+    );
+    assert!(
+        pdf_md.contains(
+            "<!-- bodymatter:v1 <page number=\"2\" origin=\"native\" completeness=\"partial\" status=\"ocr_needed\" placeholder=\"OCR needed.\"/> -->"
+        ),
         "{pdf_md}"
     );
     assert!(!pdf_md.contains("# Glassbox extraction"), "{pdf_md}");
@@ -430,9 +440,14 @@ fn extract_markdown_markers_default_on_and_no_markers_strips_stdout_and_saved_md
         "markdown",
         "--no-markers",
     ]);
-    assert_eq!(stripped_pdf.status.code(), Some(0));
+    assert_eq!(stripped_pdf.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(stripped_pdf.stderr).unwrap(),
+        "OCR needed on PDF pages 2 of 6. Use glassbox parse or external OCR.\n"
+    );
     let stripped_md = String::from_utf8(stripped_pdf.stdout).unwrap();
     assert!(!stripped_md.contains("<!-- bodymatter:v1"), "{stripped_md}");
+    assert!(!stripped_md.contains("OCR needed."), "{stripped_md}");
     assert!(
         stripped_md.contains("Final page confirms full-document extraction."),
         "{stripped_md}"
@@ -453,9 +468,15 @@ fn extract_markdown_markers_default_on_and_no_markers_strips_stdout_and_saved_md
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
-    assert_eq!(json_with_out.status.code(), Some(0));
+    assert_eq!(json_with_out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(json_with_out.stderr.clone()).unwrap(),
+        "OCR needed on PDF pages 2 of 6. Use glassbox parse or external OCR.\n"
+    );
     let report = json(&json_with_out);
     assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["page_count"], 6);
+    assert_eq!(report["pages_needing_ocr"], serde_json::json!([2]));
     let md_path = report["artifacts"]
         .as_array()
         .unwrap()
@@ -467,6 +488,17 @@ fn extract_markdown_markers_default_on_and_no_markers_strips_stdout_and_saved_md
     let saved_md = std::fs::read_to_string(md_path).unwrap();
     assert_eq!(saved_md, stripped_md);
     assert!(!saved_md.contains("<!-- bodymatter:v1"), "{saved_md}");
+
+    let clean_slice = run(&[
+        "extract",
+        "../../fixtures/multipage.pdf",
+        "--pages",
+        "1,3-6",
+        "--format",
+        "markdown",
+    ]);
+    assert_eq!(clean_slice.status.code(), Some(0));
+    assert!(clean_slice.stderr.is_empty());
 
     let xlsx_md = String::from_utf8(
         run(&[
@@ -1346,13 +1378,16 @@ fn extract_fails_closed_on_encrypted_duplicate_zip_templates_and_keeps_parse_hel
     let _ = std::fs::remove_dir_all(&dir);
 
     // Existing `glassbox parse --help` regression check.
-    let parse_help = run(&["parse", "--help"]);
-    assert_eq!(parse_help.status.code(), Some(0));
-    let help_text = String::from_utf8(parse_help.stdout).unwrap();
-    assert!(
-        help_text.contains("parse") || help_text.contains("Usage"),
-        "unexpected parse --help output: {help_text}"
-    );
+    #[cfg(feature = "native-parse")]
+    {
+        let parse_help = run(&["parse", "--help"]);
+        assert_eq!(parse_help.status.code(), Some(0));
+        let help_text = String::from_utf8(parse_help.stdout).unwrap();
+        assert!(
+            help_text.contains("parse") || help_text.contains("Usage"),
+            "unexpected parse --help output: {help_text}"
+        );
+    }
 }
 
 /// Packs one BIFF8 record (`rec_type`, `u16` length, `body`) for synthetic `.xls` CLI fixtures.
@@ -3579,6 +3614,300 @@ fn cli_docx_nested_ordered_lists_starting_above_one_preserve_commonmark_both_mar
         )
     );
     assert!(!without_md.contains("<!-- bodymatter:v1"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Builds a minimal 5-page synthetic PDF with lowercase Roman page labels (`i`..`v`),
+/// verified blank page 2 (unless requested as OCR), suspect appearance-bearing annotations
+/// on `ocr_pages`, and digital text on remaining pages.
+fn build_synthetic_five_page_labeled_pdf(ocr_pages: &[usize]) -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>\nendobj\n",
+    );
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 /MediaBox [0 0 612 792] >>\nendobj\n",
+    );
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    );
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"4 0 obj\n<< /Title (Appendix Mixed PDF) >>\nendobj\n");
+
+    let mut extras: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut next_extra = 10usize;
+    for page in 1..=5usize {
+        let obj_id = 4 + page;
+        offsets.push(pdf.len());
+        if ocr_pages.contains(&page) {
+            let annot_id = next_extra;
+            next_extra += 1;
+            pdf.extend_from_slice(
+                format!(
+                    "{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /Annots [{annot_id} 0 R] >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+            extras.push((
+                annot_id,
+                format!(
+                    "{annot_id} 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [10 10 80 40] /AP << /N << >> >> >>\nendobj\n"
+                )
+                .into_bytes(),
+            ));
+        } else if page == 2 {
+            // Verified blank page (no /Contents, no /Annots).
+            pdf.extend_from_slice(
+                format!("{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n").as_bytes(),
+            );
+        } else {
+            let stream_id = next_extra;
+            next_extra += 1;
+            pdf.extend_from_slice(
+                format!(
+                    "{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents {stream_id} 0 R >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+            let body = format!("BT /F1 12 Tf 72 720 Td (Digital body for page {page}) Tj ET");
+            extras.push((
+                stream_id,
+                format!(
+                    "{stream_id} 0 obj\n<< /Length {} >>\nstream\n{body}\nendstream\nendobj\n",
+                    body.len()
+                )
+                .into_bytes(),
+            ));
+        }
+    }
+    for (_, extra) in extras {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(&extra);
+    }
+    let xref = pdf.len();
+    let total = offsets.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {total} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    pdf
+}
+
+/// Verifies ADR-002 PDF CLI extraction end-to-end across single/saved Markdown,
+/// `--no-markers`, `--format text`, JSON-only clean framing, multi-page OCR stderr summaries,
+/// clean digital subset slicing, all-scanned selection, strict marker parsing, and `screenshot` routing.
+#[test]
+fn extract_pdf_ocr_slots_stderr_parity_text_no_markers_and_screenshot_route() {
+    let dir = workdir("pdf-adr002-cli");
+    let pdf_p4 = dir.join("appendix_p4.pdf");
+    std::fs::write(&pdf_p4, build_synthetic_five_page_labeled_pdf(&[4])).unwrap();
+    let pdf_p1_p4 = dir.join("appendix_p1_p4.pdf");
+    std::fs::write(&pdf_p1_p4, build_synthetic_five_page_labeled_pdf(&[1, 4])).unwrap();
+    let p4_str = pdf_p4.to_str().unwrap();
+    let p14_str = pdf_p1_p4.to_str().unwrap();
+
+    // 1. Markdown + --output-dir: byte-identical stdout and saved .md, strict markers, exact stderr.
+    let save_markers = dir.join("save-markers");
+    let md_out = run_scrubbed(&[
+        "extract",
+        p4_str,
+        "--format",
+        "markdown",
+        "--output-dir",
+        save_markers.to_str().unwrap(),
+    ]);
+    assert_eq!(md_out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(md_out.stderr).unwrap(),
+        "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n"
+    );
+    let md_stdout = String::from_utf8(md_out.stdout).unwrap();
+    let expected_p4_marker = r#"<!-- bodymatter:v1 <page number="4" label="iv" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#;
+    assert!(md_stdout.contains(expected_p4_marker), "{md_stdout}");
+    for line in md_stdout
+        .lines()
+        .filter(|line| line.starts_with("<!-- bodymatter:v1"))
+    {
+        glassbox_inspect::bodymatter::parse_strict_marker_line(line)
+            .unwrap_or_else(|err| panic!("strict marker rejected {line}: {err}"));
+    }
+    let saved_md_path = std::fs::read_dir(&save_markers)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&saved_md_path).unwrap(),
+        md_stdout.as_bytes(),
+        "stdout and saved Markdown must be byte-identical"
+    );
+
+    // 2. Markdown --no-markers + --output-dir: byte-identical, no markers/placeholder, exact stderr.
+    let save_no_markers = dir.join("save-no-markers");
+    let nm_out = run_scrubbed(&[
+        "extract",
+        p4_str,
+        "--format",
+        "markdown",
+        "--no-markers",
+        "--output-dir",
+        save_no_markers.to_str().unwrap(),
+    ]);
+    assert_eq!(nm_out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(nm_out.stderr).unwrap(),
+        "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n"
+    );
+    let nm_stdout = String::from_utf8(nm_out.stdout).unwrap();
+    assert!(!nm_stdout.contains("<!-- bodymatter:v1"), "{nm_stdout}");
+    assert!(!nm_stdout.contains("OCR needed."), "{nm_stdout}");
+    assert!(nm_stdout.contains("Digital body for page 1"), "{nm_stdout}");
+    assert!(nm_stdout.contains("Digital body for page 5"), "{nm_stdout}");
+    let saved_nm_path = std::fs::read_dir(&save_no_markers)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
+        .unwrap();
+    assert_eq!(std::fs::read(&saved_nm_path).unwrap(), nm_stdout.as_bytes());
+
+    // 3. Text format: retains Selection coverage line and empty [unit 4 PhysicalPage] header, exact stderr.
+    let text_out = run_scrubbed(&["extract", p4_str, "--format", "text"]);
+    assert_eq!(text_out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(text_out.stderr).unwrap(),
+        "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n"
+    );
+    let text_stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text_stdout.contains("Selection:"), "{text_stdout}");
+    assert!(
+        text_stdout.contains("[unit 4 PhysicalPage]"),
+        "{text_stdout}"
+    );
+    assert!(!text_stdout.contains("OCR needed."), "{text_stdout}");
+    assert!(!text_stdout.contains("bodymatter:v1"), "{text_stdout}");
+
+    // 4. JSON-only stdout (no --output-dir): clean JSON, completely empty stderr.
+    let json_only = run_scrubbed(&["extract", p4_str, "--format", "json"]);
+    assert_eq!(json_only.status.code(), Some(2));
+    assert!(
+        json_only.stderr.is_empty(),
+        "JSON-only stdout must stay quiet: {}",
+        String::from_utf8_lossy(&json_only.stderr)
+    );
+    let rep = json(&json_only);
+    assert_eq!(rep["status"], "partial");
+    assert_eq!(rep["completeness"], "partial");
+    assert_eq!(rep["page_count"], 5);
+    assert_eq!(rep["pages_needing_ocr"], serde_json::json!([4]));
+    assert_eq!(rep["content"]["units"][1]["status"], "blank");
+    assert_eq!(rep["content"]["units"][1]["text"], "");
+    assert_eq!(rep["content"]["units"][3]["status"], "ocr_needed");
+    assert!(rep["content"]["units"][3]["text"].is_null());
+
+    // 5. JSON + --output-dir (saves Markdown): clean JSON stdout + exact stderr summary.
+    let save_json_dir = dir.join("save-json");
+    let json_saved = run_scrubbed(&[
+        "extract",
+        p4_str,
+        "--format",
+        "json",
+        "--output-dir",
+        save_json_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(json_saved.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(json_saved.stderr.clone()).unwrap(),
+        "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n"
+    );
+    let saved_rep = json(&json_saved);
+    let saved_md = saved_rep["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "markdown_content")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(saved_md).unwrap(), md_stdout);
+
+    // 6. Clean digital subset (--pages 1-3,5): exit 0, complete, pages_needing_ocr = [], empty stderr.
+    for fmt in ["json", "text", "markdown"] {
+        let slice = run_scrubbed(&["extract", p4_str, "--pages", "1-3,5", "--format", fmt]);
+        assert_eq!(slice.status.code(), Some(0), "clean slice {fmt}");
+        assert!(slice.stderr.is_empty(), "clean slice {fmt} must stay quiet");
+        if fmt == "json" {
+            let slice_rep = json(&slice);
+            assert_eq!(slice_rep["status"], "complete");
+            assert_eq!(slice_rep["completeness"], "partial");
+            assert_eq!(slice_rep["page_count"], 5);
+            assert_eq!(slice_rep["pages_needing_ocr"], serde_json::json!([]));
+        }
+    }
+
+    // 7. All-scanned selection (--pages 4-4) with --no-markers + --output-dir: empty stdout & saved .md, exact stderr.
+    let save_all_scan = dir.join("save-all-scan");
+    let scan_only = run_scrubbed(&[
+        "extract",
+        p4_str,
+        "--pages",
+        "4-4",
+        "--format",
+        "markdown",
+        "--no-markers",
+        "--output-dir",
+        save_all_scan.to_str().unwrap(),
+    ]);
+    assert_eq!(scan_only.status.code(), Some(2));
+    assert!(scan_only.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(scan_only.stderr).unwrap(),
+        "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n"
+    );
+    let scan_md_path = std::fs::read_dir(&save_all_scan)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
+        .unwrap();
+    assert!(std::fs::read(&scan_md_path).unwrap().is_empty());
+
+    // 8. Multi-scan PDF (pages 1 and 4 of 5): sorted comma-separated ordinals on stderr.
+    let multi = run_scrubbed(&["extract", p14_str, "--format", "markdown"]);
+    assert_eq!(multi.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(multi.stderr).unwrap(),
+        "OCR needed on PDF pages 1, 4 of 5. Use glassbox parse or external OCR.\n"
+    );
+
+    // 9. Upstream `screenshot` route works directly and via `parse screenshot` on both binaries.
+    #[cfg(feature = "native-parse")]
+    for binary in [env!("CARGO_BIN_EXE_glassbox"), env!("CARGO_BIN_EXE_litx")] {
+        for args in [
+            &["screenshot", "--help"][..],
+            &["parse", "screenshot", "--help"][..],
+        ] {
+            let help = Command::new(binary)
+                .args(args)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap();
+            assert_eq!(help.status.code(), Some(0), "{binary} {args:?}");
+            let stdout = String::from_utf8(help.stdout).unwrap();
+            assert!(
+                stdout.contains("Usage: glassbox screenshot"),
+                "{binary} {args:?}: {stdout}"
+            );
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

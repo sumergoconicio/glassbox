@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "WebWorker"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "paths": {
+      "glassbox-wasm": ["../../crates/litx-wasm/js/index.d.ts"]
+    }
+  },
+  "include": ["./types-consumer.ts"]
+}

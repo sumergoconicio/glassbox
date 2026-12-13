@@ -13,6 +13,10 @@ use std::fmt::Write as _;
 
 /// Versioned comment prefix emitted at the start of every structural marker.
 pub const BODYMATTER_PREFIX: &str = "bodymatter:v1";
+/// Fixed `status` attribute value for OCR-needed physical PDF page slots (ADR-002).
+pub const OCR_NEEDED_STATUS: &str = "ocr_needed";
+/// Fixed `placeholder` attribute value for OCR-needed physical PDF page slots (ADR-002).
+pub const OCR_NEEDED_PLACEHOLDER: &str = "OCR needed.";
 
 /// Typed forward-scoped structural marker for extracted Markdown regions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +32,16 @@ pub enum BodymatterMarker<'a> {
         origin: &'a str,
         /// Whether this page unit was truncated or partially extracted.
         partial: bool,
+    },
+    /// Physical PDF page slot whose text requires OCR (ADR-002).
+    ///
+    /// Always emits `origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."`
+    /// at column zero with an empty body so invalid attribute combinations are unrepresentable.
+    PageOcrNeeded {
+        /// One-based physical page index.
+        number: u64,
+        /// Optional verified printed label from the PDF `/PageLabels` tree.
+        label: Option<&'a str>,
     },
     /// Spreadsheet worksheet or tabular dataset boundary.
     Sheet {
@@ -138,6 +152,19 @@ pub fn format_marker(marker: &BodymatterMarker<'_>) -> String {
             if *partial {
                 out.push_str(" completeness=\"partial\"");
             }
+        }
+        BodymatterMarker::PageOcrNeeded { number, label } => {
+            let _ = write!(out, "page number=\"{number}\"");
+            if let Some(label) = label.filter(|value| !value.is_empty()) {
+                out.push_str(" label=\"");
+                out.push_str(&escape_attr(label));
+                out.push('"');
+            }
+            out.push_str(" origin=\"native\" completeness=\"partial\" status=\"");
+            out.push_str(OCR_NEEDED_STATUS);
+            out.push_str("\" placeholder=\"");
+            out.push_str(OCR_NEEDED_PLACEHOLDER);
+            out.push('"');
         }
         BodymatterMarker::Sheet { number, name } => {
             let _ = write!(out, "sheet number=\"{number}\"");
@@ -546,5 +573,364 @@ fn write_gfm_row(values: &[String], cols: usize, out: &mut String) {
         out.push(' ');
         out.push_str(&escape_table_cell(cell));
         out.push_str(" |");
+    }
+}
+
+/// Owned, strictly validated representation of a parsed `bodymatter:v1` marker line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedBodymatterMarker {
+    /// Physical PDF page boundary (standard or OCR-needed slot).
+    Page {
+        number: u64,
+        label: Option<String>,
+        origin: String,
+        partial: bool,
+        ocr_needed: bool,
+    },
+    /// Spreadsheet worksheet or tabular dataset boundary.
+    Sheet { number: u64, name: Option<String> },
+    /// Presentation slide boundary.
+    Slide { number: u64 },
+    /// Document table boundary.
+    Table { number: u64 },
+    /// Reflowable e-book spine item boundary.
+    Chapter { number: u64, href: Option<String> },
+    /// Explicit authored page break (may be space-indented inside an open list item).
+    PageBreak { number: u64, indent: usize },
+    /// Timed media transcript interval.
+    Time { start: String, end: String },
+}
+
+/// Strictly parses and validates one `bodymatter:v1` marker line against the v1 + ADR-002 grammar.
+///
+/// Accepts a single line without line terminators. Validates single-line XML 1.0 §2.2
+/// legality, absence of `--` inside the HTML comment payload, column-0 placement for all
+/// markers except `<page-break/>` (which permits ASCII-space indentation), known element
+/// names, required and optional attributes, and the ADR-002 invariant that `status="ocr_needed"`
+/// and `placeholder="OCR needed."` appear ONLY together on `<page ... origin="native"
+/// completeness="partial" status="ocr_needed" placeholder="OCR needed."/>`. Returns
+/// [`ParsedBodymatterMarker`] on success or an explanatory validation error string.
+pub fn parse_strict_marker_line(line: &str) -> Result<ParsedBodymatterMarker, String> {
+    use quick_xml::{Reader, XmlVersion, events::Event};
+
+    if line.chars().any(|ch| {
+        matches!(
+            ch,
+            '\n' | '\r'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{001C}'
+                | '\u{001D}'
+                | '\u{001E}'
+                | '\u{0085}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+    }) {
+        return Err("marker line must not contain line terminators".into());
+    }
+    if !line.chars().all(|ch| {
+        matches!(
+            ch,
+            '\u{0009}'
+                | '\u{000A}'
+                | '\u{000D}'
+                | '\u{0020}'..='\u{D7FF}'
+                | '\u{E000}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{10FFFF}'
+        )
+    }) {
+        return Err("marker line contains illegal XML 1.0 character".into());
+    }
+
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let trimmed = &line[indent..];
+    let comment_body = trimmed
+        .strip_prefix("<!-- ")
+        .and_then(|rest| rest.strip_suffix(" -->"))
+        .ok_or_else(|| "line is not a bodymatter:v1 HTML comment".to_owned())?;
+    if comment_body.contains("--") {
+        return Err("HTML comment payload must not contain `--`".into());
+    }
+    let xml = comment_body
+        .strip_prefix(BODYMATTER_PREFIX)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .filter(|inner| inner.starts_with('<') && inner.ends_with("/>"))
+        .ok_or_else(|| "comment payload does not match bodymatter:v1 <.../>".to_owned())?;
+
+    let mut reader = Reader::from_str(xml);
+    let event = reader
+        .read_event()
+        .map_err(|error| format!("XML parse error: {error}"))?;
+    let (tag, attrs) = match event {
+        Event::Empty(element) => {
+            let tag = element.name().as_ref().to_owned();
+            let mut attrs: Vec<(String, String)> = Vec::new();
+            for attr in element.attributes() {
+                let attr = attr.map_err(|error| format!("invalid XML attribute: {error}"))?;
+                let key = attr.key.as_ref().to_owned();
+                if attrs.iter().any(|(existing, _)| existing == &key) {
+                    return Err(format!("duplicate XML attribute `{key}`"));
+                }
+                let value = attr
+                    .normalized_value(XmlVersion::default())
+                    .map_err(|error| format!("failed decoding attribute `{key}`: {error}"))?
+                    .into_owned();
+                attrs.push((key, value));
+            }
+            (tag, attrs)
+        }
+        _ => return Err("expected single self-closing XML element".into()),
+    };
+    match reader.read_event() {
+        Ok(Event::Eof) => {}
+        Ok(_) => return Err("unexpected trailing XML tokens after marker element".into()),
+        Err(error) => return Err(format!("XML trailing parse error: {error}")),
+    }
+
+    if indent > 0 && tag != "page-break" {
+        return Err(format!(
+            "only <page-break/> markers may be indented; `{tag}` must start at column 0"
+        ));
+    }
+
+    let get = |name: &str| -> Option<&str> {
+        attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let parse_pos_u64 = |name: &str| -> Result<u64, String> {
+        let raw = get(name).ok_or_else(|| format!("missing required `{name}` attribute"))?;
+        let num = raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid `{name}` integer `{raw}`"))?;
+        if num == 0 {
+            return Err(format!("`{name}` must be >= 1"));
+        }
+        Ok(num)
+    };
+
+    match tag.as_str() {
+        "page" => {
+            for (k, _) in &attrs {
+                if !matches!(
+                    k.as_str(),
+                    "number" | "label" | "origin" | "completeness" | "status" | "placeholder"
+                ) {
+                    return Err(format!("unexpected attribute `{k}` on <page/>"));
+                }
+            }
+            let number = parse_pos_u64("number")?;
+            let origin = get("origin")
+                .ok_or_else(|| "missing required `origin` attribute on <page/>".to_owned())?;
+            if !matches!(origin, "native" | "ocr" | "mixed") {
+                return Err(format!("invalid <page/> origin `{origin}`"));
+            }
+            let label = match get("label") {
+                Some("") => return Err("empty `label` attribute must be omitted".into()),
+                Some(v) => Some(v.to_owned()),
+                None => None,
+            };
+            let partial = match get("completeness") {
+                None => false,
+                Some("partial") => true,
+                Some(other) => return Err(format!("invalid <page/> completeness `{other}`")),
+            };
+            let ocr_needed = match (get("status"), get("placeholder")) {
+                (None, None) => false,
+                (Some(status), Some(placeholder)) => {
+                    if status != OCR_NEEDED_STATUS {
+                        return Err(format!("invalid <page/> status `{status}`"));
+                    }
+                    if placeholder != OCR_NEEDED_PLACEHOLDER {
+                        return Err(format!("invalid <page/> placeholder `{placeholder}`"));
+                    }
+                    if origin != "native" || !partial {
+                        return Err(
+                            "status=\"ocr_needed\" placeholder=\"OCR needed.\" is valid only on origin=\"native\" completeness=\"partial\" <page/> markers".into(),
+                        );
+                    }
+                    true
+                }
+                _ => {
+                    return Err(
+                        "`status` and `placeholder` must appear together on OCR-needed <page/> markers"
+                            .into(),
+                    );
+                }
+            };
+            Ok(ParsedBodymatterMarker::Page {
+                number,
+                label,
+                origin: origin.to_owned(),
+                partial,
+                ocr_needed,
+            })
+        }
+        "sheet" => {
+            for (k, _) in &attrs {
+                if !matches!(k.as_str(), "number" | "name") {
+                    return Err(format!("unexpected attribute `{k}` on <sheet/>"));
+                }
+            }
+            let number = parse_pos_u64("number")?;
+            let name = match get("name") {
+                Some("") => return Err("empty `name` attribute must be omitted".into()),
+                Some(v) => Some(v.to_owned()),
+                None => None,
+            };
+            Ok(ParsedBodymatterMarker::Sheet { number, name })
+        }
+        "slide" => {
+            for (k, _) in &attrs {
+                if k != "number" {
+                    return Err(format!("unexpected attribute `{k}` on <slide/>"));
+                }
+            }
+            Ok(ParsedBodymatterMarker::Slide {
+                number: parse_pos_u64("number")?,
+            })
+        }
+        "table" => {
+            for (k, _) in &attrs {
+                if k != "number" {
+                    return Err(format!("unexpected attribute `{k}` on <table/>"));
+                }
+            }
+            Ok(ParsedBodymatterMarker::Table {
+                number: parse_pos_u64("number")?,
+            })
+        }
+        "chapter" => {
+            for (k, _) in &attrs {
+                if !matches!(k.as_str(), "number" | "href") {
+                    return Err(format!("unexpected attribute `{k}` on <chapter/>"));
+                }
+            }
+            let number = parse_pos_u64("number")?;
+            let href = match get("href") {
+                Some("") => return Err("empty `href` attribute must be omitted".into()),
+                Some(v) => Some(v.to_owned()),
+                None => None,
+            };
+            Ok(ParsedBodymatterMarker::Chapter { number, href })
+        }
+        "page-break" => {
+            for (k, _) in &attrs {
+                if k != "number" {
+                    return Err(format!("unexpected attribute `{k}` on <page-break/>"));
+                }
+            }
+            Ok(ParsedBodymatterMarker::PageBreak {
+                number: parse_pos_u64("number")?,
+                indent,
+            })
+        }
+        "time" => {
+            for (k, _) in &attrs {
+                if !matches!(k.as_str(), "start" | "end") {
+                    return Err(format!("unexpected attribute `{k}` on <time/>"));
+                }
+            }
+            let start = get("start")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "missing `start` attribute on <time/>".to_owned())?
+                .to_owned();
+            let end = get("end")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "missing `end` attribute on <time/>".to_owned())?
+                .to_owned();
+            Ok(ParsedBodymatterMarker::Time { start, end })
+        }
+        other => Err(format!("unknown bodymatter:v1 element `<{other}/>`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_needed_page_marker_formats_exact_adr002_wire_and_validates_strictly() {
+        let labeled = format_marker(&BodymatterMarker::PageOcrNeeded {
+            number: 4,
+            label: Some("iv"),
+        });
+        assert_eq!(
+            labeled,
+            r#"<!-- bodymatter:v1 <page number="4" label="iv" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+        );
+        assert_eq!(
+            parse_strict_marker_line(&labeled).unwrap(),
+            ParsedBodymatterMarker::Page {
+                number: 4,
+                label: Some("iv".into()),
+                origin: "native".into(),
+                partial: true,
+                ocr_needed: true,
+            }
+        );
+
+        let unlabeled = format_marker(&BodymatterMarker::PageOcrNeeded {
+            number: 2,
+            label: None,
+        });
+        assert_eq!(
+            unlabeled,
+            r#"<!-- bodymatter:v1 <page number="2" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+        );
+        assert_eq!(
+            parse_strict_marker_line(&unlabeled).unwrap(),
+            ParsedBodymatterMarker::Page {
+                number: 2,
+                label: None,
+                origin: "native".into(),
+                partial: true,
+                ocr_needed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn strict_validator_accepts_legacy_markers_and_rejects_invalid_ocr_combinations() {
+        let legacy = format_marker(&BodymatterMarker::Page {
+            number: 1,
+            label: Some("1"),
+            origin: "native",
+            partial: false,
+        });
+        assert_eq!(
+            parse_strict_marker_line(&legacy).unwrap(),
+            ParsedBodymatterMarker::Page {
+                number: 1,
+                label: Some("1".into()),
+                origin: "native".into(),
+                partial: false,
+                ocr_needed: false,
+            }
+        );
+
+        for invalid in [
+            // Missing completeness="partial"
+            r#"<!-- bodymatter:v1 <page number="4" origin="native" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+            // Wrong origin
+            r#"<!-- bodymatter:v1 <page number="4" origin="ocr" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+            // Missing placeholder
+            r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="ocr_needed"/> -->"#,
+            // Wrong placeholder value
+            r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="ocr_needed" placeholder="Needs OCR"/> -->"#,
+            // Wrong status value
+            r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="blank" placeholder="OCR needed."/> -->"#,
+            // Indented page marker
+            r#"  <!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+            // Status on non-page marker
+            r#"<!-- bodymatter:v1 <slide number="1" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+        ] {
+            assert!(
+                parse_strict_marker_line(invalid).is_err(),
+                "must reject invalid marker: {invalid}"
+            );
+        }
     }
 }

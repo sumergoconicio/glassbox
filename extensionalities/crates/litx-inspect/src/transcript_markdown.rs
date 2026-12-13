@@ -14,6 +14,7 @@ use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Shared-metadata-aligned schema identifier for Glassbox transcript frontmatter.
@@ -104,10 +105,13 @@ pub fn generate_ulid_at(ms: u64, random: [u8; 10]) -> String {
 /// hashing mixed with monotonic and clock entropy if `/dev/urandom` cannot be
 /// read; never panics or returns an error.
 pub fn generate_ulid() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
+    #[cfg(target_arch = "wasm32")]
+    let ms = 0u64;
     let mut random = [0u8; 10];
     fill_random_bytes(&mut random);
     generate_ulid_at(ms, random)
@@ -363,10 +367,13 @@ fn resolve_updated_at(options: &TranscriptRenderOptions) -> Option<String> {
 /// [`SystemTime::now`], defaulting to the Unix epoch if the system clock
 /// precedes `1970-01-01T00:00:00Z`. Performs no I/O and cannot fail.
 fn current_utc_rfc3339() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    #[cfg(target_arch = "wasm32")]
+    let secs = 0u64;
     format_utc_rfc3339(secs)
 }
 
@@ -460,11 +467,17 @@ fn fill_random_bytes(out: &mut [u8; 10]) {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
+    #[cfg(target_arch = "wasm32")]
+    let nanos = 0u64;
+    #[cfg(not(target_arch = "wasm32"))]
     let pid = u64::from(std::process::id());
+    #[cfg(target_arch = "wasm32")]
+    let pid = 0u64;
     let seq = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
 
     let mut h1 = RandomState::new().build_hasher();

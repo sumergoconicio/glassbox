@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "API Reference"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH9J3719VX2989Q1VKD"
-tags: ["reports", "programmatic", "separates", "liteparse", "upstream", "examples", "placeholders", "larger", "accessible", "identification"]
+tags: ["reports", "schema-v3", "pdf", "ocr", "bodymatter", "byte-api", "wasm", "glassbox-wasm", "rust-api", "modelfit"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -51,6 +51,7 @@ Strings containing `...` in the examples below are placeholders, not literal CLI
       "pages": 12
     },
     "pdf": {
+      "version": "1.7",
       "pages": 12,
       "width_points": 612.0,
       "height_points": 792.0,
@@ -62,19 +63,19 @@ Strings containing `...` in the examples below are placeholders, not literal CLI
   "readiness": {
     "extractable": "supported",
     "encrypted": "none",
-    "text_layer": "mixed",
-    "ocr": "recommended"
+    "text_layer": "unknown",
+    "ocr": "unknown"
   }
 }
 ```
 
 Key v3 inspect rules:
 
-- **Content-free**: an inspect report never contains body text, row values, or OCR output.
+- **Content-free**: an inspect report never contains body text, row values, or OCR output. Pure-Rust PDF inspection (`lopdf`) leaves unsubstantiated `readiness.text_layer` and `readiness.ocr` as `"unknown"` rather than reading page prose.
 - **Digest versus fingerprint**: files up to 128 MiB (or with `--full-hash`) emit `file.sha256`. Larger files omit `file.sha256`, emit `file.fingerprint` (`{"scheme": "glassbox-sampled-sha256/v1", "value": "..."}`), and add `fingerprint_sampled`. See [Metadata inspection](inspect.md#digest-and-sampled-fingerprint) for the byte framing.
 - **Format and readiness separation**: `format.type` uses one of the 24 lowercase identifiers in [Metadata inspection](inspect.md#format-classification). `format.extension` is omitted when a filename has no suffix. `format.extension_mismatch: true` appears only on family disagreement. `readiness.encrypted` (`none`, `accessible`, `locked`, `unknown`) stays separate from `readiness.extractable` (`supported`, `identification_only`, `unsupported`) — confirmed locked Office or workbook files retain `extractable: "supported"` alongside `encrypted: "locked"`. Out-of-scope templates (`.xltx`, `.xltm`, `.ots`) report `extractable: "unsupported"`.
 - **Conditional top-level keys**: `diagnostics` and `artifacts` are omitted when empty. `provenance` is omitted unless you pass `--verbose`. No `next_step` or `advice` block exists.
-- **Geometry**: PDFs add optional `structure.pdf`; raster images add optional `structure.image` (`{"width_pixels": 640, "height_pixels": 400}`) with no inferred DPI.
+- **Geometry and PDF version**: PDFs add optional `structure.pdf` carrying optional `version` (`string`, verified effective `major.minor` computed numerically from `%PDF-M.N` header and catalog `/Version` override without downgrading; emitted on unlocked and empty-password `accessible` PDFs, omitted when unestablished such as on password-protected `locked` PDFs where the catalog cannot be read, malformed or truncated PDFs, and all non-PDFs), physical geometry, and security facts. Inspection validates the PDF `/PageLabels` number tree and emits a `stage: "metadata"` warning (`code: "pdf_page_labels_malformed"`) when labels are malformed, cyclic, oversized (`> 64` chars), control-bearing, or ambiguous, but `inspect` does not emit per-page label strings (verified per-page labels appear during `extract` at `content.units[i].label` and `<page label="..."/>`). Raster images add optional `structure.image` (`{"width_pixels": 640, "height_pixels": 400}`) with no inferred DPI.
 - **Structural shape**: structured formats add optional `structure.shape`. This covers JSON, JSONL/NDJSON, CSV/TSV, XLSX/XLSM/ODS, Parquet, Arrow IPC, Feather v1, SQLite, XML, YAML, and TOML. Non-structured formats omit `structure.shape`.
 - **AI model metadata**: `GGUF`, `Safetensors`, and `ONNX` files add optional `structure.model` and optional `tensors` or `shards` in `structure.counts` when populated. Pass `--verbose` to emit `structure.model.sources` when tracked provenance exists. Non-model reports omit `structure.model`.
 
@@ -255,8 +256,10 @@ An extract report embeds the v3 inspect report under `metadata` and adds `select
 {
   "schema_version": 3,
   "kind": "extract",
-  "status": "complete",
+  "status": "partial",
   "completeness": "partial",
+  "page_count": 5,
+  "pages_needing_ocr": [4],
   "metadata": {
     "schema_version": 3,
     "kind": "inspect",
@@ -264,15 +267,15 @@ An extract report embeds the v3 inspect report under `metadata` and adds `select
     "file": {"path": "/in/report.pdf", "name": "report.pdf", "bytes": 482113, "sha256": "9f2c..."},
     "format": {"type": "pdf", "mime": "application/pdf", "extension": "pdf"},
     "description": {},
-    "structure": {"counts": {"pages": 12}},
-    "readiness": {"extractable": "supported", "encrypted": "none", "text_layer": "present", "ocr": "not_needed"}
+    "structure": {"counts": {"pages": 5}},
+    "readiness": {"extractable": "supported", "encrypted": "none", "text_layer": "unknown", "ocr": "unknown"}
   },
   "selection": {
-    "requested": {"mode": "first_n", "count": 2},
+    "requested": {"mode": "all"},
     "unit": "physical_page",
-    "available": {"unit": "physical_page", "value": 12, "source": "native_structure", "completeness": "exact"},
-    "returned_indices": [1, 2],
-    "omitted": "selection",
+    "available": {"unit": "physical_page", "value": 5, "source": "native_structure", "completeness": "exact"},
+    "returned_indices": [1, 2, 3, 4, 5],
+    "omitted": "none",
     "completeness": "partial"
   },
   "content": {
@@ -281,20 +284,46 @@ An extract report embeds the v3 inspect report under `metadata` and adds `select
         "unit_index": 1,
         "unit": "physical_page",
         "source_part": "page 1",
-        "label": "iv",
+        "label": "i",
         "text": "...",
         "rows": [],
         "provenance": [],
         "completeness": "exact"
+      },
+      {
+        "unit_index": 4,
+        "unit": "physical_page",
+        "source_part": "page 4",
+        "label": "iv",
+        "status": "ocr_needed",
+        "text": null,
+        "rows": [],
+        "provenance": [],
+        "completeness": "partial"
       }
     ]
-  }
+  },
+  "diagnostics": [
+    {
+      "stage": "ocr",
+      "severity": "warning",
+      "code": "needs_ocr",
+      "message": "PDF page 4 requires OCR; use `glassbox parse` or external OCR",
+      "unit_index": 4
+    }
+  ]
 }
 ```
 
 Key extract fields and v3 stability rules:
 
-- **Schema v3 stability**: `content.units[].text` holds plain text, `content.units[].rows[].values` holds bounded tabular cells (up to 6 non-empty rows x 256 columns for workbooks), `content.units[].label` holds optional printed PDF page labels from `/PageLabels` or verified worksheet names, `provenance` carries `origin` (`native`, `ocr`, `mixed`, or `derived_preview`), and `completeness` distinguishes `exact` vs `partial`.
+- **PDF-only top-level fields**: completed PDF extractions emit `page_count` (verified document total) and `pages_needing_ocr` (sorted one-based physical ordinals of selected pages requiring OCR; empty `[]` on clean extraction). Both fields are omitted on all non-PDF formats (including outer Apple iWork packages) and on fatal PDF failures.
+- **PDF per-unit states (`content.units[].status`)**:
+  - Verified blank page: `status: "blank"`, `text: ""`, `completeness: "exact"`, ordinary native marker.
+  - Selected OCR-needed page: `status: "ocr_needed"`, `text: null`, `rows: []`, `provenance: []`, `completeness: "partial"`, retained in `selection.returned_indices`, accompanied by a `stage: "ocr"` warning (`code: "needs_ocr"`, `unit_index: N`) and column-zero Markdown marker `<!-- bodymatter:v1 <page number="4" label="iv" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->` (omitting `label` when unverified).
+  - Consumer adoption (`V-PWA-07`): Glassbox ships this producer contract; AskClaire (`markdownmeta/bodymatter.go`) and ChAI (`atlas-indexer/scripts/bodymatter.py`) strict/permissive reader updates for the extended `status="ocr_needed" placeholder="OCR needed."` marker remain pending separate consumer-owner authorization outside Glassbox.
+- **Schema v3 stability**: `content.units[].text` holds plain text (`null` on `ocr_needed` PDF slots), `content.units[].rows[].values` holds bounded tabular cells (up to 6 non-empty rows x 256 columns for workbooks), `content.units[].label` holds verified printed PDF page labels from `/PageLabels` (omitted when absent or unverified—Glassbox never emits clipped, oversized `> 64`-char, control-bearing, invalid, or ambiguous labels, instead preserving exact one-based physical ordinals and emitting `stage: "metadata"` warning `pdf_page_labels_malformed`) or verified worksheet names, `provenance` carries `origin` (`native`, `ocr`, `mixed`, or `derived_preview`), and `completeness` distinguishes `exact` vs `partial`.
+- **Unified PDF GFM retention bounds**: PDF Markdown projection enforces depth `32`, `100,000` GFM events, and `64 MiB` decoded Markdown bytes under one unified retention outcome. Hitting any bound closes open markup cleanly and reports `selection.omitted: "safety_limit"`, `status: "partial"`, `completeness: "partial"`, and a deterministic warning diagnostic (`pdf_gfm_retention_limit` or `pdf_text_byte_cap`).
 - **Private rich Markdown projection**: Rich GFM Markdown fragments stay internal to the extraction pipeline and are never serialized into v3 JSON. Reconstructing rich formatting from serialized JSON is outside scope.
 - `selection.omitted`: `none`, `selection`, `safety_limit`, `partial_failure`, or `unsupported`.
 - `selection.returned_indices`: exact one-based source positions of returned units (preserving ordinal holes when earlier source parts are skipped or omitted).
@@ -316,16 +345,22 @@ Offline Office, workbook, and recovery flows emit typed diagnostics without leak
 | Bounded native recovery | `native_fallback`, `native_fallback_failed`, `native_fallback_cap_exceeded`, `recovery_budget_cap` | Records at most one bounded native recovery attempt on an admitted modern package (initial reason, engine, recovered units, omissions) using remaining budgets. |
 | Binary deck selection | `unsupported_binary_deck_selection` | Explicit `--pages` range reaching beyond unit 1 on binary `.ppt`, `.pps`, or `.pot` decks (`status: "failed"`, exit 1). |
 | Caps and omissions | `modern_unit_cap_exceeded`, `plan_resource_cap_exceeded`, `correspondence_resource_cap`, `anydoc_resource_cap`, `anydoc_resource_limit`, `resource_cap_no_fallback`, `legacy_workbook_resource_cap`, `legacy_workbook_retention_cap`, `legacy_workbook_isolation_cap`, `legacy_workbook_vml_cap`, `legacy_workbook_cell_cap`, `legacy_workbook_record_cap` | Terminal cap hit or unmapped part omission (`status: "partial"`, exit 2) with verified units retained and no looser retry. |
+| PDF OCR slots, retention, and thumbnails | `needs_ocr`, `pdf_thumbnail_unsupported`, `pdf_page_labels_malformed`, `pdf_gfm_retention_limit`, `pdf_text_byte_cap` | Selected scanned PDF pages (`status: "partial"`, exit 2), standalone raster or image-only iWork extraction (`status: "unsupported"`, exit 2), unsupported PDF or PDF-only iWork `--thumbnail` (`status: "partial"`, exit 2, destination untouched -> `glassbox screenshot`), malformed/oversized/ambiguous `/PageLabels` omitting unverified labels while retaining physical ordinals, or unified PDF GFM retention bounds (depth `32`, `100,000` events, `64 MiB` bytes) closing markup cleanly (`selection.omitted: "safety_limit"`, `status: "partial"`, exit 2). |
 | Encryption and admission | `confirmed_encrypted_package`, `confirmed_encrypted_workbook`, `confirmed_encrypted_odf`, `xlsb_invalid_container`, `legacy_workbook_admission_rejected`, `input_symlink_rejected` | Confirmed lock or admission rejection (`status: "failed"`, exit 1) before conversion with zero prose output. |
 
 ### Downstream exit codes (`inspect` and `extract`)
 
 | Exit code | Report status | Typical causes |
 | ---: | --- | --- |
-| `0` | `complete` | Full document or requested subset succeeded cleanly (including bare `--pages N` saturating at 1 on binary decks). |
-| `2` | `partial` or `unsupported` | Truncated 6x256 workbook preview, omitted sheets/slides/chapters, unit or resource cap hit, `native_fallback` with omissions, or unsupported format/template (`.xltx`, `.xltm`, `.ots`). |
+| `0` | `complete` | Full document or requested subset succeeded cleanly (including clean PDF subsets with scans outside the slice, verified blank PDF pages, and bare `--pages N` saturating at 1 on binary decks). |
+| `2` | `partial` or `unsupported` | Selected OCR-needed PDF pages (including all-scanned PDFs), standalone raster or image-only iWork `needs_ocr`, valid PDF or PDF-only iWork `--thumbnail` (`pdf_thumbnail_unsupported`), safety-limit truncation (including unified PDF GFM retention bounds), truncated 6x256 workbook preview, omitted sheets/slides/chapters, unit or resource cap hit, `native_fallback` with omissions, or unsupported format/template (`.xltx`, `.xltm`, `.ots`). |
 | `1` | `failed` | Admission rejection, duplicate ZIP entries, confirmed encryption lock, invalid out-of-range or binary-deck selection (`unsupported_binary_deck_selection`), or fatal reader/I/O failure. |
 | `64` | Invalid invocation | Malformed flags, conflicting options, or invalid `--pages` syntax (checked before opening files). |
+
+Native CLI exit codes apply only to the `glassbox` executable.
+Browser `glassbox-wasm` has no process exit code: every trustworthy document outcome (`complete`, `partial`, `unsupported`, and document-level `failed` reports) returns `{ ok: true, value }` carrying the canonical v3 report (`value.status` or `value.report.status`).
+Only boundary or pre-copy admission failures where a trustworthy report cannot be produced return `{ ok: false, error: { code, message, field? } }`, and `init()` failures reject the returned promise.
+See [Browser WebAssembly API (`glassbox-wasm`)](#browser-webassembly-api-glassbox-wasm) and [`crates/litx-wasm/README.md`](../crates/litx-wasm/README.md#return-types-and-error-boundary).
 
 ### Media extraction receipts (`media`)
 
@@ -526,8 +561,12 @@ fn main() {
 
 Main public modules and symbols:
 
-- `inspect(path, options) -> MetadataReport` and `inspect_with_policy(path, options, HashPolicy) -> MetadataReport`.
-- `extract(path, options) -> ExtractReport` and `extract_with_policy(path, options, HashPolicy) -> ExtractReport`.
+- **Native filesystem entry points**: `inspect(path, options) -> MetadataReport`, `inspect_with_policy(path, options, HashPolicy) -> MetadataReport`, `extract(path, options) -> ExtractReport`, `extract_with_policy(path, options, HashPolicy) -> ExtractReport`, and `extract_output(path, options) -> ExtractionOutput`.
+- **Portable byte-backed entry points** (native and `wasm32-unknown-unknown`, zero filesystem I/O):
+  - `inspect_bytes(bytes: &[u8], filename: &str, options: &ByteInspectOptions) -> MetadataReport`
+  - `extract_bytes(bytes: &[u8], filename: &str, options: &ByteExtractOptions) -> ExtractionOutput`
+  - `ByteInspectOptions` (`hash_policy`, `max_input_bytes`), `ByteExtractOptions` (`selection`, `max_tokens`, `max_chars`, `max_units`, `hash_policy`, `max_input_bytes`), `DEFAULT_BYTE_MAX_INPUT_BYTES` (`64 MiB` on `wasm32`), `MAX_BYTE_INPUT_BYTES` (`256 MiB` hard ceiling), and `validate_logical_filename(filename)`.
+  - Logical filename rules: host-independent validation requires a non-empty UTF-8 basename (`<= 1,024` bytes), never `.` or `..`, with zero path separators (`/` or `\`), zero drive/stream separators (`:`), and zero control characters or Unicode line/paragraph separators (`U+2028`, `U+2029`). The validated basename populates v3 `file.path` and `file.name`; filesystem-only facts (such as `file.file_id`, local companion discovery, and thumbnail writes) are omitted while sharing the same full/sampled digest policies, v3 renderers, and transport bounds (`16 MiB` single-range cap for raster, JSON extract, and plain-text metadata; `16,384 px` raster dimension cap; `256 MiB` physical cap).
 - `Inspector::with_budget(&SessionBudget)`, `Inspector::with_shared_budget(SharedWorkBudget)`, `Inspector::with_full_hash(bool)`, and `Inspector::with_hash_policy(HashPolicy)`.
 - `reports` module: `REPORT_SCHEMA_VERSION` (`3`), `LEGACY_REPORT_SCHEMA_VERSION` (`2`), `InspectOptions` (including `allow_companions` and `companion_cache`), `ExtractOptions`, `MediaReceipt`, `ContactSheetReceipt`, `AsrReceipt`, and `AudioExtractReceipt`.
 - `reports_v3` module: `InspectReportV3`, `ExtractReportV3`, `ModelStructureV3`, `ModelModalitiesV3`, `ModelShardV3`, `OnnxStructureV3`, `OnnxTensorDescV3`, `REPORT_SCHEMA_VERSION_V3` (`3`), `inspect_to_v3`, `extract_to_v3`, `normalize_metadata_date`, and `ALL_FORMAT_TYPES`.
@@ -538,6 +577,18 @@ Main public modules and symbols:
 - `transcript_markdown` module: `GLASSBOX_TRANSCRIPT_SCHEMA` (`"glassbox:v1"`), `TranscriptRenderOptions`, `render_transcript_markdown`, and `generate_ulid`.
 - `selection` module: `parse_pages`, `render_text`, `render_markdown`, `render_markdown_with_options(report, include_markers)`, `render_markdown_full(report, include_markers, include_frontmatter)`, and `render_markdown_with_companion`. Existing report-only calls stay compatible; rich Markdown projection is carried internally and never serialized into v3 JSON.
 - `metadata` module: `summary`, `summary_markdown(report, verbose)`, and `summary_text(report, verbose)`.
+
+## Browser WebAssembly API (`glassbox-wasm`)
+
+`glassbox-wasm` (`extensionalities/crates/litx-wasm`) packages the pure-Rust `inspect_bytes` and `extract_bytes` core as a bundler-free ES module (`index.mjs`), TypeScript declarations (`index.d.ts`), and WebAssembly binary (`glassbox_wasm_bg.wasm`) delivered as CI artifact `glassbox-wasm-package` (registry publication is out of scope).
+
+- **Initialization**: `await init(source?)` (alias `initGlassbox(source?)`) accepts an omitted sibling URL, string/`URL`, `Uint8Array`/`ArrayBuffer`, `Response`, or pre-compiled `WebAssembly.Module`.
+- **Synchronous worker calls and `Result<T>` envelope**: `inspect(bytes, filename, options?) -> Result<InspectReportV3>` and `extract(bytes, filename, options?) -> Result<ExtractValue>`. Because browser execution has no process exit code, every trustworthy document outcome — `complete`, `partial` (selected OCR-needed PDF pages, safety-limit truncation), `unsupported` (standalone raster, image-only iWork), and document-level `failed` reports — returns `{ ok: true, value }` containing the canonical v3 report (`value.status` or `value.report.status`).
+- **Typed `ExtractValue`**: `{ format: "markdown" | "text", output, report }` or report-only `{ format: "json", report }` (omitting any duplicated `output` string).
+- **Pre-copy admission and error boundary**: JavaScript checks initialization, the `Uint8Array` type, the logical filename, and the options before it copies bytes into WebAssembly. Filename checks reject empty names, names above 1,024 UTF-8 bytes, `.`, `..`, path or drive separators, control characters, and Unicode line or paragraph separators. The `pages` option accepts integers up to `Number.MAX_SAFE_INTEGER` (`9,007,199,254,740,991`). The `maxChars` and `maxTokens` options accept positive integers up to the `wasm32` ceiling of `4,294,967,295`. The default input limit is 64 MiB, with a 256 MiB ceiling. Boundary failures return `{ ok: false, error: { code, message, field? } }` (`invalid_input`, `invalid_options`, `input_too_large`, or `internal_error`) with zero bytes copied. Initializer failures reject the `init()` promise.
+- **Shared transport caps and boundary**: browser execution enforces the same `16 MiB` single-range cap (raster, JSON extract, plain-text metadata), `16,384 px` raster dimension cap, unified PDF GFM retention bounds (depth `32`, `100,000` events, `64 MiB` bytes), and `256 MiB` physical ceiling as native paths, while omitting local filesystem companions, directory inventory, thumbnail writes, FFmpeg media stages, and browser OCR. Route scanned PDF pages (`pages_needing_ocr`) to native `glassbox parse` or external OCR, and PDF rendering to `glassbox screenshot`.
+
+See [`extensionalities/crates/litx-wasm/README.md`](../crates/litx-wasm/README.md) for the complete JavaScript/TypeScript reference and measured footprint.
 
 ## Build from source
 

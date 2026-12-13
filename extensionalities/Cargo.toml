@@ -1,14 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["crates/litx", "crates/litx-inspect", "crates/litx-calc"]
+members = ["crates/litx", "crates/litx-inspect", "crates/litx-calc", "crates/litx-wasm"]
 
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
 
-[patch.crates-io]
-pdf-inspector = { path = "crates/pdf-inspector-stub" }
-
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

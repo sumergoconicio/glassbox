@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH87VDMX2AY8PF3JAYG"
-tags: ["metadata", "inspection", "subject", "keywords", "serializes", "properties", "advice", "hop", "routing", "block"]
+tags: ["metadata", "inspection", "pure-rust", "pdf", "thumbnails", "iwork", "readiness", "shape", "ai-models", "fingerprints"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -23,7 +23,7 @@ It contains `status` (`complete`, `partial`, `unsupported`, or `failed`) and fiv
 - **`file`**: `path`, `name`, `bytes`, optional `sha256`, optional `fingerprint`, and optional `file_id`.
 - **`format`**: `type`, optional `mime`, optional `extension`, and optional `extension_mismatch: true`.
 - **`description`**: embedded properties (`title`, `authors`, `subject`, `keywords`, `language`, `created_at`, `modified_at`, and `software`). Serializes as `{}` when empty.
-- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` geometry, optional `image` geometry, optional `shape` profile, and optional `model` metadata.
+- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` structural facts (version, geometry, security), optional `image` geometry, optional `shape` profile, and optional `model` metadata.
 - **`readiness`**: single-hop routing flags (`extractable`, `encrypted`, `text_layer`, and `ocr`).
 
 Glassbox omits `diagnostics` and `artifacts` when empty.
@@ -111,10 +111,15 @@ These entries contain schema names and namespace URIs only, never cell or body v
 - **`json_pointers`**: slash-delimited schema pointers using RFC 6901 token escaping (`~` as `~0`, `/` as `~1`). Arrays and collapsed maps use `*` as a wildcard step (for example, `/items/*/id`, `/users/*/score`, and `/a.b` versus `/a/b`).
 - **`xml_paths` and `xml_namespaces`**: slash-delimited element paths using generated `ns0`, `ns1`, ... prefixes for namespaced tags. `structure.names.xml_namespaces` maps each prefix to its exact namespace URI when an XML document declares namespaces.
 
-For PDFs, `structure.pdf` reports page count, page size in points, security revision, permissions, and `uniform_page_size`.
+For PDFs, pure-Rust structural inspection (`lopdf 0.42.0`, zero PDFium or prose reads) populates `structure.pdf` with verified physical page count, page size in points (scaled by `/UserUnit` with inherited geometry and rotation), `uniform_page_size`, security revision, permissions, and optional effective `version`, alongside allowlisted `/Info` fields in `description`.
+`structure.pdf.version` is an optional `major.minor` string computed numerically from the `%PDF-M.N` header and catalog `/Version` override without downgrading.
+Glassbox emits `structure.pdf.version` on ordinary unlocked PDFs and empty-password `accessible` encrypted PDFs, and omits it whenever unestablished (such as password-protected `locked` PDFs where the catalog cannot be read, malformed or truncated PDFs, and all non-PDFs).
+During bounded structural analysis, inspection also validates the PDF `/PageLabels` number tree and emits a `metadata` warning diagnostic (`code: "pdf_page_labels_malformed"`) when labels are malformed, cyclic, oversized (`> 64` chars), control-bearing, or ambiguous.
+Inspection does not emit per-page label strings (`structure.pdf` contains document-level version, geometry, and security facts only); verified per-page labels appear during [content extraction](extract.md) at `content.units[i].label` and in `bodymatter:v1` `<page>` markers.
 Glassbox sets `uniform_page_size` to `true` only after scanning every page and finding matching sizes.
-It sets `false` when observed sizes differ, and omits the field when scanning stops early.
-For raster images, `structure.image` reports `width_pixels` and `height_pixels` without inferring DPI.
+It sets `false` when observed sizes differ, and omits the field when scanning stops early or the PDF is locked.
+Because metadata-only inspection never reads PDF page prose, it leaves unsubstantiated `readiness.text_layer` and `readiness.ocr` as `"unknown"` and distinguishes parse failures from confirmed lock state (`readiness.encrypted: "locked"`).
+For raster images, `structure.image` reports `width_pixels` and `height_pixels` from header-first pure-Rust codecs without inferring DPI.
 
 ### Structural shape (`structure.shape`)
 
@@ -290,6 +295,7 @@ Add `--pretty` for indented JSON, or `--verbose` to include reader `provenance`.
 `--format text` prints a content-free summary starting with `Schema: 3`.
 `--format markdown` prints a content-free summary starting with `# Glassbox inspection`.
 Both summaries display `SHA-256` or `Fingerprint (glassbox-sampled-sha256/v1)` and omit empty sections.
+When `structure.pdf.version` is established, both summaries print `Version: <M.N>` under `PDF geometry`.
 When `structure.shape` is present, `--format text` and `--format markdown` include a compact `Shape` section.
 The `Shape` section prints kind, top-level field, column, or table counts, map-collapse presence, and truncation status.
 When `structure.model` is present, `--format text` and `--format markdown` include a `Model` section.
@@ -299,9 +305,12 @@ It also prints context length, vocabulary size, shard or ONNX facts, companion f
 ## Thumbnails are opt-in
 
 Ordinary inspection neither renders pages nor decodes image bodies.
-Pass `--thumbnail PATH` to write one bounded thumbnail.
+Pass `--thumbnail PATH` to write one bounded thumbnail for eligible raster images or embedded raster previews.
 Use `--thumbnail-max-edge N` to set the long-edge cap in pixels (default 320, range 1–4096).
-Thumbnail rendering never runs OCR or body extraction.
+Thumbnail generation uses pure-Rust image codecs and never runs OCR or body extraction.
+
+- **PDF inputs**: `inspect --thumbnail` (and `extract --thumbnail`) on a valid PDF returns the otherwise valid report with a `thumbnail` warning (`code: "pdf_thumbnail_unsupported"`), `status: "partial"`, and exit 2. Glassbox never opens or modifies the destination path. Use `glassbox screenshot` to render PDF pages.
+- **Apple iWork packages**: Glassbox prefers eligible embedded raster thumbnails (such as `QuickLook/Thumbnail.jpg` or `preview.jpg`). When `QuickLook/Preview.pdf` is the sole thumbnail source, Glassbox returns `pdf_thumbnail_unsupported` (`status: "partial"`, exit 2) with the destination untouched.
 
 ## Privacy
 

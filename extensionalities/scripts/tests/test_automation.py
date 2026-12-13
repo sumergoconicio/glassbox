@@ -201,6 +201,59 @@ class TreeTests(unittest.TestCase):
                 head = self.commit({**self.files, changed_path: payload}, self.base)
                 self.assertTrue(ci.needs_checks(self.root, self.base, head))
 
+    def test_change_detection_and_aggregate_gate_propagation_for_wasm_and_docs(self):
+        """Verify WASM changes trigger the gate while docs-only changes preserve clean skip behavior.
+
+        Accepts only self (TreeTests).
+        Returns None after executing the real glassbox-ci.yml gate script with change-detection
+        outputs from synthetic WASM-only and docs-only commits across success, failure, cancelled,
+        and skipped job states.
+        Raises AssertionError if WASM changes are missed, WASM failures pass, or docs skips break.
+        """
+        source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
+        gate_section = ci._split_workflow_jobs(source)["gate"]
+        code = gate_section.split("          python3 - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0]
+        program = compile(textwrap.dedent(code), "<workflow-gate>", "exec")
+
+        def run_gate(required_bool, wasm_state, other_state):
+            env = {
+                "CHANGES": "success",
+                "REQUIRED": str(required_bool).lower(),
+                "FORMAT": other_state,
+                "WORKFLOWS": other_state,
+                "CHECKS": other_state,
+                "WASM": wasm_state,
+            }
+            with patch.dict(os.environ, env):
+                try:
+                    exec(program, {})
+                    return True
+                except AssertionError:
+                    return False
+
+        for wasm_path in (
+            "extensionalities/crates/litx-wasm/src/lib.rs",
+            "extensionalities/scripts/wasm/build.py",
+            "extensionalities/scripts/wasm/worker_smoke.py",
+        ):
+            with self.subTest(case="wasm-change", path=wasm_path):
+                head = self.commit({**self.files, wasm_path: b"// wasm change\n"}, self.base)
+                required = ci.needs_checks(self.root, self.base, head)
+                self.assertTrue(required)
+                self.assertTrue(run_gate(required, "success", "success"))
+                self.assertFalse(run_gate(required, "failure", "success"))
+                self.assertFalse(run_gate(required, "cancelled", "success"))
+                self.assertFalse(run_gate(required, "skipped", "success"))
+
+        for doc_path in ("README.md", "extensionalities/docs/automation.md"):
+            with self.subTest(case="docs-only", path=doc_path):
+                head = self.commit({**self.files, doc_path: b"# docs only\n"}, self.base)
+                required = ci.needs_checks(self.root, self.base, head)
+                self.assertFalse(required)
+                self.assertTrue(run_gate(required, "skipped", "skipped"))
+                self.assertFalse(run_gate(required, "success", "skipped"))
+                self.assertFalse(run_gate(required, "failure", "skipped"))
+
     def test_firecrawl_overlay_preserved_across_simulated_upstream_refresh(self):
         """Verify upstream_sync.plan preserves the exact firecrawl/ tree SHA across overwrite, deletion, and symlink attacks.
 
@@ -522,18 +575,20 @@ class TreeTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     def test_real_workflow_gate_accepts_only_the_two_valid_job_combinations(self):
-        source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text()
-        code = source.split("          python3 - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0]
+        source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
+        gate_section = ci._split_workflow_jobs(source)["gate"]
+        code = gate_section.split("          python3 - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0]
         program = compile(textwrap.dedent(code), "<workflow-gate>", "exec")
         valid = {
-            ("success", "true", "success", "success", "success"),
-            ("success", "false", "skipped", "skipped", "skipped"),
+            ("success", "true", "success", "success", "success", "success"),
+            ("success", "false", "skipped", "skipped", "skipped", "skipped"),
         }
         states = ("success", "failure", "cancelled", "skipped")
-        for values in itertools.product(states, ("true", "false", "", "unknown"),
-                                        states, states, states):
+        for values in itertools.product(
+            states, ("true", "false", "", "unknown"), states, states, states, states
+        ):
             with patch.dict(os.environ, dict(zip(
-                ("CHANGES", "REQUIRED", "FORMAT", "WORKFLOWS", "CHECKS"), values,
+                ("CHANGES", "REQUIRED", "FORMAT", "WORKFLOWS", "CHECKS", "WASM"), values,
             ))):
                 try:
                     exec(program, {})
@@ -541,6 +596,120 @@ class GateTests(unittest.TestCase):
                 except AssertionError:
                     accepted = False
             self.assertEqual(accepted, values in valid, values)
+
+    def test_real_workflow_wasm_job_contract_and_gate_wiring(self):
+        """Verify glassbox-ci.yml defines the Ubuntu x86-64 wasm job cleanly and wires it into gate.
+
+        Accepts only self (GateTests).
+        Returns None after running ci.validate_wasm_workflow_contract() on the real workflow and
+        Cargo.lock and asserting runner OS, change gating, exact pins, caches, Wave 5 commands,
+        zero native PDF/OCR apt dependencies, and aggregate gate inclusion.
+        Raises AssertionError if any WASM CI contract invariant regresses.
+        """
+        summary = ci.validate_wasm_workflow_contract()
+        self.assertEqual(summary["locked_wasm_bindgen_version"], "0.2.130")
+        self.assertEqual(summary["gate_needs"], ["changes", "format", "workflows", "checks", "wasm"])
+
+        source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
+        jobs = ci._split_workflow_jobs(source)
+        wasm_job = jobs["wasm"]
+        self.assertIn("runs-on: ubuntu-24.04", wasm_job)
+        self.assertNotIn("ubuntu-24.04-arm", wasm_job)
+        self.assertIn("python3 -B extensionalities/scripts/wasm/build.py core --run-id ci-core", wasm_job)
+        self.assertIn("extensionalities/scripts/wasm/worker_smoke.py --mode core --run-id ci-core", wasm_job)
+        for forbidden in ci.FORBIDDEN_WASM_NATIVE_DEPS:
+            self.assertNotIn(forbidden, wasm_job.lower())
+
+    def test_workflow_validator_rejects_broken_wasm_contracts(self):
+        """Verify ci.validate_wasm_workflow_contract fails closed on runner, dep, command, pin, or gate drift.
+
+        Accepts only self (GateTests).
+        Returns None after testing targeted mutations of the real workflow and lockfile and
+        asserting every broken contract raises AssertionError.
+        Raises AssertionError if any broken WASM CI contract is accepted.
+        """
+        real_workflow = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
+        real_lockfile = (ci.ROOT / "extensionalities/Cargo.lock").read_text(encoding="utf-8")
+
+        mutations = [
+            (
+                "wrong-runner",
+                real_workflow.replace(
+                    "  wasm:\n    name: WebAssembly browser checks\n    needs: changes\n"
+                    "    if: needs.changes.outputs.run == 'true'\n    runs-on: ubuntu-24.04",
+                    "  wasm:\n    name: WebAssembly browser checks\n    needs: changes\n"
+                    "    if: needs.changes.outputs.run == 'true'\n    runs-on: ubuntu-24.04-arm",
+                    1,
+                ),
+                real_lockfile,
+            ),
+            (
+                "missing-change-guard",
+                real_workflow.replace(
+                    "  wasm:\n    name: WebAssembly browser checks\n    needs: changes\n"
+                    "    if: needs.changes.outputs.run == 'true'",
+                    "  wasm:\n    name: WebAssembly browser checks\n    needs: changes",
+                    1,
+                ),
+                real_lockfile,
+            ),
+            (
+                "missing-build-py",
+                real_workflow.replace(
+                    "python3 -B extensionalities/scripts/wasm/build.py core --run-id ci-core",
+                    "echo skipped",
+                    1,
+                ),
+                real_lockfile,
+            ),
+            (
+                "missing-worker-smoke",
+                real_workflow.replace(
+                    "extensionalities/scripts/wasm/worker_smoke.py --mode core --run-id ci-core",
+                    "echo skipped",
+                    1,
+                ),
+                real_lockfile,
+            ),
+            (
+                "missing-wasm-in-gate-needs",
+                real_workflow.replace(
+                    "needs: [changes, format, workflows, checks, wasm]",
+                    "needs: [changes, format, workflows, checks]",
+                    1,
+                ),
+                real_lockfile,
+            ),
+            (
+                "missing-wasm-in-gate-check",
+                real_workflow.replace(
+                    'assert os.environ["WASM"] == expected, "WASM/browser checks did not pass"',
+                    "# omitted",
+                    1,
+                ),
+                real_lockfile,
+            ),
+            (
+                "mismatched-wasm-bindgen-pin",
+                real_workflow.replace('WASM_BINDGEN_VERSION: "0.2.130"', 'WASM_BINDGEN_VERSION: "0.2.999"', 1),
+                real_lockfile,
+            ),
+        ]
+        for forbidden in ci.FORBIDDEN_WASM_NATIVE_DEPS:
+            mutations.append((
+                f"forbidden-native-dep-{forbidden}",
+                real_workflow.replace(
+                    "rustup target add wasm32-unknown-unknown",
+                    f"rustup target add wasm32-unknown-unknown\n          sudo apt-get install -y {forbidden}",
+                    1,
+                ),
+                real_lockfile,
+            ))
+
+        for label, mutated_workflow, mutated_lock in mutations:
+            with self.subTest(case=label):
+                with self.assertRaises(AssertionError):
+                    ci.validate_wasm_workflow_contract(mutated_workflow, mutated_lock)
 
     def test_real_workflow_checks_matrix_covers_linux_and_macos_with_caches_and_tessdata(self):
         """Verify blocking Linux CI matrix, pinned anydoc check ordering, and non-blocking manual macOS workflow setup.
@@ -553,7 +722,7 @@ class GateTests(unittest.TestCase):
         Raises AssertionError or OSError if either workflow file cannot be read or any contract regresses.
         """
         source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
-        checks_section = source.split("\n  checks:\n", 1)[1].split("\n  gate:\n", 1)[0]
+        checks_section = ci._split_workflow_jobs(source)["checks"]
         env_section, steps_section = checks_section.split("\n    steps:\n", 1)
 
         matrix_line = next(
@@ -711,20 +880,22 @@ class GateTests(unittest.TestCase):
 
 class ChangesTests(unittest.TestCase):
     def test_format_targets_renamed_packages(self):
-        """Verify formatting selects only the renamed downstream packages.
+        """Verify formatting selects only the renamed downstream packages including glassbox-wasm.
 
         Accepts no parameters and mocks the subprocess boundary.
         Returns unit after checking exact Cargo package arguments.
-        Raises AssertionError when legacy package names or an unscoped formatter remains.
+        Raises AssertionError when legacy package names, missing glassbox-wasm, or an unscoped formatter remains.
         """
         with patch.object(ci.subprocess, "run") as run, patch.object(
                 sys, "argv", ["ci.py", "format"]):
             ci.main()
         arguments = run.call_args.args[0]
-        self.assertEqual(list(arguments[-7:-1]), [
-            "-p", "glassbox-cli", "-p", "glassbox-inspect", "-p", "glassbox-calc"])
+        self.assertEqual(list(arguments[-9:-1]), [
+            "-p", "glassbox-cli", "-p", "glassbox-inspect", "-p", "glassbox-calc", "-p", "glassbox-wasm"])
+        self.assertEqual(arguments[-1], "--check")
         self.assertNotIn("litx-inspect", arguments)
         self.assertNotIn("litx-calc", arguments)
+        self.assertNotIn("litx-wasm", arguments)
 
     def test_full_check_runs_automation_tests_rust_checks_and_smoke(self):
         """Verify the check command runs offline sync check, scoped unit tests, Cargo checks, and smoke.
@@ -817,9 +988,10 @@ class ChangesTests(unittest.TestCase):
                 report = {
                     "schema_version": 3, "kind": "extract",
                     "status": "partial", "completeness": "partial",
-                    "metadata": {**metadata_report, "status": "partial",
-                                 "diagnostics": [{"code": "pdf_ocr"}]},
-                    "diagnostics": [{"code": "pdf_ocr"}],
+                    "page_count": 2,
+                    "pages_needing_ocr": [2],
+                    "metadata": {**metadata_report, "status": "complete"},
+                    "diagnostics": [{"stage": "ocr", "code": "needs_ocr", "unit_index": 2}],
                     "content": {"units": [{"text": "Native PDF evidence"}]},
                 }
                 return subprocess.CompletedProcess(arguments, 2, json.dumps(report).encode(), b"")
@@ -904,9 +1076,10 @@ class ChangesTests(unittest.TestCase):
                         report = {
                             "schema_version": 3, "kind": "extract",
                             "status": "partial", "completeness": "partial",
-                            "metadata": {**metadata_report, "status": "partial",
-                                         "diagnostics": [{"code": "pdf_ocr"}]},
-                            "diagnostics": [{"code": "pdf_ocr"}],
+                            "page_count": 2,
+                            "pages_needing_ocr": [2],
+                            "metadata": {**metadata_report, "status": "complete"},
+                            "diagnostics": [{"stage": "ocr", "code": "needs_ocr", "unit_index": 2}],
                             "content": {"units": [{"text": "Native PDF evidence"}]},
                         }
                         return subprocess.CompletedProcess(
@@ -936,6 +1109,72 @@ class ChangesTests(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, f"simulated calc {failing_mode} failure"):
                         ci.smoke()
                 self.assertEqual(list(TARGET.glob("ci-calc-*")), [])
+
+    def test_smoke_rejects_legacy_pdf_ocr_code_and_missing_pdf_fields(self):
+        """Verify smoke unconditionally requires needs_ocr, page_count, pages_needing_ocr, and clean stderr.
+
+        Accepts only self (ChangesTests) and mocks the release-binary subprocess boundary.
+        Returns None after asserting AssertionError/KeyError when the PDF extract report emits
+        legacy pdf_ocr, omits page_count, mismatches pages_needing_ocr, or writes to stderr.
+        Raises AssertionError if any legacy or malformed PDF OCR report is accepted.
+        """
+        metadata_report = {
+            "schema_version": 3, "kind": "inspect", "status": "complete",
+            "file": {"path": "hello.txt", "name": "hello.txt", "bytes": 42, "sha256": "a" * 64},
+            "format": {"type": "text", "extension": "txt"},
+            "description": {},
+            "structure": {"counts": {"lines": 1}},
+            "readiness": {
+                "extractable": "supported",
+                "encrypted": "none",
+                "text_layer": "present",
+                "ocr": "not_needed",
+            },
+        }
+        extract_report = {
+            "schema_version": 3, "kind": "extract", "status": "complete",
+            "completeness": "exact",
+            "metadata": metadata_report,
+            "content": {"units": [{
+                "text": (ci.ROOT / "extensionalities/fixtures/hello.txt").read_text()
+            }]},
+        }
+
+        def output(arguments, **kwargs):
+            if "--batch" in arguments:
+                return json.dumps({"id": "smoke", "report": metadata_report}).encode()
+            if "--format" in arguments and "markdown" in arguments:
+                return b'<!-- bodymatter:v1 <page number="1" origin="native"/> -->\n\nNative PDF evidence.\n'
+            report = metadata_report if arguments[1] == "inspect" else extract_report
+            return json.dumps(report).encode()
+
+        base_pdf_report = {
+            "schema_version": 3, "kind": "extract",
+            "status": "partial", "completeness": "partial",
+            "page_count": 2,
+            "pages_needing_ocr": [2],
+            "metadata": {**metadata_report, "status": "complete"},
+            "diagnostics": [{"stage": "ocr", "code": "needs_ocr", "unit_index": 2}],
+            "content": {"units": [{"text": "Native PDF evidence"}]},
+        }
+        bad_cases = [
+            ("legacy-pdf-ocr-code", {**base_pdf_report, "diagnostics": [{"code": "pdf_ocr"}]}, b""),
+            ("missing-page-count", {k: v for k, v in base_pdf_report.items() if k != "page_count"}, b""),
+            ("wrong-pages-needing-ocr", {**base_pdf_report, "pages_needing_ocr": []}, b""),
+            ("unexpected-stderr", base_pdf_report, b"unexpected stderr\n"),
+        ]
+        for label, bad_report, stderr_bytes in bad_cases:
+            with self.subTest(case=label):
+                def run_bad_pdf(arguments, **kwargs):
+                    self.assertEqual(arguments[1], "extract")
+                    return subprocess.CompletedProcess(
+                        arguments, 2, json.dumps(bad_report).encode(), stderr_bytes
+                    )
+
+                with patch.object(ci.subprocess, "check_output", side_effect=output), patch.object(
+                        ci.subprocess, "run", side_effect=run_bad_pdf):
+                    with self.assertRaises((AssertionError, KeyError)):
+                        ci.smoke()
 
     def test_workflow_linter_is_pinned_scoped_and_cache_isolated(self):
         """Verify ci.workflows runs pinned actionlint across all three Glassbox workflows with isolated Go caches.
@@ -967,8 +1206,10 @@ class ChangesTests(unittest.TestCase):
         """
         for path in [
             "extensionalities/crates/litx/src/main.rs",
+            "extensionalities/crates/litx-wasm/src/lib.rs",
             "extensionalities/fixtures/hello.txt",
             "extensionalities/scripts/ci.py",
+            "extensionalities/scripts/wasm/worker_smoke.py",
             "extensionalities/Cargo.toml",
             "extensionalities/Cargo.lock",
             "extensionalities/UPSTREAM.json",

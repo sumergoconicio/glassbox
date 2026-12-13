@@ -1,0 +1,26 @@
+{
+  "name": "glassbox-wasm",
+  "version": "0.1.0",
+  "description": "Pure-Rust WebAssembly document inspection and extraction for browser workers",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./index.mjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "default": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "glassbox_wasm.js",
+    "glassbox_wasm_bg.wasm",
+    "glassbox_wasm.d.ts",
+    "glassbox_wasm_bg.wasm.d.ts"
+  ]
+}

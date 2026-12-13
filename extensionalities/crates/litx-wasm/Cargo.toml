@@ -1,0 +1,19 @@
+[package]
+# Package: glassbox-wasm pure-Rust WebAssembly verification and browser binding crate.
+# File: Cargo.toml.
+# Responsibility: Expose byte-backed Glassbox inspect/extract contracts for wasm32-unknown-unknown without native or OS dependencies.
+name = "glassbox-wasm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Pure-Rust WebAssembly bindings for Glassbox document inspection and extraction"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+glassbox-inspect = { path = "../litx-inspect" }
+wasm-bindgen = "=0.2.130"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

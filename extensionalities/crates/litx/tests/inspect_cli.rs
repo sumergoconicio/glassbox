@@ -187,7 +187,7 @@ fn extract_preserves_full_text_and_page_limits() {
     );
     assert_eq!(report["completeness"], "exact");
 
-    for (args, expected_pages, complete) in [
+    for (args, expected_exit, expected_status, expected_pages, omitted, completeness, has_final) in [
         (
             vec![
                 "extract",
@@ -196,31 +196,56 @@ fn extract_preserves_full_text_and_page_limits() {
                 "--max-pages",
                 "5",
             ],
+            2,
+            "partial",
             5,
+            "partial_failure",
+            "partial",
             false,
         ),
         (
             vec!["extract", "../../fixtures/multipage.pdf", "--no-ocr"],
+            2,
+            "partial",
             6,
+            "partial_failure",
+            "partial",
+            true,
+        ),
+        (
+            vec![
+                "extract",
+                "../../fixtures/multipage.pdf",
+                "--pages",
+                "1,3-6",
+            ],
+            0,
+            "complete",
+            5,
+            "selection",
+            "partial",
             true,
         ),
     ] {
         let output = run(&args);
-        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.status.code(), Some(expected_exit), "{args:?}");
         let report = json(&output);
         assert_eq!(report["schema_version"], 3);
-        assert_eq!(report["status"], "complete");
+        assert_eq!(report["status"], expected_status, "{args:?}");
         assert_eq!(report["metadata"]["status"], "complete");
+        assert_eq!(report["page_count"], 6);
         assert_eq!(
-            report["selection"]["omitted"],
-            if complete { "none" } else { "selection" }
+            report["pages_needing_ocr"],
+            if expected_exit == 0 {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([2])
+            }
         );
+        assert_eq!(report["selection"]["omitted"], omitted, "{args:?}");
         assert_eq!(report["metadata"]["structure"]["counts"]["pages"], 6);
         assert_eq!(report["metadata"]["structure"]["pdf"]["pages"], 6);
-        assert_eq!(
-            report["completeness"],
-            if complete { "exact" } else { "partial" }
-        );
+        assert_eq!(report["completeness"], completeness, "{args:?}");
         assert_eq!(
             report["content"]["units"].as_array().unwrap().len(),
             expected_pages
@@ -230,11 +255,10 @@ fn extract_preserves_full_text_and_page_limits() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|unit| unit["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Final page confirms full-document extraction.")),
-            complete
+                .any(|unit| unit["text"].as_str().is_some_and(
+                    |text| text.contains("Final page confirms full-document extraction.")
+                )),
+            has_final
         );
     }
 }
@@ -268,10 +292,15 @@ fn batch_extract_persists_markdown_and_reports_for_mixed_documents() {
     }
     drop(input);
     let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(2),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "OCR needed on PDF pages 2 of 2. Use glassbox parse or external OCR.\n"
     );
     let reports: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
@@ -279,10 +308,26 @@ fn batch_extract_persists_markdown_and_reports_for_mixed_documents() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(reports.len(), 3);
-    for response in &reports {
+    for (index, response) in reports.iter().enumerate() {
         let report = &response["report"];
         assert_eq!(report["schema_version"], 3);
-        assert!(report.get("diagnostics").is_none());
+        if index == 1 {
+            assert_eq!(report["status"], "partial");
+            assert_eq!(report["page_count"], 2);
+            assert_eq!(report["pages_needing_ocr"], serde_json::json!([2]));
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["code"] == "needs_ocr")
+            );
+        } else {
+            assert_eq!(report["status"], "complete");
+            assert!(report.get("diagnostics").is_none());
+            assert!(report.get("page_count").is_none());
+            assert!(report.get("pages_needing_ocr").is_none());
+        }
         assert!(report["metadata"].get("diagnostics").is_none());
         assert_eq!(report["artifacts"].as_array().unwrap().len(), 2);
         assert_eq!(report["metadata"]["artifacts"].as_array().unwrap().len(), 2);
@@ -610,77 +655,281 @@ fn closed_stdout_returns_operational_exit_without_panicking() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Broken pipe"));
 }
 
-/// Verifies CLI thumbnail generation is opt-in, bounded, and recorded in v3.
-///
-/// Accepts no parameters. Returns unit after ordinary and explicit PDF runs.
-/// Default rendering, oversized output, missing artifact, or body fields panic.
+/// Verifies PDF thumbnail requests return `pdf_thumbnail_unsupported` (partial, exit 2)
+/// with the destination untouched through both `glassbox` and `litx`, while raster image
+/// and B1 iWork raster thumbnails remain opt-in, bounded, and recorded in v3.
 #[test]
 fn inspect_thumbnail_is_opt_in_and_bounded() {
+    let binaries = [env!("CARGO_BIN_EXE_glassbox"), env!("CARGO_BIN_EXE_litx")];
+
     let ordinary = run(&["inspect", "../../fixtures/native.pdf"]);
     assert!(ordinary.status.success());
     assert!(json(&ordinary).get("artifacts").is_none());
+
     let directory = workdir("metadata-thumbnail");
-    let thumbnail = directory.join("page.png");
-    let output = Command::new(env!("CARGO_BIN_EXE_glassbox"))
-        .args(["inspect", "../../fixtures/native.pdf", "--thumbnail"])
-        .arg(&thumbnail)
+    let absent_pdf_thumb = directory.join("absent-pdf-page.png");
+    let sentinel_pdf_thumb = directory.join("sentinel-pdf-page.png");
+    std::fs::write(&sentinel_pdf_thumb, b"PDF-SENTINEL-UNTOUCHED").unwrap();
+
+    // Valid PDF inspect --thumbnail and extract --thumbnail via both `glassbox` and `litx`.
+    for binary in binaries {
+        for (subcommand, target_thumb, expect_exists) in [
+            ("inspect", &absent_pdf_thumb, false),
+            ("inspect", &sentinel_pdf_thumb, true),
+            ("extract", &sentinel_pdf_thumb, true),
+        ] {
+            let output = Command::new(binary)
+                .args([subcommand, "../../fixtures/native.pdf", "--thumbnail"])
+                .arg(target_thumb)
+                .args(["--thumbnail-max-edge", "64"])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{binary} {subcommand}: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report = json(&output);
+            assert_eq!(report["schema_version"], 3);
+            assert_eq!(report["status"], "partial");
+            assert!(
+                report.get("artifacts").is_none(),
+                "unsupported PDF thumbnail must publish no artifact: {report}"
+            );
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["stage"] == "thumbnail"
+                        && item["code"] == "pdf_thumbnail_unsupported"
+                        && item["message"]
+                            .as_str()
+                            .is_some_and(|msg| msg.contains("glassbox screenshot"))),
+                "{report}"
+            );
+            if subcommand == "inspect" {
+                assert_metadata_only(&report);
+            }
+            if expect_exists {
+                assert_eq!(
+                    std::fs::read(target_thumb).unwrap(),
+                    b"PDF-SENTINEL-UNTOUCHED"
+                );
+            } else {
+                assert!(!target_thumb.exists());
+            }
+        }
+    }
+
+    // Native raster image thumbnails stay opt-in, bounded, complete (exit 0).
+    let raster_thumb = directory.join("raster-thumb.png");
+    let raster_output = Command::new(binaries[0])
+        .args([
+            "inspect",
+            "../../fixtures/document-image.png",
+            "--thumbnail",
+        ])
+        .arg(&raster_thumb)
         .args(["--thumbnail-max-edge", "64"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        raster_output.status.code(),
+        Some(0),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&raster_output.stderr)
     );
-    let report = json(&output);
-    assert_metadata_only(&report);
-    let artifact = &report["artifacts"][0];
+    let raster_report = json(&raster_output);
+    assert_metadata_only(&raster_report);
+    let artifact = &raster_report["artifacts"][0];
     assert!(artifact["width"].as_u64().unwrap() <= 64);
     assert!(artifact["height"].as_u64().unwrap() <= 64);
-    assert!(std::fs::metadata(thumbnail).unwrap().len() > 0);
+    assert!(std::fs::metadata(&raster_thumb).unwrap().len() > 0);
+
+    // Confirmed B1 iWork thumbnail handling through both `glassbox` and `litx`:
+    // PDF-only -> pdf_thumbnail_unsupported, partial, exit 2, sentinel untouched, preview text still extracted;
+    // raster-only and both-present -> raster thumbnail written safely, complete, exit 0.
+    let pdf_bytes = std::fs::read("../../fixtures/native.pdf").unwrap();
+    let raster_bytes = std::fs::read("../../fixtures/image.png").unwrap();
+
+    let iwork_pdf_only = directory.join("pdf_only.pages");
+    std::fs::write(
+        &iwork_pdf_only,
+        build_stored_zip(&[
+            ("Index/Document.iwa", b"iwa"),
+            ("QuickLook/Preview.pdf", &pdf_bytes),
+        ]),
+    )
+    .unwrap();
+    let iwork_raster_only = directory.join("raster_only.pages");
+    std::fs::write(
+        &iwork_raster_only,
+        build_stored_zip(&[
+            ("Index/Document.iwa", b"iwa"),
+            ("QuickLook/Thumbnail.jpg", &raster_bytes),
+        ]),
+    )
+    .unwrap();
+    let iwork_both = directory.join("both_present.pages");
+    std::fs::write(
+        &iwork_both,
+        build_stored_zip(&[
+            ("Index/Document.iwa", b"iwa"),
+            ("QuickLook/Preview.pdf", &pdf_bytes),
+            ("QuickLook/Thumbnail.jpg", &raster_bytes),
+        ]),
+    )
+    .unwrap();
+
+    let b1_sentinel = directory.join("b1-sentinel.png");
+    std::fs::write(&b1_sentinel, b"B1-SENTINEL-UNTOUCHED").unwrap();
+
+    for (bin_idx, binary) in binaries.iter().enumerate() {
+        // B1 PDF-only: inspect --thumbnail -> partial, exit 2, pdf_thumbnail_unsupported, sentinel untouched.
+        let pdf_only_inspect = Command::new(binary)
+            .args(["inspect", iwork_pdf_only.to_str().unwrap(), "--thumbnail"])
+            .arg(&b1_sentinel)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert_eq!(pdf_only_inspect.status.code(), Some(2), "{binary}");
+        let report = json(&pdf_only_inspect);
+        assert_eq!(report["status"], "partial");
+        assert!(report.get("artifacts").is_none());
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["stage"] == "thumbnail"
+                    && item["code"] == "pdf_thumbnail_unsupported"),
+            "{report}"
+        );
+        assert_eq!(
+            std::fs::read(&b1_sentinel).unwrap(),
+            b"B1-SENTINEL-UNTOUCHED"
+        );
+
+        // B1 PDF-only: extract --thumbnail -> still extracts usable PDF preview text, sentinel untouched, no PDF top-level fields.
+        let pdf_only_extract = Command::new(binary)
+            .args(["extract", iwork_pdf_only.to_str().unwrap(), "--thumbnail"])
+            .arg(&b1_sentinel)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert_eq!(pdf_only_extract.status.code(), Some(2), "{binary}");
+        let ext_report = json(&pdf_only_extract);
+        assert_eq!(ext_report["status"], "partial");
+        assert!(ext_report.get("page_count").is_none());
+        assert!(ext_report.get("pages_needing_ocr").is_none());
+        assert!(
+            ext_report["content"]["units"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Native PDF evidence")),
+            "{ext_report}"
+        );
+        assert_eq!(
+            std::fs::read(&b1_sentinel).unwrap(),
+            b"B1-SENTINEL-UNTOUCHED"
+        );
+
+        // B1 raster-only and both-present: inspect --thumbnail writes raster thumbnail cleanly (exit 0).
+        for (label, fixture_path) in [
+            ("raster-only", &iwork_raster_only),
+            ("both-present", &iwork_both),
+        ] {
+            let out_thumb = directory.join(format!("b1-{label}-{bin_idx}.png"));
+            let out = Command::new(binary)
+                .args(["inspect", fixture_path.to_str().unwrap(), "--thumbnail"])
+                .arg(&out_thumb)
+                .args(["--thumbnail-max-edge", "64"])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{binary} {label}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rep = json(&out);
+            assert_eq!(rep["status"], "complete", "{binary} {label}");
+            assert_eq!(rep["artifacts"].as_array().unwrap().len(), 1);
+            assert!(std::fs::metadata(&out_thumb).unwrap().len() > 0);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Verifies missing OCR data remains a qualified explicit-extraction failure.
-///
-/// Accepts no parameters. Returns unit after extracting the native PDF with an
-/// isolated missing tessdata path. Lost OCR provenance or incomplete flags panic.
+/// Verifies pure-Rust PDF extraction reports `needs_ocr` slots without touching OCR models,
+/// keeps default JSON stdout quiet, and emits one deprecation warning on `--identify`.
 #[test]
 fn missing_ocr_model_marks_pdf_extraction_incomplete() {
     let missing = workdir("missing-tessdata-prov").join("absent");
     assert!(!missing.exists());
-    let output = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+
+    let default_out = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args(["extract", "../../fixtures/native.pdf"])
+        .env("TESSDATA_PREFIX", &missing)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert_eq!(default_out.status.code(), Some(2));
+    assert!(
+        default_out.stderr.is_empty(),
+        "default JSON extract must stay quiet on stderr: {}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_report = json(&default_out);
+    assert_eq!(default_report["schema_version"], 3);
+    assert_eq!(default_report["status"], "partial");
+    assert_eq!(default_report["metadata"]["status"], "complete");
+    assert_eq!(default_report["completeness"], "partial");
+    assert_eq!(default_report["page_count"], 2);
+    assert_eq!(default_report["pages_needing_ocr"], serde_json::json!([2]));
+    assert!(
+        default_report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diag| diag["stage"] == "ocr" && diag["code"] == "needs_ocr")
+    );
+    assert!(
+        default_report["content"]["units"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Native PDF evidence")
+    );
+    assert_eq!(
+        default_report["content"]["units"][1]["status"],
+        "ocr_needed"
+    );
+    assert!(default_report["content"]["units"][1]["text"].is_null());
+    assert!(!missing.exists());
+
+    let deprecated_out = Command::new(env!("CARGO_BIN_EXE_glassbox"))
         .args(["extract", "--identify", "../../fixtures/native.pdf"])
         .env("TESSDATA_PREFIX", &missing)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let report = json(&output);
-    assert_eq!(report["schema_version"], 3);
+    assert_eq!(deprecated_out.status.code(), Some(2));
+    let stderr = String::from_utf8(deprecated_out.stderr.clone()).unwrap();
     assert!(
-        report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|error| error["code"] == "pdf_ocr")
+        stderr.contains("deprecated") && stderr.contains("glassbox parse"),
+        "{stderr}"
     );
-    assert_eq!(report["status"], "partial");
-    assert_eq!(report["metadata"]["status"], "complete");
-    assert_eq!(report["completeness"], "partial");
-    assert!(
-        report["content"]["units"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Native PDF evidence")
-    );
+    assert_eq!(json(&deprecated_out), default_report);
     assert!(!missing.exists());
 }
 
-/// Verifies raster OCR probing remains available only through explicit extract.
-///
-/// Accepts no parameters. Returns unit after a missing-model extraction probe.
-/// Lost native classification, missing error provenance, or model creation panics.
+/// Verifies standalone raster extraction returns `unsupported` + `needs_ocr` with exit 2
+/// without model downloads, while deprecated `--probe-ocr` emits one warning to `glassbox parse`.
 #[test]
 fn missing_local_ocr_model_keeps_native_metrics_without_downloads() {
     let missing = workdir("missing-tessdata").join("absent");
@@ -696,22 +945,30 @@ fn missing_local_ocr_model_keeps_native_metrics_without_downloads() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("deprecated") && stderr.contains("glassbox parse"),
+        "{stderr}"
+    );
     let report = json(&output);
     assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["status"], "unsupported");
+    assert_eq!(report["completeness"], "unavailable");
     assert_eq!(report["metadata"]["format"]["type"], "images");
-    assert_eq!(report["selection"]["unit"], "image");
-    assert!(report["diagnostics"][0]["unit_index"].is_null());
+    assert_eq!(report["metadata"]["status"], "complete");
+    assert!(report.get("page_count").is_none());
+    assert!(report.get("pages_needing_ocr").is_none());
     assert!(
         report["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
             .any(|error| {
-                error["code"] == "probe_ocr"
+                error["stage"] == "ocr"
+                    && error["code"] == "needs_ocr"
                     && error["message"]
                         .as_str()
-                        .unwrap()
-                        .contains("local eng.traineddata")
+                        .is_some_and(|message| message.contains("glassbox parse"))
             })
     );
     assert!(!missing.exists());

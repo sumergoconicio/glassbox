@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH84ZF509VHFNJB9PZT"
-tags: ["automation", "directory", "inventories", "dircompanioncache", "command", "scoped", "directories", "error", "optional", "duplicated"]
+tags: ["automation", "batch", "inventory", "ci", "wasm", "glassbox-wasm", "playwright", "anydoc", "modelfit", "cleanup"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -33,6 +33,8 @@ One response line follows each request in request order, carrying a one-based `s
 
 The `report` object above is abbreviated; a real response carries the full schema v3 report.
 In `extract --batch`, `--no-markers` also applies to saved `.md` artifacts under `--output-dir`.
+Without `--output-dir`, `extract --batch` keeps stderr clean for OCR-needed PDFs (consumers read `report.pages_needing_ocr`).
+With `--output-dir`, Glassbox emits `OCR needed on PDF pages <ordinals> of <total>. Use glassbox parse or external OCR.` to stderr in output order for each affected PDF.
 Cancelled requests carry an `error` object instead of `report`:
 
 ```json
@@ -115,7 +117,7 @@ Existing files are never overwritten; collisions preserve old bytes and fail tha
 ## Concurrency and backpressure
 
 `--jobs N` defaults to 1 and accepts 1 to 32.
-`N` is one shared budget across file work and local OCR, not a multiplier.
+`N` is one shared concurrency budget across concurrent file work (`extract` runs in pure Rust with zero OCR work).
 Admission waits when `N` requests are unfinished.
 Responses print in request order using a bounded reorder buffer of 4 MiB per job.
 The current head result always writes immediately, regardless of size.
@@ -182,12 +184,14 @@ The [Glassbox CI workflow](../../.github/workflows/glassbox-ci.yml) checks only 
 It builds upstream dependencies without running upstream tests or lints.
 Checks cover:
 
-- Formatting for `glassbox-cli`, `glassbox-inspect`, and `glassbox-calc` without following upstream path dependencies.
-- Workflow syntax and expressions using pinned `actionlint`.
-- Offline custody verification of the pinned `firecrawl/anydoc` core (`python3 -B extensionalities/scripts/sync_anydoc.py --check`).
+- Formatting for `glassbox-cli`, `glassbox-inspect`, `glassbox-calc`, and `glassbox-wasm` without following upstream path dependencies.
+- Workflow syntax, expressions, and the WASM/gate contract using `ci.py workflows` and pinned `actionlint`.
+- Offline custody verification of the pinned `firecrawl/anydoc` core (`python3 -B extensionalities/scripts/sync_anydoc.py --check`, 79 files at `6feb6c2aedd69b97fa8af112ffeb187dcf79986e`).
 - Clippy with warnings denied, full downstream workspace tests, and Python automation, `anydoc`-sync, verification-driver, and helper-installer tests.
-- Release builds and smoke checks: schema v3 inspection, extraction, batch requests, offline OCR failure behavior, and offline `calc modelfit`.
-- Blocking PR and `main` checks cover Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`) on GitHub-hosted runners.
+- Release builds and smoke checks: schema v3 inspection, pure-Rust PDF extraction with `pages_needing_ocr` (without touching or creating `TESSDATA_PREFIX`), `bodymatter:v1` markers, batch requests, and offline `calc modelfit`.
+- Blocking native checks cover Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`) on GitHub-hosted runners.
+- Mandatory Ubuntu x86-64 `wasm` job (`WebAssembly browser checks`): installs `wasm32-unknown-unknown`, verifies `wasm-bindgen 0.2.130` against `extensionalities/Cargo.lock`, installs `wasm-bindgen-cli 0.2.130`, pinned `typescript 5.9.3` (`npm ci --prefix extensionalities/scripts/wasm`), and Playwright Chromium `1.62.0` with **zero native PDF or OCR packages** (`libtesseract-dev`, `libleptonica-dev`, `tesseract-ocr-eng`, `poppler-utils`, and `pdfium` are forbidden). Runs `RUSTFLAGS="-D warnings" cargo check --locked -p glassbox-inspect -p glassbox-wasm --target wasm32-unknown-unknown`, Clippy and unit tests for `glassbox-wasm`, locked dependency-graph audits, core and packaged builds (`extensionalities/scripts/wasm/build.py`), strict TypeScript consumer type-checking (`tsc --noEmit`), and loopback Web Worker tests (`extensionalities/scripts/wasm/worker_smoke.py`), then uploads the verified `glassbox-wasm-package` CI artifact.
+- Aggregate `Glassbox downstream gate` job (`gate`) requires `changes`, `format`, `workflows`, `checks`, and `wasm` to succeed when change detection selects work, and skips them cleanly on docs-only changes.
 - macOS Apple Silicon (`macos-latest`) runs non-blocking on demand through the manual [Glassbox macOS CI workflow](../../.github/workflows/glassbox-macos-ci.yml) (`workflow_dispatch`) or local macOS verification.
 
 Upstream dependency, `firecrawl/`, and `extensionalities/UPSTREAM.json` changes also trigger downstream checks.
@@ -297,7 +301,7 @@ requests = "".join(
     for path in files
 )
 result = subprocess.run(
-    [str(glassbox), "extract", "--batch", "--no-ocr"],
+    [str(glassbox), "extract", "--batch"],
     input=requests,
     text=True,
     capture_output=True,

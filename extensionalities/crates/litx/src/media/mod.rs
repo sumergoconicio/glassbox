@@ -1158,6 +1158,7 @@ pub(crate) fn run_asr_and_audio_extract(
             marker_index: None,
             start_ms: Some(chunk.start_ms),
             end_ms: Some(chunk.end_ms),
+            status: None,
             text: Some(chunk.text),
             rows: Vec::new(),
             provenance: vec![unit_provenance.clone()],

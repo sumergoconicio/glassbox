@@ -2,10 +2,15 @@
 //! File: metadata.rs.
 //! Responsibility: Populate v2 reports from identity, properties, and structure without body extraction or OCR.
 
+use crate::InspectReport;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::binary::Source;
 use crate::reports::*;
-use crate::{InspectReport, binary::Source};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Read, Seek, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+use std::io::{BufRead, Read, Seek};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 type ReaderResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -145,6 +150,7 @@ fn identify(
 /// `metadata.format.extension` and recomputing extension mismatch from the
 /// reader-confirmed format bucket against the literal suffix. Performs no I/O
 /// and cannot fail.
+#[cfg(not(target_arch = "wasm32"))]
 fn copy_format(metadata: &mut DocumentMetadata, format: &crate::Format) {
     let literal_extension = metadata.format.extension.clone();
     let detected_type = crate::detect::bucket_to_format_type(&format.bucket);
@@ -180,6 +186,7 @@ fn structural_shell(extension: &str) -> InspectReport {
 /// Returns path and verified dimensions in a typed artifact. Invalid edges,
 /// oversized input, decode/encode errors, existing paths, and write/sync
 /// failures are returned. No OCR runs, and ordinary inspection never calls this.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_thumbnail<R: BufRead + Seek>(
     input: R,
     options: &ThumbnailOptions,
@@ -229,6 +236,16 @@ pub(crate) fn write_thumbnail<R: BufRead + Seek>(
     })
 }
 
+/// Thumbnail filesystem publication is unavailable on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_thumbnail<R: BufRead + Seek>(
+    _input: R,
+    _options: &ThumbnailOptions,
+    _source: FactSource,
+) -> ReaderResult<Artifact> {
+    Err("thumbnail filesystem writes are unavailable on wasm32".into())
+}
+
 /// Handles an explicitly requested thumbnail result without hiding failures.
 ///
 /// Accepts metadata and the artifact result. Returns unit after appending the
@@ -257,6 +274,7 @@ pub(crate) fn thumbnail_result(metadata: &mut DocumentMetadata, result: ReaderRe
 /// and `fingerprint`, marking consistency `SourceChanged`, appending a single
 /// `source_changed_during_read` warning diagnostic, and downgrading status to
 /// `Partial` (unless already `Failed`). Performs no I/O and cannot fail.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn record_source_changed_during_read(metadata: &mut DocumentMetadata) {
     metadata.digest.digest = None;
     metadata.digest.fingerprint = None;
@@ -287,6 +305,7 @@ pub(crate) fn record_source_changed_during_read(metadata: &mut DocumentMetadata)
 /// above it), structure, properties, native signals, diagnostics, and explicitly
 /// requested artifacts. Missing/invalid files, parser failures, structural caps,
 /// and source mutation are qualified; no body reader or OCR engine is invoked.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn inspect(path: &Path, options: &InspectOptions) -> MetadataReport {
     inspect_with_policy(
         path,
@@ -302,6 +321,7 @@ pub(crate) fn inspect(path: &Path, options: &InspectOptions) -> MetadataReport {
 /// identity, structure, embedded properties, diagnostics, and optional artifacts.
 /// Input, hashing, detection, and structural failures are recorded as diagnostics;
 /// no body reader or OCR engine is invoked.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn inspect_with_policy(
     path: &Path,
     options: &InspectOptions,
@@ -319,6 +339,7 @@ pub(crate) fn inspect_with_policy(
 /// returned by hashing, and re-verifies source identity after metadata dispatch
 /// so concurrent replacement withholds digest/fingerprint with
 /// `source_changed_during_read`. Returns `(MetadataReport, Option<Observation>)`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn inspect_with_policy_and_observation(
     path: &Path,
     options: &InspectOptions,
@@ -335,6 +356,7 @@ pub(crate) fn inspect_with_policy_and_observation(
 /// reuses that same pinned handle through format detection and structural dispatch, and
 /// re-verifies post-read identity and any original Hugging Face snapshot link binding on both
 /// success and error paths. Returns [`MetadataReport`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn inspect_pinned_source_with_policy(
     source: crate::hashing::PinnedInspectSource,
     options: &InspectOptions,
@@ -348,6 +370,7 @@ pub(crate) fn inspect_pinned_source_with_policy(
 /// Accepts the logical source `path` and the underlying `error`. Returns a failed
 /// [`MetadataReport`] recording `no_materialize_guard_failed` at [`DiagnosticStage::Input`]
 /// without opening or probing the source file. Performs no I/O and cannot panic.
+#[cfg(not(target_arch = "wasm32"))]
 fn no_materialize_guard_failed_report(path: &Path, error: std::io::Error) -> MetadataReport {
     let mut report = MetadataReport::default();
     report.metadata.identity.path = path.to_path_buf();
@@ -371,6 +394,7 @@ fn no_materialize_guard_failed_report(path: &Path, error: std::io::Error) -> Met
 /// before the post-read identity recheck. Enters [`crate::hashing::NoMaterializeGuard`] across
 /// hashing, detection, structural dispatch, and companion enrichment so Darwin cloud-evicted
 /// placeholders are never hydrated. Returns `(MetadataReport, Option<IdentityObservation>)`.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_pinned_source_with_hook(
     source: crate::hashing::PinnedInspectSource,
     options: &InspectOptions,
@@ -399,6 +423,7 @@ fn inspect_pinned_source_with_hook(
 /// [`crate::hashing::NoMaterializeGuard`] across hashing, detection, structural
 /// dispatch, and companion enrichment so Darwin cloud-evicted placeholders are
 /// never hydrated. Returns the metadata report and initial identity observation.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_with_policy_and_hook(
     path: &Path,
     options: &InspectOptions,
@@ -421,6 +446,7 @@ fn inspect_with_policy_and_hook(
 /// rewinding failed or the handle is absent), and runs `verify_unchanged_after_read` using the
 /// retained `pinned_file` on both success and failure paths (including rewind failures). Returns
 /// `(MetadataReport, Option<IdentityObservation>)`.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_hashed_outcome_with_hook(
     hashed: crate::hashing::HashOutcome,
     options: &InspectOptions,
@@ -577,22 +603,32 @@ pub(crate) fn is_supported_raster_format(mime: &str, extension: &str, basis: &st
     false
 }
 
-/// Checks whether an already-opened pinned file begins with the 8-byte OLE2 MS-CFB magic header.
+/// Checks whether any seekable reader begins with the 8-byte OLE2 MS-CFB magic header.
 ///
-/// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Rewinds to byte `0`,
-/// reads 8 bytes, rewinds back to byte `0`, and returns `true` iff the prefix equals
-/// [`crate::legacy_office::OLE_MAGIC`]. Returns `false` on short files or seek/read errors.
-fn is_ole_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
+/// Accepts a mutable seekable `reader` and its verified `file_len`. Rewinds to byte `0`, reads
+/// 8 bytes, rewinds back to byte `0`, and returns `true` iff the prefix equals
+/// [`crate::legacy_office::OLE_MAGIC`]. Returns `false` on short streams or seek/read errors.
+pub(crate) fn is_ole_header_from_reader<R: Read + Seek>(reader: &mut R, file_len: u64) -> bool {
     if file_len < crate::legacy_office::OLE_MAGIC.len() as u64 {
         return false;
     }
-    if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+    if reader.seek(std::io::SeekFrom::Start(0)).is_err() {
         return false;
     }
     let mut magic = [0u8; 8];
-    let matched = file.read_exact(&mut magic).is_ok() && magic == crate::legacy_office::OLE_MAGIC;
-    let _ = file.seek(std::io::SeekFrom::Start(0));
+    let matched = reader.read_exact(&mut magic).is_ok() && magic == crate::legacy_office::OLE_MAGIC;
+    let _ = reader.seek(std::io::SeekFrom::Start(0));
     matched
+}
+
+/// Checks whether an already-opened pinned file begins with the 8-byte OLE2 MS-CFB magic header.
+///
+/// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Delegates directly
+/// to [`is_ole_header_from_reader`] without reopening by pathname. Returns `true` iff the prefix
+/// matches [`crate::legacy_office::OLE_MAGIC`], or `false` on short files or I/O errors.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_ole_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
+    is_ole_header_from_reader(file, file_len)
 }
 
 /// Reports whether a detected MIME string identifies a ZIP-backed archive or Office/ODF/EPUB/iWork package.
@@ -615,21 +651,34 @@ fn is_zip_package_mime(mime: &str) -> bool {
         || mime.eq_ignore_ascii_case("application/vnd.ms-excel.template.macroEnabled.12")
 }
 
-/// Checks whether an already-opened pinned file begins with the 16-byte SQLite3 magic header.
+/// Checks whether any seekable reader begins with the 16-byte SQLite3 magic header.
 ///
-/// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Rewinds to byte `0`,
-/// reads 16 bytes, and returns `true` iff they equal `b"SQLite format 3\0"`. Returns `false`
-/// on short files or seek/read errors without reopening by pathname.
-fn is_sqlite_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
+/// Accepts a mutable seekable `reader` and its verified `file_len`. Rewinds to byte `0`, reads
+/// 16 bytes, rewinds back to byte `0`, and returns `true` iff they equal `b"SQLite format 3\0"`.
+/// Returns `false` on short streams or seek/read errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_sqlite_header_from_reader<R: Read + Seek>(reader: &mut R, file_len: u64) -> bool {
     const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
     if file_len < SQLITE_MAGIC.len() as u64 {
         return false;
     }
-    if file.seek(std::io::SeekFrom::Start(0)).is_err() {
+    if reader.seek(std::io::SeekFrom::Start(0)).is_err() {
         return false;
     }
     let mut magic = [0u8; 16];
-    file.read_exact(&mut magic).is_ok() && &magic == SQLITE_MAGIC
+    let matched = reader.read_exact(&mut magic).is_ok() && &magic == SQLITE_MAGIC;
+    let _ = reader.seek(std::io::SeekFrom::Start(0));
+    matched
+}
+
+/// Checks whether an already-opened pinned file begins with the 16-byte SQLite3 magic header.
+///
+/// Accepts a mutable pinned [`std::fs::File`] and its verified `file_len`. Delegates directly
+/// to [`is_sqlite_header_from_reader`] without reopening by pathname. Returns `true` iff the
+/// prefix matches `b"SQLite format 3\0"`, or `false` on short files or I/O errors.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_sqlite_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
+    is_sqlite_header_from_reader(file, file_len)
 }
 
 /// Dispatches to one dedicated structural metadata reader through the already-opened pinned handle.
@@ -638,6 +687,7 @@ fn is_sqlite_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
 /// `file_len` from hashing, options, and metadata with identity and format already set. Routes
 /// every structural reader directly through `pinned_file` (never reopening `path` by pathname).
 /// Returns unit after populating metadata or a parser/I/O error.
+#[cfg(not(target_arch = "wasm32"))]
 fn dispatch(
     path: &Path,
     pinned_file: &mut std::fs::File,
@@ -897,14 +947,13 @@ fn finalize(metadata: &mut DocumentMetadata) {
     }
 }
 
-/// Reads a bounded ZIP directory and dispatches package-specific structure.
+/// Reads a bounded ZIP directory from a pinned regular file and dispatches package-specific structure.
 ///
-/// Accepts path, metadata options, and destination metadata. Returns unit after
-/// archive entry names, counts, package properties, and optional thumbnail.
-/// Directory, XML, property, and entry-read failures are returned without body
-/// previews, worksheet values, XHTML text, or OCR. Office, EPUB, and iWork
-/// packages keep their own support classification; generic ZIP listings report
-/// identification-only support because extraction produces no content units.
+/// Accepts the pinned [`std::fs::File`] handle, verified `file_len`, metadata `options`, and
+/// destination `metadata`. Opens the archive via [`crate::archive::Archive::open_file`] without
+/// reopening any pathname and delegates to [`inspect_archive_with_opened`]. Returns `Ok(())` or
+/// a bounded archive/package reader error.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_archive(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -914,6 +963,60 @@ fn inspect_archive(
     let mut shell = structural_shell(&metadata.format.extension);
     let mut archive =
         crate::archive::Archive::open_file(pinned_file.try_clone()?, file_len, &mut shell)?;
+    inspect_archive_with_opened(
+        &mut archive,
+        || {
+            let mut file = pinned_file.try_clone()?;
+            file.seek(std::io::SeekFrom::Start(0))?;
+            Ok(file)
+        },
+        shell,
+        options,
+        metadata,
+    )
+}
+
+/// Reads a bounded ZIP directory from a borrowed byte slice and dispatches package-specific structure.
+///
+/// Accepts raw ZIP `bytes`, metadata `options`, and destination `metadata`. Opens the archive
+/// via [`crate::archive::Archive::open_bytes`] and delegates to [`inspect_archive_with_opened`]
+/// with a zero-copy [`std::io::Cursor`] shape reader. Returns `Ok(())` or a bounded reader error.
+#[allow(dead_code)]
+pub(crate) fn inspect_archive_bytes(
+    bytes: &[u8],
+    options: &InspectOptions,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    let mut shell = structural_shell(&metadata.format.extension);
+    let mut archive = crate::archive::Archive::open_bytes(bytes, &mut shell)?;
+    inspect_archive_with_opened(
+        &mut archive,
+        || Ok(std::io::Cursor::new(bytes)),
+        shell,
+        options,
+        metadata,
+    )
+}
+
+/// Dispatches package-specific metadata inspection on an already-opened [`crate::archive::Archive<R>`].
+///
+/// Accepts a mutable audited archive `archive`, a deferred `open_shape_reader` closure yielding
+/// a rewound seekable reader for streaming XLSX/ODS shape profiling, the pre-populated structural
+/// `shell`, metadata `options`, and destination `metadata`. Returns `Ok(())` after populating
+/// entry counts, schema identifiers, package properties, and optional thumbnails, or an error on
+/// directory, XML, property, or entry-read failure.
+fn inspect_archive_with_opened<R, S, F>(
+    archive: &mut crate::archive::Archive<R>,
+    open_shape_reader: F,
+    shell: InspectReport,
+    options: &InspectOptions,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()>
+where
+    R: Read + Seek,
+    S: Read + Seek,
+    F: FnOnce() -> ReaderResult<S>,
+{
     for error in shell.errors {
         add_diagnostic(
             metadata,
@@ -939,16 +1042,16 @@ fn inspect_archive(
             FactSource::ContainerIndex,
         );
     }
-    if inspect_office_package(pinned_file, &mut archive, options, metadata)? {
+    if inspect_office_package(open_shape_reader, archive, options, metadata)? {
         return Ok(());
     }
-    if inspect_epub(&mut archive, options, metadata)? {
+    if inspect_epub(archive, options, metadata)? {
         return Ok(());
     }
-    if inspect_iwork(&mut archive, options, metadata)? {
+    if inspect_iwork(archive, options, metadata)? {
         return Ok(());
     }
-    if inspect_cbz(&mut archive, options, metadata)? {
+    if inspect_cbz(archive, options, metadata)? {
         return Ok(());
     }
     // Every specialized ZIP package reader (Office/ODF, EPUB, iWork, CBZ)
@@ -1029,11 +1132,11 @@ fn property_field(namespace: &str, name: &str) -> Option<EmbeddedMetadataField> 
 
 /// Reads only allowlisted Office, ODF, or EPUB embedded properties.
 ///
-/// Accepts an open archive and destination metadata. Returns unit after adding
-/// sourced properties. Missing property parts are optional; malformed present
-/// XML and entry-cap errors are returned. No document body part is visited.
-fn office_properties(
-    archive: &mut crate::archive::Archive,
+/// Accepts an open archive over any seekable reader and destination metadata. Returns unit after
+/// adding sourced properties. Missing property parts are optional; malformed present XML and
+/// entry-cap errors are returned. No document body part is visited.
+fn office_properties<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     for name in ["docProps/core.xml", "docProps/app.xml", "meta.xml"] {
@@ -1077,10 +1180,12 @@ enum OoxmlMainKind {
 
 /// Inspects an ODF manifest for `<manifest:encryption-data>` without decrypting payloads.
 ///
-/// Accepts an open ZIP archive. Returns `Ok(true)` when `META-INF/manifest.xml`
-/// declares encrypted entries, `Ok(false)` when absent or unencrypted, or a
-/// bounded XML/archive error on malformed manifest XML.
-fn odf_manifest_declares_encryption(archive: &mut crate::archive::Archive) -> ReaderResult<bool> {
+/// Accepts an open ZIP archive over any seekable reader. Returns `Ok(true)` when
+/// `META-INF/manifest.xml` declares encrypted entries, `Ok(false)` when absent or unencrypted,
+/// or a bounded XML/archive error on malformed manifest XML.
+fn odf_manifest_declares_encryption<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
+) -> ReaderResult<bool> {
     const MANIFEST_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
     if !archive
         .names
@@ -1109,20 +1214,25 @@ fn map_legacy_encryption(state: &crate::legacy_office::EncryptionState) -> Encry
 
 /// Inspects OOXML and ODF package structure without extracting document text.
 ///
-/// Accepts the pinned source handle, open `archive`, `options`, and `metadata`.
-/// Returns `true` when an OOXML/ODF package (including macro variants, supported
-/// Word/presentation templates, binary `.xlsb` workbooks, or out-of-scope
-/// spreadsheet templates) was identified, `false` for another ZIP family, or a
-/// structural error. Counts come from elements and workbook/slide declarations,
-/// XLSX/XLSM/ODS spreadsheets attach a bounded zero-content `ShapeProfile::MultiTable`,
-/// and binary `.xlsb` exposes `BrtBundleSh` directory metadata while deferring
-/// legacy `MultiTable` classification.
-fn inspect_office_package(
-    pinned_file: &mut std::fs::File,
-    archive: &mut crate::archive::Archive,
+/// Accepts a deferred `open_shape_reader` closure for streaming spreadsheet shape profiling,
+/// open `archive` over any seekable reader, `options`, and `metadata`. Returns `true` when an
+/// OOXML/ODF package (including macro variants, supported Word/presentation templates, binary
+/// `.xlsb` workbooks, or out-of-scope spreadsheet templates) was identified, `false` for another
+/// ZIP family, or a structural error. Counts come from elements and workbook/slide declarations,
+/// XLSX/XLSM/ODS spreadsheets attach a bounded zero-content `ShapeProfile::MultiTable`, and
+/// binary `.xlsb` exposes `BrtBundleSh` directory metadata while deferring legacy `MultiTable`
+/// classification.
+fn inspect_office_package<R, S, F>(
+    open_shape_reader: F,
+    archive: &mut crate::archive::Archive<R>,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
-) -> ReaderResult<bool> {
+) -> ReaderResult<bool>
+where
+    R: Read + Seek,
+    S: Read + Seek,
+    F: FnOnce() -> ReaderResult<S>,
+{
     if archive.names.iter().any(|name| name == "mimetype") {
         let bytes = archive.read("mimetype")?.ok_or("missing ODF mimetype")?;
         let mime = std::str::from_utf8(&bytes)?.trim();
@@ -1280,11 +1390,10 @@ fn inspect_office_package(
                         );
                     }
                 }
-                let mut ods_file = pinned_file.try_clone()?;
-                ods_file.seek(std::io::SeekFrom::Start(0))?;
+                let ods_reader = open_shape_reader()?;
                 attach_spreadsheet_shape(
                     metadata,
-                    crate::shape::spreadsheet::profile_ods_reader(ods_file),
+                    crate::shape::spreadsheet::profile_ods_reader(ods_reader),
                 );
             }
             _ => unreachable!(),
@@ -1659,11 +1768,10 @@ fn inspect_office_package(
                             );
                         }
                     }
-                    let mut xlsx_file = pinned_file.try_clone()?;
-                    xlsx_file.seek(std::io::SeekFrom::Start(0))?;
+                    let xlsx_reader = open_shape_reader()?;
                     attach_spreadsheet_shape(
                         metadata,
-                        crate::shape::spreadsheet::profile_xlsx_reader(xlsx_file),
+                        crate::shape::spreadsheet::profile_xlsx_reader(xlsx_reader),
                     );
                 }
                 _ => unreachable!(),
@@ -1682,22 +1790,46 @@ fn inspect_office_package(
 }
 
 /// Inspects an OLE2 compound file (`.doc`, `.ppt`/`.pps`/`.pot`, `.xls`, or encrypted OOXML)
-/// through bounded directory and control-header reads without invoking anydoc or leaking body content.
+/// from a pinned native [`std::fs::File`] handle without invoking anydoc or leaking body content.
 ///
 /// Accepts the pinned [`std::fs::File`] handle, its verified `file_len`, and mutable
-/// [`DocumentMetadata`]. Delegates container inspection to
-/// [`crate::legacy_office::inspect_ole_file`], reports confirmed or unknown encryption in
-/// `metadata.encryption` while preserving format capability in `metadata.extraction_support`,
-/// and publishes BIFF8 worksheet counts and permitted names without legacy `MultiTable`
-/// classification. Returns `Ok(())` or a bounded container error.
+/// [`DocumentMetadata`]. Delegates directly to [`inspect_ole_reader`] without reopening by
+/// pathname. Returns `Ok(())` or a bounded container error.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_ole(
     pinned_file: &mut std::fs::File,
     file_len: u64,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
+    inspect_ole_reader(pinned_file, file_len, metadata)
+}
+
+/// Inspects an OLE2 compound file directly from a borrowed byte slice without leaking body content.
+///
+/// Accepts raw OLE2 `bytes` and mutable [`DocumentMetadata`]. Delegates directly to
+/// [`inspect_ole_reader`] over [`std::io::Cursor`]. Returns `Ok(())` or a bounded container error.
+#[allow(dead_code)]
+pub(crate) fn inspect_ole_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    inspect_ole_reader(&mut cursor, bytes.len() as u64, metadata)
+}
+
+/// Inspects an OLE2 compound file from any seekable reader through bounded directory and
+/// control-header reads without invoking anydoc or leaking body content.
+///
+/// Accepts a mutable seekable `reader`, its verified `file_len`, and mutable [`DocumentMetadata`].
+/// Delegates container inspection to [`crate::legacy_office::inspect_ole_from_reader`], reports
+/// confirmed or unknown encryption in `metadata.encryption` while preserving format capability in
+/// `metadata.extraction_support`, and publishes BIFF8 worksheet counts and permitted names without
+/// legacy `MultiTable` classification. Returns `Ok(())` or a bounded container error.
+fn inspect_ole_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
     use crate::legacy_office::{EncryptionState, OleDocumentKind};
 
-    let inspection = crate::legacy_office::inspect_ole_file(pinned_file, file_len)?;
+    let inspection = crate::legacy_office::inspect_ole_from_reader(reader, file_len)?;
     metadata.encryption = map_legacy_encryption(&inspection.encrypted);
     let literal_ext = metadata.format.extension.clone();
 
@@ -1971,23 +2103,46 @@ fn inspect_ole(
     Ok(())
 }
 
-/// Inspects an RTF file strictly via its leading `{\rtf` signature without reading body prose.
+/// Inspects an RTF file strictly via its leading `{\rtf` signature from a pinned native handle.
 ///
 /// Accepts the pinned [`std::fs::File`] handle, its verified `file_len`, and mutable
-/// [`DocumentMetadata`]. Reads at most 16 bytes from offset `0` to confirm the
-/// `{\rtf` header signature, marks `Office Docs` / `NotEncrypted` / `Supported`,
-/// and never retains or inspects RTF body content. Returns `Ok(())` or an error
-/// when the required `{\rtf` signature is absent.
+/// [`DocumentMetadata`]. Delegates directly to [`inspect_rtf_reader`] without reopening by
+/// pathname. Returns `Ok(())` or an error when the required `{\rtf` signature is absent.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_rtf(
     pinned_file: &mut std::fs::File,
     file_len: u64,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
-    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    inspect_rtf_reader(pinned_file, file_len, metadata)
+}
+
+/// Inspects an RTF document strictly via its leading `{\rtf` signature from a borrowed byte slice.
+///
+/// Accepts raw RTF `bytes` and mutable [`DocumentMetadata`]. Delegates directly to
+/// [`inspect_rtf_reader`] over [`std::io::Cursor`]. Returns `Ok(())` or an error when `{\rtf` is absent.
+#[allow(dead_code)]
+pub(crate) fn inspect_rtf_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    inspect_rtf_reader(&mut cursor, bytes.len() as u64, metadata)
+}
+
+/// Inspects an RTF stream strictly via its leading `{\rtf` signature without reading body prose.
+///
+/// Accepts any mutable seekable `reader`, its verified `file_len`, and mutable
+/// [`DocumentMetadata`]. Reads at most 16 bytes from offset `0` to confirm the `{\rtf` header
+/// signature, marks `Office Docs` / `NotEncrypted` / `Supported`, and never retains or inspects
+/// RTF body content. Returns `Ok(())` or an error when the required `{\rtf` signature is absent.
+fn inspect_rtf_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    reader.seek(std::io::SeekFrom::Start(0))?;
     let take = file_len.min(16) as usize;
     let mut header = vec![0u8; take];
-    pinned_file.read_exact(&mut header)?;
-    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    reader.read_exact(&mut header)?;
+    reader.seek(std::io::SeekFrom::Start(0))?;
     if !header.starts_with(b"{\\rtf") {
         return Err("missing RTF header signature".into());
     }
@@ -2014,11 +2169,11 @@ fn inspect_rtf(
 
 /// Writes an allowlisted embedded package thumbnail only when requested.
 ///
-/// Accepts archive, options, and metadata. Returns unit after recording an
-/// artifact or qualified failure. Entry-read and image errors are returned;
-/// no thumbnail path is touched when `options.thumbnail` is absent.
-fn embedded_package_thumbnail(
-    archive: &mut crate::archive::Archive,
+/// Accepts an open archive over any seekable reader, options, and metadata. Returns unit after
+/// recording an artifact or qualified failure. Entry-read and image errors are returned; no
+/// thumbnail path is touched when `options.thumbnail` is absent.
+fn embedded_package_thumbnail<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
@@ -2058,11 +2213,11 @@ fn epub_resolve(base: &str, target: &str) -> ReaderResult<String> {
 
 /// Inspects EPUB OPF metadata and spine counts without reading spine documents.
 ///
-/// Accepts archive, options, and metadata. Returns `true` for EPUB, `false`
-/// for other ZIP files, or structural errors. XHTML, body text, and OCR are
-/// never read; an optional cover is decoded only for an explicit thumbnail.
-fn inspect_epub(
-    archive: &mut crate::archive::Archive,
+/// Accepts an open archive over any seekable reader, options, and metadata. Returns `true` for
+/// EPUB, `false` for other ZIP files, or structural errors. XHTML, body text, and OCR are never
+/// read; an optional cover is decoded only for an explicit thumbnail.
+fn inspect_epub<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<bool> {
@@ -2192,15 +2347,14 @@ fn inspect_epub(
 
 /// Reports iWork archive and derived-preview presence without preview extraction.
 ///
-/// Accepts archive, options, and metadata. Returns `Ok(true)` for Pages,
-/// Numbers, or Keynote packages containing a structural iWork marker, `Ok(false)`
-/// for other extensions or generic ZIP archives lacking iWork markers (so
-/// `inspect_archive` falls through to generic ZIP identification), or a reader
-/// error if reading an explicitly requested thumbnail fails. Preview text/PDF
-/// content is never parsed; only an explicitly requested image/PDF thumbnail is
-/// decoded or rendered.
-fn inspect_iwork(
-    archive: &mut crate::archive::Archive,
+/// Accepts an open archive over any seekable reader, options, and metadata. Returns `Ok(true)`
+/// for Pages, Numbers, or Keynote packages containing a structural iWork marker, `Ok(false)` for
+/// other extensions or generic ZIP archives lacking iWork markers (so `inspect_archive` falls
+/// through to generic ZIP identification), or a reader error if reading an explicitly requested
+/// thumbnail fails. Preview text/PDF content is never parsed; only an explicitly requested
+/// image/PDF thumbnail is decoded or rendered.
+fn inspect_iwork<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<bool> {
@@ -2251,18 +2405,24 @@ fn inspect_iwork(
         );
         metadata.extraction_support = SupportStatus::Supported;
         if let Some(thumbnail) = &options.thumbnail {
-            if name.ends_with(".pdf") {
-                let bytes = archive.read(name)?.ok_or("missing iWork PDF preview")?;
-                let result = crate::pdf::thumbnail_bytes_from(bytes).and_then(|bytes| {
-                    write_thumbnail(
-                        std::io::Cursor::new(bytes),
-                        thumbnail,
-                        FactSource::DerivedPreview,
-                    )
-                });
-                thumbnail_result(metadata, result);
-            } else if !name.ends_with(".txt") {
-                let bytes = archive.read(name)?.ok_or("missing iWork image preview")?;
+            // Confirmed B1: prefer an eligible embedded raster thumbnail over QuickLook/Preview.pdf.
+            // When QuickLook/Preview.pdf is the sole thumbnail source, emit `pdf_thumbnail_unsupported`
+            // with partial status and leave any destination untouched.
+            let raster_thumb = [
+                "QuickLook/Thumbnail.jpg",
+                "QuickLook/Thumbnail.png",
+                "QuickLook/Preview.png",
+                "QuickLook/Preview.jpg",
+                "preview.png",
+                "preview.jpg",
+            ]
+            .into_iter()
+            .find(|candidate| archive.names.iter().any(|entry| entry == candidate));
+
+            if let Some(raster_name) = raster_thumb {
+                let bytes = archive
+                    .read(raster_name)?
+                    .ok_or("missing iWork image preview")?;
                 thumbnail_result(
                     metadata,
                     write_thumbnail(
@@ -2271,6 +2431,8 @@ fn inspect_iwork(
                         FactSource::DerivedPreview,
                     ),
                 );
+            } else if name.ends_with(".pdf") {
+                crate::pdf::record_pdf_thumbnail_unsupported(metadata);
             }
         }
     } else {
@@ -2295,17 +2457,16 @@ fn inspect_iwork(
 
 /// Counts CBZ image entries and optionally decodes the first cover.
 ///
-/// Accepts archive, options, and metadata. Returns `Ok(true)` for `.cbz`
-/// archives containing at least one non-macOS image entry, `Ok(false)` for
-/// other extensions or generic ZIP archives lacking image entries (so
-/// `inspect_archive` falls through to generic ZIP identification), or a reader
-/// error if reading an explicitly requested cover thumbnail fails. Image
-/// headers and pixels are untouched unless a thumbnail was explicitly
-/// requested; no OCR or page text extraction occurs. The report classifies
-/// extraction support as identification-only because entry names carry the page
-/// facts and extraction produces no content units.
-fn inspect_cbz(
-    archive: &mut crate::archive::Archive,
+/// Accepts an open archive over any seekable reader, options, and metadata. Returns `Ok(true)`
+/// for `.cbz` archives containing at least one non-macOS image entry, `Ok(false)` for other
+/// extensions or generic ZIP archives lacking image entries (so `inspect_archive` falls through
+/// to generic ZIP identification), or a reader error if reading an explicitly requested cover
+/// thumbnail fails. Image headers and pixels are untouched unless a thumbnail was explicitly
+/// requested; no OCR or page text extraction occurs. The report classifies extraction support as
+/// identification-only because entry names carry the page facts and extraction produces no
+/// content units.
+fn inspect_cbz<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<bool> {
@@ -2377,6 +2538,7 @@ fn inspect_cbz(
 ///
 /// Accepts bytes and the header encoding identifier. Returns UTF-8 or Windows-
 /// 1252 text. Unsupported encodings and malformed UTF-8 return errors.
+#[cfg(not(target_arch = "wasm32"))]
 fn mobi_decode(bytes: &[u8], encoding: u32) -> ReaderResult<String> {
     match encoding {
         65001 => Ok(std::str::from_utf8(bytes)?.to_owned()),
@@ -2390,6 +2552,7 @@ fn mobi_decode(bytes: &[u8], encoding: u32) -> ReaderResult<String> {
 /// Accepts path, options, and metadata. Returns unit after header metadata or
 /// an error. Text records are never read or decompressed; a cover record is
 /// accessed only when a thumbnail was explicitly requested.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_mobi(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -2536,6 +2699,7 @@ fn inspect_mobi(
 /// Accepts path, options, and metadata. Returns unit after entry names/counts
 /// and multi-volume warnings. No compressed entry is read; CBR thumbnails are
 /// explicitly unavailable because decoding would require decompression.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_rar(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -2608,6 +2772,7 @@ fn inspect_rar(
 /// the decoded header dimensions as the raster's single native page signal,
 /// and an optional thumbnail. Header/cap errors are returned; pixel decode
 /// occurs only inside explicit thumbnail generation.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_image(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -2616,7 +2781,20 @@ fn inspect_image(
 ) -> ReaderResult<()> {
     let mut source = Source::from_file(pinned_file.try_clone()?, file_len)?;
     let bytes = source.range(0, source.len as usize)?;
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+    inspect_image_bytes(&bytes, options.thumbnail.as_ref(), metadata)
+}
+
+/// Reads raster header dimensions from borrowed bytes without decoding pixels or running OCR.
+///
+/// Enforces the exact same physical (256 MiB) and single-range (16 MiB) encoded byte caps as
+/// native [`inspect_image`] alongside the 16,384 px dimension cap.
+fn inspect_image_bytes(
+    bytes: &[u8],
+    thumbnail: Option<&ThumbnailOptions>,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    crate::binary::check_admitted_range_len(bytes.len())?;
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()?
         .into_dimensions()?;
     if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
@@ -2646,7 +2824,7 @@ fn inspect_image(
         "encoded-dimensions",
         FactSource::DecoderMetadata,
     );
-    if let Some(thumbnail) = &options.thumbnail {
+    if let Some(thumbnail) = thumbnail {
         thumbnail_result(
             metadata,
             write_thumbnail(
@@ -2749,8 +2927,17 @@ fn attach_spreadsheet_shape(
 /// partial row counts, canonical column types, and byte-length telemetry without
 /// retaining cell values. Cap hits emit `shape_scan_cap_exceeded` and mark the
 /// report partial; full-file hashing remains independent.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_csv(
     pinned_file: &mut std::fs::File,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    inspect_csv_reader(&mut *pinned_file, metadata)
+}
+
+fn inspect_csv_reader<R: Read>(
+    reader: &mut R,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     let delimiter = if metadata.format.extension == "tsv"
@@ -2760,9 +2947,8 @@ fn inspect_csv(
     } else {
         b','
     };
-    pinned_file.seek(std::io::SeekFrom::Start(0))?;
     let out = crate::shape::tabular::profile_delimited_reader(
-        &mut *pinned_file,
+        reader,
         delimiter,
         crate::shape::io::STREAM_SCAN_CAP_BYTES,
     )?;
@@ -2810,15 +2996,21 @@ fn inspect_csv(
 /// node/key bounds. Emits scalar counts, RFC 6901 wildcarded `json_pointers`,
 /// and `metadata.shape`; cap hits disclose structured warning diagnostics and
 /// mark the report partial without retaining scalar values.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_json(
     pinned_file: &mut std::fs::File,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     pinned_file.seek(std::io::SeekFrom::Start(0))?;
-    let out = crate::shape::json::profile_json_reader(
-        &mut *pinned_file,
-        crate::shape::io::STREAM_SCAN_CAP_BYTES,
-    )?;
+    inspect_json_reader(&mut *pinned_file, metadata)
+}
+
+fn inspect_json_reader<R: Read>(
+    reader: &mut R,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    let out =
+        crate::shape::json::profile_json_reader(reader, crate::shape::io::STREAM_SCAN_CAP_BYTES)?;
     let truncated = out.shape.truncated || out.pointers_truncated;
     add_count(
         metadata,
@@ -2868,15 +3060,21 @@ fn inspect_json(
 /// bounds without retaining scalar values. Sets `extraction_support` to
 /// [`SupportStatus::IdentificationOnly`] per ADR-004 while allowing inspection
 /// to finalize as `Complete` (or `Partial` on cap hit).
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_jsonl(
     pinned_file: &mut std::fs::File,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     pinned_file.seek(std::io::SeekFrom::Start(0))?;
-    let out = crate::shape::json::profile_jsonl_reader(
-        &mut *pinned_file,
-        crate::shape::io::STREAM_SCAN_CAP_BYTES,
-    )?;
+    inspect_jsonl_reader(&mut *pinned_file, metadata)
+}
+
+fn inspect_jsonl_reader<R: Read>(
+    reader: &mut R,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    let out =
+        crate::shape::json::profile_jsonl_reader(reader, crate::shape::io::STREAM_SCAN_CAP_BYTES)?;
     let truncated = out.shape.truncated || out.pointers_truncated;
     let completeness = if truncated {
         Completeness::Partial
@@ -2932,6 +3130,7 @@ fn inspect_jsonl(
 /// Accepts a reference to a pinned [`std::fs::File`]. Returns `Some(CompanionFileStat)` on
 /// Unix when `File::metadata()` succeeds, and `None` on non-Unix hosts or metadata error.
 /// Performs no path re-resolution and never opens additional descriptors.
+#[cfg(not(target_arch = "wasm32"))]
 fn companion_stat_from_file(_file: &std::fs::File) -> Option<crate::hashing::CompanionFileStat> {
     #[cfg(unix)]
     {
@@ -2961,6 +3160,7 @@ fn companion_stat_from_file(_file: &std::fs::File) -> Option<crate::hashing::Com
 /// `metadata.model`, allowlisted `description` properties, `NativeUnit::{Tensor, ModelShard}`,
 /// `SupportStatus::IdentificationOnly`, and typed diagnostics without relying on substring
 /// matching. Cannot panic.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_model(
     path: &Path,
     pinned_file: Option<&mut std::fs::File>,
@@ -3163,6 +3363,7 @@ fn inspect_model(
 /// budget), `SupportStatus::IdentificationOnly`, and exhaustively mapped typed diagnostics
 /// (`arrow_footer_malformed`, `metadata_cap_exceeded`, `arrow_ipc_malformed`,
 /// `shape_scan_cap_exceeded`, `source_rewind_failed`, `source_handle_unavailable`). Never panics.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_arrow(
     _path: &Path,
     pinned_file: Option<&mut std::fs::File>,
@@ -3366,6 +3567,7 @@ fn inspect_arrow(
 /// column names, and `ShapeProfile::Table` with `extraction_support` set to
 /// [`SupportStatus::IdentificationOnly`] per ADR-002/ADR-004. Malformed or
 /// encrypted (`PARE`) footers return an error so the report fails cleanly.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_parquet(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -3435,6 +3637,7 @@ fn inspect_parquet(
 /// without scanning table data pages or creating WAL/SHM/journal sidecars.
 /// Identifies the file as SQLite 3, records table count and `ShapeProfile::MultiTable`,
 /// and sets `extraction_support` to [`SupportStatus::IdentificationOnly`] per ADR-004.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_sqlite(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -3479,6 +3682,7 @@ fn inspect_sqlite(
 /// a parser error. Preserves existing `xml_paths`, `xml_namespaces`, and exact
 /// element counts while projecting the unified zero-content `ShapeProfile::Tree`.
 /// Element and attribute values never enter the report.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_xml(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -3536,15 +3740,21 @@ fn inspect_xml(
 /// 256 MiB scan cap. Sets `extraction_support` to
 /// [`SupportStatus::IdentificationOnly`] per ADR-004 while finalizing as
 /// `Complete` (or `Partial` on cap hit).
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_yaml(
     pinned_file: &mut std::fs::File,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     pinned_file.seek(std::io::SeekFrom::Start(0))?;
-    let out = crate::shape::yaml::profile_yaml_reader(
-        &mut *pinned_file,
-        crate::shape::io::STREAM_SCAN_CAP_BYTES,
-    )?;
+    inspect_yaml_reader(&mut *pinned_file, metadata)
+}
+
+fn inspect_yaml_reader<R: Read>(
+    reader: &mut R,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
+    let out =
+        crate::shape::yaml::profile_yaml_reader(reader, crate::shape::io::STREAM_SCAN_CAP_BYTES)?;
     let completeness = if out.shape.truncated {
         Completeness::Partial
     } else {
@@ -3583,13 +3793,21 @@ fn inspect_yaml(
 /// [`crate::shape::toml_profile::profile_toml`] without retaining scalar values.
 /// Sets `extraction_support` to [`SupportStatus::IdentificationOnly`] per ADR-004
 /// while finalizing as `Complete` (or `Partial` on cap hit).
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_toml(
     pinned_file: &mut std::fs::File,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
     pinned_file.seek(std::io::SeekFrom::Start(0))?;
+    inspect_toml_reader(&mut *pinned_file, metadata)
+}
+
+fn inspect_toml_reader<R: Read>(
+    reader: &mut R,
+    metadata: &mut DocumentMetadata,
+) -> ReaderResult<()> {
     let out = crate::shape::toml_profile::profile_toml_reader(
-        &mut *pinned_file,
+        reader,
         crate::shape::io::TOML_SCAN_CAP_BYTES,
     )?;
     let completeness = if out.shape.truncated {
@@ -3620,6 +3838,7 @@ fn inspect_toml(
 /// Accepts path and metadata. Returns unit after an exact count or the existing
 /// Source/UTF-8 error. Empty input has zero lines; standard `str::lines` final-
 /// line semantics apply and no body string is retained in the report.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_text(
     pinned_file: &mut std::fs::File,
     file_len: u64,
@@ -3627,7 +3846,12 @@ fn inspect_text(
 ) -> ReaderResult<()> {
     let mut source = Source::from_file(pinned_file.try_clone()?, file_len)?;
     let bytes = source.range(0, source.len as usize)?;
-    let text = std::str::from_utf8(&bytes)?;
+    inspect_text_bytes(&bytes, metadata)
+}
+
+fn inspect_text_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    crate::binary::check_admitted_range_len(bytes.len())?;
+    let text = std::str::from_utf8(bytes)?;
     add_count(
         metadata,
         NativeUnit::LogicalLine,
@@ -3643,6 +3867,216 @@ fn inspect_text(
         FactSource::NativeStructure,
     );
     Ok(())
+}
+
+/// Performs metadata-only inspection directly on borrowed bytes with a validated logical filename.
+///
+/// Accepts `bytes`, a pre-validated basename `filename`, and an explicit
+/// [`crate::hashing::HashPolicy`]. Computes shared full/sampled digests, detects format via
+/// [`crate::detect::identify_from_reader`], omits filesystem-only observations (`opaque_file_id`),
+/// and dispatches through bounded portable readers covering PDF, Office/ODF/RTF/EPUB/iWork,
+/// archives, raster images, CSV/TSV, JSON/JSONL, YAML, TOML, plain text, and DjVu.
+pub(crate) fn inspect_bytes_with_policy(
+    bytes: &[u8],
+    filename: &str,
+    policy: crate::hashing::HashPolicy,
+) -> MetadataReport {
+    let mut report = MetadataReport::default();
+    let logical_path = std::path::PathBuf::from(filename);
+    report.metadata.identity = SourceIdentity {
+        path: logical_path.clone(),
+        byte_size: Some(bytes.len() as u64),
+        opaque_file_id: None,
+        consistency: ConsistencyStatus::Consistent,
+    };
+    let (digest, hash_diags) = crate::hashing::hash_bytes_with_policy(bytes, policy);
+    report.metadata.digest = digest;
+    report.metadata.diagnostics.extend(hash_diags);
+
+    let extension = crate::detect::extension_from_basename(filename);
+    let mut cursor = std::io::Cursor::new(bytes);
+    match crate::detect::identify_from_reader(&mut cursor, bytes.len() as u64, &extension) {
+        Ok(format) => report.metadata.format = format,
+        Err(error) => {
+            add_diagnostic(
+                &mut report.metadata,
+                DiagnosticStage::Detection,
+                DiagnosticSeverity::Error,
+                "detection_failed",
+                error,
+                None,
+            );
+            report.metadata.status = OperationStatus::Failed;
+            return report;
+        }
+    }
+
+    if let Err(error) = dispatch_bytes(bytes, &mut report.metadata) {
+        reader_error(&mut report.metadata, error);
+    }
+    finalize(&mut report.metadata);
+    report
+}
+
+/// Dispatches byte-backed metadata inspection to portable structural readers.
+fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult<()> {
+    let extension = metadata.format.extension.clone();
+    let mime = metadata.format.detected_mime.as_deref().unwrap_or("");
+    let zip_mime = is_zip_package_mime(mime);
+    let ole_mime = matches!(
+        mime,
+        "application/x-cfb"
+            | "application/msword"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.ms-excel"
+    );
+    let zip_ext = metadata.format.basis == "extension"
+        && matches!(
+            extension.as_str(),
+            "zip"
+                | "cbz"
+                | "epub"
+                | "docx"
+                | "docm"
+                | "dotx"
+                | "dotm"
+                | "xlsx"
+                | "xlsm"
+                | "xlsb"
+                | "xltx"
+                | "xltm"
+                | "pptx"
+                | "pptm"
+                | "ppsx"
+                | "ppsm"
+                | "potx"
+                | "potm"
+                | "odt"
+                | "ott"
+                | "ods"
+                | "ots"
+                | "odp"
+                | "otp"
+                | "pages"
+                | "numbers"
+                | "key"
+        );
+    let ole_ext = metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "doc" | "ppt" | "pps" | "pot" | "xls");
+    let byte_opts = InspectOptions {
+        thumbnail: None,
+        allow_companions: false,
+        ..InspectOptions::default()
+    };
+
+    if zip_mime {
+        inspect_archive_bytes(bytes, &byte_opts, metadata)
+    } else if ole_mime {
+        inspect_ole_bytes(bytes, metadata)
+    } else if zip_ext {
+        let mut cursor = std::io::Cursor::new(bytes);
+        if is_ole_header_from_reader(&mut cursor, bytes.len() as u64) {
+            inspect_ole_bytes(bytes, metadata)
+        } else {
+            inspect_archive_bytes(bytes, &byte_opts, metadata)
+        }
+    } else if ole_ext {
+        inspect_ole_bytes(bytes, metadata)
+    } else if matches!(mime, "application/rtf" | "text/rtf")
+        || (metadata.format.basis == "extension" && extension == "rtf")
+    {
+        inspect_rtf_bytes(bytes, metadata)
+    } else if mime.contains("djvu")
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "djvu" | "djv"))
+    {
+        metadata.extraction_support = SupportStatus::IdentificationOnly;
+        metadata.status = OperationStatus::Unsupported;
+        metadata.completeness = Completeness::Exact;
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Info,
+            "djvu_identification_only",
+            "DjVu extraction is unsupported; identification only",
+            None,
+        );
+        add_provenance(
+            metadata,
+            "djvu-identity",
+            "static-boundary",
+            FactSource::NativeStructure,
+        );
+        Ok(())
+    } else if mime == "application/pdf"
+        || (metadata.format.basis == "extension" && extension == "pdf")
+    {
+        crate::pdf::metadata_from_bytes(bytes, metadata, None)
+    } else if metadata.format.bucket == "Images" {
+        if is_supported_raster_format(mime, &extension, &metadata.format.basis) {
+            inspect_image_bytes(bytes, None, metadata)
+        } else {
+            metadata.extraction_support = SupportStatus::Unsupported;
+            metadata.status = OperationStatus::Unsupported;
+            metadata.completeness = Completeness::Unavailable;
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Info,
+                "unsupported_image_format",
+                "image format identification is available; raster decoder is unsupported",
+                None,
+            );
+            Ok(())
+        }
+    } else if (metadata.format.basis == "extension" && matches!(extension.as_str(), "csv" | "tsv"))
+        || matches!(mime, "text/csv" | "text/tab-separated-values")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        inspect_csv_reader(&mut cursor, metadata)
+    } else if mime == "application/json"
+        || (metadata.format.basis == "extension" && extension == "json")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        inspect_json_reader(&mut cursor, metadata)
+    } else if matches!(
+        mime,
+        "application/jsonl" | "application/x-ndjson" | "application/ndjson"
+    ) || (metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "jsonl" | "ndjson"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        inspect_jsonl_reader(&mut cursor, metadata)
+    } else if matches!(
+        mime,
+        "application/yaml" | "text/yaml" | "application/x-yaml"
+    ) || (metadata.format.basis == "extension"
+        && matches!(extension.as_str(), "yaml" | "yml"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        inspect_yaml_reader(&mut cursor, metadata)
+    } else if matches!(mime, "application/toml" | "text/toml")
+        || (metadata.format.basis == "extension" && extension == "toml")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        inspect_toml_reader(&mut cursor, metadata)
+    } else if metadata.format.basis == "extension"
+        && matches!(metadata.format.bucket.as_str(), "Text" | "Source Code")
+    {
+        inspect_text_bytes(bytes, metadata)
+    } else {
+        metadata.extraction_support = SupportStatus::Unsupported;
+        metadata.status = OperationStatus::Unsupported;
+        metadata.completeness = Completeness::Unavailable;
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Info,
+            "unsupported_format",
+            "format identification is available; metadata reader is unsupported",
+            None,
+        );
+        Ok(())
+    }
 }
 
 /// Renders a default (non-verbose) v3 Markdown inspection summary.
@@ -3860,6 +4294,9 @@ fn render_summary(report: &MetadataReport, verbose: bool, style: SummaryStyle) -
 
     if let Some(pdf) = &v3.structure.pdf {
         style.push_section(&mut out, "PDF geometry");
+        if let Some(version) = &pdf.version {
+            out.push_str(&format!("{item}Version: {}\n", esc(version)));
+        }
         if let Some(pages) = pdf.pages {
             out.push_str(&format!("{item}Pages: {pages}\n"));
         }
@@ -4500,6 +4937,7 @@ mod tests {
             );
         }
         report.metadata.pdf = Some(PdfDocumentSignals {
+            version: None,
             security_handler_revision: Some(4),
             permissions: Some(0x1f),
         });

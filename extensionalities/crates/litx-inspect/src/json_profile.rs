@@ -1,16 +1,19 @@
 //! Module: glassbox-inspect JSON structural profiling.
 //! File: json_profile.rs.
 //! Responsibility: Stream schema names and scalar telemetry without constructing a JSON DOM.
-use crate::{InspectOptions, InspectReport, binary::Source, xml};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::binary::Source;
+use crate::{InspectOptions, InspectReport, xml};
 use serde::{
     Serialize,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     hash::{Hash, Hasher},
-    path::Path,
 };
 
 #[derive(Debug, Serialize)]
@@ -245,81 +248,103 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn inspect(path: &Path, report: &mut InspectReport, options: &InspectOptions) {
     let result = (|| -> xml::Result<()> {
         let mut source = Source::open(path)?;
         let bytes = source.range(0, source.len as usize)?;
-        let mut profile = JsonProfile::default();
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        Seed {
-            profile: &mut profile,
-            path: String::new(),
-            depth: 0,
-            metadata_only: false,
-        }
-        .deserialize(&mut decoder)?;
-        decoder.end()?;
-        let mut field_entries = 0usize;
-        let mut field_bytes = 0usize;
-        // Loop paths are clones of already-charged array keys, so loop
-        // retention inherits the cumulative retained-path byte budget; the
-        // per-array field lists keep their own shared entry/byte caps.
-        for (path, count) in &profile.arrays {
-            if *count < 2 {
-                continue;
-            }
-            let prefix = format!("{path}.");
-            let mut fields = Vec::new();
-            let mut fields_truncated = false;
-            for key in profile.leaf_stats.keys() {
-                let field = if key == path {
-                    "<value>"
-                } else if let Some(suffix) = key.strip_prefix(&prefix) {
-                    suffix
-                } else {
-                    continue;
-                };
-                if field_entries >= LOOP_FIELDS_CAP
-                    || field_bytes + field.len() > LOOP_FIELD_BYTES_CAP
-                {
-                    fields_truncated = true;
-                    break;
-                }
-                field_entries += 1;
-                field_bytes += field.len();
-                fields.push(field.to_string());
-            }
-            profile.loops.push(Loop {
-                path: path.clone(),
-                count: *count,
-                fields,
-                fields_truncated,
-            });
-        }
-        let mut markdown = format!(
-            "# JSON structure\n\n- Scalar leaves: {}\n- Maximum depth: {}\n\n| Leaf path | Type | Occurrences | Distinct |\n| --- | --- | --- | --- |\n",
-            profile.total_leaves, profile.max_depth
-        );
-        for (path, stat) in &profile.leaf_stats {
-            markdown.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
-                crate::markdown::escape(path).replace('|', "\\|"),
-                stat.value_type,
-                stat.count,
-                stat.distinct_count
-            ));
-            if markdown.len() > options.max_chars.saturating_mul(4) {
-                break;
-            }
-        }
-        crate::markdown::append(report, &markdown, options, "native_structure");
-        report.append_text(std::str::from_utf8(&bytes)?, options.max_chars);
-        report.json = Some(profile);
-        Ok(())
+        inspect_bytes_inner(&bytes, report, options)
     })();
     if let Err(error) = result {
         report.error("json", error);
     }
+}
+
+/// Profiles JSON structure from borrowed bytes without constructing a JSON DOM.
+///
+/// Enforces the exact same physical (256 MiB) and single-range (16 MiB) byte caps as native
+/// [`inspect`] before streaming through `serde_json`.
+pub(crate) fn inspect_bytes(bytes: &[u8], report: &mut InspectReport, options: &InspectOptions) {
+    let result = (|| -> xml::Result<()> {
+        crate::binary::check_admitted_range_len(bytes.len())?;
+        inspect_bytes_inner(bytes, report, options)
+    })();
+    if let Err(error) = result {
+        report.error("json", error);
+    }
+}
+
+fn inspect_bytes_inner(
+    bytes: &[u8],
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut profile = JsonProfile::default();
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    Seed {
+        profile: &mut profile,
+        path: String::new(),
+        depth: 0,
+        metadata_only: false,
+    }
+    .deserialize(&mut decoder)?;
+    decoder.end()?;
+    let mut field_entries = 0usize;
+    let mut field_bytes = 0usize;
+    // Loop paths are clones of already-charged array keys, so loop
+    // retention inherits the cumulative retained-path byte budget; the
+    // per-array field lists keep their own shared entry/byte caps.
+    for (path, count) in &profile.arrays {
+        if *count < 2 {
+            continue;
+        }
+        let prefix = format!("{path}.");
+        let mut fields = Vec::new();
+        let mut fields_truncated = false;
+        for key in profile.leaf_stats.keys() {
+            let field = if key == path {
+                "<value>"
+            } else if let Some(suffix) = key.strip_prefix(&prefix) {
+                suffix
+            } else {
+                continue;
+            };
+            if field_entries >= LOOP_FIELDS_CAP || field_bytes + field.len() > LOOP_FIELD_BYTES_CAP
+            {
+                fields_truncated = true;
+                break;
+            }
+            field_entries += 1;
+            field_bytes += field.len();
+            fields.push(field.to_string());
+        }
+        profile.loops.push(Loop {
+            path: path.clone(),
+            count: *count,
+            fields,
+            fields_truncated,
+        });
+    }
+    let mut markdown = format!(
+        "# JSON structure\n\n- Scalar leaves: {}\n- Maximum depth: {}\n\n| Leaf path | Type | Occurrences | Distinct |\n| --- | --- | --- | --- |\n",
+        profile.total_leaves, profile.max_depth
+    );
+    for (path, stat) in &profile.leaf_stats {
+        markdown.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            crate::markdown::escape(path).replace('|', "\\|"),
+            stat.value_type,
+            stat.count,
+            stat.distinct_count
+        ));
+        if markdown.len() > options.max_chars.saturating_mul(4) {
+            break;
+        }
+    }
+    crate::markdown::append(report, &markdown, options, "native_structure");
+    report.append_text(std::str::from_utf8(bytes)?, options.max_chars);
+    report.json = Some(profile);
+    Ok(())
 }
 
 /// Shared metadata-only streaming core; retained for unit-test coverage of the

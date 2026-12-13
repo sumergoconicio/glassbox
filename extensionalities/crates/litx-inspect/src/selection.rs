@@ -6,10 +6,10 @@ use crate::bodymatter::{
     BodymatterMarker, format_marker, format_marker_if_enabled, render_gfm_table, sanitize_body,
 };
 use crate::reports::{
-    Completeness, ContentOrigin, ContentRow, ContentUnit, Diagnostic, DiagnosticSeverity,
-    DiagnosticStage, ExtractReport, ExtractedContent, ExtractionProvenance, FactSource,
-    MetadataReport, NativeRange, NativeSelection, NativeUnit, OmissionStatus, OperationStatus,
-    QualifiedCount, SchemaKind, SelectionReport,
+    Completeness, ContentOrigin, ContentRow, ContentUnit, ContentUnitStatus, Diagnostic,
+    DiagnosticSeverity, DiagnosticStage, ExtractReport, ExtractedContent, ExtractionProvenance,
+    FactSource, MetadataReport, NativeRange, NativeSelection, NativeUnit, OmissionStatus,
+    OperationStatus, QualifiedCount, SchemaKind, SelectionReport,
 };
 use crate::rich_projection::{
     DocumentBudgetState, RichCompanion, RichListContext, SourceBudget, budget_unit_fragment_shared,
@@ -286,6 +286,7 @@ pub(crate) fn text_unit(
         marker_index: None,
         start_ms: None,
         end_ms: None,
+        status: None,
         text: Some(text),
         rows: Vec::new(),
         provenance: vec![ExtractionProvenance {
@@ -502,36 +503,19 @@ fn apply_content_limits_with_companion(
             });
             if let Some((unit_index, fragment)) = rich_fragment {
                 retained_unit_indices.insert(unit_index);
-                if unit.unit == NativeUnit::PhysicalPage {
-                    // ADR-003: keep spatial `stages::project` output on PDF
-                    // `ContentUnit.text` while budgeting the parallel rich PDF
-                    // Markdown fragment against the same caller char/token caps.
-                    if let Some(text) = &mut unit.text {
-                        unit_truncated |= truncate_chars(text, text_chars);
-                        text_chars = text_chars.saturating_sub(text.chars().count());
-                        if let Some(remaining) = &mut text_tokens {
-                            unit_truncated |= truncate_tokens(text, *remaining);
-                            *remaining = remaining.saturating_sub(text.split_whitespace().count());
-                        }
-                    }
-                    let budgeted =
-                        budget_unit_fragment_shared(&fragment, &doc_notes, &mut rich_state);
-                    unit_truncated |= budgeted.telemetry.truncated;
-                    if let Some(companion) = rich_companion.as_deref_mut() {
-                        companion.insert_fragment(budgeted.fragment);
-                    }
-                } else {
-                    rich_state.remaining_chars = text_chars;
-                    rich_state.remaining_tokens = text_tokens;
-                    let budgeted =
-                        budget_unit_fragment_shared(&fragment, &doc_notes, &mut rich_state);
-                    text_chars = rich_state.remaining_chars;
-                    text_tokens = rich_state.remaining_tokens;
-                    unit.text = Some(budgeted.plain_text);
-                    unit_truncated |= budgeted.telemetry.truncated;
-                    if let Some(companion) = rich_companion.as_deref_mut() {
-                        companion.insert_fragment(budgeted.fragment);
-                    }
+                // Unified rich budgeting for ALL rowless rich units (including pure-Rust PDF
+                // pages): apply max_chars / max_tokens to the retained rich AST first so both
+                // plain text (`ContentUnit.text`) and Markdown derive from the exact same
+                // structure and tables, lists, links, and code fences close cleanly.
+                rich_state.remaining_chars = text_chars;
+                rich_state.remaining_tokens = text_tokens;
+                let budgeted = budget_unit_fragment_shared(&fragment, &doc_notes, &mut rich_state);
+                text_chars = rich_state.remaining_chars;
+                text_tokens = rich_state.remaining_tokens;
+                unit.text = Some(budgeted.plain_text);
+                unit_truncated |= budgeted.telemetry.truncated;
+                if let Some(companion) = rich_companion.as_deref_mut() {
+                    companion.insert_fragment(budgeted.fragment);
                 }
             } else if let Some(text) = &mut unit.text {
                 unit_truncated |= truncate_chars(text, text_chars);
@@ -822,8 +806,13 @@ pub(crate) fn assemble_output(
         || diagnostics
             .iter()
             .any(|diag| diag.severity == DiagnosticSeverity::Error);
-    let unsupported = metadata.metadata.extraction_support
-        == crate::reports::SupportStatus::IdentificationOnly
+    let has_ocr_needed = legacy
+        .native_units
+        .iter()
+        .any(|unit| unit.status == Some(ContentUnitStatus::OcrNeeded));
+    let unsupported = legacy.extraction_unsupported
+        || metadata.metadata.extraction_support
+            == crate::reports::SupportStatus::IdentificationOnly
         || (legacy.native_unit == NativeUnit::Unknown
             && legacy.native_units.is_empty()
             && legacy.errors.is_empty()
@@ -847,6 +836,8 @@ pub(crate) fn assemble_output(
         OmissionStatus::PartialFailure
     } else if unsupported {
         OmissionStatus::Unsupported
+    } else if has_ocr_needed {
+        OmissionStatus::PartialFailure
     } else if safety_truncated
         || legacy.text.truncated
         || legacy.native_units.iter().any(|unit| {
@@ -863,23 +854,26 @@ pub(crate) fn assemble_output(
     } else {
         OmissionStatus::None
     };
-    let mut completeness = if omitted == OmissionStatus::None {
+    let content_incomplete = legacy
+        .native_units
+        .iter()
+        .any(|unit| unit.completeness != Completeness::Exact);
+    let mut completeness = if legacy.extraction_unsupported && !preexisting_failure {
+        Completeness::Unavailable
+    } else if omitted == OmissionStatus::None && !content_incomplete {
         Completeness::Exact
     } else if selection_failed && legacy.native_units.is_empty() {
         Completeness::Unavailable
     } else {
         Completeness::Partial
     };
-    let content_incomplete = legacy
-        .native_units
-        .iter()
-        .any(|unit| unit.completeness != Completeness::Exact);
     let mut status = if preexisting_failure {
         OperationStatus::Failed
     } else if unsupported {
         OperationStatus::Unsupported
     } else if matches!(omitted, OmissionStatus::None | OmissionStatus::Selection)
         && !content_incomplete
+        && !has_ocr_needed
         && metadata.metadata.status == OperationStatus::Complete
     {
         // Source coverage can be partial while the requested selection completes.
@@ -1138,15 +1132,25 @@ pub fn render_markdown_with_companion(
         let suppress_marker = rich_fragment.is_some_and(|fragment| fragment.suppress_marker);
 
         let marker = match unit.unit {
-            NativeUnit::PhysicalPage => Some(BodymatterMarker::Page {
-                number: unit.unit_index,
-                label: unit
+            NativeUnit::PhysicalPage => {
+                let label = unit
                     .label
                     .as_deref()
-                    .filter(|value| !value.trim().is_empty()),
-                origin: page_origin(&unit.provenance),
-                partial: unit.completeness == Completeness::Partial,
-            }),
+                    .filter(|value| !value.trim().is_empty());
+                if unit.status == Some(ContentUnitStatus::OcrNeeded) {
+                    Some(BodymatterMarker::PageOcrNeeded {
+                        number: unit.unit_index,
+                        label,
+                    })
+                } else {
+                    Some(BodymatterMarker::Page {
+                        number: unit.unit_index,
+                        label,
+                        origin: page_origin(&unit.provenance),
+                        partial: unit.completeness == Completeness::Partial,
+                    })
+                }
+            }
             NativeUnit::Worksheet => Some(BodymatterMarker::Sheet {
                 number: unit.unit_index,
                 name: worksheet_name(&worksheet_names, unit),
@@ -2376,6 +2380,7 @@ mod tests {
             label: None,
             start_ms: None,
             end_ms: None,
+            status: None,
             completeness: Completeness::Exact,
             provenance: Vec::new(),
             text: None,
@@ -2583,6 +2588,7 @@ mod tests {
             label: None,
             start_ms: None,
             end_ms: None,
+            status: None,
             completeness: Completeness::Exact,
             provenance: Vec::new(),
             text: None,
@@ -2895,6 +2901,7 @@ mod tests {
             label: None,
             start_ms: None,
             end_ms: None,
+            status: None,
             completeness: Completeness::Exact,
             provenance: Vec::new(),
             text: None,

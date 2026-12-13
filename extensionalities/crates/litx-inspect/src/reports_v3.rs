@@ -168,9 +168,13 @@ impl StructureNamesV3 {
     }
 }
 
-/// Optional PDF structural geometry and security signals in schema v3.
+/// Optional PDF structural version, geometry, and security signals in schema v3.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfStructureV3 {
+    /// Verified effective PDF version (`major.minor`, accounting for catalog `/Version` override);
+    /// omitted when unestablished (for example when catalog inspection is unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,6 +335,12 @@ pub struct ExtractReportV3 {
     pub kind: String,
     pub status: ReportStatus,
     pub completeness: Completeness,
+    /// Verified document total physical pages for completed PDF extractions; omitted on non-PDFs and fatal PDF failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<u32>,
+    /// Sorted one-based physical ordinals of selected PDF pages requiring OCR; empty `[]` on clean PDF extractions, omitted on non-PDFs and fatal PDF failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages_needing_ocr: Option<Vec<u32>>,
     pub metadata: InspectReportV3,
     pub selection: SelectionReport,
     pub content: ExtractedContent,
@@ -401,6 +411,8 @@ pub fn extract_to_v3(report: &ExtractReport, verbose: bool) -> ExtractReportV3 {
         kind: "extract".to_owned(),
         status: report.extraction_status(),
         completeness: report.completeness,
+        page_count: report.pdf_page_count(),
+        pages_needing_ocr: report.pdf_pages_needing_ocr(),
         metadata,
         selection: report.selection.clone(),
         content: report.content.clone(),
@@ -419,14 +431,20 @@ pub fn extract_to_v3(report: &ExtractReport, verbose: bool) -> ExtractReportV3 {
 fn document_metadata_to_v3(metadata: &DocumentMetadata, verbose: bool) -> InspectReportV3 {
     let mut diagnostics = metadata.diagnostics.clone();
 
+    let path_str = metadata.identity.path.to_string_lossy().into_owned();
+    let is_logical_basename = crate::validate_logical_filename(&path_str).is_ok();
     let file = FileBlockV3 {
-        path: metadata.identity.path.to_string_lossy().into_owned(),
-        name: metadata
-            .identity
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        path: path_str.clone(),
+        name: if is_logical_basename {
+            path_str.clone()
+        } else {
+            metadata
+                .identity
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        },
         bytes: metadata.identity.byte_size,
         sha256: metadata.digest.digest.clone(),
         fingerprint: metadata.digest.fingerprint.clone(),
@@ -434,7 +452,11 @@ fn document_metadata_to_v3(metadata: &DocumentMetadata, verbose: bool) -> Inspec
     };
 
     let literal_extension = if metadata.format.extension.is_empty() {
-        crate::detect::normalize_extension(&metadata.identity.path)
+        if is_logical_basename {
+            crate::detect::normalize_extension_from_basename(&path_str)
+        } else {
+            crate::detect::normalize_extension(&metadata.identity.path)
+        }
     } else {
         Some(metadata.format.extension.clone())
     };
@@ -870,11 +892,16 @@ fn build_pdf_structure(
         }
         None => (None, None, None),
     };
-    let (security_handler_revision, permissions) = match &metadata.pdf {
-        Some(pdf) => (pdf.security_handler_revision, pdf.permissions),
-        None => (None, None),
+    let (version, security_handler_revision, permissions) = match &metadata.pdf {
+        Some(pdf) => (
+            pdf.version.clone(),
+            pdf.security_handler_revision,
+            pdf.permissions,
+        ),
+        None => (None, None, None),
     };
     Some(PdfStructureV3 {
+        version,
         pages: page_count,
         width_points,
         height_points,

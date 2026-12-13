@@ -1716,6 +1716,31 @@ fn persist_extract_with_markdown(
     rendered_markdown
 }
 
+/// Formats the canonical CLI stderr summary when a completed PDF extraction
+/// contains selected physical pages that still require OCR.
+///
+/// Accepts an [`ExtractReport`]. Returns
+/// `Some("OCR needed on PDF pages <sorted comma-separated ordinals> of <page_count>. Use glassbox parse or external OCR.")`
+/// when `report.pdf_page_count()` is `Some(total)` and `report.pdf_pages_needing_ocr()`
+/// is a non-empty list; returns `None` for clean PDF extractions, non-PDFs
+/// (including outer iWork packages), and fatal PDF failures. Performs no I/O
+/// and cannot fail.
+pub(crate) fn format_pdf_ocr_needed_summary(report: &ExtractReport) -> Option<String> {
+    let page_count = report.pdf_page_count()?;
+    let pages = report.pdf_pages_needing_ocr()?;
+    if pages.is_empty() {
+        return None;
+    }
+    let ordinals = pages
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "OCR needed on PDF pages {ordinals} of {page_count}. Use glassbox parse or external OCR."
+    ))
+}
+
 /// Persists selected Markdown content (using explicit [`ExtractionOutput`] rich-companion
 /// ownership) and identical canonical v3 extraction JSON without leaking private rich state.
 ///
@@ -2742,6 +2767,7 @@ mod tests {
             marker_index: None,
             start_ms: Some(0),
             end_ms: Some(11_000),
+            status: None,
             text: Some("And so my fellow Americans.".to_owned()),
             rows: Vec::new(),
             provenance: Vec::new(),
@@ -3676,6 +3702,7 @@ mod tests {
                     marker_index: None,
                     start_ms: None,
                     end_ms: None,
+                    status: None,
                     text: Some("Executive Summary\nKey finding".to_owned()),
                     rows: Vec::new(),
                     provenance: vec![ExtractionProvenance {
@@ -3776,5 +3803,156 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_markers);
         let _ = std::fs::remove_dir_all(&dir_no_markers);
+    }
+
+    /// Checks `format_pdf_ocr_needed_summary` and `persist_extract_output` on mixed PDF slots.
+    ///
+    /// Accepts no parameters. Verifies exact singular/plural comma-separated stderr
+    /// formatting, clean-PDF and non-PDF suppression, and byte-identical saved vs
+    /// returned Markdown (both with markers and with `--no-markers`) alongside
+    /// `page_count` and `pages_needing_ocr` in the persisted v3 JSON.
+    #[test]
+    fn pdf_ocr_summary_and_persist_extract_output_match_adr002_contract() {
+        use glassbox_inspect::reports::{
+            ContentOrigin, ContentUnit, ContentUnitStatus, ExtractedContent, ExtractionProvenance,
+            FactSource, NativeUnit, QualifiedCount, SelectionReport,
+        };
+
+        let make_pdf_report = |ocr_pages: &[u64], total_pages: u64| -> ExtractReport {
+            let mut units = vec![ContentUnit {
+                unit_index: 1,
+                unit: NativeUnit::PhysicalPage,
+                source_part: Some("page 1".to_owned()),
+                label: Some("i".to_owned()),
+                marker_index: None,
+                start_ms: None,
+                end_ms: None,
+                status: None,
+                text: Some("Digital page one.".to_owned()),
+                rows: Vec::new(),
+                provenance: vec![ExtractionProvenance {
+                    reader: "pdf-inspector".to_owned(),
+                    stage: "pure-rust-pdf-extract".to_owned(),
+                    source: FactSource::NativeStructure,
+                    origin: ContentOrigin::Native,
+                    ocr: None,
+                }],
+                completeness: Completeness::Exact,
+            }];
+            for &page in ocr_pages {
+                if page == 1 {
+                    units[0].status = Some(ContentUnitStatus::OcrNeeded);
+                    units[0].text = None;
+                    units[0].provenance.clear();
+                    units[0].completeness = Completeness::Partial;
+                } else {
+                    units.push(ContentUnit {
+                        unit_index: page,
+                        unit: NativeUnit::PhysicalPage,
+                        source_part: Some(format!("page {page}")),
+                        label: (page == 4).then(|| "iv".to_owned()),
+                        marker_index: None,
+                        start_ms: None,
+                        end_ms: None,
+                        status: Some(ContentUnitStatus::OcrNeeded),
+                        text: None,
+                        rows: Vec::new(),
+                        provenance: Vec::new(),
+                        completeness: Completeness::Partial,
+                    });
+                }
+            }
+            let status = if ocr_pages.is_empty() {
+                OperationStatus::Complete
+            } else {
+                OperationStatus::Partial
+            };
+            let mut report = ExtractReport {
+                status,
+                completeness: if ocr_pages.is_empty() {
+                    Completeness::Exact
+                } else {
+                    Completeness::Partial
+                },
+                content: ExtractedContent {
+                    headers: Vec::new(),
+                    units,
+                },
+                selection: SelectionReport {
+                    unit: NativeUnit::PhysicalPage,
+                    available: QualifiedCount {
+                        unit: NativeUnit::PhysicalPage,
+                        value: Some(total_pages),
+                        source: FactSource::NativeStructure,
+                        completeness: Completeness::Exact,
+                    },
+                    ..SelectionReport::default()
+                },
+                ..ExtractReport::default()
+            };
+            report.metadata.identity.path = PathBuf::from("/tmp/appendix.pdf");
+            report.metadata.format.bucket = "pdf".to_owned();
+            report.metadata.status = OperationStatus::Complete;
+            report
+        };
+
+        assert_eq!(
+            format_pdf_ocr_needed_summary(&make_pdf_report(&[], 5)),
+            None
+        );
+        assert_eq!(
+            format_pdf_ocr_needed_summary(&make_pdf_report(&[4], 5)).as_deref(),
+            Some("OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.")
+        );
+        assert_eq!(
+            format_pdf_ocr_needed_summary(&make_pdf_report(&[4, 1], 5)).as_deref(),
+            Some("OCR needed on PDF pages 1, 4 of 5. Use glassbox parse or external OCR.")
+        );
+
+        let mut non_pdf = make_pdf_report(&[4], 5);
+        non_pdf.metadata.format.bucket = "office".to_owned();
+        assert_eq!(format_pdf_ocr_needed_summary(&non_pdf), None);
+
+        let mut failed_pdf = make_pdf_report(&[4], 5);
+        failed_pdf.status = OperationStatus::Failed;
+        assert_eq!(format_pdf_ocr_needed_summary(&failed_pdf), None);
+
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/output-tests");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the UNIX epoch")
+            .as_nanos();
+        let dir = root.join(format!("pdf-ocr-persist-{}-{stamp}", std::process::id()));
+        let mut output = ExtractionOutput::from_report(make_pdf_report(&[4], 5));
+        let rendered = persist_extract_output(&mut output, &dir, 1, false, true, true);
+        assert!(rendered.contains(
+            r#"<!-- bodymatter:v1 <page number="4" label="iv" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+        ));
+        let md_path = output
+            .report
+            .metadata
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ArtifactKind::MarkdownContent)
+            .expect("markdown artifact")
+            .path
+            .clone();
+        let json_path = output
+            .report
+            .metadata
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ArtifactKind::ExtractionJson)
+            .expect("json artifact")
+            .path
+            .clone();
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), rendered);
+        let saved_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(saved_json["page_count"], 5);
+        assert_eq!(saved_json["pages_needing_ocr"], serde_json::json!([4]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

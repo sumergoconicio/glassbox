@@ -341,12 +341,14 @@ pub struct HashOutcome {
     /// Whether format detection and metadata readers may proceed.
     pub input_valid: bool,
     /// Initial opened-handle identity snapshot for downstream read-binding verification.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) observation: Option<IdentityObservation>,
     /// Rewound read-only file handle pinned to the hashed inode for single-handle reuse.
     ///
     /// Always retained when an open handle was acquired — even if rewinding fails — so
     /// downstream callers can run final post-read identity verification without reopening
     /// by pathname.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) pinned_file: Option<std::fs::File>,
     /// Optional verified Hugging Face snapshot leaf symlink binding `(snapshot_path, raw_link_target)`.
     #[allow(dead_code)]
@@ -633,6 +635,7 @@ pub struct PinnedFile {
     path: PathBuf,
     file: std::fs::File,
     identity: FileIdentity,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     stat_identity: FileStatIdentity,
 }
 
@@ -756,6 +759,7 @@ impl PinnedFile {
     /// Builds an internal [`IdentityObservation`] from this admitted file's initial stat snapshot.
     ///
     /// Accepts `&self`. Returns [`IdentityObservation`]. Performs no I/O and cannot fail.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn identity_observation(&self) -> IdentityObservation {
         IdentityObservation {
             stat: self.stat_identity.clone(),
@@ -766,6 +770,7 @@ impl PinnedFile {
     /// Clones and rewinds this pinned descriptor into a [`PinnedInspectSource`] for metadata reuse.
     ///
     /// Accepts `&self`. Never reopens the pathname. Returns [`PinnedInspectSource`] or an I/O error.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn to_inspect_source(&self) -> std::io::Result<PinnedInspectSource> {
         let file = self.try_clone_rewound()?;
         Ok(PinnedInspectSource {
@@ -1239,6 +1244,7 @@ pub(crate) fn admit_regular_file(path: &Path) -> Result<PinnedFile, AdmitOpenErr
 /// Accepts a string slice. Returns `true` when non-empty, not `.` or `..`, and
 /// composed solely of ASCII alphanumerics, `.`, `_`, or `-`. Performs no I/O and
 /// cannot fail.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_safe_hf_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
@@ -1252,6 +1258,7 @@ fn is_safe_hf_segment(segment: &str) -> bool {
 ///
 /// Accepts a final path component. Returns `true` only for case-insensitive
 /// `.safetensors`, `.gguf`, or `.onnx` suffixes. Performs no I/O and cannot fail.
+#[cfg(not(target_arch = "wasm32"))]
 fn has_recognized_model_suffix(leaf_name: &std::ffi::OsStr) -> bool {
     let Some(ext) = Path::new(leaf_name).extension().and_then(|e| e.to_str()) else {
         return false;
@@ -1268,6 +1275,7 @@ fn has_recognized_model_suffix(leaf_name: &std::ffi::OsStr) -> bool {
 /// only when the final three components match `models--<org>--<repo>`, `snapshots`,
 /// and a non-empty normal `<rev>` segment with safe `<org>` and `<repo>` segments.
 /// Returns `None` for any other directory layout. Performs no I/O and cannot fail.
+#[cfg(not(target_arch = "wasm32"))]
 fn verified_hf_snapshot_repo_root(verified_parent: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     let mut components = verified_parent.components();
     let rev_os = match components.next_back()? {
@@ -3105,6 +3113,7 @@ fn path_and_binding_match(
 /// metadata-only [`path_and_binding_match`]. For Hugging Face snapshot links, re-walks
 /// the single-repo directory chain via [`verify_hf_binding_pinned`] with metadata-only
 /// [`stat_entry_at`]. Returns `false` on any swap, mutation, symlink change, or I/O error.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_unchanged_after_read(
     path: &Path,
     pinned_file: Option<&std::fs::File>,
@@ -3151,18 +3160,18 @@ fn sampled_window_offsets(bytes: u64) -> [u64; 3] {
     [0, middle, tail]
 }
 
-/// Streams a full-file SHA-256 digest through a bounded 64 KiB read buffer.
+/// Streams a full SHA-256 digest through a bounded 64 KiB read buffer.
 ///
-/// Accepts an opened regular file handle positioned at byte zero. Returns the
+/// Accepts any readable source positioned at byte zero. Returns the
 /// updated SHA-256 hasher, total bytes read, and any I/O error encountered.
 /// Read errors stop streaming immediately and return the partial byte count.
-fn stream_full_sha256(file: &mut std::fs::File) -> (Sha256, u64, Option<std::io::Error>) {
+fn stream_full_sha256<R: Read>(reader: &mut R) -> (Sha256, u64, Option<std::io::Error>) {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; HASH_BUFFER_SIZE];
     let mut total = 0_u64;
     let mut read_error = None;
     loop {
-        match file.read(&mut buffer) {
+        match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
                 hasher.update(&buffer[..count]);
@@ -3180,13 +3189,13 @@ fn stream_full_sha256(file: &mut std::fs::File) -> (Sha256, u64, Option<std::io:
 /// Streams a domain-separated `glassbox-sampled-sha256/v1` fingerprint through a
 /// bounded 64 KiB buffer.
 ///
-/// Accepts an opened regular file handle and its observed byte length (which must
+/// Accepts a seekable readable source and its observed byte length (which must
 /// be at least `3 * SAMPLED_WINDOW_BYTES`). Feeds the ASCII scheme tag, a single
 /// `0x00` separator, the big-endian byte length, and the three 1 MiB head/middle/tail
 /// windows prefixed by big-endian offset and length. Returns the updated hasher,
-/// total file bytes read, and any seek or read error encountered.
-fn stream_sampled_sha256(
-    file: &mut std::fs::File,
+/// total bytes read, and any seek or read error encountered.
+fn stream_sampled_sha256<R: Read + Seek>(
+    reader: &mut R,
     bytes: u64,
 ) -> (Sha256, u64, Option<std::io::Error>) {
     let mut hasher = Sha256::new();
@@ -3198,13 +3207,13 @@ fn stream_sampled_sha256(
     for offset in sampled_window_offsets(bytes) {
         hasher.update(offset.to_be_bytes());
         hasher.update(SAMPLED_WINDOW_BYTES.to_be_bytes());
-        if let Err(error) = file.seek(SeekFrom::Start(offset)) {
+        if let Err(error) = reader.seek(SeekFrom::Start(offset)) {
             return (hasher, total, Some(error));
         }
         let mut remaining = SAMPLED_WINDOW_BYTES;
         while remaining > 0 {
             let chunk = (remaining as usize).min(HASH_BUFFER_SIZE);
-            match file.read_exact(&mut buffer[..chunk]) {
+            match reader.read_exact(&mut buffer[..chunk]) {
                 Ok(()) => {
                     hasher.update(&buffer[..chunk]);
                     total = total.saturating_add(chunk as u64);
@@ -3217,6 +3226,68 @@ fn stream_sampled_sha256(
         }
     }
     (hasher, total, None)
+}
+
+/// Computes a full SHA-256 or sampled `glassbox-sampled-sha256/v1` digest directly on
+/// borrowed bytes using the exact same policy and windowing as [`hash_file_with_policy`].
+///
+/// Accepts borrowed `bytes` and an explicit [`HashPolicy`]. Returns `(DigestReport, Vec<Diagnostic>)`
+/// with full SHA-256 at or below [`DEFAULT_FULL_HASH_MAX_BYTES`] (or under [`HashPolicy::Full`])
+/// and the domain-separated sampled fingerprint above threshold. Performs no filesystem I/O.
+pub fn hash_bytes_with_policy(bytes: &[u8], policy: HashPolicy) -> (DigestReport, Vec<Diagnostic>) {
+    hash_bytes_with_policy_and_threshold(bytes, policy, DEFAULT_FULL_HASH_MAX_BYTES)
+}
+
+/// Computes a full or sampled digest over borrowed bytes with an explicit full-hash byte threshold.
+pub(crate) fn hash_bytes_with_policy_and_threshold(
+    bytes: &[u8],
+    policy: HashPolicy,
+    full_hash_max_bytes: u64,
+) -> (DigestReport, Vec<Diagnostic>) {
+    let len = bytes.len() as u64;
+    let sampled = policy == HashPolicy::SampledAboveThreshold
+        && len > full_hash_max_bytes
+        && len >= 3 * SAMPLED_WINDOW_BYTES;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let (hasher, total, _read_error) = if sampled {
+        stream_sampled_sha256(&mut cursor, len)
+    } else {
+        stream_full_sha256(&mut cursor)
+    };
+    let mut digest = DigestReport {
+        algorithm: crate::reports::DigestAlgorithm::Sha256,
+        digest: None,
+        fingerprint: None,
+        bytes_hashed: QualifiedCount {
+            unit: NativeUnit::Byte,
+            value: Some(total),
+            source: FactSource::ByteScan,
+            completeness: if sampled {
+                Completeness::Partial
+            } else {
+                Completeness::Exact
+            },
+        },
+        consistency: ConsistencyStatus::Consistent,
+        source_identity: ConsistencyStatus::Consistent,
+        snapshot_guarantee: SnapshotGuarantee::NotImmutable,
+    };
+    let mut diagnostics = Vec::new();
+    if sampled {
+        digest.fingerprint = Some(SampledFingerprint {
+            scheme: SAMPLED_FINGERPRINT_SCHEME.to_owned(),
+            value: format!("{:x}", hasher.finalize()),
+        });
+        diagnostics.push(diagnostic(
+            DiagnosticStage::Hashing,
+            DiagnosticSeverity::Info,
+            "fingerprint_sampled",
+            "sampled fingerprint computed above full-hash byte threshold",
+        ));
+    } else {
+        digest.digest = Some(format!("{:x}", hasher.finalize()));
+    }
+    (digest, diagnostics)
 }
 
 /// Hashes a regular file under [`HashPolicy::SampledAboveThreshold`] and rechecks

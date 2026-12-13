@@ -9,7 +9,7 @@ It builds on [LiteParse](https://github.com/run-llama/liteparse) and adds a loca
 
 This directory holds the isolated downstream workspace inside the Glassbox fork.
 
-**Development status:** build from source.
+Build the native CLI from source or use the Web Worker package from a successful Glassbox CI run.
 Downstream reports use schema version 3, sampled fingerprints above 128 MiB, and `bodymatter:v1` Markdown markers.
 Read the [user guides](docs/README.md) for installation, commands, formats, and troubleshooting.
 
@@ -40,6 +40,7 @@ It contains no body text.
 ### Prerequisites
 
 Read [Installation](docs/installation.md) for toolchain, OCR data, platform coverage, and verification steps.
+Choose the [build without LiteParse](docs/installation.md#build-the-cli-without-liteparse) for inspection, extraction, model configuration, and memory estimates without native OCR or PDF rendering.
 Use [the optional-dependencies guide](DEPENDENCIES.md) to preview and install 14 opt-in helpers, OCR language packs, and saved `--run` environments.
 Read [Local build cleanup](docs/automation.md#local-build-cleanup) for disposable test and build trees.
 
@@ -49,15 +50,22 @@ Glassbox handles four tasks:
 
 | Task | Command | Output |
 | --- | --- | --- |
-| Parse like upstream LiteParse | `glassbox parse FILE [ARGS]` | Full upstream behavior: commands, options, exit codes, and files. |
-| Triage a file without reading content | `glassbox inspect PATH` | Schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness. Inspects documents, datasets, Apache Arrow/Feather, and AI models (`GGUF`, `Safetensors`, `ONNX`) with zero body, row, weight, or OCR output. |
-| Extract document content | `glassbox extract PATH [--pages ...]` | Full document or selected units offline (zero LibreOffice) as rich GFM `bodymatter:v1` Markdown, spatial/plain text, or v3 JSON. Local OCR runs only where needed. |
+| Parse and OCR like upstream LiteParse | `glassbox parse FILE [ARGS]` | Full upstream behavior, built-in Tesseract OCR, and `glassbox screenshot` for PDFium page rendering. |
+| Triage a file without reading content | `glassbox inspect PATH` | Pure-Rust schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness (zero PDFium or OCR). Inspects documents, datasets, Apache Arrow/Feather, and AI models (`GGUF`, `Safetensors`, `ONNX`) with zero body, row, weight, or OCR output. |
+| Extract document content | `glassbox extract PATH [--pages ...]` | Pure-Rust offline extraction (zero PDFium, Tesseract, or LibreOffice) as rich GFM `bodymatter:v1` Markdown, plain text, or v3 JSON. Reports exact PDF `pages_needing_ocr` slots and routes OCR recovery to `glassbox parse` or external OCR. |
 | Estimate local LLM fit | `glassbox calc modelfit TARGET` | 6-column memory fit, chat length, and speed table (or schema v1 JSON) for Hugging Face or local models. Requires no local inference runtime. |
 
 Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
 Pass `--batch` to `inspect` or `extract` to read JSONL requests from stdin.
 Pass `--no-companions` to `glassbox inspect` to disable sibling companion reads for AI models.
 See the [CLI reference](docs/cli.md) for every flag and migration note.
+
+### Read files in a browser
+
+Download the `glassbox-wasm-package` artifact from a successful Glassbox CI run.
+Load its ES module in a Web Worker and call `inspect` or `extract` with the file bytes and a logical filename.
+Read the report status to distinguish complete output from an OCR-needed or otherwise partial result.
+See the [browser package guide](crates/litx-wasm/README.md) for initialization and examples.
 
 ### Check local LLM fit before downloading
 
@@ -91,8 +99,10 @@ These older README sections live in the user guides:
 Read [Formats and limits](docs/formats.md) for the 24 canonical format types, support matrix, and fixed caps.
 Format identification never implies extraction support.
 
-- **Offline Office, ODF, RTF, and EPUB extraction**: Glassbox extracts `.docx`, `.docm`, `.dotx`, `.dotm`, `.odt`, `.ott`, `.doc`, `.rtf`, `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.odp`, `.otp`, `.ppt`, `.pps`, `.pot`, and `.epub` locally with zero LibreOffice dependency.
-- **Rich Markdown and spatial text**: `--format markdown` emits rich GFM Markdown with `bodymatter:v1` source markers for Office, EPUB, and PDF. `--format text` preserves plain text, including spatial layout for PDF.
+- **Pure-Rust PDF, Office, ODF, RTF, and EPUB extraction**: `glassbox inspect` and `glassbox extract` run in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency. They cover PDF, `.docx`, `.docm`, `.dotx`, `.dotm`, `.odt`, `.ott`, `.doc`, `.rtf`, `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.odp`, `.otp`, `.ppt`, `.pps`, `.pot`, and `.epub`.
+- **Explicit OCR and PDF rendering recovery**: Scanned PDF pages remain indexed in `content.units` as `status: "ocr_needed"`, listed in `pages_needing_ocr`, and marked with column-zero `bodymatter:v1` slots so callers route OCR to native `glassbox parse` or an external OCR service. PDF page rendering uses native `glassbox screenshot`.
+- **Portable Rust byte API and browser WebAssembly**: `glassbox-inspect` exposes `inspect_bytes` and `extract_bytes`, and [`glassbox-wasm`](crates/litx-wasm/README.md) packages the same pure-Rust readers as a bundler-free ESM + TypeScript Web Worker artifact (`glassbox-wasm-package` in CI).
+- **Rich Markdown and plain text**: `--format markdown` emits rich GFM Markdown with `bodymatter:v1` source markers for Office, EPUB, and PDF. `--format text` emits coverage headers and plain-text units.
 - **Bounded workbook previews**: All five spreadsheet formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) emit bounded previews capped at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet. Spreadsheet templates (`.xltx`, `.xltm`, `.ots`) remain unsupported.
 - **Metadata-only formats**: AI models (`ai_models`) and Apache Arrow or Feather files (`tabular_data`) remain metadata-only (`identification_only`).
 - **Safety boundary**: Glassbox is not a malware scanner or a security sandbox.
@@ -111,7 +121,7 @@ Run downstream checks from the repository root:
 
 ```sh
 python3 -B extensionalities/scripts/sync_anydoc.py --check
-cargo fmt --manifest-path extensionalities/Cargo.toml -p glassbox-cli -p glassbox-inspect -p glassbox-calc --check
+cargo fmt --manifest-path extensionalities/Cargo.toml -p glassbox-cli -p glassbox-inspect -p glassbox-calc -p glassbox-wasm --check
 cargo test --locked --manifest-path extensionalities/Cargo.toml --workspace
 python3 -B extensionalities/scripts/ci.py check
 ```
@@ -137,7 +147,9 @@ Moved to [Automation](docs/automation.md#one-time-activation-checklist).
 ## Docs and support
 
 - [User guides](docs/README.md): installation, CLI, inspection, extraction, formats, automation, reports, and troubleshooting.
-- [Optional dependencies](DEPENDENCIES.md): cross-platform helper installer (`scripts/install-helpers.py`), 14 opt-in tools, `tessdata_fast` packs, `--update`, `--prune`, `alpacacpp`, and `--run`.
+- [Offline documentation portal](docs/portal/index.html): browse and search the user guides from a local checkout.
+- [Browser WebAssembly package (`glassbox-wasm`)](crates/litx-wasm/README.md): bundler-free ESM, TypeScript declarations, `init`/`inspect`/`extract` API, pre-copy limits, and browser boundary.
+- [Optional dependencies](DEPENDENCIES.md): cross-platform helper installer (`scripts/install-helpers.py`), 14 opt-in tools, `tessdata_fast` packs, `--update`, `--prune`, `alpacacpp`, `--run`, and pure-Rust crate boundaries.
 - [CLI implementation](crates/litx/src/main.rs) and [CLI tests](crates/litx/tests/inspect_cli.rs).
 - [Inspection library](crates/litx-inspect/src/lib.rs).
 - [Issue tracker](https://github.com/sumergoconicio/glassbox/issues).
@@ -150,6 +162,6 @@ Never upload private documents, credentials, or raw extraction reports.
 
 Glassbox uses the [Apache License 2.0](../LICENSE).
 It retains LiteParse's upstream code, license, and attribution.
-It vendors a pinned MIT core of `anydoc` ([license](../firecrawl/anydoc/LICENSE), receipt in [`UPSTREAM.json`](UPSTREAM.json)) for offline Office and EPUB parsing.
-PDFium and Tesseract provide inherited PDF and OCR capabilities.
+It uses pure-Rust `lopdf 0.42.0`, `pdf-inspector 1.14.2`, and a pinned MIT core of `anydoc` ([license](../firecrawl/anydoc/LICENSE), receipt in [`UPSTREAM.json`](UPSTREAM.json), commit `6feb6c2aedd69b97fa8af112ffeb187dcf79986e`) for offline PDF, Office, and EPUB inspection and extraction.
+PDFium and Tesseract remain linked in `glassbox-cli` for native `glassbox parse` OCR and `glassbox screenshot` PDF rendering.
 The [original LiteParse documentation](../README.md) remains unchanged in the repository root.

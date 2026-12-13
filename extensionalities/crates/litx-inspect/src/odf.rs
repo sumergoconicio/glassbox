@@ -12,6 +12,7 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
+use std::io::{Read, Seek};
 
 pub(crate) const O: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 pub(crate) const T: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
@@ -277,14 +278,15 @@ fn expand_odt_planned_items<'a>(
     items
 }
 
-/// Inspects an OpenDocument (`.odt`, `.ott`, `.odp`, `.otp`, `.ods`) package from an open ZIP archive.
+/// Inspects an OpenDocument (`.odt`, `.ott`, `.odp`, `.otp`, `.ods`) package from any open ZIP archive.
 ///
-/// Accepts an open ZIP archive, mutable destination report, and extraction options.
-/// Delegates to [`inspect_from_archive`]. Returns `Ok(true)` when `mimetype`
-/// identifies a supported OpenDocument package, `Ok(false)` when non-ODF or
-/// unsupported template, or `Err` on structural/cap failure.
-pub(crate) fn inspect(
-    archive: &mut Archive,
+/// Accepts an open ZIP archive over any seekable reader, mutable destination report, and extraction
+/// options. Delegates to [`inspect_from_archive`]. Returns `Ok(true)` when `mimetype` identifies a
+/// supported OpenDocument package, `Ok(false)` when non-ODF or unsupported template, or `Err` on
+/// structural/cap failure.
+#[allow(dead_code)]
+pub(crate) fn inspect<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> xml::Result<bool> {
@@ -292,16 +294,15 @@ pub(crate) fn inspect(
 }
 
 /// Inspects an OpenDocument (`.odt`, `.ott`, `.odp`, `.otp`, `.ods`) package
-/// directly from an already-opened [`Archive`].
+/// directly from an already-opened [`Archive<R>`].
 ///
-/// Accepts an open ZIP archive, mutable destination report, and extraction options.
-/// Preserves independent 1-based table and explicit page-break counters on ODT/OTT
-/// (including direct `<text:list>` children inside `<office:text>`), keeps speaker
-/// notes attached to their owning `<draw:page>` slide on ODP/OTP, and enforces
-/// cumulative expansion and unit caps. Returns `Ok(true)` when handled,
-/// `Ok(false)` when non-ODF/unsupported, or `Err` on failure.
-pub(crate) fn inspect_from_archive(
-    archive: &mut Archive,
+/// Accepts an open ZIP archive over any seekable reader, mutable destination report, and extraction
+/// options. Preserves independent 1-based table and explicit page-break counters on ODT/OTT
+/// (including direct `<text:list>` children inside `<office:text>`), keeps speaker notes attached
+/// to their owning `<draw:page>` slide on ODP/OTP, and enforces cumulative expansion and unit
+/// caps. Returns `Ok(true)` when handled, `Ok(false)` when non-ODF/unsupported, or `Err` on failure.
+pub(crate) fn inspect_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> xml::Result<bool> {
@@ -433,6 +434,7 @@ pub(crate) fn inspect_from_archive(
                                 marker_index: Some(page_break_ordinal),
                                 start_ms: None,
                                 end_ms: None,
+                                status: None,
                                 text: None,
                                 rows: Vec::new(),
                                 provenance: vec![crate::reports::ExtractionProvenance {
@@ -508,6 +510,7 @@ pub(crate) fn inspect_from_archive(
 /// report, and extraction options. Opens the archive via [`Archive::open_file`]
 /// and delegates to [`inspect_from_archive`]. Returns `Ok(true)` when handled,
 /// `Ok(false)` when non-ODF/unsupported, or `Err` on ZIP or ODF error.
+#[allow(dead_code)]
 pub(crate) fn inspect_from_file(
     file: File,
     file_len: u64,
@@ -515,6 +518,21 @@ pub(crate) fn inspect_from_file(
     options: &InspectOptions,
 ) -> xml::Result<bool> {
     let mut archive = Archive::open_file(file, file_len, report)?;
+    inspect_from_archive(&mut archive, report, options)
+}
+
+/// Inspects an OpenDocument package directly from a borrowed byte slice.
+///
+/// Accepts raw ZIP `bytes`, mutable destination report, and extraction options. Opens the
+/// archive via [`Archive::open_bytes`] and delegates to [`inspect_from_archive`]. Returns
+/// `Ok(true)` when handled, `Ok(false)` when non-ODF/unsupported, or `Err` on ZIP or ODF error.
+#[allow(dead_code)]
+pub(crate) fn inspect_from_bytes(
+    bytes: &[u8],
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<bool> {
+    let mut archive = Archive::open_bytes(bytes, report)?;
     inspect_from_archive(&mut archive, report, options)
 }
 
@@ -1225,17 +1243,17 @@ fn odf_table_text_and_rows(
     Ok((joined, rows_out, clipped))
 }
 
-/// Recovers selected ODT/OTT units directly from an already-admitted [`Archive`]
+/// Recovers selected ODT/OTT units directly from an already-admitted [`Archive<R>`]
 /// without reopening any pathname.
 ///
-/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` ordinals,
+/// Accepts a mutable [`Archive<R>`], sorted unique 1-based `requested` ordinals,
 /// and `per_unit_char_cap` (clamped to [`ODF_RECOVERY_UNIT_CHAR_CAP`]).
 /// Enumerates `<text:p>`, `<text:h>`, `<text:list>`, `<table:table>` (descending
 /// into `<text:section>`), and explicit `fo:break-before="page"` / `fo:break-after="page"`
 /// page breaks with exact 1:1 ordinal parity against `office_plan::plan_odt`.
 /// Returns `(recovered_units, omissions)` or an error if ODF XML is invalid.
-pub(crate) fn recover_odt_from_archive(
-    archive: &mut Archive,
+pub(crate) fn recover_odt_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     requested: &BTreeSet<usize>,
     per_unit_char_cap: usize,
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
@@ -1430,6 +1448,7 @@ pub(crate) fn recover_odt_from_archive(
 /// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
 /// `requested` ordinals, and `per_unit_char_cap`. Returns `(recovered_units, omissions)`
 /// or an error if ZIP admission or ODF parsing fails.
+#[allow(dead_code)]
 pub(crate) fn recover_odt_from_file(
     file: File,
     file_len: u64,
@@ -1441,16 +1460,32 @@ pub(crate) fn recover_odt_from_file(
     recover_odt_from_archive(&mut archive, requested, per_unit_char_cap)
 }
 
-/// Recovers selected ODP/OTP `<draw:page>` slides directly from an already-admitted
-/// [`Archive`] without reopening any pathname.
+/// Recovers selected ODT/OTT units directly from a borrowed byte slice via [`Archive::audit_bytes`].
 ///
-/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` slide ordinals,
+/// Accepts raw package `bytes`, sorted unique 1-based `requested` ordinals, and
+/// `per_unit_char_cap`. Returns `(recovered_units, omissions)` or an error if ZIP admission
+/// or ODF parsing fails.
+#[allow(dead_code)]
+pub(crate) fn recover_odt_from_bytes(
+    bytes: &[u8],
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_bytes(bytes)
+        .map_err(|error| format!("byte ZIP admission failed: {error}"))?;
+    recover_odt_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected ODP/OTP `<draw:page>` slides directly from an already-admitted
+/// [`Archive<R>`] without reopening any pathname.
+///
+/// Accepts a mutable [`Archive<R>`], sorted unique 1-based `requested` slide ordinals,
 /// and `per_unit_char_cap` (clamped to [`ODF_RECOVERY_UNIT_CHAR_CAP`]).
 /// Preserves original 1-based slide ordinals, `draw:name` labels, and owning
 /// `<presentation:notes>` / `<draw:notes>` speaker notes in `notes_text`.
 /// Returns `(recovered_units, omissions)` or an error if ODF presentation XML is invalid.
-pub(crate) fn recover_odp_from_archive(
-    archive: &mut Archive,
+pub(crate) fn recover_odp_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     requested: &BTreeSet<usize>,
     per_unit_char_cap: usize,
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
@@ -1535,6 +1570,7 @@ pub(crate) fn recover_odp_from_archive(
 /// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
 /// `requested` slide ordinals, and `per_unit_char_cap`. Returns
 /// `(recovered_units, omissions)` or an error if ZIP admission or ODF parsing fails.
+#[allow(dead_code)]
 pub(crate) fn recover_odp_from_file(
     file: File,
     file_len: u64,
@@ -1543,6 +1579,22 @@ pub(crate) fn recover_odp_from_file(
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
     let (mut archive, _) = Archive::audit_file(file, file_len)
         .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_odp_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected ODP/OTP slides directly from a borrowed byte slice via [`Archive::audit_bytes`].
+///
+/// Accepts raw package `bytes`, sorted unique 1-based `requested` slide ordinals, and
+/// `per_unit_char_cap`. Returns `(recovered_units, omissions)` or an error if ZIP admission
+/// or ODF parsing fails.
+#[allow(dead_code)]
+pub(crate) fn recover_odp_from_bytes(
+    bytes: &[u8],
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_bytes(bytes)
+        .map_err(|error| format!("byte ZIP admission failed: {error}"))?;
     recover_odp_from_archive(&mut archive, requested, per_unit_char_cap)
 }
 

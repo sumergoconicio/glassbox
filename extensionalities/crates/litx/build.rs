@@ -111,12 +111,15 @@ fn generate_sources(source: &str) -> (String, String) {
     (glassbox, upstream_inventory)
 }
 
-/// Build both generated sources and register every adapter input for rebuilding.
+/// Build both generated sources when the native parser feature is selected.
 ///
 /// Accepts no parameters and reads the upstream root, main.rs, manifest, and OUT_DIR environment.
 /// Returns unit after writing generated Rust beneath Cargo's OUT_DIR.
 /// Panics with a clear adapter diagnostic for unreadable inputs, incompatible anchors, or write failures.
 fn main() {
+    if env::var_os("CARGO_FEATURE_NATIVE_PARSE").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=GLASSBOX_UPSTREAM_ROOT");
     let root = upstream_root();
     let input = root.join("crates/liteparse/src/main.rs");
