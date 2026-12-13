@@ -1,7 +1,9 @@
 // Module: glassbox-cli unified executable.
 // File: main.rs.
 // Responsibility: Route upstream parsing, schema v3 metadata-only inspection, canonical native-unit extraction, persistent model registry management, and local media contact-sheet/ASR/audio extraction.
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, parser::ValueSource,
+};
 use glassbox_inspect::hashing::HashPolicy;
 use glassbox_inspect::reports::{
     Artifact, ArtifactKind, Completeness, ContactSheetReceipt, Diagnostic, DiagnosticSeverity,
@@ -50,6 +52,8 @@ struct Cli {
 enum Commands {
     /// Parse with every upstream liteparse command, option, and default.
     Parse,
+    /// Render page screenshots with every upstream liteparse option and default.
+    Screenshot,
     /// Inspect file identity, properties, and native structure without body extraction or OCR.
     Inspect(MetadataArgs),
     /// Extract all or selected native units into schema v3 reports or bodymatter:v1 Markdown.
@@ -413,7 +417,7 @@ struct ExtractArgs {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_JOBS as u64)
     )]
     jobs: usize,
-    /// Compatibility flag; local OCR remains limited to pages that need it.
+    /// Deprecated compatibility flag; use `glassbox parse` for native OCR.
     #[arg(long)]
     identify: bool,
     /// Whitespace-delimited word tokens, not model-specific subword tokens.
@@ -425,9 +429,10 @@ struct ExtractArgs {
     /// Deprecated alias for `--pages N`.
     #[arg(long)]
     max_pages: Option<usize>,
+    /// Deprecated compatibility flag; `glassbox extract` no longer runs local OCR.
     #[arg(long, conflicts_with_all = ["probe_ocr", "identify"])]
     no_ocr: bool,
-    /// Local OCR language, such as `en`, `eng`, or `deu+fra`; default `eng`.
+    /// Deprecated compatibility flag (default `eng`); use `glassbox parse` for native OCR.
     #[arg(long, default_value = "eng")]
     ocr_language: String,
     #[arg(long)]
@@ -442,6 +447,7 @@ struct ExtractArgs {
     packet: bool,
     #[arg(long, value_enum, default_value_t = Format::Json)]
     format: Format,
+    /// Deprecated compatibility flag; use `glassbox parse` for native OCR.
     #[arg(long)]
     probe_ocr: bool,
     #[arg(long)]
@@ -597,7 +603,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         args[0] = std::ffi::OsString::from("glassbox");
     }
-    if args.get(1).is_some_and(|argument| argument == "parse") {
+    if args
+        .get(1)
+        .is_some_and(|argument| argument == "parse" || argument == "screenshot")
+    {
         return tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
@@ -605,8 +614,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     reject_inspect_content_flags(&args);
     let is_calc_route = args.get(1).is_some_and(|argument| argument == "calc");
-    let cli = match Cli::try_parse_from(args) {
-        Ok(cli) => cli,
+    let (cli, explicit_ocr_language) = match parse_cli_with_provenance(args) {
+        Ok(parsed) => parsed,
         Err(error) => {
             let success = matches!(
                 error.kind(),
@@ -619,6 +628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     match cli.command {
         Commands::Parse => unreachable!("parse is routed before downstream Clap"),
+        Commands::Screenshot => unreachable!("screenshot is routed before downstream Clap"),
         Commands::Inspect(args) => {
             validate_jobs(args.jobs);
             let allow_companions = !args.no_companions;
@@ -751,6 +761,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(64);
                 }
             };
+            if let Some(warning) = deprecated_ocr_request_warning(&args, explicit_ocr_language) {
+                eprintln!("{warning}");
+            }
             let include_markers = !args.no_markers;
             let include_frontmatter = !args.no_frontmatter;
             if contact_sheet.is_some() || audio_pipeline.is_some() {
@@ -846,6 +859,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &options,
                     hash_policy(args.full_hash),
                 );
+                let pdf_ocr_summary = output::format_pdf_ocr_needed_summary(&extracted.report);
                 let rendered_markdown = args.output_dir.as_deref().map(|directory| {
                     output::persist_extract_output(
                         &mut extracted,
@@ -865,6 +879,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     include_frontmatter,
                     rendered_markdown.as_deref(),
                 )?;
+                let saved_markdown = extracted
+                    .report
+                    .metadata
+                    .artifacts
+                    .iter()
+                    .any(|artifact| artifact.kind == ArtifactKind::MarkdownContent);
+                if (args.format != Format::Json || saved_markdown)
+                    && let Some(summary) = pdf_ocr_summary
+                {
+                    eprintln!("{summary}");
+                }
                 if args.format != Format::Json
                     && extracted.report.extraction_status() == OperationStatus::Failed
                 {
@@ -901,6 +926,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Parses CLI arguments and reports whether `extract --ocr-language` was explicitly supplied on the command line.
+///
+/// Accepts an iterator of process arguments. Returns `(Cli, explicit_ocr_language)`
+/// where `explicit_ocr_language` is `true` only when the `extract` subcommand
+/// received `--ocr-language` via [`ValueSource::CommandLine`], distinguishing
+/// explicit `--ocr-language eng` from the default `eng`. Propagates Clap parse,
+/// help, version, and flag-conflict errors without I/O.
+fn parse_cli_with_provenance<I, T>(args: I) -> Result<(Cli, bool), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut matches = Cli::command().try_get_matches_from(args)?;
+    let explicit_ocr_language = matches
+        .subcommand_matches("extract")
+        .and_then(|sub| sub.value_source("ocr_language"))
+        == Some(ValueSource::CommandLine);
+    let cli = Cli::from_arg_matches_mut(&mut matches)?;
+    Ok((cli, explicit_ocr_language))
+}
+
+/// Returns the one-per-invocation deprecation warning when an `extract` CLI
+/// invocation explicitly requests OCR (`--probe-ocr`, `--identify`, or
+/// command-line `--ocr-language` without `--no-ocr`).
+///
+/// Accepts parsed [`ExtractArgs`] and Clap command-line provenance for
+/// `--ocr-language`. Returns `Some(warning)` directing callers to
+/// `glassbox parse` for explicit OCR requests, or `None` for default
+/// invocations and explicit `--no-ocr`. Performs no I/O and cannot fail.
+fn deprecated_ocr_request_warning(
+    args: &ExtractArgs,
+    explicit_ocr_language: bool,
+) -> Option<&'static str> {
+    if !args.no_ocr && (args.probe_ocr || args.identify || explicit_ocr_language) {
+        Some(
+            "warning: local OCR flags on `glassbox extract` (--probe-ocr, --identify, --ocr-language) are deprecated and no longer run OCR; use `glassbox parse` for native OCR",
+        )
+    } else {
+        None
+    }
 }
 
 /// Rejects zero or oversize job counts before any input path or worker opens.
@@ -1355,15 +1422,73 @@ fn run_metadata_batch(
     .map_err(Into::into)
 }
 
+/// Stdout wrapper for `extract --batch --output-dir` that emits per-document
+/// PDF OCR-needed summaries on stderr in exact JSONL output order.
+///
+/// Workers populate `summaries` keyed by 1-based admission `sequence` before
+/// returning their `BatchCompletion`. As [`batch::run`] writes and flushes each
+/// single-line JSONL record in strict `1..=total` order, this writer tracks
+/// completed lines and emits any matching stderr summary immediately after the
+/// corresponding JSONL line flushes.
+struct BatchExtractOutputWriter<W: Write, E: Write> {
+    inner: W,
+    stderr: E,
+    summaries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>>,
+    completed_lines: u64,
+    pending_sequences: std::collections::VecDeque<u64>,
+}
+
+impl<W: Write, E: Write> BatchExtractOutputWriter<W, E> {
+    /// Emits any queued stderr summaries for already-written JSONL lines.
+    ///
+    /// Accepts `&mut self`. Drains `pending_sequences` in FIFO order and writes
+    /// matching summaries to `self.stderr`. Ignores stderr write failures so
+    /// clean stdout framing and batch exit severity remain intact.
+    fn emit_pending_summaries(&mut self) {
+        if self.pending_sequences.is_empty() {
+            return;
+        }
+        let mut summaries = self
+            .summaries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while let Some(sequence) = self.pending_sequences.pop_front() {
+            if let Some(summary) = summaries.remove(&sequence) {
+                let _ = writeln!(self.stderr, "{summary}");
+            }
+        }
+        let _ = self.stderr.flush();
+    }
+}
+
+impl<W: Write, E: Write> Write for BatchExtractOutputWriter<W, E> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        for &byte in &buf[..written] {
+            if byte == b'\n' {
+                self.completed_lines += 1;
+                self.pending_sequences.push_back(self.completed_lines);
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()?;
+        self.emit_pending_summaries();
+        Ok(())
+    }
+}
+
 /// Runs canonical schema v3 native-unit extraction through the actual shared worker budget.
 ///
 /// Accepts extraction options, optional private artifact directory, positive
 /// jobs, `full_hash` override, `verbose` provenance flag, `include_markers`
 /// (`!no_markers`), and `include_frontmatter` (`!no_frontmatter`) for persisted
 /// Markdown artifacts. Returns aggregate status after ordered flushed responses
-/// and worker join. Native content remains available on OCR failure; malformed
-/// transport and output failures retain their respective per-item invalid or
-/// process operational status.
+/// and worker join. When `output_dir` is supplied, emits each affected PDF's
+/// OCR-needed summary on stderr in exact JSONL output order; JSONL-only batch
+/// runs without `output_dir` emit no OCR-needed summaries on stderr.
 fn run_extract_batch(
     options: &ExtractOptions,
     output_dir: Option<&std::path::Path>,
@@ -1373,17 +1498,31 @@ fn run_extract_batch(
     include_markers: bool,
     include_frontmatter: bool,
 ) -> Result<batch::BatchOutcome, Box<dyn std::error::Error>> {
-    let output = std::io::stdout();
-    let mut output = output.lock();
+    let stdout = std::io::stdout();
+    let stdout_lock = stdout.lock();
+    let stderr = std::io::stderr();
+    let stderr_lock = stderr.lock();
+    let summaries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut output = BatchExtractOutputWriter {
+        inner: stdout_lock,
+        stderr: stderr_lock,
+        summaries: std::sync::Arc::clone(&summaries),
+        completed_lines: 0,
+        pending_sequences: std::collections::VecDeque::new(),
+    };
+    let worker_summaries = std::sync::Arc::clone(&summaries);
     batch::run(
         jobs,
         produce_jsonl,
         |budget, _cancellation| {
             let mut inspector = Inspector::with_shared_budget(budget).with_full_hash(full_hash);
+            let worker_summaries = std::sync::Arc::clone(&worker_summaries);
             move |request| {
                 let sequence = request.sequence;
                 let mut extracted = inspector.extract_output(&request.path, options);
                 if let Some(directory) = output_dir {
+                    let pdf_ocr_summary = output::format_pdf_ocr_needed_summary(&extracted.report);
                     crate::output::persist_extract_output(
                         &mut extracted,
                         directory,
@@ -1392,6 +1531,18 @@ fn run_extract_batch(
                         include_markers,
                         include_frontmatter,
                     );
+                    let saved_markdown = extracted
+                        .report
+                        .metadata
+                        .artifacts
+                        .iter()
+                        .any(|artifact| artifact.kind == ArtifactKind::MarkdownContent);
+                    if saved_markdown && let Some(summary) = pdf_ocr_summary {
+                        worker_summaries
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(sequence, summary);
+                    }
                 }
                 let status = extracted.report.extraction_status();
                 batch::BatchCompletion::report(
@@ -3054,5 +3205,112 @@ mod tests {
                 && diag.severity == DiagnosticSeverity::Error
                 && diag.code == "input_media_rejected"
         }));
+    }
+
+    /// Verifies Clap value provenance distinguishes explicit `--ocr-language eng`
+    /// from the default `eng`, warns once per explicit OCR request, keeps defaults
+    /// and `--no-ocr` quiet, and retains existing `--no-ocr` flag conflicts.
+    #[test]
+    fn deprecated_ocr_warning_respects_clap_value_provenance_and_conflicts() {
+        let eval = |argv: &[&str]| -> Option<&'static str> {
+            let (cli, explicit_ocr_language) = parse_cli_with_provenance(argv).unwrap();
+            let Commands::Extract(args) = cli.command else {
+                panic!("extract route expected");
+            };
+            deprecated_ocr_request_warning(&args, explicit_ocr_language)
+        };
+
+        // Quiet defaults and --no-ocr.
+        assert_eq!(eval(&["glassbox", "extract", "doc.pdf"]), None);
+        assert_eq!(eval(&["glassbox", "extract", "doc.pdf", "--no-ocr"]), None);
+        assert_eq!(
+            eval(&[
+                "glassbox",
+                "extract",
+                "doc.pdf",
+                "--no-ocr",
+                "--ocr-language",
+                "eng"
+            ]),
+            None
+        );
+
+        // Explicit OCR requests warn once and point to `glassbox parse`.
+        for argv in [
+            &["glassbox", "extract", "doc.pdf", "--ocr-language", "eng"][..],
+            &["glassbox", "extract", "doc.pdf", "--ocr-language=eng"][..],
+            &["glassbox", "extract", "doc.pdf", "--ocr-language", "en"][..],
+            &["glassbox", "extract", "doc.pdf", "--probe-ocr"][..],
+            &["glassbox", "extract", "doc.pdf", "--identify"][..],
+            &[
+                "glassbox",
+                "extract",
+                "doc.pdf",
+                "--probe-ocr",
+                "--identify",
+                "--ocr-language",
+                "eng",
+            ][..],
+        ] {
+            let warning = eval(argv).unwrap_or_else(|| panic!("expected warning for {argv:?}"));
+            assert!(
+                warning.contains("glassbox parse"),
+                "warning must direct callers to glassbox parse: {warning}"
+            );
+        }
+
+        // Existing conflicts remain rejected by Clap.
+        for conflicting in [
+            &["glassbox", "extract", "doc.pdf", "--no-ocr", "--probe-ocr"][..],
+            &["glassbox", "extract", "doc.pdf", "--no-ocr", "--identify"][..],
+        ] {
+            let error = parse_cli_with_provenance(conflicting).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    /// Verifies `BatchExtractOutputWriter` emits PDF OCR summaries in strict
+    /// output order even when workers populate the map out of sequence.
+    #[test]
+    fn batch_extract_output_writer_emits_summaries_in_output_order() {
+        let summaries = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            u64,
+            String,
+        >::new()));
+        {
+            let mut guard = summaries.lock().unwrap();
+            guard.insert(
+                3,
+                "OCR needed on PDF pages 1, 4 of 5. Use glassbox parse or external OCR.".to_owned(),
+            );
+            guard.insert(
+                1,
+                "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.".to_owned(),
+            );
+        }
+        let mut writer = BatchExtractOutputWriter {
+            inner: Vec::<u8>::new(),
+            stderr: Vec::<u8>::new(),
+            summaries,
+            completed_lines: 0,
+            pending_sequences: std::collections::VecDeque::new(),
+        };
+        for seq in 1..=3 {
+            writer
+                .write_all(format!("{{\"sequence\":{seq}}}\n").as_bytes())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(writer.inner).unwrap(),
+            "{\"sequence\":1}\n{\"sequence\":2}\n{\"sequence\":3}\n"
+        );
+        assert_eq!(
+            String::from_utf8(writer.stderr).unwrap(),
+            concat!(
+                "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n",
+                "OCR needed on PDF pages 1, 4 of 5. Use glassbox parse or external OCR.\n",
+            )
+        );
     }
 }

@@ -183,4 +183,16 @@ fn raster_inspection_publishes_decoded_dimensions_with_pixel_disclosure() {
     let backward: glassbox_inspect::reports::DocumentMetadata =
         serde_json::from_value(stripped).unwrap();
     assert_eq!(backward.raster, None);
+
+    // Under ADR-002, standalone raster extraction returns Unsupported + Unavailable + needs_ocr
+    // while keeping inspect metadata complete and raster dimensions published.
+    let extracted = extract(&path, &options(NativeSelection::All));
+    assert_eq!(extracted.status, OperationStatus::Unsupported);
+    assert_eq!(extracted.metadata.status, OperationStatus::Complete);
+    assert_eq!(
+        extracted.completeness,
+        glassbox_inspect::reports::Completeness::Unavailable
+    );
+    assert!(extracted.content.units.is_empty());
+    assert!(extracted.diagnostics.iter().any(|d| d.code == "needs_ocr"));
 }

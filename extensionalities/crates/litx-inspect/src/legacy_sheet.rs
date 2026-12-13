@@ -3,12 +3,13 @@
 //! Responsibility: Isolate selected visible BIFF8/XLSB worksheets within strict pre-allocation work bounds before invoking `anydoc`, apply row/column visibility and hidden-origin merge relocation before preview row quotas, filter blank/whitespace cached formula strings, preserve bounded XLSB VML and BIFF8 drawing checkbox visibility, enforce independent retention and cumulative isolation byte caps alongside document char/token budgets during traversal, preserve verified earlier sheets and exact observed `anydoc` invocation counts through later worksheet caps, and stop confirmed encryption before conversion.
 
 use crate::anydoc_render::bounded_sheet_preview_to_fragment;
-use crate::archive::Archive;
 use crate::legacy_office::{
     self, EncryptionState, LegacyDirectoryInspection, OLE_MAGIC, SheetDirectoryEntry, SheetKind,
     SheetVisibility, WorkbookSheetDirectory,
 };
-use crate::office_admission::{PinnedSource, TerminalOutcome, sanitize_diagnostic_message};
+use crate::office_admission::{
+    AdmittedSource, PinnedSource, TerminalOutcome, sanitize_diagnostic_message,
+};
 use crate::reports::{
     Completeness, ContentOrigin, ContentRow, ContentUnit, ExtractionProvenance, FactSource,
     NativeUnit,
@@ -267,6 +268,7 @@ impl BoundedSheetPreview {
             marker_index: None,
             start_ms: None,
             end_ms: None,
+            status: None,
             text: Some(text),
             rows,
             provenance: vec![ExtractionProvenance {
@@ -416,13 +418,9 @@ pub fn extract_legacy_workbook_preview_pinned(
 /// every success or error path.
 ///
 /// Accepts the [`LegacyWorkbookFormat`], an admitted [`PinnedSource`], optional 1-based
-/// sheet ordinals, optional `max_chars`, and optional `max_tokens`. Inspects the sheet
-/// directory and encryption status directly through cloned rewound descriptors first, stops
-/// before reading full bytes or invoking `anydoc` (`anydoc_calls == 0`) on confirmed
-/// encryption or ZIP admission violations, reads bounded verified bytes from the same pinned
-/// descriptor, preserves earlier verified sheets across later worksheet safety caps, and
-/// skips later sheets without materialization once the document budget is exhausted. Returns
-/// `Ok(LegacyWorkbookPreviewResult)` or `Err(LegacyWorkbookError)`.
+/// sheet ordinals, optional `max_chars`, and optional `max_tokens`. Delegates directly to
+/// [`extract_legacy_workbook_preview_admitted_budgeted`] over [`AdmittedSource::from_pinned`].
+/// Returns `Ok(LegacyWorkbookPreviewResult)` or `Err(LegacyWorkbookError)`.
 pub fn extract_legacy_workbook_preview_pinned_budgeted(
     format: LegacyWorkbookFormat,
     source: &PinnedSource,
@@ -430,21 +428,68 @@ pub fn extract_legacy_workbook_preview_pinned_budgeted(
     max_chars: Option<usize>,
     max_tokens: Option<usize>,
 ) -> Result<LegacyWorkbookPreviewResult, LegacyWorkbookError> {
+    extract_legacy_workbook_preview_admitted_budgeted(
+        format,
+        AdmittedSource::from_pinned(source),
+        selected_ordinals,
+        max_chars,
+        max_tokens,
+    )
+}
+
+/// Extracts bounded worksheet previews from a transport-neutral [`AdmittedSource`] (either a
+/// pinned native file descriptor or a borrowed byte slice) without reopening any pathname.
+///
+/// Accepts the [`LegacyWorkbookFormat`], an [`AdmittedSource`], and optional 1-based sheet
+/// ordinals. Delegates to [`extract_legacy_workbook_preview_admitted_budgeted`] with
+/// unconstrained caller char/token budgets and returns `Ok(LegacyWorkbookPreviewResult)` or a
+/// typed [`TerminalOutcome`].
+pub fn extract_legacy_workbook_preview_admitted(
+    format: LegacyWorkbookFormat,
+    source: AdmittedSource<'_>,
+    selected_ordinals: Option<&[usize]>,
+) -> Result<LegacyWorkbookPreviewResult, TerminalOutcome> {
+    extract_legacy_workbook_preview_admitted_budgeted(format, source, selected_ordinals, None, None)
+        .map_err(|err| err.outcome)
+}
+
+/// Extracts bounded worksheet previews from a transport-neutral [`AdmittedSource`] while
+/// applying caller `max_chars`/`max_tokens` budgets during worksheet traversal and reporting
+/// exact observed `anydoc::to_document` call counts on every success or error path.
+///
+/// Accepts the [`LegacyWorkbookFormat`], an [`AdmittedSource`], optional 1-based sheet ordinals,
+/// optional `max_chars`, and optional `max_tokens`. Inspects the sheet directory and encryption
+/// status through [`AdmittedSource::open_reader`] or [`AdmittedSource::open_audited_archive`]
+/// first, stops before reading full bytes or invoking `anydoc` (`anydoc_calls == 0`) on
+/// confirmed encryption or ZIP admission violations, reads bounded verified bytes (zero-copy
+/// for byte inputs), preserves earlier verified sheets across later worksheet safety caps, and
+/// skips later sheets without materialization once the document budget is exhausted. Returns
+/// `Ok(LegacyWorkbookPreviewResult)` or `Err(LegacyWorkbookError)`.
+pub fn extract_legacy_workbook_preview_admitted_budgeted(
+    format: LegacyWorkbookFormat,
+    source: AdmittedSource<'_>,
+    selected_ordinals: Option<&[usize]>,
+    max_chars: Option<usize>,
+    max_tokens: Option<usize>,
+) -> Result<LegacyWorkbookPreviewResult, LegacyWorkbookError> {
     let inspection = match format {
         LegacyWorkbookFormat::Xls => {
-            let mut cloned = source
-                .try_clone()
+            let mut reader = source
+                .open_reader()
                 .map_err(LegacyWorkbookError::pre_conversion)?;
-            legacy_office::inspect_xls_directory_file(&mut cloned, source.len())
+            legacy_office::inspect_xls_directory_from_reader(&mut reader, source.len())
                 .map_err(|err| LegacyWorkbookError::pre_conversion(classify_directory_error(err)))?
         }
         LegacyWorkbookFormat::Xlsb => {
-            let mut cloned = source
-                .try_clone()
-                .map_err(LegacyWorkbookError::pre_conversion)?;
-            if starts_with_ole_magic(&mut cloned) {
-                let ole =
-                    legacy_office::inspect_ole_file(&mut cloned, source.len()).map_err(|err| {
+            if source
+                .starts_with_prefix(&OLE_MAGIC)
+                .map_err(LegacyWorkbookError::pre_conversion)?
+            {
+                let mut reader = source
+                    .open_reader()
+                    .map_err(LegacyWorkbookError::pre_conversion)?;
+                let ole = legacy_office::inspect_ole_from_reader(&mut reader, source.len())
+                    .map_err(|err| {
                         LegacyWorkbookError::pre_conversion(classify_directory_error(err))
                     })?;
                 if let EncryptionState::Locked(reason) = ole.encrypted {
@@ -464,10 +509,9 @@ pub fn extract_legacy_workbook_preview_pinned_budgeted(
                     },
                 ));
             }
-            let (mut archive, _summary) =
-                Archive::audit_file(cloned, source.len()).map_err(|err| {
-                    LegacyWorkbookError::pre_conversion(classify_archive_audit_error(err))
-                })?;
+            let (mut archive, _summary) = source
+                .open_audited_archive()
+                .map_err(LegacyWorkbookError::pre_conversion)?;
             legacy_office::inspect_xlsb_directory_from_archive(&mut archive)
                 .map_err(|err| LegacyWorkbookError::pre_conversion(classify_directory_error(err)))?
         }
@@ -4914,22 +4958,6 @@ fn normalize_sheet_name(name: &str) -> String {
     cleaned.to_lowercase()
 }
 
-/// Checks whether a seekable regular file starts with the 8-byte OLE2 magic signature
-/// and rewinds it back to byte `0`.
-///
-/// Accepts a mutable [`std::fs::File`]. Returns `true` when the first 8 bytes match
-/// [`OLE_MAGIC`], `false` otherwise. Rewinds the descriptor before returning.
-fn starts_with_ole_magic(file: &mut std::fs::File) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return false;
-    }
-    let mut magic = [0u8; 8];
-    let matched = file.read_exact(&mut magic).is_ok() && magic == OLE_MAGIC;
-    let _ = file.seek(SeekFrom::Start(0));
-    matched
-}
-
 /// Reports whether a bounded archive or `legacy_office` error message represents a resource cap.
 ///
 /// Accepts a raw error message slice. Returns `true` for physical, entry-count, declared-expansion,
@@ -4964,26 +4992,6 @@ fn classify_directory_error(error: String) -> TerminalOutcome {
         TerminalOutcome::LegacyFailure {
             code: "legacy_workbook_directory_failed",
             message: sanitized,
-        }
-    }
-}
-
-/// Maps a pinned [`crate::archive::ArchiveError`] into an ADR-004 [`TerminalOutcome`].
-///
-/// Accepts [`crate::archive::ArchiveError`]. Returns [`TerminalOutcome::ResourceCap`] or
-/// [`TerminalOutcome::AdmissionRejected`] using [`crate::archive::ArchiveError::classify`].
-/// Performs no I/O and cannot fail.
-fn classify_archive_audit_error(error: crate::archive::ArchiveError) -> TerminalOutcome {
-    match error.classify() {
-        crate::archive::ArchiveErrorClass::ResourceCap(code) => TerminalOutcome::ResourceCap {
-            code,
-            message: sanitize_diagnostic_message(&error.to_string()),
-        },
-        crate::archive::ArchiveErrorClass::AdmissionRejected(code) => {
-            TerminalOutcome::AdmissionRejected {
-                code,
-                message: sanitize_diagnostic_message(&error.to_string()),
-            }
         }
     }
 }

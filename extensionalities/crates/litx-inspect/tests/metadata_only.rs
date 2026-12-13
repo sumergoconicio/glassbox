@@ -363,19 +363,20 @@ fn structured_readers_expose_names_and_counts_not_values() {
     );
 }
 
-/// Verifies PDF security, page geometry, and object signals without text inference.
+/// Verifies PDF security and pure-Rust page geometry signals without text inference (ADR-003).
 ///
 /// Accepts no parameters. Returns unit after inspecting the native PDF fixture.
-/// Missing page/object facts or strengthened text/OCR assessments panic.
+/// Missing page geometry or strengthened text/OCR assessments panic.
 #[test]
 fn pdf_signals_use_native_geometry_and_bounded_object_kinds() {
     let path = fixtures().join("native.pdf");
     let report = inspect(&path, &InspectOptions::default());
     assert_common(&path, &report);
     assert!(report.metadata.pdf.is_some());
-    assert!(!report.metadata.native_page_signals.is_empty());
+    assert_eq!(report.metadata.native_page_signals.len(), 2);
     let page = &report.metadata.native_page_signals[0];
-    assert!(page.width_points.is_some() && page.height_points.is_some());
+    assert_eq!(page.width_points, Some(600.0));
+    assert_eq!(page.height_points, Some(800.0));
     assert_eq!(
         page.text_layer,
         glassbox_inspect::reports::TextLayerStatus::Unknown
@@ -384,7 +385,8 @@ fn pdf_signals_use_native_geometry_and_bounded_object_kinds() {
         page.ocr_recommended,
         glassbox_inspect::reports::OcrRecommendation::Unknown
     );
-    assert!(page.object_counts.iter().any(|count| count.value.is_some()));
+    // Pure-Rust structural metadata inspection does not enumerate PDFium page objects.
+    assert!(page.object_counts.is_empty());
 }
 
 /// Verifies DjVu and Parquet remain explicit identification-only boundaries.
@@ -422,31 +424,66 @@ fn corrupt_pdf_is_failed_without_legacy_content_fields() {
     assert!(!report.metadata.diagnostics.is_empty());
 }
 
-/// Verifies thumbnails are created only by explicit options and respect the edge cap.
+/// Verifies raster thumbnails are created only by explicit options and respect the edge cap,
+/// while valid PDF thumbnail requests return `pdf_thumbnail_unsupported` without writing (ADR-003).
 ///
-/// Accepts no parameters. Returns unit after default and explicit PDF inspections.
-/// Default rendering, missing artifacts, invalid dimensions, or sentinel content panic.
+/// Accepts no parameters. Returns unit after default and explicit raster/PDF inspections.
+/// Default rendering, missing raster artifacts, invalid dimensions, PDF thumbnail writes,
+/// or sentinel content panic.
 #[test]
 fn thumbnail_is_explicit_bounded_and_content_free() {
-    let path = fixtures().join("native.pdf");
-    let ordinary = inspect(&path, &InspectOptions::default());
-    assert!(ordinary.metadata.artifacts.is_empty());
+    // 1. Raster thumbnail is opt-in, bounded to `max_edge`, and content-free.
+    let image_path = fixtures().join("image.png");
+    let ordinary_img = inspect(&image_path, &InspectOptions::default());
+    assert!(ordinary_img.metadata.artifacts.is_empty());
     let directory = scratch();
-    let thumbnail = directory.join("first-page.png");
-    let options = InspectOptions {
-        thumbnail: Some(ThumbnailOptions {
-            path: thumbnail.clone(),
-            max_edge: 64,
-        }),
-        ..InspectOptions::default()
-    };
-    let report = inspect(&path, &options);
-    assert_common(&path, &report);
-    assert_eq!(report.metadata.artifacts.len(), 1);
-    let artifact = &report.metadata.artifacts[0];
-    assert_eq!(artifact.path, thumbnail);
+    let raster_thumb = directory.join("raster-thumb.png");
+    let img_report = inspect(
+        &image_path,
+        &InspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: raster_thumb.clone(),
+                max_edge: 64,
+            }),
+            ..InspectOptions::default()
+        },
+    );
+    assert_common(&image_path, &img_report);
+    assert_eq!(img_report.metadata.status, OperationStatus::Complete);
+    assert_eq!(img_report.metadata.artifacts.len(), 1);
+    let artifact = &img_report.metadata.artifacts[0];
+    assert_eq!(artifact.path, raster_thumb);
     assert!(artifact.width.unwrap() <= 64 && artifact.height.unwrap() <= 64);
-    assert!(std::fs::metadata(&thumbnail).unwrap().len() > 0);
+    assert!(std::fs::metadata(&raster_thumb).unwrap().len() > 0);
+
+    // 2. Valid PDF thumbnail request emits `pdf_thumbnail_unsupported`, stays partial, and never writes.
+    let pdf_path = fixtures().join("native.pdf");
+    let ordinary_pdf = inspect(&pdf_path, &InspectOptions::default());
+    assert!(ordinary_pdf.metadata.artifacts.is_empty());
+    let pdf_thumb = directory.join("first-page.png");
+    let pdf_report = inspect(
+        &pdf_path,
+        &InspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: pdf_thumb.clone(),
+                max_edge: 64,
+            }),
+            ..InspectOptions::default()
+        },
+    );
+    assert_common(&pdf_path, &pdf_report);
+    assert_eq!(pdf_report.metadata.status, OperationStatus::Partial);
+    assert!(pdf_report.metadata.artifacts.is_empty());
+    assert!(!pdf_thumb.exists());
+    assert!(
+        pdf_report
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "pdf_thumbnail_unsupported"),
+        "{:?}",
+        pdf_report.metadata.diagnostics
+    );
 }
 
 /// Verifies explicit transitional extraction still returns the original body.

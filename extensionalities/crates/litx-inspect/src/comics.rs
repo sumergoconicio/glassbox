@@ -2,6 +2,7 @@
 //! File: comics.rs.
 //! Responsibility: Identify CBZ image entries, read page dimensions in archive order, and extract an optional cover thumbnail.
 use crate::{Claim, InspectOptions, InspectReport, Page, archive::Archive, office, xml};
+use std::io::{Read, Seek};
 
 /// Reports whether an archive entry name carries a supported raster comic-page extension.
 ///
@@ -19,15 +20,15 @@ pub(crate) fn image_name(name: &str) -> bool {
 
 /// Inspects a `.cbz` archive when it contains at least one non-macOS image entry.
 ///
-/// Accepts an open ZIP archive, mutable destination report, and extraction options.
-/// Returns `false` without emitting any diagnostic when `report.format.extension`
-/// is not `"cbz"` or when the archive contains zero non-macOS candidate image
-/// entries (allowing generic ZIP fallback). Otherwise decodes dimensions for each
-/// candidate entry in archive order, records per-entry `"comic_page"` errors or
-/// `"comic"` when no candidate decodes cleanly, identifies readable archives as
-/// `application/vnd.comicbook+zip`, and returns `true`.
-pub(crate) fn cbz(
-    archive: &mut Archive,
+/// Accepts an open ZIP archive over any seekable reader, mutable destination report, and
+/// extraction options. Returns `false` without emitting any diagnostic when
+/// `report.format.extension` is not `"cbz"` or when the archive contains zero non-macOS candidate
+/// image entries (allowing generic ZIP fallback). Otherwise decodes dimensions for each candidate
+/// entry in archive order, records per-entry `"comic_page"` errors or `"comic"` when no candidate
+/// decodes cleanly, identifies readable archives as `application/vnd.comicbook+zip`, and returns
+/// `true`.
+pub(crate) fn cbz<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> bool {

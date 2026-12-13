@@ -4,7 +4,7 @@ type: "documentation"
 content_type: "Guide"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH859QZ4H83EXA9HRA7"
-tags: ["formats", "limits", "identifies", "implies", "classifies", "overrides", "signatures", "ollama", "runs", "root"]
+tags: ["formats", "limits", "pdf", "pure-rust", "anydoc", "iwork", "wasm", "glassbox-wasm", "encryption", "caps"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
@@ -64,9 +64,9 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 
 | Input | Inspection | Extraction | Native unit | Boundaries |
 | --- | --- | --- | --- | --- |
-| PDF | Pages, geometry, security, text-layer, and OCR readiness | Yes (in-process LiteParse + selective OCR) | Physical page (`<page>` with `/PageLabels` and `native`\|`ocr`\|`mixed` origin) | 4,096 pages; 64 MiB text; 128 MiB OCR raster budget; preserves spatial `--format text` and adds rich GFM Markdown with headings, links, lists, and tables |
-| Raster images | Image count, header check, pixel dimensions | Yes (in-process OCR) | One image unit | 16,384 x 16,384 decode bound; 128 MiB decode allocation |
-| Plain text, Markdown, source code | Exact line count | Yes | Logical line | UTF-8 only; 16 MiB read window; 65,536 emitted units |
+| PDF | Pure-Rust structural inspection (`lopdf 0.42.0`, zero PDFium): verified effective version (`structure.pdf.version` when established), pages, geometry, `/UserUnit`, allowlisted `/Info`, security; validates `/PageLabels` (`pdf_page_labels_malformed` warning on malformed, cyclic, oversized `> 64`-char, or ambiguous trees, without emitting per-page label strings); leaves unsubstantiated `text_layer`/`ocr` as `unknown` | Yes (pure-Rust `pdf-inspector 1.14.2`, zero PDFium or OCR) | Physical page (`<page>` with verified `/PageLabels` on `extract` units/markers, `origin="native"`, verified `blank` or `ocr_needed` slots) | 256 MiB native (`64 MiB` browser default / `256 MiB` override); `4,096` pages; depth `64`; `100,000` xref objects; `16 MiB` single / `64 MiB` total `/ObjStm`; unified GFM retention bounds (depth `32`, `100,000` events, `64 MiB` bytes -> closed markup, `omitted: "safety_limit"`, `partial`); safe link allowlist (`http://`, `https://`, `mailto:`, `#fragment`). Use `glassbox parse` for OCR and `glassbox screenshot` for rendering |
+| Raster images | Image count, header-first pixel dimensions via 14 pure-Rust `image` codecs | Not supported in `extract` (`status: "unsupported"`, `needs_ocr`, exit 2) | One image unit | `16 MiB` single-range cap across native and byte/browser transports; `16,384 x 16,384` px dimension cap; 128 MiB decode allocation. Use native `glassbox parse` for OCR |
+| Plain text, Markdown, source code | Exact line count (within 16 MiB window) | Yes | Logical line | UTF-8 only; `16 MiB` single-range read window across native and byte/browser paths; 65,536 emitted units |
 | DOCX, DOCM, DOTX, DOTM | `[Content_Types].xml` check, properties, counts | Yes (offline, zero LibreOffice) | Top-level paragraph, table (`<table>`), or explicit `<w:br w:type="page"/>` (`<page-break>`) | 4,096-unit cap; 65,536 chars/unit; splits mid-paragraph explicit breaks; ignores `<w:lastRenderedPageBreak/>` soft breaks; counts tables and breaks independently |
 | ODT, OTT | ODF `mimetype` check, properties, counts | Yes (offline, zero LibreOffice) | Top-level paragraph or table (`<table>`) | 4,096-unit cap; 65,536 chars/unit; counts tables independently; no page-break inference |
 | DOC, RTF | OLE2 stream or `{\rtf` signature check, encryption check | Yes (offline, zero LibreOffice) | Logical top-level block or data table (`<table>`) | Independent one-based data table counters; 65,536 chars/unit |
@@ -79,14 +79,14 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 | EPUB | Spine, manifest, OPF properties | Yes (offline, zero LibreOffice) | Spine item (`<chapter number="..." href="...">`) | 4,096 manifest and spine entries; XHTML parts only; preserves original spine ordinal and `href` through omissions and recovery |
 | MOBI, AZW, AZW3, PRC | Headers, EXTH properties | Yes | Decoded text record | Uncompressed or PalmDOC only; 64 KiB/record; 32 MiB expanded |
 | CSV, TSV | Streaming 256 MiB scan with headers, canonical column types, and byte telemetry | Preview only | Dataset row (`<sheet>` + GFM table) | 256 MiB inspect scan; 16,384 columns; 1 MiB header; 1 MiB extract preview |
-| JSON | Streaming 256 MiB scan with `structure.shape`, wildcard `json_pointers`, and scalar counts | Preview only | Dataset preview | 256 MiB scan; >64-key map collapse; 1,024 heterogeneous keys; 16,384 AST nodes; 1 MiB key/path budget |
+| JSON | Streaming 256 MiB scan with `structure.shape`, wildcard `json_pointers`, and scalar counts | Preview only | Dataset preview | 256 MiB inspect scan; `16 MiB` single-range extract cap across native and byte/browser paths; >64-key map collapse; 1,024 heterogeneous keys; 16,384 AST nodes; 1 MiB key/path budget |
 | JSONL, NDJSON | Streaming 256 MiB `record_stream` shape, record counts, and wildcard `json_pointers` | Identification only | Record | 256 MiB scan; 16 MiB line buffer; same AST and pointer budgets as JSON |
 | XML | Element paths, namespaces, and `structure.shape` tree with `@attr` keys | Preview only | Dataset preview | 16 MiB input; 200,000 elements; depth 128; 16,384 AST nodes; 1 MiB path budget |
 | YAML, YML | Streaming 256 MiB YAML 1.2 `tree` or `multi_doc` shape and scalar counts | Identification only | Document | 256 MiB scan; 1,024 anchors; 4,096 alias expansions; 64 multi-docs; depth 64 |
 | TOML | Bounded `tree` shape and scalar counts | Identification only | None | 16 MiB UTF-8 slice cap; depth 64; 16,384 AST nodes; 1 MiB key budget |
 | ZIP, CBZ | Central-directory-only entry names and counts; CBZ image count | Identification only | Archive entry | Zero per-entry local-header seeks; `"central-directory-declared"` provenance; local headers verified on member read; 4,096 entries; 16 MiB/entry; 256 MiB total |
 | RAR, CBR | Header listing only | Not supported | None | No decompression; 16384 headers |
-| Apple iWork (Pages, Numbers, Key) | Embedded previews | Preview only | Derived preview | No complete native decoder |
+| Apple iWork (Pages, Numbers, Key) | Embedded previews; prefers eligible embedded raster thumbnails (`QuickLook/Thumbnail.jpg`, `preview.jpg`) | Preview only (text or pure-Rust PDF preview text within bounds; image-only returns `unsupported`, `needs_ocr`, exit 2) | Derived preview (outer PDF fields omitted) | No complete native decoder; `QuickLook/Preview.pdf` as sole thumbnail source returns `pdf_thumbnail_unsupported` (`partial`, exit 2, destination untouched) |
 | DjVu (`djvu`, `djv`) | Identification | Identification only | None | No text, image, OCR, or page-count extraction |
 | Parquet | Thrift footer schema, row count, row-group count, and `structure.shape` table | Identification only | Dataset row | 4 MiB footer seek cap; encrypted `PARE` footers rejected; extraction deferred |
 | Apache Arrow IPC File (`arrow`, `feather` v2, `ipc`, `ARROW1\0\0`) | FlatBuffers `Footer` schema, `structure.shape` table, exact `record_batches`, and exact `rows` for `0..=5` batches within budget | Identification only | Record batch, Dataset row | 4 MiB + 18 B framing cap; 8 seeks; `> 5` batches or post-footer scan cap omit `rows` (`partial`, `shape_scan_cap_exceeded`); oversized footer returns `metadata_cap_exceeded` and `failed` (exit 1); zero payload reads in detection/parsing |
@@ -142,7 +142,9 @@ Cap hits record a `shape_scan_cap_exceeded` or `metadata_cap_exceeded` warning d
 ## Encryption
 
 PDF security state appears in `structure.pdf` (`security_handler_revision` and `permissions`) and `readiness.encrypted`.
-Accessible encrypted PDFs open with PDFium and report `readiness.encrypted: "accessible"`.
+Verified effective PDF version (`structure.pdf.version`, computed numerically from `%PDF-M.N` header and catalog `/Version` override without downgrading) is emitted on ordinary unlocked PDFs and empty-password `accessible` encrypted PDFs, and omitted whenever unestablished (such as password-protected `locked` PDFs where the catalog cannot be read, malformed or truncated PDFs, and all non-PDFs).
+Accessible encrypted PDFs open with an empty user password in pure-Rust `lopdf` and report `readiness.encrypted: "accessible"`.
+Locked encrypted PDFs retain `readiness.extractable: "supported"` alongside `readiness.encrypted: "locked"`, distinguish parse failures from lock state, and leak zero page prose.
 Confirmed encrypted Office, ODF, and binary workbook files report `readiness.encrypted: "locked"` while keeping format capability in `readiness.extractable`:
 
 - OOXML `EncryptedPackage` OLE wrappers (for example, password-protected `.docx`, `.xlsx`, `.pptx`)
@@ -178,7 +180,8 @@ DjVu reports `readiness.extractable: "identification_only"` with `status: "unsup
 All reader caps are fixed; no flag raises them.
 Zero-payload guarantees apply to detection and structural parsing; see [Digest and sampled fingerprint](inspect.md#digest-and-sampled-fingerprint) for hashing reads.
 
-- PDF: 4,096 pages, 64 MiB decoded text, 128 MiB shared OCR staging. Bundled Glassbox PDFium uses native `FPDFPage_GetUserUnit` and inspects PDFs above 256 MiB in constant memory. Legacy `PDFIUM_LIB_PATH` builds without `FPDFPage_GetUserUnit` buffer up to 256 MiB and fail closed above that cap.
+- PDF (pure Rust, zero PDFium or Tesseract): `256 MiB` native aggregate byte ceiling (`64 MiB` browser pre-copy default, override up to `256 MiB`), `4,096` physical pages, `/Pages` tree depth `64`, `100,000` xref indirect objects, `65,536` structural visited nodes, `16 MiB` single / `64 MiB` total `/ObjStm` expansion (`100x` ratio guard above `64 KiB`), `256 MiB` native / `128 MiB` `wasm32` decoded stream preflight, unified GFM retention bounds (depth `32`, `100,000` events, `64 MiB` decoded Markdown bytes — closing markup cleanly with `selection.omitted: "safety_limit"`, `status: "partial"`, `completeness: "partial"`, and deterministic warning diagnostics `pdf_gfm_retention_limit` or `pdf_text_byte_cap`), `/PageLabels` validation (omitting oversized `> 64`-char, control-bearing, invalid, or ambiguous labels with warning `pdf_page_labels_malformed` rather than clipping, while preserving physical ordinals; per-page label strings appear in `extract`, not `inspect`), safe link allowlist (`http://`, `https://`, `mailto:`, safe `#fragment`), and raw HTML / forged-marker neutralization. Valid PDF `--thumbnail` requests return `pdf_thumbnail_unsupported` (`partial`, exit 2) without writing the target path; use `glassbox screenshot`.
+- Transport parity and browser boundary: Both native file and portable byte/browser paths enforce the same `16 MiB` single-range cap for raster, JSON extract, and plain-text metadata, the `16,384 px` raster dimension cap, and the `256 MiB` physical ceiling (`64 MiB` default / `256 MiB` max override pre-copy cap in `glassbox-wasm`). Host-independent logical filename validation on byte/browser paths rejects empty strings, `> 1,024` UTF-8 bytes, `.`, `..`, `/`, `\`, `:` (drive/stream separator), control characters, and Unicode line/paragraph separators (`U+2028`, `U+2029`). Browser `glassbox-wasm` `pages` selectors and `maxChars`/`maxTokens` caps require exact JavaScript safe integers (`<= Number.MAX_SAFE_INTEGER`, `9,007,199,254,740,991` / `2^53 - 1`), rejecting larger values with `invalid_options` so `JSON.parse` never silently rounds requested ordinals.
 - Container reader: 256 MiB physical input, separate 256 MiB declared ZIP expansion cap, 16 MiB per range, 64 MiB cumulative.
 - Archives: 4,096 entries, duplicate-name checks, 16 MiB per entry, 256 MiB total; zero per-entry local-header seeks during ZIP listing.
 - Spreadsheets: native `.xlsx`, `.xlsm`, and `.ods` readers bound work at 200,000 XML nodes, 262,144 cells, 1,048,576 rows, 64 MiB cumulative XML stream, 16,384 columns, 4,096 sheets, and 1 MiB headers. Binary `.xls` and `.xlsb` isolation enforces an 8 MiB aggregate retained preview-character cap, a 64 MiB cumulative isolation copy cap, and a 16-part VML drawing quota per XLSB sheet. Extraction across all five formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) caps previews at 6 non-empty rows and 256 columns per sheet.
@@ -200,7 +203,7 @@ Zero-payload guarantees apply to detection and structural parsing; see [Digest a
 - Images: 16,384 x 16,384 pixels, 128 MiB allocation.
 - Plain text: 16 MiB read window, 65,536 emitted selected units.
 - Office, ODF, RTF, and EPUB: 4,096-unit cap for DOCX and ODT; 65,536 characters per unit; Word tables nest at most 16 levels.
-- Platform coverage: offline Office extraction and rich PDF Markdown are verified on Linux ARM64 (`glytchbot-1`), covered by the blocking Linux x86-64 CI matrix (`.github/workflows/glassbox-ci.yml`), and remain non-blocking `UNTESTED` on macOS and Windows.
+- Platform coverage: pure-Rust PDF, Office, and browser `glassbox-wasm` extraction are verified on Linux ARM64 (`glytchbot-1`), covered by the blocking Linux x86-64, Linux ARM64, and Ubuntu x86-64 `wasm` CI jobs (`.github/workflows/glassbox-ci.yml`), and remain non-blocking `UNTESTED` on macOS and Windows. See [`glassbox-wasm`](../crates/litx-wasm/README.md) for the browser worker capability boundary.
 - Media extraction: 250-tile custom `--imagegrid` cap and 600-second lead-in VAD scan cap for `--asr short`. FFmpeg subprocess timeouts cap at 15 s or 30 s per call.
 
 Every cap hit discloses the omission through a diagnostic, truncation marker, or partial status.

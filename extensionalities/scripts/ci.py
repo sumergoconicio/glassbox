@@ -15,12 +15,21 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "extensionalities/Cargo.toml"
+FORBIDDEN_WASM_NATIVE_DEPS = (
+    "libtesseract-dev",
+    "libleptonica-dev",
+    "tesseract-ocr-eng",
+    "poppler-utils",
+    "pdfium",
+)
 
 
 def relevant(path):
@@ -72,13 +81,124 @@ def run(*args):
     subprocess.run(args, cwd=ROOT, check=True)
 
 
+def _split_workflow_jobs(workflow_text):
+    """Split top-level job blocks under `jobs:` in a GitHub Actions workflow YAML file.
+
+    Accepts workflow_text (str): full YAML text of a workflow file.
+    Returns dict[str, str]: mapping from job ID to the raw indented block text for that job.
+    Raises AssertionError if the workflow has no `jobs:` section.
+    """
+    lines = workflow_text.splitlines()
+    jobs_start = next((idx for idx, line in enumerate(lines) if line.strip() == "jobs:"), None)
+    assert jobs_start is not None, "Workflow is missing top-level jobs: section"
+    jobs = {}
+    current_job = None
+    current_lines = []
+    for line in lines[jobs_start + 1 :]:
+        if line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if match:
+            if current_job is not None:
+                jobs[current_job] = "\n".join(current_lines)
+            current_job = match.group(1)
+            current_lines = [line]
+        elif current_job is not None:
+            current_lines.append(line)
+    if current_job is not None:
+        jobs[current_job] = "\n".join(current_lines)
+    return jobs
+
+
+def validate_wasm_workflow_contract(workflow_text=None, lockfile_text=None):
+    """Validate the mandatory Ubuntu x86-64 WASM job and aggregate gate wiring in glassbox-ci.yml.
+
+    Accepts optional workflow_text (str) and lockfile_text (str); defaults to reading
+    `.github/workflows/glassbox-ci.yml` and `extensionalities/Cargo.lock` from ROOT.
+    Returns dict with locked_wasm_bindgen_version and validated gate_needs list.
+    Raises AssertionError if any required job, runner, pin, verification command,
+    native-dependency isolation guard, or gate propagation invariant is violated.
+    """
+    if workflow_text is None:
+        workflow_text = (ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
+    if lockfile_text is None:
+        lockfile_text = (ROOT / "extensionalities/Cargo.lock").read_text(encoding="utf-8")
+
+    lock = tomllib.loads(lockfile_text)
+    locked_versions = sorted({
+        str(pkg["version"])
+        for pkg in lock.get("package", [])
+        if pkg.get("name") == "wasm-bindgen" and "version" in pkg
+    })
+    assert len(locked_versions) == 1, f"Expected single locked wasm-bindgen version, got {locked_versions!r}"
+    locked_version = locked_versions[0]
+
+    jobs = _split_workflow_jobs(workflow_text)
+    for required_job in ("changes", "format", "workflows", "checks", "wasm", "gate"):
+        assert required_job in jobs, f"Missing required job {required_job!r} in glassbox-ci.yml"
+
+    wasm_job = jobs["wasm"]
+    assert re.search(r"^\s+needs:\s*changes\s*$", wasm_job, re.MULTILINE), "wasm job must depend on changes"
+    assert re.search(
+        r"^\s+if:\s*needs\.changes\.outputs\.run == 'true'\s*$", wasm_job, re.MULTILINE
+    ), "wasm job must be gated on needs.changes.outputs.run == 'true'"
+    assert re.search(r"^\s+runs-on:\s*ubuntu-24\.04\s*$", wasm_job, re.MULTILINE), (
+        "wasm job must run on ubuntu-24.04"
+    )
+    assert re.search(
+        rf'^\s+WASM_BINDGEN_VERSION:\s*["\']?{re.escape(locked_version)}["\']?\s*$',
+        wasm_job,
+        re.MULTILINE,
+    ), f"wasm job must pin WASM_BINDGEN_VERSION to locked {locked_version}"
+
+    required_wasm_snippets = (
+        "rustup target add wasm32-unknown-unknown",
+        "~/.cargo/bin/wasm-bindgen",
+        "cargo install --locked wasm-bindgen-cli --version",
+        "~/.cache/ms-playwright",
+        "playwright install --with-deps chromium",
+        'RUSTFLAGS="-D warnings" cargo check --locked --manifest-path extensionalities/Cargo.toml '
+        "-p glassbox-inspect -p glassbox-wasm --target wasm32-unknown-unknown",
+        "cargo clippy --locked --manifest-path extensionalities/Cargo.toml "
+        "-p glassbox-wasm --all-targets -- -D warnings",
+        "cargo test --locked --manifest-path extensionalities/Cargo.toml -p glassbox-wasm",
+        "python3 -B extensionalities/scripts/wasm/build.py core --run-id ci-core",
+        "extensionalities/scripts/wasm/worker_smoke.py --mode core --run-id ci-core",
+    )
+    for snippet in required_wasm_snippets:
+        assert snippet in wasm_job, f"wasm job missing required step/command: {snippet}"
+
+    wasm_lower = wasm_job.lower()
+    for forbidden in FORBIDDEN_WASM_NATIVE_DEPS:
+        assert forbidden not in wasm_lower, (
+            f"wasm job must not reference native PDF/OCR dependency {forbidden!r}"
+        )
+
+    gate_job = jobs["gate"]
+    assert re.search(r"^\s+if:\s*always\(\)\s*$", gate_job, re.MULTILINE), "gate job must set if: always()"
+    needs_match = re.search(r"^\s+needs:\s*\[([^\]]+)\]\s*$", gate_job, re.MULTILINE)
+    assert needs_match is not None, "gate job must declare needs: [...]"
+    gate_needs = [item.strip() for item in needs_match.group(1).split(",") if item.strip()]
+    for required_need in ("changes", "format", "workflows", "checks", "wasm"):
+        assert required_need in gate_needs, f"gate job needs must include {required_need!r}: {gate_needs!r}"
+    assert "WASM: ${{ needs.wasm.result }}" in gate_job, "gate job must wire WASM: ${{ needs.wasm.result }}"
+    assert 'os.environ["WASM"] == expected' in gate_job, (
+        'gate job must assert os.environ["WASM"] == expected'
+    )
+
+    return {"locked_wasm_bindgen_version": locked_version, "gate_needs": gate_needs}
+
+
 def workflows():
-    """Lint all downstream Glassbox GitHub Actions workflows with pinned actionlint.
+    """Validate downstream workflow contracts and lint all Glassbox workflows with pinned actionlint.
 
     Accepts no parameters and isolates Go module and build caches under extensionalities/target/workflow-lint.
-    Returns None after actionlint validates glassbox-ci.yml, glassbox-macos-ci.yml, and glassbox-upstream-sync.yml.
-    Raises subprocess.CalledProcessError, subprocess.TimeoutExpired, or FileNotFoundError if Go or actionlint fails.
+    Returns None after validating the WASM/gate contract and running actionlint across
+    glassbox-ci.yml, glassbox-macos-ci.yml, and glassbox-upstream-sync.yml.
+    Raises AssertionError, subprocess.CalledProcessError, subprocess.TimeoutExpired, or FileNotFoundError
+    if contract validation, Go, or actionlint fails.
     """
+    validate_wasm_workflow_contract()
     # Pin actionlint; isolate Go's module/build caches from application sources.
     cache = ROOT / "extensionalities/target/workflow-lint"
     env = {
@@ -221,7 +341,7 @@ def smoke():
         assert "text" not in response["report"]
     assert reports[0] == reports[2] and reports[1] == reports[3]
     markdown_output = subprocess.check_output(
-        [str(target / "release/glassbox"), "extract", "--no-ocr",
+        [str(target / "release/glassbox"), "extract", "--pages", "1-1",
          "--format", "markdown", str(pdf_fixture)],
         cwd=ROOT,
         timeout=30,
@@ -232,22 +352,27 @@ def smoke():
     with tempfile.TemporaryDirectory(
         prefix="ci-ocr-", dir=target
     ) as directory:
-        # An explicitly missing model must never cause a runtime download.
-        env = {**os.environ, "TESSDATA_PREFIX": str(Path(directory) / "missing")}
+        # Pure-Rust extract needs no OCR models and must never download or create tessdata.
+        missing_tessdata = Path(directory) / "missing"
+        env = {**os.environ, "TESSDATA_PREFIX": str(missing_tessdata)}
         completed = subprocess.run(
-            [str(target / "release/glassbox"), "extract", "--identify",
+            [str(target / "release/glassbox"), "extract",
              str(pdf_fixture)],
             cwd=ROOT, env=env, timeout=30, capture_output=True, check=False,
         )
         assert completed.returncode == 2, completed.stderr
+        assert not missing_tessdata.exists(), "extract must not create or download tessdata"
         report = json.loads(completed.stdout)
         assert report["schema_version"] == 3 and report["kind"] == "extract"
         assert report["status"] == "partial" and report["completeness"] == "partial"
-        assert any(item["code"] == "pdf_ocr"
-                   for item in report["diagnostics"])
+        assert any(item["code"] == "needs_ocr"
+                   for item in report["diagnostics"]), report
+        assert report["page_count"] == 2, report
+        assert report["pages_needing_ocr"] == [2], report
+        assert completed.stderr == b"", completed.stderr
         assert "Native PDF evidence" in report["content"]["units"][0]["text"]
     _smoke_calc(target / "release/glassbox", target)
-    print("PASS: metadata inspection, canonical extraction, bodymatter markers, batching, offline OCR, and offline calc modelfit")
+    print("PASS: metadata inspection, canonical extraction, bodymatter markers, batching, offline pure-Rust PDF extract, and offline calc modelfit")
 
 
 def main():
@@ -277,8 +402,11 @@ def main():
         print(f"Downstream checks required: {value}")
     elif args.command == "format":
         # --all also follows local path dependencies; name only our packages.
-        run("cargo", "fmt", "--manifest-path", MANIFEST,
-            "-p", "glassbox-cli", "-p", "glassbox-inspect", "-p", "glassbox-calc", "--check")
+        run(
+            "cargo", "fmt", "--manifest-path", MANIFEST,
+            "-p", "glassbox-cli", "-p", "glassbox-inspect",
+            "-p", "glassbox-calc", "-p", "glassbox-wasm", "--check",
+        )
     elif args.command == "workflows":
         workflows()
     elif args.command == "check":

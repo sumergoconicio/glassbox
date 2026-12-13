@@ -2,6 +2,7 @@
 //! File: detect.rs.
 //! Responsibility: Identify file families from bounded byte prefixes and normalized suffixes, mapping every format into the 24 canonical v3 `format.type` identifiers.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{Format, InspectReport};
 use file_format::{FileFormat, Kind};
 use std::{
@@ -40,6 +41,35 @@ pub const ALL_FORMAT_TYPES: [&str; 24] = [
 /// Compound archive suffixes matched before single-component extensions.
 const COMPOUND_SUFFIXES: [&str; 4] = ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"];
 
+/// Extracts the normalized lowercase filename suffix without a leading dot from a
+/// validated logical basename using host-independent string splitting.
+///
+/// Accepts a basename string containing no directory separators. Returns the longest
+/// known compound archive suffix (`tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`) before
+/// splitting on the final ASCII `.`, or `None` when the basename has no suffix
+/// (including `.`, `..`, single-dot dotfiles such as `.bashrc`, and trailing dots).
+/// Produces identical results on Linux, macOS, Windows, and WASM without consulting
+/// OS-specific [`std::path::Path`] rules. Performs no I/O and cannot fail.
+pub fn normalize_extension_from_basename(name: &str) -> Option<String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    for suffix in COMPOUND_SUFFIXES {
+        if lower.len() > suffix.len() + 1
+            && lower.ends_with(suffix)
+            && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.'
+        {
+            return Some(suffix.to_owned());
+        }
+    }
+    let dot = lower.rfind('.')?;
+    if dot == 0 || dot + 1 >= lower.len() {
+        return None;
+    }
+    Some(lower[dot + 1..].to_owned())
+}
+
 /// Extracts the normalized lowercase filename suffix without a leading dot.
 ///
 /// Accepts any file path. Returns the longest known compound archive suffix
@@ -48,17 +78,8 @@ const COMPOUND_SUFFIXES: [&str; 4] = ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"];
 /// single-dot dotfiles such as `.bashrc` and trailing dots).
 /// Performs no filesystem I/O and cannot fail.
 pub fn normalize_extension(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
-    for suffix in COMPOUND_SUFFIXES {
-        if name.len() > suffix.len() + 1
-            && name.ends_with(suffix)
-            && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
-        {
-            return Some(suffix.to_owned());
-        }
-    }
-    let ext = path.extension()?.to_string_lossy().to_lowercase();
-    (!ext.is_empty()).then_some(ext)
+    let name = path.file_name()?.to_string_lossy();
+    normalize_extension_from_basename(&name)
 }
 
 /// Maps one normalized filename suffix to its canonical v3 `format.type` identifier.
@@ -356,8 +377,15 @@ pub(crate) fn bucket(ext: &str) -> &'static str {
 ///
 /// Accepts a source file path. Returns the longest known compound archive suffix
 /// or final extension component, or `""` for extensionless names. Performs no I/O.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn extension(path: &Path) -> String {
     normalize_extension(path).unwrap_or_default()
+}
+
+/// Extracts the normalized lowercase filename suffix from a logical basename without
+/// consulting OS-specific [`Path`] rules, returning `""` when absent.
+pub(crate) fn extension_from_basename(name: &str) -> String {
+    normalize_extension_from_basename(name).unwrap_or_default()
 }
 
 /// Byte-conclusive Tier A magic match shared by both `identify_from_reader` and transitional `detect`.
@@ -557,6 +585,7 @@ fn probe_legacy_arrow_stream_from_reader<R: Read + Seek>(
 /// and `.ipc` directly through [`identify_from_reader`] so zero tensor or batch
 /// payload bytes are ever read on the transitional path. Populates `report.format`
 /// and returns `Ok(())` or an `std::io::Error`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn detect_from_reader<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -653,6 +682,7 @@ pub(crate) fn detect_from_reader<R: Read + Seek>(
 /// `format.extension` already holds the normalized literal filename suffix.
 /// Opens the source with [`crate::hashing::open_no_follow`], delegates to
 /// [`detect_from_reader`], and returns `Ok(())` or an `std::io::Error`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn detect(path: &Path, report: &mut InspectReport) -> std::io::Result<()> {
     // Do not let detector readers recursively inspect unbounded container payloads.
     let mut file = crate::hashing::open_no_follow(path)?;

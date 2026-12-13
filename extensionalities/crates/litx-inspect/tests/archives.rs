@@ -325,9 +325,26 @@ fn numbers_pdf_preview_extracts_text_but_stays_within_one_page() {
         "{}",
         r.markdown.content
     );
-    assert_eq!(r.pdf.unwrap().geometry.len(), 1);
+    // Outer iWork report must not leak inner PDF analysis or PDF-only v3 fields.
+    assert!(r.pdf.is_none());
     assert!(r.text.chars <= 4000);
     assert!(r.derived_preview.unwrap().partial);
+
+    let v3 = glassbox_inspect::extract(
+        &path,
+        &v2_extract_options(glassbox_inspect::reports::NativeSelection::All),
+    )
+    .to_v3(false);
+    let json = serde_json::to_value(&v3).unwrap();
+    assert!(json.get("page_count").is_none());
+    assert!(json.get("pages_needing_ocr").is_none());
+    assert!(
+        v3.content.units[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Native PDF")
+    );
 }
 
 #[test]
@@ -361,20 +378,21 @@ fn iwork_image_preview_retains_provenance_and_preserves_thumbnail_bytes() {
     assert!(r.markdown.content.contains("Partial iWork preview"));
 }
 
-/// Builds a synthetic full-page-scan PDF whose only content is one JPEG
-/// image per page, so native text extraction finds nothing and OCR runs.
-fn scanned_pdf(output: &std::path::Path, text_image: &std::path::Path, pages: usize) {
-    let decoded = image::open(text_image).unwrap().to_rgb8();
-    let (width, height) = (decoded.width(), decoded.height());
+/// Builds a synthetic full-page-scan PDF (no digital text layer) as raw bytes.
+fn scanned_pdf_bytes(pages: usize) -> Vec<u8> {
     let mut jpeg = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(decoded)
+    image::DynamicImage::new_rgb8(64, 64)
         .write_to(&mut jpeg, image::ImageFormat::Jpeg)
         .unwrap();
     let jpeg = jpeg.into_inner();
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         Vec::new(),
-        format!("<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n", jpeg.len()).into_bytes(),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg.len()
+        )
+        .into_bytes(),
     ];
     objects[2].extend_from_slice(&jpeg);
     objects[2].extend_from_slice(b"\nendstream");
@@ -416,7 +434,7 @@ fn scanned_pdf(output: &std::path::Path, text_image: &std::path::Path, pages: us
         )
         .into_bytes(),
     );
-    std::fs::write(output, data).unwrap();
+    data
 }
 
 #[test]
@@ -487,71 +505,220 @@ fn iwork_image_preview_without_ocr_text_is_not_labeled_ocr() {
     assert_ne!(r.markdown.basis, "ocr_text_fallback");
 }
 
+/// Verifies Confirmed B1 and ADR-002 iWork behavior across all three preview topologies:
+/// 1. Raster-only (`QuickLook/Thumbnail.jpg`): thumbnail succeeds; extraction is `unsupported` + `needs_ocr`.
+/// 2. Both-present (`QuickLook/Thumbnail.jpg` + `QuickLook/Preview.pdf`): thumbnail prefers raster
+///    and succeeds; extraction returns usable pure-Rust PDF preview text within bounds.
+/// 3. PDF-only (`QuickLook/Preview.pdf` sole source): thumbnail returns `pdf_thumbnail_unsupported`,
+///    `partial`, leaving absent and pre-existing destinations untouched (SHA-256 unchanged), while
+///    extraction returns usable pure-Rust PDF preview text (or `unsupported` + `needs_ocr` for a
+///    scanned PDF preview) and always omits PDF-only top-level `page_count`/`pages_needing_ocr`.
 #[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn iwork_preview_provenance_follows_the_actual_ocr_outcome() {
-    // LITX-AUD-019: OCR'd embedded image and pure-scan PDF previews are
-    // labeled ocr_text_fallback, never mixed.
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/tests")
-        .join(format!(
-            "iwork-ocr-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-    std::fs::create_dir_all(&directory).unwrap();
-    let rendered = directory.join("text.png");
-    let pdf = inspect(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(rendered.clone()),
-            thumbnail_max_edge: 1200,
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert!(pdf.errors.is_empty(), "{:?}", pdf.errors);
-    let image_path = archive(
+fn iwork_b1_thumbnail_preference_and_adr002_preview_extraction_boundaries() {
+    use glassbox_inspect::reports::{
+        Completeness, ContentOrigin, DiagnosticSeverity, DiagnosticStage,
+        InspectOptions as MetadataInspectOptions, NativeSelection, NativeUnit, OperationStatus,
+        ThumbnailOptions,
+    };
+    use sha2::{Digest, Sha256};
+
+    let sha256 = |bytes: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        format!("{:x}", h.finalize())
+    };
+
+    let mut jpg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(160, 120)
+        .write_to(&mut jpg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let jpg_bytes = jpg.into_inner();
+    let digital_pdf_bytes = std::fs::read(fixture("native.pdf")).unwrap();
+    let scanned_pdf = scanned_pdf_bytes(2);
+
+    // 1. Raster-only iWork (`QuickLook/Thumbnail.jpg`): thumbnail writes; extract -> unsupported + needs_ocr.
+    let raster_only = archive(
         "pages",
-        &[("preview.png", &std::fs::read(&rendered).unwrap())],
+        &[
+            ("Index/Document.iwa", b"NOT_DECODED"),
+            ("QuickLook/Thumbnail.jpg", &jpg_bytes),
+        ],
     );
-    let image = inspect(
-        &image_path,
-        &InspectOptions {
-            identify: true,
-            ..Default::default()
+    let thumb_raster = raster_only.with_extension("thumb.png");
+    let insp_raster = glassbox_inspect::inspect(
+        &raster_only,
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: thumb_raster.clone(),
+                max_edge: 128,
+            }),
+            ..MetadataInspectOptions::default()
         },
     );
-    assert!(
-        image.text.content.contains("Native PDF"),
-        "{:?}",
-        image.errors
-    );
-    assert_eq!(image.markdown.basis, "ocr_text_fallback");
-    let scanned = directory.join("scanned.pdf");
-    scanned_pdf(&scanned, &rendered, 2);
-    let pdf_path = archive(
+    assert_eq!(insp_raster.metadata.status, OperationStatus::Complete);
+    assert_eq!(insp_raster.metadata.artifacts.len(), 1);
+    assert!(thumb_raster.is_file());
+
+    let ext_raster =
+        glassbox_inspect::extract(&raster_only, &v2_extract_options(NativeSelection::All));
+    assert_eq!(ext_raster.status, OperationStatus::Unsupported);
+    assert_eq!(ext_raster.completeness, Completeness::Unavailable);
+    assert!(ext_raster.content.units.is_empty());
+    assert_eq!(ext_raster.pdf_page_count(), None);
+    assert_eq!(ext_raster.pdf_pages_needing_ocr(), None);
+    assert!(ext_raster.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+            && d.message.contains("embedded preview")
+    }));
+
+    // 2. Both-present iWork (`QuickLook/Thumbnail.jpg` + `QuickLook/Preview.pdf`):
+    //    prefers raster thumbnail AND extracts pure-Rust PDF preview text without PDF-only fields.
+    let both_present = archive(
         "key",
         &[
             ("Index/Document.iwa", b"NOT_DECODED"),
-            ("QuickLook/Preview.pdf", &std::fs::read(&scanned).unwrap()),
+            ("QuickLook/Thumbnail.jpg", &jpg_bytes),
+            ("QuickLook/Preview.pdf", &digital_pdf_bytes),
         ],
     );
-    let preview = inspect(
-        &pdf_path,
-        &InspectOptions {
-            identify: true,
-            ..Default::default()
+    let thumb_both = both_present.with_extension("thumb.png");
+    let insp_both = glassbox_inspect::inspect(
+        &both_present,
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: thumb_both.clone(),
+                max_edge: 128,
+            }),
+            ..MetadataInspectOptions::default()
         },
     );
+    assert_eq!(insp_both.metadata.status, OperationStatus::Complete);
+    assert_eq!(insp_both.metadata.artifacts.len(), 1);
+    assert!(thumb_both.is_file());
     assert!(
-        preview.text.content.contains("Native PDF"),
-        "{:?}",
-        preview.errors
+        !insp_both
+            .metadata
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "pdf_thumbnail_unsupported")
     );
-    assert_eq!(preview.markdown.basis, "ocr_text_fallback");
+
+    let ext_both =
+        glassbox_inspect::extract(&both_present, &v2_extract_options(NativeSelection::All));
+    assert_eq!(ext_both.status, OperationStatus::Partial);
+    assert_eq!(ext_both.content.units.len(), 1);
+    assert_eq!(ext_both.content.units[0].unit, NativeUnit::DatasetPreview);
+    assert_eq!(
+        ext_both.content.units[0].provenance[0].origin,
+        ContentOrigin::DerivedPreview
+    );
+    assert!(
+        ext_both.content.units[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Native PDF")
+    );
+    let ext_both_v3_json = serde_json::to_value(ext_both.to_v3(false)).unwrap();
+    assert!(ext_both_v3_json.get("page_count").is_none());
+    assert!(ext_both_v3_json.get("pages_needing_ocr").is_none());
+
+    // 3. PDF-only iWork (`QuickLook/Preview.pdf` sole source):
+    //    inspect --thumbnail -> pdf_thumbnail_unsupported, partial, destination untouched (absent & existing).
+    let pdf_only = archive(
+        "pages",
+        &[
+            ("Index/Document.iwa", b"NOT_DECODED"),
+            ("QuickLook/Preview.pdf", &digital_pdf_bytes),
+        ],
+    );
+    let absent_dest = pdf_only.with_extension("absent.png");
+    let insp_pdf_absent = glassbox_inspect::inspect(
+        &pdf_only,
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: absent_dest.clone(),
+                max_edge: 128,
+            }),
+            ..MetadataInspectOptions::default()
+        },
+    );
+    assert_eq!(insp_pdf_absent.metadata.status, OperationStatus::Partial);
+    assert!(insp_pdf_absent.metadata.artifacts.is_empty());
+    assert!(!absent_dest.exists());
+    assert!(insp_pdf_absent.metadata.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Thumbnail
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "pdf_thumbnail_unsupported"
+            && d.message.contains("glassbox screenshot")
+    }));
+
+    let sentinel_dest = pdf_only.with_extension("sentinel.png");
+    let sentinel_payload = b"IWORK_B1_SENTINEL_MUST_NOT_CHANGE";
+    std::fs::write(&sentinel_dest, sentinel_payload).unwrap();
+    let expected_hash = sha256(sentinel_payload);
+    let insp_pdf_existing = glassbox_inspect::inspect(
+        &pdf_only,
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: sentinel_dest.clone(),
+                max_edge: 128,
+            }),
+            ..MetadataInspectOptions::default()
+        },
+    );
+    assert_eq!(insp_pdf_existing.metadata.status, OperationStatus::Partial);
+    assert!(insp_pdf_existing.metadata.artifacts.is_empty());
+    assert_eq!(
+        sha256(&std::fs::read(&sentinel_dest).unwrap()),
+        expected_hash
+    );
+    assert!(insp_pdf_existing.metadata.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Thumbnail
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "pdf_thumbnail_unsupported"
+    }));
+
+    // PDF-only iWork extraction still returns usable pure-Rust PDF preview text within preview bounds.
+    let ext_pdf_only =
+        glassbox_inspect::extract(&pdf_only, &v2_extract_options(NativeSelection::All));
+    assert_eq!(ext_pdf_only.status, OperationStatus::Partial);
+    assert_eq!(ext_pdf_only.content.units.len(), 1);
+    assert!(
+        ext_pdf_only.content.units[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Native PDF")
+    );
+    assert_eq!(ext_pdf_only.pdf_page_count(), None);
+    assert_eq!(ext_pdf_only.pdf_pages_needing_ocr(), None);
+
+    // Scanned PDF-only iWork preview -> unsupported + unavailable + needs_ocr pointing to embedded preview.
+    let scanned_pdf_iwork = archive(
+        "key",
+        &[
+            ("Index/Document.iwa", b"NOT_DECODED"),
+            ("QuickLook/Preview.pdf", &scanned_pdf),
+        ],
+    );
+    let ext_scanned_iwork = glassbox_inspect::extract(
+        &scanned_pdf_iwork,
+        &v2_extract_options(NativeSelection::All),
+    );
+    assert_eq!(ext_scanned_iwork.status, OperationStatus::Unsupported);
+    assert_eq!(ext_scanned_iwork.completeness, Completeness::Unavailable);
+    assert!(ext_scanned_iwork.content.units.is_empty());
+    assert_eq!(ext_scanned_iwork.pdf_page_count(), None);
+    assert_eq!(ext_scanned_iwork.pdf_pages_needing_ocr(), None);
+    assert!(ext_scanned_iwork.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+            && d.message.contains("embedded preview")
+    }));
 }
 
 #[test]
@@ -785,4 +952,210 @@ fn spoofed_docx_named_pages_short_circuits_before_iwork_reader() {
         "unexpected specialized archive error: {:?}",
         report.errors
     );
+}
+
+/// Verifies V-PWA-02/04 iWork embedded PDF preview bounds across native and byte transports:
+/// intact text extracts cleanly without retention/budget warnings, partial and clip-to-empty
+/// bounds emit a visible `partial` + `safety_limit` `DatasetPreview` outcome (NEVER `needs_ocr`),
+/// and true scanned previews still emit `unsupported` + `needs_ocr`.
+#[test]
+fn iwork_pdf_preview_clipping_preserves_bounded_partial_outcome_and_never_falsely_emits_needs_ocr()
+{
+    use glassbox_inspect::reports::{
+        Completeness, DiagnosticSeverity, DiagnosticStage, ExtractOptions, NativeSelection,
+        NativeUnit, OmissionStatus, OperationStatus,
+    };
+    use glassbox_inspect::{ByteExtractOptions, extract, extract_bytes};
+
+    let digital_pdf = std::fs::read(fixture("native.pdf")).unwrap();
+    let digital_path = archive(
+        "pages",
+        &[
+            ("Index/Document.iwa", b"NOT_DECODED"),
+            ("QuickLook/Preview.pdf", &digital_pdf),
+        ],
+    );
+    let digital_bytes = std::fs::read(&digital_path).unwrap();
+
+    // 1. Intact digital preview: clean DatasetPreview without retention/budget/OCR warnings.
+    for (transport, rep) in [
+        ("native", extract(&digital_path, &ExtractOptions::default())),
+        (
+            "bytes",
+            extract_bytes(
+                &digital_bytes,
+                "sample.pages",
+                &ByteExtractOptions::default(),
+            )
+            .report,
+        ),
+    ] {
+        assert_eq!(rep.status, OperationStatus::Partial, "{transport}");
+        assert_eq!(
+            rep.selection.unit,
+            NativeUnit::DatasetPreview,
+            "{transport}"
+        );
+        assert_eq!(rep.content.units.len(), 1, "{transport}");
+        assert!(
+            rep.content.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Native PDF"),
+            "{transport}"
+        );
+        assert!(
+            !rep.diagnostics.iter().any(|d| matches!(
+                d.code.as_str(),
+                "pdf_gfm_retention_limit" | "content_limit" | "needs_ocr"
+            )),
+            "{transport}: {:?}",
+            rep.diagnostics
+        );
+        let v3 = serde_json::to_value(rep.to_v3(false)).unwrap();
+        assert!(v3.get("page_count").is_none(), "{transport}");
+        assert!(v3.get("pages_needing_ocr").is_none(), "{transport}");
+    }
+
+    // 2. Partial character clip (max_chars = 10): keeps DatasetPreview + SafetyLimit + warning.
+    let partial_opts = ExtractOptions {
+        selection: NativeSelection::All,
+        max_chars: 10,
+        ..ExtractOptions::default()
+    };
+    let partial_byte_opts = ByteExtractOptions {
+        selection: NativeSelection::All,
+        max_chars: 10,
+        ..ByteExtractOptions::default()
+    };
+    for (transport, rep) in [
+        ("native", extract(&digital_path, &partial_opts)),
+        (
+            "bytes",
+            extract_bytes(&digital_bytes, "sample.pages", &partial_byte_opts).report,
+        ),
+    ] {
+        assert_eq!(rep.status, OperationStatus::Partial, "{transport}");
+        assert_eq!(rep.completeness, Completeness::Partial, "{transport}");
+        assert_eq!(
+            rep.selection.omitted,
+            OmissionStatus::SafetyLimit,
+            "{transport}"
+        );
+        assert_eq!(rep.content.units.len(), 1, "{transport}");
+        assert_eq!(
+            rep.content.units[0].unit,
+            NativeUnit::DatasetPreview,
+            "{transport}"
+        );
+        let text = rep.content.units[0].text.as_deref().unwrap_or("");
+        assert!(
+            !text.is_empty() && text.chars().count() <= 10,
+            "{transport}: {text:?}"
+        );
+        assert!(
+            rep.diagnostics.iter().any(|d| {
+                d.stage == DiagnosticStage::Extraction
+                    && d.severity == DiagnosticSeverity::Warning
+                    && d.code == "content_limit"
+                    && d.unit_index == Some(1)
+            }),
+            "{transport}: {:?}",
+            rep.diagnostics
+        );
+        assert!(
+            !rep.diagnostics.iter().any(|d| d.code == "needs_ocr"),
+            "{transport}: clipped preview must not emit needs_ocr"
+        );
+    }
+
+    // 3. Clipping removing EVERY retained fragment (max_chars = 0): STILL Partial + SafetyLimit
+    //    + DatasetPreview(text: Some("")), NEVER Unsupported / needs_ocr.
+    let zero_opts = ExtractOptions {
+        selection: NativeSelection::All,
+        max_chars: 0,
+        ..ExtractOptions::default()
+    };
+    let zero_byte_opts = ByteExtractOptions {
+        selection: NativeSelection::All,
+        max_chars: 0,
+        ..ByteExtractOptions::default()
+    };
+    for (transport, rep) in [
+        ("native", extract(&digital_path, &zero_opts)),
+        (
+            "bytes",
+            extract_bytes(&digital_bytes, "sample.pages", &zero_byte_opts).report,
+        ),
+    ] {
+        assert_eq!(rep.status, OperationStatus::Partial, "{transport}");
+        assert_eq!(rep.completeness, Completeness::Partial, "{transport}");
+        assert_eq!(
+            rep.selection.omitted,
+            OmissionStatus::SafetyLimit,
+            "{transport}"
+        );
+        assert_eq!(rep.content.units.len(), 1, "{transport}");
+        assert_eq!(
+            rep.content.units[0].unit,
+            NativeUnit::DatasetPreview,
+            "{transport}"
+        );
+        assert_eq!(
+            rep.content.units[0].text.as_deref(),
+            Some(""),
+            "{transport}"
+        );
+        assert!(
+            rep.diagnostics.iter().any(|d| {
+                d.stage == DiagnosticStage::Extraction
+                    && d.severity == DiagnosticSeverity::Warning
+                    && d.code == "content_limit"
+                    && d.unit_index == Some(1)
+            }),
+            "{transport}: {:?}",
+            rep.diagnostics
+        );
+        assert!(
+            !rep.diagnostics.iter().any(|d| d.code == "needs_ocr"),
+            "{transport}: clip-to-empty preview must not emit needs_ocr"
+        );
+    }
+
+    // 4. Scanned PDF preview fallback still emits Unsupported + Unavailable + needs_ocr.
+    let scanned_pdf = scanned_pdf_bytes(1);
+    let scanned_path = archive(
+        "pages",
+        &[
+            ("Index/Document.iwa", b"NOT_DECODED"),
+            ("QuickLook/Preview.pdf", &scanned_pdf),
+        ],
+    );
+    let scanned_bytes = std::fs::read(&scanned_path).unwrap();
+    for (transport, rep) in [
+        ("native", extract(&scanned_path, &ExtractOptions::default())),
+        (
+            "bytes",
+            extract_bytes(
+                &scanned_bytes,
+                "scanned.pages",
+                &ByteExtractOptions::default(),
+            )
+            .report,
+        ),
+    ] {
+        assert_eq!(rep.status, OperationStatus::Unsupported, "{transport}");
+        assert_eq!(rep.completeness, Completeness::Unavailable, "{transport}");
+        assert!(rep.content.units.is_empty(), "{transport}");
+        assert!(
+            rep.diagnostics.iter().any(|d| {
+                d.stage == DiagnosticStage::Ocr
+                    && d.severity == DiagnosticSeverity::Warning
+                    && d.code == "needs_ocr"
+            }),
+            "{transport}: {:?}",
+            rep.diagnostics
+        );
+    }
 }

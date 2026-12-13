@@ -274,6 +274,12 @@ fn gb_aud_12_iwork_pages_preview_emits_single_bounded_derived_preview_unit() {
     assert_eq!(report.completeness, Completeness::Partial);
     assert_eq!(report.status, OperationStatus::Partial);
     assert_eq!(report.metadata.status, OperationStatus::Complete);
+    // Outer iWork reports MUST omit PDF-only top-level page_count and pages_needing_ocr.
+    assert_eq!(report.pdf_page_count(), None);
+    assert_eq!(report.pdf_pages_needing_ocr(), None);
+    let v3_json = serde_json::to_value(report.to_v3(false)).unwrap();
+    assert!(v3_json.get("page_count").is_none());
+    assert!(v3_json.get("pages_needing_ocr").is_none());
 }
 
 /// GB-AUD-13: DOCX extraction traverses `<w:sdt>/<w:sdtContent>`, `<w:ins>`,

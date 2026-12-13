@@ -3,10 +3,12 @@
 //! Responsibility: Verify native-unit selection, independent content, limits, and coverage across readers.
 
 use glassbox_inspect::reports::{
-    Completeness, ExtractOptions, ExtractReport, NativeRange, NativeSelection, OcrOptions,
-    OmissionStatus, OperationStatus,
+    Completeness, ContentUnitStatus, DiagnosticSeverity, DiagnosticStage, ExtractOptions,
+    ExtractReport, NativeRange, NativeSelection, OcrOptions, OmissionStatus, OperationStatus,
 };
-use glassbox_inspect::{InspectOptions, extract, extract_transitional, selection::parse_pages};
+use glassbox_inspect::{
+    ByteExtractOptions, extract, extract_bytes, extract_output, selection::parse_pages,
+};
 use std::path::{Path, PathBuf};
 
 /// Returns a checked-in fixture without reading or mutating its contents.
@@ -63,70 +65,69 @@ fn input(label: &str, name: &str, contents: &str) -> PathBuf {
     path
 }
 
-/// Creates a one-page image-only PDF from the checked-in text raster.
-///
-/// Accepts a test-owned output path. Returns unit after writing a minimal PDF
-/// with a JPEG XObject and checked cross-reference offsets. Image encoding and
-/// filesystem failures panic; no source fixture is modified.
-fn scanned_pdf(path: &Path) {
-    let raster = path.with_extension("png");
-    let rendered = extract_transitional(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(raster.clone()),
-            thumbnail_max_edge: 800,
-            max_units: 0,
-            ..InspectOptions::default()
-        },
-    );
-    assert!(rendered.errors.is_empty(), "{:?}", rendered.errors);
-    let image = image::open(raster).unwrap().to_rgb8();
-    let (width, height) = image.dimensions();
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
-        .encode_image(&image)
-        .unwrap();
-    let stream = |body: &[u8]| {
-        let mut value = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
-        value.extend_from_slice(body);
-        value.extend_from_slice(b"\nendstream");
-        value
-    };
-    let objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 640 400] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
-        stream(b"q 640 0 0 400 0 0 cm /Im1 Do Q"),
-        {
-            let mut object = format!("<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n", jpeg.len()).into_bytes();
-            object.extend_from_slice(&jpeg);
-            object.extend_from_slice(b"\nendstream");
-            object
-        },
-    ];
-    let mut pdf = b"%PDF-1.7\n".to_vec();
-    let mut offsets = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
+/// Builds a deterministic multi-page digital PDF from per-page Helvetica text lines.
+fn build_digital_pdf(pages: &[&[&str]]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets: Vec<usize> = vec![0];
+    let mut push_obj = |body: &[u8]| -> usize {
+        let num = offsets.len();
         offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
         pdf.extend_from_slice(b"\nendobj\n");
+        num
+    };
+    let _catalog = push_obj(b"<< /Type /Catalog /Pages 2 0 R >>");
+    let mut kids = Vec::new();
+    let mut next_obj = 4usize;
+    let mut content_ids = Vec::new();
+    for _ in pages {
+        kids.push(format!("{next_obj} 0 R"));
+        content_ids.push(next_obj + 1);
+        next_obj += 2;
+    }
+    let _pages = push_obj(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} /MediaBox [0 0 600 800] >>",
+            kids.join(" "),
+            pages.len()
+        )
+        .as_bytes(),
+    );
+    let _font = push_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (idx, lines) in pages.iter().enumerate() {
+        let cid = content_ids[idx];
+        let _page = push_obj(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents {cid} 0 R >>"
+            )
+            .as_bytes(),
+        );
+        let mut body = String::new();
+        for (line_idx, line) in lines.iter().enumerate() {
+            let y = 740_i32 - (line_idx as i32 * 22);
+            let escaped = line
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            body.push_str(&format!("BT /F1 12 Tf 50 {y} Td ({escaped}) Tj ET\n"));
+        }
+        let stream = format!("<< /Length {} >>\nstream\n{body}endstream", body.len());
+        let _content = push_obj(stream.as_bytes());
     }
     let xref = pdf.len();
-    pdf.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for offset in offsets {
-        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
         format!(
             "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            objects.len() + 1
+            offsets.len()
         )
         .as_bytes(),
     );
-    std::fs::write(path, pdf).unwrap();
+    pdf
 }
 /// Verifies bare text extraction returns every logical line, including a final unterminated line.
 #[test]
@@ -331,13 +332,18 @@ fn open_document_blocks_and_slides_match_native_oracles() {
     );
 }
 
-/// Verifies PDF selection extracts physical pages and preserves native page text.
+/// Verifies PDF selection extracts physical pages, distinguishes digital pages from scanned
+/// OCR-needed slots (`native.pdf` has digital page 1 and scanned page 2), and keeps clean slices complete.
 #[test]
 fn pdf_ranges_select_physical_pages() {
     let full = selected("native.pdf", NativeSelection::All);
-    assert_eq!(full.status, OperationStatus::Complete);
+    assert_eq!(full.status, OperationStatus::Partial);
+    assert_eq!(full.completeness, Completeness::Partial);
     assert_eq!(full.metadata.status, OperationStatus::Complete);
     assert_eq!(full.selection.available.value, Some(2));
+    assert_eq!(full.selection.returned_indices, [1, 2]);
+    assert_eq!(full.pdf_page_count(), Some(2));
+    assert_eq!(full.pdf_pages_needing_ocr(), Some(vec![2]));
     assert!(
         full.content.units[0]
             .text
@@ -345,11 +351,48 @@ fn pdf_ranges_select_physical_pages() {
             .unwrap()
             .contains("Native PDF evidence")
     );
+    assert_eq!(full.content.units[1].unit_index, 2);
+    assert_eq!(
+        full.content.units[1].status,
+        Some(ContentUnitStatus::OcrNeeded)
+    );
+    assert_eq!(full.content.units[1].text, None);
+    assert!(full.content.units[1].provenance.is_empty());
 
+    // Selecting clean digital page 1 only -> complete with partial source coverage and empty OCR list.
+    let first = selected("native.pdf", parse_pages("1-1").unwrap());
+    assert_eq!(first.status, OperationStatus::Complete);
+    assert_eq!(first.completeness, Completeness::Partial);
+    assert_eq!(first.selection.returned_indices, [1]);
+    assert_eq!(first.pdf_page_count(), Some(2));
+    assert_eq!(first.pdf_pages_needing_ocr(), Some(vec![]));
+    assert!(
+        first.content.units[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Native PDF evidence")
+    );
+
+    // Selecting scanned page 2 only -> partial with retained physical ordinal 2 and needs_ocr warning.
     let second = selected("native.pdf", parse_pages("2-2").unwrap());
+    assert_eq!(second.status, OperationStatus::Partial);
+    assert_eq!(second.completeness, Completeness::Partial);
     assert_eq!(second.selection.returned_indices, [2]);
+    assert_eq!(second.pdf_page_count(), Some(2));
+    assert_eq!(second.pdf_pages_needing_ocr(), Some(vec![2]));
     assert_eq!(second.content.units.len(), 1);
     assert_eq!(second.content.units[0].unit_index, 2);
+    assert_eq!(
+        second.content.units[0].status,
+        Some(ContentUnitStatus::OcrNeeded)
+    );
+    assert!(second.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+            && d.unit_index == Some(2)
+    }));
 }
 
 /// Verifies CSV/TSV remains a bounded preview with selectable dataset rows.
@@ -393,32 +436,142 @@ fn worksheet_previews_are_not_empty_or_flattened_across_sheets() {
         );
     }
 }
-/// Verifies the public stage OCR recipe emits native-layout OCR provenance.
-///
-/// Runs only with a local English Tesseract model. The scanned page must contain
-/// its independent raster text and OCR engine plus 3072-pixel provenance.
+/// Verifies PDF selection edge cases: repeated/overlapping ranges deduplicated in ascending
+/// physical order, first-N saturation beyond document total, explicit out-of-range failure,
+/// and `max_chars` / `max_tokens` closing rich PDF structures cleanly (`V-PWA-02`).
 #[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn public_pdf_ocr_emits_native_layout_provenance() {
-    let directory = input("ocr", "placeholder.txt", "")
+fn pdf_selection_overlapping_ranges_saturation_out_of_range_and_clean_budget_closure() {
+    let pdf_bytes = build_digital_pdf(&[
+        &[
+            "Page One Summary",
+            "- Bullet item alpha",
+            "- Bullet item beta",
+        ],
+        &["Page Two Metrics", "Metric Value", "North 100", "South 200"],
+        &[
+            "Page Three Notes",
+            "Third page closing paragraph with multiple words.",
+        ],
+        &["Page Four Appendix", "Fourth page reference text."],
+        &["Page Five Final", "Fifth page verified ending."],
+    ]);
+    let dir = input("pdf-sel-edge", "placeholder.txt", "")
         .parent()
         .unwrap()
         .to_path_buf();
-    let path = directory.join("scan.pdf");
-    scanned_pdf(&path);
-    let report = extract(&path, &ExtractOptions::default());
-    assert_eq!(report.status, OperationStatus::Complete);
-    assert_eq!(report.metadata.status, OperationStatus::Complete);
-    let scanned = &report.content.units[0];
-    assert!(
-        scanned.text.as_deref().unwrap().contains("Native PDF"),
-        "{:?}",
-        report.content.units
+    let pdf_path = dir.join("five_digital.pdf");
+    std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    // 1. Repeated and overlapping ranges deduplicate in ascending physical order.
+    let overlap = extract(&pdf_path, &options(parse_pages("3-4,1-2,2-3,4").unwrap()));
+    assert_eq!(overlap.status, OperationStatus::Complete);
+    assert_eq!(overlap.completeness, Completeness::Partial);
+    assert_eq!(overlap.selection.returned_indices, [1, 2, 3, 4]);
+    assert_eq!(overlap.selection.omitted, OmissionStatus::Selection);
+    assert_eq!(overlap.pdf_page_count(), Some(5));
+    assert_eq!(overlap.pdf_pages_needing_ocr(), Some(vec![]));
+    assert_eq!(overlap.content.units.len(), 4);
+    assert_eq!(
+        overlap
+            .content
+            .units
+            .iter()
+            .map(|u| u.unit_index)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
     );
-    assert!(scanned.provenance.iter().any(|provenance| {
-        provenance
-            .ocr
-            .as_ref()
-            .is_some_and(|ocr| ocr.engine == "tesseract" && ocr.raster_long_edge == Some(3072))
-    }));
+
+    // 2. First-N saturation past verified page count returns all 5 pages with OmissionStatus::None.
+    let saturated = extract(&pdf_path, &options(parse_pages("99").unwrap()));
+    assert_eq!(saturated.status, OperationStatus::Complete);
+    assert_eq!(saturated.completeness, Completeness::Exact);
+    assert_eq!(saturated.selection.returned_indices, [1, 2, 3, 4, 5]);
+    assert_eq!(saturated.selection.omitted, OmissionStatus::None);
+    assert_eq!(saturated.pdf_page_count(), Some(5));
+    assert_eq!(saturated.pdf_pages_needing_ocr(), Some(vec![]));
+
+    // 3. Explicit out-of-range selection fails clearly and omits PDF top-level fields.
+    let oor = extract(&pdf_path, &options(parse_pages("6-7").unwrap()));
+    assert_eq!(oor.status, OperationStatus::Failed);
+    assert_eq!(oor.metadata.status, OperationStatus::Complete);
+    assert_eq!(oor.completeness, Completeness::Unavailable);
+    assert!(oor.content.units.is_empty());
+    assert_eq!(oor.pdf_page_count(), None);
+    assert_eq!(oor.pdf_pages_needing_ocr(), None);
+    assert!(
+        oor.diagnostics
+            .iter()
+            .any(|d| d.stage == DiagnosticStage::Selection)
+    );
+
+    // 4. `max_chars` and `max_tokens` truncate retained structures cleanly before rendering
+    //    Markdown and plain text (balanced fences, balanced brackets, no broken pipe rows).
+    let capped_chars = extract_output(
+        &pdf_path,
+        &ExtractOptions {
+            max_chars: 45,
+            ..options(NativeSelection::All)
+        },
+    );
+    assert_eq!(capped_chars.report.status, OperationStatus::Partial);
+    assert_eq!(
+        capped_chars.report.selection.omitted,
+        OmissionStatus::SafetyLimit
+    );
+    let md_chars = capped_chars.render_markdown_full(true, true);
+    let total_plain_chars: usize = capped_chars
+        .report
+        .content
+        .units
+        .iter()
+        .filter_map(|u| u.text.as_deref())
+        .map(|s| s.chars().count())
+        .sum();
+    assert!(
+        total_plain_chars <= 45,
+        "plain chars exceeded 45: {total_plain_chars}"
+    );
+    assert_eq!(
+        md_chars.matches("```").count() % 2,
+        0,
+        "unclosed code fence under max_chars:\n{md_chars}"
+    );
+
+    let capped_tokens = extract_bytes(
+        &pdf_bytes,
+        "five_digital.pdf",
+        &ByteExtractOptions {
+            max_tokens: Some(8),
+            ..ByteExtractOptions::default()
+        },
+    );
+    assert_eq!(capped_tokens.report.status, OperationStatus::Partial);
+    assert_eq!(
+        capped_tokens.report.selection.omitted,
+        OmissionStatus::SafetyLimit
+    );
+    let total_words: usize = capped_tokens
+        .report
+        .content
+        .units
+        .iter()
+        .filter_map(|u| u.text.as_deref())
+        .map(|s| s.split_whitespace().count())
+        .sum();
+    assert!(total_words <= 8, "plain words exceeded 8: {total_words}");
+    let md_tokens = capped_tokens.render_markdown_full(true, true);
+    assert_eq!(
+        md_tokens.matches("```").count() % 2,
+        0,
+        "unclosed code fence under max_tokens:\n{md_tokens}"
+    );
+    // Every GFM table row (if any rendered) must remain properly closed with `|`.
+    for line in md_tokens.lines().filter(|l| l.starts_with('|')) {
+        assert!(
+            line.ends_with('|'),
+            "unclosed GFM table row under max_tokens: {line:?}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
 }

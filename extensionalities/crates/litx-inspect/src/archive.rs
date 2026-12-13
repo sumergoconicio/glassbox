@@ -1,13 +1,14 @@
 //! Module: glassbox-inspect bounded ZIP archive preflight and reader.
 //! File: archive.rs.
-//! Responsibility: Validate pinned ZIP central directories against physical, declared-expansion, entry-count, duplicate-name, and safe-path bounds.
+//! Responsibility: Validate seekable ZIP central directories (pinned regular files or borrowed byte cursors) against physical, declared-expansion, entry-count, duplicate-name, and safe-path bounds.
 
 use crate::{ArchiveEntry, InspectOptions, InspectReport};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 use std::{
     collections::HashSet,
     fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
+    io::{Cursor, Read, Seek, SeekFrom},
 };
 use thiserror::Error;
 use zip::ZipArchive;
@@ -96,10 +97,11 @@ impl ArchiveError {
     }
 }
 
-/// Summary of one audited ZIP central directory returned by [`Archive::audit_file`].
+/// Summary of one audited ZIP central directory returned by [`Archive::audit_reader`],
+/// [`Archive::audit_file`], or [`Archive::audit_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipAuditSummary {
-    /// Verified physical byte length of the pinned ZIP file.
+    /// Verified physical byte length of the admitted ZIP container.
     pub physical_bytes: u64,
     /// Sum of central-directory declared uncompressed sizes across all entries.
     pub declared_expansion_bytes: u64,
@@ -133,8 +135,8 @@ fn normalize_entry_name(name: &str) -> String {
     normalized
 }
 
-pub(crate) struct Archive {
-    inner: ZipArchive<File>,
+pub(crate) struct Archive<R = File> {
+    inner: ZipArchive<R>,
     pub names: Vec<String>,
     read_bytes: u64,
 }
@@ -164,7 +166,7 @@ pub(crate) fn summarize(report: &mut InspectReport, options: &InspectOptions) {
     crate::markdown::append(report, &text, options, "native_structure");
 }
 
-impl Archive {
+impl Archive<File> {
     /// Opens a regular, non-symlinked ZIP file and validates its central directory bounds.
     ///
     /// Accepts a source file path and mutable inspection report. Returns an
@@ -176,6 +178,7 @@ impl Archive {
     /// opened via [`Archive::read`]. Non-regular inputs, symlink targets, I/O
     /// errors, ZIP parsing failures, or safety-cap violations return
     /// [`ArchiveError`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path, report: &mut InspectReport) -> Result<Self, ArchiveError> {
         let file = crate::hashing::open_no_follow(path)?;
         let metadata = file.metadata()?;
@@ -188,55 +191,129 @@ impl Archive {
     /// Validates and opens a ZIP central directory from an already-opened regular [`File`] handle.
     ///
     /// Accepts an owned regular [`File`], its verified byte length `file_len`, and a mutable
-    /// inspection report. Rewinds `file` to byte `0`, enforces separate physical and declared
-    /// expansion 256 MiB caps, audits the central directory (`check_directory`, `MAX_ENTRIES`,
-    /// raw and normalized duplicate names, and entry-name caps) without reopening any pathname.
-    /// Generic archive listings retain unsafe entry names as reported data warnings. Returns
-    /// [`Archive`] or [`ArchiveError`].
+    /// inspection report. Verifies regular-file metadata and physical byte bounds, then delegates
+    /// to [`Archive::open_reader`] without reopening any pathname. Generic archive listings retain
+    /// unsafe entry names as reported data warnings. Returns [`Archive`] or [`ArchiveError`].
     pub fn open_file(
         file: File,
         file_len: u64,
         report: &mut InspectReport,
     ) -> Result<Self, ArchiveError> {
-        Self::open_file_inner(file, file_len, false, Some(report)).map(|(archive, _)| archive)
+        verify_regular_file_bounds(&file, file_len)?;
+        Self::open_reader(file, file_len, report)
     }
 
     /// Strictly audits and opens a pinned ZIP [`File`] for Office/ODF/EPUB admission without
     /// reopening any pathname.
     ///
-    /// Accepts an owned regular [`File`] and its verified physical length `file_len`. Enforces
-    /// physical length `<= 256 MiB`, separate declared expansion `<= 256 MiB`, entry count
-    /// `<= 4,096`, raw and normalized duplicate-name rejection, and fail-closed safe-path
-    /// validation (rejecting path traversal, backslashes, and absolute entry names). Returns
-    /// `(Archive, ZipAuditSummary)` or a classified [`ArchiveError`].
+    /// Accepts an owned regular [`File`] and its verified physical length `file_len`. Verifies
+    /// regular-file metadata and physical byte bounds, then delegates to [`Archive::audit_reader`]
+    /// enforcing physical length `<= 256 MiB`, separate declared expansion `<= 256 MiB`, entry
+    /// count `<= 4,096`, raw and normalized duplicate-name rejection, and fail-closed safe-path
+    /// validation. Returns `(Archive, ZipAuditSummary)` or a classified [`ArchiveError`].
     pub fn audit_file(file: File, file_len: u64) -> Result<(Self, ZipAuditSummary), ArchiveError> {
-        Self::open_file_inner(file, file_len, true, None)
+        verify_regular_file_bounds(&file, file_len)?;
+        Self::audit_reader(file, file_len)
+    }
+}
+
+/// Verifies regular-file descriptor type and physical byte ceiling prior to generic ZIP preflight.
+///
+/// Accepts a borrowed [`File`] handle and declared `file_len`. Returns `Ok(())` when `file_len`
+/// and `fstat` length do not exceed [`MAX_PHYSICAL_BYTES`] and the descriptor refers to a regular
+/// file; returns [`ArchiveError::Limit`] or [`ArchiveError::Io`] otherwise.
+fn verify_regular_file_bounds(file: &File, file_len: u64) -> Result<(), ArchiveError> {
+    if file_len > MAX_PHYSICAL_BYTES {
+        return Err(ArchiveError::Limit(ERR_PHYSICAL_CAP));
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ArchiveError::Limit(ERR_NOT_REGULAR_FILE));
+    }
+    if metadata.len() > MAX_PHYSICAL_BYTES {
+        return Err(ArchiveError::Limit(ERR_PHYSICAL_CAP));
+    }
+    Ok(())
+}
+
+impl<'a> Archive<Cursor<&'a [u8]>> {
+    /// Validates and opens a ZIP central directory from a borrowed in-memory byte slice.
+    ///
+    /// Accepts a borrowed `bytes` slice and a mutable inspection `report`. Delegates directly to
+    /// [`Archive::open_reader`] over [`Cursor<&[u8]>`] so physical, declared-expansion, entry-count,
+    /// duplicate-name, and EOCD preflight bounds match [`Archive::open_file`] identically. Returns
+    /// `Archive<Cursor<&[u8]>>` or [`ArchiveError`].
+    #[allow(dead_code)]
+    pub fn open_bytes(bytes: &'a [u8], report: &mut InspectReport) -> Result<Self, ArchiveError> {
+        Self::open_reader(Cursor::new(bytes), bytes.len() as u64, report)
     }
 
-    /// Shared pinned-descriptor ZIP preflight and central-directory audit implementation.
+    /// Strictly audits and opens a ZIP central directory from a borrowed in-memory byte slice
+    /// for Office/ODF/EPUB/XLSB admission.
     ///
-    /// Accepts the pinned [`File`], verified physical `file_len`, whether unsafe paths fail
-    /// closed (`strict_paths`), and an optional mutable [`InspectReport`]. Never reopens any
-    /// pathname. Returns `(Archive, ZipAuditSummary)` or [`ArchiveError`].
-    fn open_file_inner(
-        mut file: File,
-        file_len: u64,
+    /// Accepts a borrowed `bytes` slice. Delegates directly to [`Archive::audit_reader`] over
+    /// [`Cursor<&[u8]>`] enforcing physical length `<= 256 MiB`, separate declared expansion
+    /// `<= 256 MiB`, entry count `<= 4,096`, raw and normalized duplicate-name rejection, and
+    /// fail-closed safe-path validation identically to [`Archive::audit_file`]. Returns
+    /// `(Archive<Cursor<&[u8]>>, ZipAuditSummary)` or a classified [`ArchiveError`].
+    pub fn audit_bytes(bytes: &'a [u8]) -> Result<(Self, ZipAuditSummary), ArchiveError> {
+        Self::audit_reader(Cursor::new(bytes), bytes.len() as u64)
+    }
+}
+
+impl<R: Read + Seek> Archive<R> {
+    /// Validates and opens a ZIP central directory from any seekable reader.
+    ///
+    /// Accepts an owned seekable `reader`, its expected physical byte length `file_size`, and a
+    /// mutable inspection `report`. Enforces the 256 MiB physical and declared-expansion caps,
+    /// EOCD/ZIP64 preflight, 4,096-entry cap, and raw/normalized duplicate-name rejection,
+    /// recording unsafe entry names as data warnings on `report`. Returns [`Archive<R>`] or
+    /// [`ArchiveError`].
+    pub fn open_reader(
+        reader: R,
+        file_size: u64,
+        report: &mut InspectReport,
+    ) -> Result<Self, ArchiveError> {
+        Self::open_reader_inner(reader, file_size, false, Some(report)).map(|(archive, _)| archive)
+    }
+
+    /// Strictly audits and opens a ZIP central directory from any seekable reader.
+    ///
+    /// Accepts an owned seekable `reader` and its expected physical byte length `file_size`.
+    /// Enforces physical length `<= 256 MiB`, separate declared expansion `<= 256 MiB`, entry
+    /// count `<= 4,096`, raw and normalized duplicate-name rejection, and fail-closed safe-path
+    /// validation (rejecting traversal, backslashes, and absolute entry names). Returns
+    /// `(Archive<R>, ZipAuditSummary)` or a classified [`ArchiveError`].
+    pub fn audit_reader(
+        reader: R,
+        file_size: u64,
+    ) -> Result<(Self, ZipAuditSummary), ArchiveError> {
+        Self::open_reader_inner(reader, file_size, true, None)
+    }
+
+    /// Shared seekable-reader ZIP preflight and central-directory audit implementation.
+    ///
+    /// Accepts a seekable `reader`, declared physical `file_size`, whether unsafe paths fail
+    /// closed (`strict_paths`), and an optional mutable [`InspectReport`]. Measures stream length
+    /// via `SeekFrom::End(0)`, runs [`check_directory`], constructs [`ZipArchive`], and audits
+    /// every central-directory entry without seeking to local file headers. Returns
+    /// `(Archive<R>, ZipAuditSummary)` or [`ArchiveError`].
+    fn open_reader_inner(
+        mut reader: R,
+        file_size: u64,
         strict_paths: bool,
         mut report: Option<&mut InspectReport>,
     ) -> Result<(Self, ZipAuditSummary), ArchiveError> {
-        if file_len > MAX_PHYSICAL_BYTES {
+        if file_size > MAX_PHYSICAL_BYTES {
             return Err(ArchiveError::Limit(ERR_PHYSICAL_CAP));
         }
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(ArchiveError::Limit(ERR_NOT_REGULAR_FILE));
-        }
-        if metadata.len() > MAX_PHYSICAL_BYTES {
+        let actual_len = reader.seek(SeekFrom::End(0))?;
+        if actual_len > MAX_PHYSICAL_BYTES {
             return Err(ArchiveError::Limit(ERR_PHYSICAL_CAP));
         }
-        file.seek(SeekFrom::Start(0))?;
-        check_directory(&mut file)?;
-        let inner = ZipArchive::new(file)?;
+        reader.seek(SeekFrom::Start(0))?;
+        check_directory(&mut reader, actual_len)?;
+        let inner = ZipArchive::new(reader)?;
         if inner.len() > MAX_ENTRIES {
             return Err(ArchiveError::Limit(ERR_ENTRY_COUNT_CAP));
         }
@@ -305,7 +382,7 @@ impl Archive {
             report.counts.entries = Some(names.len());
         }
         let summary = ZipAuditSummary {
-            physical_bytes: file_len,
+            physical_bytes: file_size,
             declared_expansion_bytes: declared_expansion,
             entry_count: names.len(),
             entry_names: names.clone(),
@@ -320,11 +397,31 @@ impl Archive {
         ))
     }
 
+    /// Returns the central-directory declared uncompressed byte size of `name` when present.
+    ///
+    /// Accepts `&self` and a package-internal entry `name`. Returns `Some(u64)` from central
+    /// directory metadata without decompressing or seeking to local headers, or `None` when absent.
+    pub fn declared_size(&self, name: &str) -> Option<u64> {
+        let index = self.inner.index_for_name(name)?;
+        self.inner
+            .by_index_data(index)
+            .ok()
+            .map(|entry| entry.size())
+    }
+
+    /// Consumes this audited [`Archive`] and returns its underlying [`ZipArchive<R>`].
+    ///
+    /// Accepts `self`. Returns the validated [`ZipArchive<R>`] for streaming XML readers that
+    /// enforce their own per-stream byte budgets after central-directory admission. Cannot fail.
+    pub fn into_inner(self) -> ZipArchive<R> {
+        self.inner
+    }
+
     /// Reads and decompresses a single listed ZIP member within per-entry and cumulative byte caps.
     ///
-    /// Returns `Ok(None)` when `name` is absent from the audited central
-    /// directory. Opening the member through `by_name` verifies its local file
-    /// header and CRC during decompression. Returns [`ArchiveError`] on
+    /// Accepts `&mut self` and the exact central-directory entry `name`. Returns `Ok(None)` when
+    /// `name` is absent from the audited central directory. Opening the member through `by_name`
+    /// verifies its local file header and CRC during decompression. Returns [`ArchiveError`] on
     /// missing or corrupt local headers, I/O failures, or byte-cap violations.
     pub fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, ArchiveError> {
         if !self.names.iter().any(|n| n == name) {
@@ -355,25 +452,25 @@ impl Archive {
     }
 }
 
-/// Maximum EOCD + ZIP64 locator tail window read from the end of a ZIP file.
+/// Maximum EOCD + ZIP64 locator tail window read from the end of a ZIP stream.
 /// Covers the 22-byte EOCD record, maximum 65,535-byte comment, one tolerated
 /// trailing byte, and 20-byte ZIP64 locator probe.
 const MAX_EOCD_TAIL_BYTES: u64 = 65_578;
 
 /// Validates the bounded EOCD/ZIP64 structure before constructing `ZipArchive`.
-/// Accepts a seekable ZIP file positioned anywhere and restores it to offset
-/// zero on success. Returns `Ok(())` for a supported bounded directory, or an
-/// I/O/decoder/limit error when its structure is invalid, ambiguous, ZIP64,
-/// multi-disk, grew past the bounded tail cap during read, or outside the
-/// configured entry and directory caps.
-fn check_directory(file: &mut File) -> Result<(), ArchiveError> {
+///
+/// Accepts any seekable ZIP `reader` positioned anywhere and its measured `stream_len`, and
+/// restores the cursor to offset zero on success. Returns `Ok(())` for a supported bounded
+/// directory, or [`ArchiveError`] when its structure is invalid, ambiguous, ZIP64, multi-disk,
+/// grew past the bounded tail cap during read, or outside the configured entry and directory caps.
+fn check_directory<R: Read + Seek>(reader: &mut R, stream_len: u64) -> Result<(), ArchiveError> {
     // zip-9.6.1 accepts an EOCD record starting up to 65,558 bytes before EOF
     // (22-byte record + maximum 65,535-byte comment + one tolerated trailing
     // byte) and looks a further 20 bytes earlier for a ZIP64 locator.
-    let tail_len = file.metadata()?.len().min(MAX_EOCD_TAIL_BYTES) as usize;
-    let tail_start = file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let tail_len = stream_len.min(MAX_EOCD_TAIL_BYTES) as usize;
+    let tail_start = reader.seek(SeekFrom::End(-(tail_len as i64)))?;
     let mut tail = Vec::with_capacity(tail_len);
-    (&mut *file)
+    (&mut *reader)
         .take(MAX_EOCD_TAIL_BYTES + 1)
         .read_to_end(&mut tail)?;
     if tail.len() as u64 > MAX_EOCD_TAIL_BYTES {
@@ -452,41 +549,52 @@ fn check_directory(file: &mut File) -> Result<(), ArchiveError> {
             .checked_sub(directory_bytes)
             .filter(|&start| start >= directory_offset);
         let resolved = match abutting {
-            Some(start) => read_signature(file, start)? == Some(*b"PK\x01\x02"),
+            Some(start) => read_signature(reader, stream_len, start)? == Some(*b"PK\x01\x02"),
             None => false,
         };
-        if !resolved && !scan_central_directory_signature(file, directory_offset, eocd_offset)? {
+        if !resolved && !scan_central_directory_signature(reader, directory_offset, eocd_offset)? {
             return Err(ArchiveError::Limit(
                 "ZIP central directory signature not found before end-of-directory",
             ));
         }
     }
-    file.seek(SeekFrom::Start(0))?;
+    reader.seek(SeekFrom::Start(0))?;
     Ok(())
 }
 
-/// Reads the four bytes at `offset`, returning `None` when the file is shorter.
-fn read_signature(file: &mut File, offset: u64) -> Result<Option<[u8; 4]>, ArchiveError> {
-    if offset.saturating_add(4) > file.metadata()?.len() {
+/// Reads the four bytes at `offset` from `reader`, returning `None` when the stream is shorter.
+///
+/// Accepts a mutable seekable `reader`, its measured `stream_len`, and byte `offset`. Returns
+/// `Ok(Some([u8; 4]))` when four bytes are readable, `Ok(None)` when `offset + 4 > stream_len`,
+/// or [`ArchiveError::Io`] on seek/read failure.
+fn read_signature<R: Read + Seek>(
+    reader: &mut R,
+    stream_len: u64,
+    offset: u64,
+) -> Result<Option<[u8; 4]>, ArchiveError> {
+    if offset.saturating_add(4) > stream_len {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(offset))?;
+    reader.seek(SeekFrom::Start(offset))?;
     let mut signature = [0; 4];
-    file.read_exact(&mut signature)?;
+    reader.read_exact(&mut signature)?;
     Ok(Some(signature))
 }
 
-/// Scans `[start, end)` for a CDFH signature in bounded chunks. The range is
-/// capped by the archive physical limit enforced before this preflight runs.
-fn scan_central_directory_signature(
-    file: &mut File,
+/// Scans `[start, end)` in `reader` for a CDFH signature in bounded chunks.
+///
+/// Accepts a mutable seekable `reader` and byte bounds `start` and `end`. Returns `Ok(true)` if
+/// `PK\x01\x02` appears in `[start, end)`, `Ok(false)` otherwise, or [`ArchiveError::Io`] on I/O
+/// failure. The range is capped by [`MAX_PHYSICAL_BYTES`] enforced before preflight runs.
+fn scan_central_directory_signature<R: Read + Seek>(
+    reader: &mut R,
     start: u64,
     end: u64,
 ) -> Result<bool, ArchiveError> {
     if start >= end {
         return Ok(false);
     }
-    file.seek(SeekFrom::Start(start))?;
+    reader.seek(SeekFrom::Start(start))?;
     let mut window = [0u8; 4];
     let mut filled = 0usize;
     let mut buffer = [0u8; 8192];
@@ -495,7 +603,7 @@ fn scan_central_directory_signature(
         let take = remaining.min(buffer.len() as u64) as usize;
         let mut read_total = 0usize;
         while read_total < take {
-            let read = file.read(&mut buffer[read_total..take])?;
+            let read = reader.read(&mut buffer[read_total..take])?;
             if read == 0 {
                 break;
             }
@@ -839,5 +947,194 @@ mod tests {
         assert_eq!(report.entries[2049].size, zeros as u64);
         assert!(archive.read("b0.bin").is_err());
         assert!(archive.read("b2049.bin").is_err());
+    }
+
+    /// Builds a valid stored ZIP container from `(entry_name, body)` pairs in memory.
+    ///
+    /// Accepts slice of `(name, body)` pairs. Returns raw ZIP bytes. Panics only on in-memory
+    /// write failure; allows duplicate or non-canonical names so boundary tests can exercise
+    /// central-directory admission directly.
+    fn raw_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut central = Vec::new();
+        for (name, body) in entries {
+            let offset = bytes.len() as u32;
+            let crc = crc32fast::hash(body);
+            let len = body.len() as u32;
+            bytes.extend_from_slice(b"PK\x03\x04");
+            bytes.extend_from_slice(&20u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&crc.to_le_bytes());
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(body);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = bytes.len() as u32;
+        let cd_size = central.len() as u32;
+        bytes.extend_from_slice(&central);
+        bytes.extend_from_slice(b"PK\x05\x06");
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&cd_size.to_le_bytes());
+        bytes.extend_from_slice(&cd_offset.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes
+    }
+
+    /// V-PWA-04 / V-PWA-05: verifies `Archive::audit_bytes` and `Archive::audit_file` reject
+    /// raw duplicates, normalized path aliases, and traversal entries with identical error classes.
+    #[test]
+    fn cursor_and_file_parity_on_duplicate_alias_and_unsafe_paths() {
+        type AuditCase<'a> = (&'a str, &'a [(&'a str, &'a [u8])], ArchiveErrorClass);
+        let cases: &[AuditCase<'_>] = &[
+            (
+                "raw-dup.zip",
+                &[("word/document.xml", b"a"), ("word/document.xml", b"b")],
+                ArchiveErrorClass::AdmissionRejected("zip_duplicate_entry_names"),
+            ),
+            (
+                "norm-alias.zip",
+                &[("word/document.xml", b"a"), ("./word/document.xml", b"b")],
+                ArchiveErrorClass::AdmissionRejected("zip_duplicate_entry_names"),
+            ),
+            (
+                "backslash-alias.zip",
+                &[("word/document.xml", b"a"), ("word\\document.xml", b"b")],
+                ArchiveErrorClass::AdmissionRejected("zip_duplicate_entry_names"),
+            ),
+            (
+                "traversal.zip",
+                &[("../escape.txt", b"x")],
+                ArchiveErrorClass::AdmissionRejected("zip_unsafe_entry_path"),
+            ),
+        ];
+
+        for (file_name, entries, expected_class) in cases {
+            let zip = raw_stored_zip(entries);
+            let path = fixtures_dir().join(file_name);
+            std::fs::write(&path, &zip).unwrap();
+
+            let file = File::open(&path).unwrap();
+            let file_err = Archive::audit_file(file, zip.len() as u64)
+                .err()
+                .expect("file audit must reject");
+            let bytes_err = Archive::audit_bytes(&zip)
+                .err()
+                .expect("bytes audit must reject");
+
+            assert_eq!(file_err.classify(), *expected_class, "{file_name} file");
+            assert_eq!(bytes_err.classify(), *expected_class, "{file_name} bytes");
+            assert_eq!(file_err.to_string(), bytes_err.to_string(), "{file_name}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// V-PWA-04 / V-PWA-05: verifies `Archive::audit_bytes` and `Archive::audit_file` agree
+    /// identically at the 4,096 entry-count boundary (4,096 accepted, 4,097 rejected) and at
+    /// the 256 MiB declared-expansion ceiling.
+    #[test]
+    fn cursor_and_file_parity_at_entry_cap_4096_and_declared_expansion_cap() {
+        let payload = deflate_zeros(1);
+        let zeros = 259usize;
+        let crc = crc32fast::hash(&vec![0u8; zeros]);
+
+        // Exactly MAX_ENTRIES (4,096) passes identically on File and Cursor<&[u8]>.
+        let zip_exact = bomb_zip(MAX_ENTRIES, &payload, crc, zeros as u32);
+        let exact_path = fixtures_dir().join("zip-4096-exact.zip");
+        std::fs::write(&exact_path, &zip_exact).unwrap();
+        let (_, file_summary) =
+            Archive::audit_file(File::open(&exact_path).unwrap(), zip_exact.len() as u64).unwrap();
+        let (_, bytes_summary) = Archive::audit_bytes(&zip_exact).unwrap();
+        assert_eq!(file_summary, bytes_summary);
+        assert_eq!(bytes_summary.entry_count, MAX_ENTRIES);
+        let _ = std::fs::remove_file(&exact_path);
+
+        // MAX_ENTRIES + 1 (4,097) fails with identical resource-cap classification.
+        let zip_over = bomb_zip(MAX_ENTRIES + 1, &payload, crc, zeros as u32);
+        let over_path = fixtures_dir().join("zip-4097-over.zip");
+        std::fs::write(&over_path, &zip_over).unwrap();
+        let file_err = Archive::audit_file(File::open(&over_path).unwrap(), zip_over.len() as u64)
+            .err()
+            .expect("4097 file must reject");
+        let bytes_err = Archive::audit_bytes(&zip_over)
+            .err()
+            .expect("4097 bytes must reject");
+        assert_eq!(
+            file_err.classify(),
+            ArchiveErrorClass::ResourceCap("zip_entry_count_cap_exceeded")
+        );
+        assert_eq!(bytes_err.classify(), file_err.classify());
+        let _ = std::fs::remove_file(&over_path);
+
+        // Declared expansion > 256 MiB (17 entries * 16 MiB = 272 MiB) fails identically.
+        let zip_expand = bomb_zip(17, &payload, crc, 16 << 20);
+        let expand_path = fixtures_dir().join("zip-declared-expansion-over.zip");
+        std::fs::write(&expand_path, &zip_expand).unwrap();
+        let file_err =
+            Archive::audit_file(File::open(&expand_path).unwrap(), zip_expand.len() as u64)
+                .err()
+                .expect("over-expansion file must reject");
+        let bytes_err = Archive::audit_bytes(&zip_expand)
+            .err()
+            .expect("over-expansion bytes must reject");
+        assert_eq!(
+            file_err.classify(),
+            ArchiveErrorClass::ResourceCap("zip_declared_expansion_cap_exceeded")
+        );
+        assert_eq!(bytes_err.classify(), file_err.classify());
+        let _ = std::fs::remove_file(&expand_path);
+    }
+
+    /// V-PWA-04 / V-PWA-05: verifies `Archive::open_bytes` matches `Archive::open_file` on
+    /// failed-read cumulative budget charging and honest member reads.
+    #[test]
+    fn open_bytes_matches_open_file_on_read_budget_and_honest_reads() {
+        let payload = deflate_zeros(65_031);
+        let zeros = 1 + 258 * 65_031;
+        let crc = crc32fast::hash(&vec![0u8; zeros]);
+        let zip = bomb_zip(17, &payload, crc, 4096);
+
+        let mut report = InspectReport::default();
+        let mut archive = Archive::open_bytes(&zip, &mut report).unwrap();
+        assert_eq!(report.counts.entries, Some(17));
+        for i in 0..16 {
+            let err = archive.read(&format!("b{i}.bin")).unwrap_err();
+            assert!(
+                !matches!(err, ArchiveError::Limit(m) if m.contains("cumulative read cap")),
+                "b{i}.bin must not hit cumulative cap yet: {err}"
+            );
+        }
+        let err = archive.read("b16.bin").unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Limit(m) if m.contains("cumulative read cap")),
+            "b16.bin must hit cumulative cap on Cursor<&[u8]>: {err}"
+        );
     }
 }

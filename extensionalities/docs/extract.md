@@ -4,24 +4,24 @@ type: "documentation"
 content_type: "Runbook"
 schema: "chai.metadata/v2"
 id: "01M8A8KCH86QGN3TZXSRA2YETW"
-tags: ["content", "extraction", "libreoffice", "dependency", "synchronized", "github", "flavored", "opendocument", "emphasis", "checkboxes"]
+tags: ["content", "extraction", "pure-rust", "pdf", "ocr", "bodymatter", "markdown", "anydoc", "thumbnails", "limits"]
 container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 ---
 
 # Content extraction
 
-`glassbox extract` returns document content offline (with zero LibreOffice dependency) as native units.
+`glassbox extract` returns document content offline in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency.
 A native unit is a page, slide, sheet, table, chapter, document, block, line, record, or row defined by the format.
 Each unit carries its source index and provenance.
-The report discloses what was returned and what was omitted.
+The report discloses what was returned, what was omitted, and which PDF pages require OCR.
 
 ## Choose an output view
 
 `glassbox extract` supports three synchronized output views from the same admitted source and budget:
 
-- **Rich Markdown (`--format markdown`)**: emits offline GitHub Flavored Markdown (GFM) with trusted `bodymatter:v1` source markers for Office, OpenDocument, RTF, EPUB, and PDF. Preserves headings, emphasis, links, lists, checkboxes, quotes, code fences, math, footnotes, endnotes, and GFM tables (emitting each merged origin cell once and leaving covered slots empty).
-- **Plain text (`--format text`)**: emits one coverage line followed by `[unit N ...]` blocks. For PDF, `--format text` preserves spatial layout projection (`stages::project`).
-- **Schema v3 JSON (`--format json`, default)**: emits `ExtractReportV3` (`schema_version: 3`, `kind: "extract"`) with plain `text`, tabular `rows`, labels, provenance, and completeness. Rich Markdown fragments stay private and are never serialized into v3 JSON.
+- **Rich Markdown (`--format markdown`)**: emits offline GitHub Flavored Markdown (GFM) with trusted `bodymatter:v1` source markers for Office, OpenDocument, RTF, EPUB, and PDF. Preserves headings, emphasis, allowlisted links, lists, checkboxes, quotes, code fences, math, footnotes, endnotes, and GFM tables (emitting each merged origin cell once and leaving covered slots empty). Selected scanned PDF pages emit a column-zero `ocr_needed` marker with an empty body.
+- **Plain text (`--format text`)**: emits one coverage line followed by `[unit N ...]` blocks, preserving empty unit headers for selected `ocr_needed` PDF pages.
+- **Schema v3 JSON (`--format json`, default)**: emits `ExtractReportV3` (`schema_version: 3`, `kind: "extract"`) with top-level PDF-only `page_count` and `pages_needing_ocr`, per-unit `status` (`"blank"` or `"ocr_needed"` on PDF pages), plain `text` (`null` on `ocr_needed`), tabular `rows`, labels, provenance, and completeness. Rich Markdown fragments stay private and are never serialized into v3 JSON.
 
 ## Select units with `--pages`
 
@@ -41,10 +41,10 @@ Selector rules:
 - Repeated and overlapping ranges merge into sorted, disjoint order.
 - A bare count past the document total returns all available units, completes, and exits 0.
 - An explicit range wholly past the document total fails and exits 1.
-- Malformed, zero, descending, or overflowing values exit 64 before opening any file.
+- Malformed, zero, descending, or overflowing values exit 64 before opening any file. In browser `glassbox-wasm`, `pages` selectors and `maxChars`/`maxTokens` caps enforce exact JavaScript safe integers (`<= Number.MAX_SAFE_INTEGER`, `9,007,199,254,740,991` / `2^53 - 1`), rejecting larger values with `invalid_options` so `JSON.parse` never silently rounds requested ordinals.
 - **Binary presentation decks (`.ppt`, `.pps`, `.pot`)**: extract as one `document` unit without `<slide>` markers. A bare first-N count (`--pages 3`) saturates at 1 and exits 0; an explicit range reaching beyond unit 1 (`--pages 2-3`) fails with exit 1 (`unsupported_binary_deck_selection`).
 - **Modern Word, presentations, and EPUB**: keep original one-based source ordinals under partial `--pages` selections. Skipped or unreadable source parts leave explicit ordinal holes in output numbering. Modern presentations keep speaker notes attached to their owning slide.
-- **PDF subsets**: preserve physical page identity, `/PageLabels`, and `native`/`ocr`/`mixed` origins. Subset selection may change document-wide heading inference on `--format markdown`.
+- **PDF subsets**: preserve physical page identity and verified `/PageLabels`. Verified per-page labels appear on selected units at `content.units[i].label` and in `bodymatter:v1` `<page number="N" label="..." .../>` markers (for both digital/blank and `ocr_needed` slots), whereas `glassbox inspect` validates `/PageLabels` without emitting per-page label strings. Glassbox never emits a clipped or ambiguous page label as verified: oversized (`> 64` chars), control-bearing, invalid, or ambiguous labels are omitted (`label` absent), exact one-based physical ordinals stay intact, and a `stage: "metadata"` warning (`pdf_page_labels_malformed`) is emitted. A clean selected subset returns `status: "complete"`, `pages_needing_ocr: []`, and exit 0 even when scanned pages exist outside the requested slice. Any selected OCR-needed page retains its physical ordinal in `selection.returned_indices` and `pages_needing_ocr`, returning `status: "partial"` and exit 2.
 
 `--max-pages N` is deprecated.
 It maps to `--pages N` and prints a warning.
@@ -78,7 +78,7 @@ Each marker occupies one line and sits between blank lines:
 
 | Element | Source formats | Attributes | Notes |
 | --- | --- | --- | --- |
-| `page` | PDF | `number` (required), `label` (optional), `origin` (`native`\|`ocr`\|`mixed`, required), `completeness="partial"` (optional) | `label` comes from PDF `/PageLabels` when defined. |
+| `page` | PDF | `number` (required), `label` (optional), `origin="native"` (required), `completeness="partial"` (optional), and for OCR-needed slots `status="ocr_needed" placeholder="OCR needed."` | `label` comes from verified PDF `/PageLabels` (emitted on both digital/blank and `ocr_needed` slots when verified; omitted when absent, oversized `> 64` chars, control-bearing, invalid, or ambiguous—never clipped). The `status` and `placeholder` pair appears only on native partial OCR-needed slots with an empty body. |
 | `sheet` | XLSX, XLSM, ODS, XLS, XLSB, CSV, TSV | `number` (required), `name` (optional) | `name` carries the original worksheet name and is omitted for unnamed CSV or TSV tables. Followed by a bounded GFM pipe table (`\| --- \|`). |
 | `slide` | PPTX, PPTM, PPSX, PPSM, POTX, POTM, ODP, OTP | `number` (required) | Physical slide index in source order; speaker notes stay inside the owning slide. Binary `.ppt`, `.pps`, and `.pot` emit no `<slide>` marker. |
 | `table` | DOCX, DOCM, DOTX, DOTM, ODT, OTT, DOC, RTF | `number` (required) | Independent one-based data table index in source order. |
@@ -94,21 +94,22 @@ Other units (paragraphs, binary deck `document` units, lines, JSON scalars, XML 
 3. **Indentation inside lists**: Top-level markers start at column 0. Explicit `<page-break/>` markers inside a list item indent with ASCII spaces to the open list item's content column so CommonMark preserves list hierarchy.
 4. **Strict XML 1.0 markers**: Glassbox inserts trusted `bodymatter:v1` comments last via `bodymatter::format_marker`. Attribute values XML-escape `&`, `<`, `>`, `"`, `\r`, `\n`, `\t`, and Unicode line terminators (`U+0085`, `U+2028`, `U+2029`), replace illegal XML 1.0 controls and noncharacters with `U+FFFD`, and rewrite `--` as `&#45;&#45;`.
 5. **Anti-forgery and control neutralization**: Glassbox escapes every literal source `<` as `&lt;` in body text and table cells, neutralizing forged `<!-- bodymatter:v1 ... -->` comments and raw HTML such as `<script>`. Source line separators normalize cleanly and forbidden C0 controls (including `0x1B`) become `U+FFFD`.
-6. **Context-aware Markdown escaping**: Glassbox escapes line-leading block triggers (such as `#`, `>`, `-`, `+`, `*`, ordered lists, thematic breaks, Setext underlines, and code fences), escapes link destinations by context, and sizes generated code fences beyond any retained source fence. Open inline, list, and table constructs close cleanly before a unit ends.
+6. **Context-aware Markdown escaping and PDF link allowlist**: Glassbox escapes line-leading block triggers (such as `#`, `>`, `-`, `+`, `*`, ordered lists, thematic breaks, Setext underlines, and code fences), escapes link destinations by context, and sizes generated code fences beyond any retained source fence. For PDF GFM output, Glassbox admits only `http://`, `https://`, `mailto:`, and safe document-internal `#fragment` links; unsafe or unrecognized schemes (`javascript:`, `data:`, `vbscript:`, `file:`, or destinations containing raw or percent-encoded controls) become escaped plain text with the href removed. Open inline, list, and table constructs close cleanly before a unit ends.
 7. **GFM tables**: Row-bearing and structured tables render as GFM pipe tables with a `| --- |` separator row. Merged origin cells emit once and leave covered slots empty. Cells escape `<` as `&lt;` and `|` as `\|`, replace forbidden controls with `U+FFFD`, and convert line breaks and tabs to `<br>`.
 8. **No synthetic headings or anchors**: Markdown output omits synthetic wrappers (`# Glassbox extraction`, coverage headers, `## Unit N`, and synthetic anchor links). Coverage stays in v3 JSON and plain-text output.
 
 ### Example Markdown output
 
 ```markdown
-<!-- bodymatter:v1 <page number="1" label="iv" origin="native"/> -->
+<!-- bodymatter:v1 <page number="1" label="i" origin="native"/> -->
 
 Quarterly results improved across all regions.
 
-<!-- bodymatter:v1 <page number="2" label="1" origin="ocr" completeness="partial"/> -->
-
-Appendix A — scanned tables.
+<!-- bodymatter:v1 <page number="4" label="iv" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->
 ```
+
+An OCR-needed PDF page emits one column-zero marker (including `label` only when verified), followed by an empty body separated by a blank line.
+Under `--no-markers`, Glassbox strips generated `bodymatter:v1` markers (including OCR-slot markers) and emits only extracted content, while still printing the stderr OCR summary on text and Markdown runs.
 
 ### Consumer recipe
 
@@ -166,8 +167,8 @@ Extraction applies shared source budgets and fixed safety caps to every request:
 - **Single-charge footnotes and endnotes**: Referenced footnotes and endnotes are charged once against the shared budget. Only retained definitions are emitted, and open constructs finish cleanly before unit close. Footnotes referenced inside DOCX list items flush at column 0 after the list closes so list nesting stays intact.
 - **Workbook 6x256 previews**: All five workbook formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) cap each worksheet preview at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns, with `origin: "derived_preview"`. Native `.xlsx`/`.xlsm`/`.ods` readers also enforce 200,000-node and 262,144-cell work limits. Truncated rows, truncated columns, or omitted worksheets return `status: "partial"` and exit 2.
 - **Tabular headers and dataset previews**: CSV and TSV headers obey `--max-chars` and `--max-tokens` budgets alongside data rows. Dataset previews default to five units (`--max-units` sets this limit).
-- **PDF**: 4,096 pages, 64 MiB decoded text, and a 128 MiB shared OCR raster budget.
-- **Container admission**: One pinned regular-file descriptor flows from admission through conversion and recovery, preserving no-follow symlink checks and post-read identity checks. ZIP packages enforce duplicate-name rejection, a 4,096-entry cap, and separate 256 MiB physical and 256 MiB declared-expansion caps.
+- **PDF**: `256 MiB` native physical ceiling (`64 MiB` browser default, up to `256 MiB` override), `4,096` physical pages, `/Pages` tree depth `64`, `100,000` xref indirect objects, `16 MiB` single / `64 MiB` total `/ObjStm` expansion, and unified PDF GFM retention bounds (depth `32`, `100,000` GFM events, and `64 MiB` decoded Markdown bytes). Hitting any retention bound closes open markup cleanly and reports `selection.omitted: "safety_limit"`, `status: "partial"`, `completeness: "partial"`, and a deterministic warning diagnostic (`pdf_gfm_retention_limit` or `pdf_text_byte_cap`).
+- **Container admission and transport parity**: One pinned regular-file descriptor flows from admission through conversion and recovery, preserving no-follow symlink checks and post-read identity checks. ZIP packages enforce duplicate-name rejection, a 4,096-entry cap, and separate 256 MiB physical and 256 MiB declared-expansion caps. Both native file and portable byte/browser paths enforce the same `16 MiB` single-range cap for raster, JSON extract, and plain-text metadata, the `16,384 px` raster dimension cap, and the `256 MiB` physical cap (`64 MiB` default / `256 MiB` max override pre-copy cap in `glassbox-wasm`). Host-independent logical filenames on byte/browser paths reject empty strings, `> 1,024` UTF-8 bytes, `.`, `..`, `/`, `\`, `:` (drive/stream separator), control characters, and Unicode line/paragraph separators (`U+2028`, `U+2029`).
 - **Plain text**: 16 MiB read window and 65,536 emitted selected lines.
 - **Office, ODF, and RTF**: 4,096-unit cap for DOCX and ODT; 65,536 characters per unit. Clipped units keep retained text, append `[unit text truncated]`, and turn `partial`.
 
@@ -180,17 +181,33 @@ Extraction applies shared source budgets and fixed safety caps to every request:
 See [Formats and limits](formats.md) for full per-format caps.
 Glassbox discloses every cap hit through partial status, diagnostics, or truncation markers.
 
-## PDF rich Markdown and OCR
+## PDF extraction, blank pages, and OCR recovery
 
-For PDFs, extraction runs in-process LiteParse and selective local OCR only on pages that need it.
-OCR is enabled by default; pass `--no-ocr` to disable it.
-The default OCR language is English (`eng`).
-Pass `--ocr-language LANG` to choose another language (for example `en`, `eng`, or `deu+fra`).
+`glassbox extract` reads PDFs in pure Rust (`lopdf 0.42.0` + `pdf-inspector 1.14.2`) without PDFium or local Tesseract OCR.
+Every selected physical page resolves to one of three states:
 
-- `--format markdown` requests PDF links and word boxes, merges selective OCR before Markdown projection, and emits headings, lists, links, tables, `/PageLabels`, and `native`/`ocr`/`mixed` origins.
-- `--format text` preserves spatial layout projection.
-- OCR failure never discards native text; the report retains native text and records a diagnostic.
-See [OCR and troubleshooting](ocr-and-troubleshooting.md) for model lookup and errors.
+- **Digital page**: extracts text and rich GFM Markdown with `origin: "native"` and `completeness: "exact"`.
+- **Verified blank page**: a bounded structural check confirms no `/Contents` stream (or whitespace-only stream) and no annotation appearance. Emits `status: "blank"`, `text: ""`, `completeness: "exact"`, and an ordinary native page marker. Clean blank pages complete with exit 0.
+- **OCR-needed page**: a selected scanned, image-only, undecodable, or suspect annotated blank page retains its physical ordinal in `selection.returned_indices` and top-level `pages_needing_ocr`, sets `status: "ocr_needed"`, `text: null`, `rows: []`, `provenance: []`, and `completeness: "partial"`, emits a `stage: "ocr"` warning (`code: "needs_ocr"`), and sets overall status to `partial` (exit 2).
+
+### Stderr summary and exit codes
+
+- **Clean slice**: selecting only digital or verified blank pages returns `status: "complete"`, `pages_needing_ocr: []`, and exit 0, even if scanned pages exist outside the requested slice.
+- **OCR-needed slice or all-scanned PDF**: returns `status: "partial"` and exit 2. On `--format text` and `--format markdown` (including `--no-markers`, saved single `--output-dir`, and batch `--output-dir` in output order), Glassbox prints one exact summary line to stderr per affected PDF:
+
+```text
+OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.
+```
+
+- Pure `--format json` stdout and non-saved `--batch` JSONL keep stderr clean; machine consumers read top-level `page_count` and `pages_needing_ocr` directly from the JSON report.
+- **Standalone raster images and image-only iWork packages**: return `status: "unsupported"`, `completeness: "unavailable"`, diagnostic `needs_ocr`, and exit 2. Route raster files to native `glassbox parse` and image-only iWork previews to OCR.
+
+### Deprecated OCR flags and thumbnail boundary
+
+- **Deprecated OCR flags**: `--no-ocr`, `--probe-ocr`, `--identify`, and `--ocr-language` stay accepted for one migration period and never run OCR during `extract`. Default use and `--no-ocr` stay quiet. Explicit `--probe-ocr`, `--identify`, or command-line `--ocr-language` emits one deprecation warning per invocation directing callers to `glassbox parse`.
+- **PDF and iWork thumbnails**: valid PDF `--thumbnail` returns `pdf_thumbnail_unsupported` (`status: "partial"`, exit 2) without opening or modifying the target path, directing callers to `glassbox screenshot`. For Apple iWork packages, Glassbox prefers eligible embedded raster thumbnails (`QuickLook/Thumbnail.jpg`, `preview.jpg`, etc.); when `QuickLook/Preview.pdf` is the sole thumbnail source, it returns `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched while still extracting usable pure-Rust PDF preview text within preview bounds.
+
+See [OCR and troubleshooting](ocr-and-troubleshooting.md) for native `glassbox parse` OCR recovery and `glassbox screenshot` rendering commands.
 
 ## Media extraction
 
@@ -240,11 +257,12 @@ Each entry in `content.units` records:
 - `unit_index`: one-based source position.
 - `unit`: native unit kind (for example `physical_page`, `worksheet`, `slide`, `table`, `spine_item`, `page_break`, `logical_line`, or `time_interval`).
 - `source_part`: internal part or page identifier, when present.
-- `label`: printed PDF page label from `/PageLabels` or verified worksheet name, when present.
+- `label`: verified printed PDF page label from `/PageLabels` (omitted when absent or unverified—never clipped or ambiguous) or verified worksheet name, when present.
 - `marker_index`: optional one-based source ordinal for DOCX, DOCM, DOTX, and DOTM `page-break` markers and Word, ODT, or RTF `table` markers, omitted when absent.
 - `start_ms`, `end_ms`: optional inclusive start and exclusive end milliseconds for `time_interval` ASR units, omitted for non-media units.
-- `text` or `rows`: extracted payload.
-- `provenance`: reader, stage, fact source, and `origin` (`native`, `ocr`, `mixed`, or `derived_preview`).
+- `status`: optional per-unit PDF extraction state (`"blank"` or `"ocr_needed"`), omitted for normal digital or non-PDF units.
+- `text` or `rows`: extracted payload (`text` is `null` and `rows` is `[]` on `ocr_needed` PDF units; `text` is `""` on verified `blank` PDF units).
+- `provenance`: reader, stage, fact source, and `origin` (`native`, `ocr`, `mixed`, or `derived_preview`; empty `[]` on `ocr_needed` PDF units).
 - `completeness`: `exact` or `partial`.
 
 Dataset previews keep `derived_preview` origin and `partial` completeness.

@@ -1572,6 +1572,7 @@ fn synthetic_rich_report(
         marker_index: None,
         start_ms: None,
         end_ms: None,
+        status: None,
         text: Some(plain_text.to_owned()),
         rows: Vec::new(),
         provenance: vec![ExtractionProvenance {
@@ -2727,6 +2728,7 @@ fn worksheet_marker_uses_unit_label_when_earlier_slot_compacted() {
                 label: Some("Second".into()),
                 start_ms: None,
                 end_ms: None,
+                status: None,
                 completeness: Completeness::Exact,
                 provenance: Vec::new(),
                 text: Some("Col1\tCol2\n1\t2".into()),
@@ -3135,4 +3137,257 @@ fn docx_nested_ordered_lists_starting_above_one_preserve_commonmark_and_parity()
     );
     assert!(parse_all_markers(&md_without).is_empty());
     assert_no_markers_parity(&out.report);
+}
+
+/// Builds a deterministic 5-page synthetic PDF with `/PageLabels` (`i, ii, iii, iv, 1`),
+/// digital pages 1, 3, and 5, a verified blank page 2 (absent `/Contents`, no `/Annots`),
+/// and a scanned image-only page 4.
+fn build_five_page_mixed_labeled_pdf() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets: Vec<usize> = vec![0];
+    let mut push_obj = |body: &[u8]| {
+        let num = offsets.len();
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+        num
+    };
+
+    // 1: Catalog
+    let _catalog = push_obj(
+        b"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [ 0 << /S /r /St 1 >> 4 << /S /D /St 1 >> ] >> >>",
+    );
+    // 2: Pages (placeholder; patched after knowing kids? No — compute IDs up front!)
+    // Let's lay out exact object numbers:
+    // 1: Catalog
+    // 2: Pages -> Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]
+    // 3: Font Helvetica
+    // 4: Image XObject /Scan (1x1 RGB)
+    // 5: Page 1 (Contents 10)
+    // 6: Page 2 (verified blank: no /Contents, no /Annots)
+    // 7: Page 3 (Contents 11)
+    // 8: Page 4 (scanned: Contents 12 referencing /Scan)
+    // 9: Page 5 (Contents 13)
+    // 10..13: content streams
+    let _pages = push_obj(
+        b"<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 /MediaBox [0 0 600 800] >>",
+    );
+    let _font = push_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let _img = push_obj(
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\xff\xff\nendstream",
+    );
+    let _p1 = push_obj(
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 10 0 R >>",
+    );
+    let _p2 = push_obj(b"<< /Type /Page /Parent 2 0 R >>");
+    let _p3 = push_obj(
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 11 0 R >>",
+    );
+    let _p4 = push_obj(
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Scan 4 0 R >> >> /Contents 12 0 R >>",
+    );
+    let _p5 = push_obj(
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 13 0 R >>",
+    );
+
+    let stream = |body: &[u8]| -> Vec<u8> {
+        let mut s = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
+        s.extend_from_slice(body);
+        s.extend_from_slice(b"\nendstream");
+        s
+    };
+    let _c1 = push_obj(&stream(
+        b"BT /F1 18 Tf 50 700 Td (Digital front matter page one.) Tj ET",
+    ));
+    let _c3 = push_obj(&stream(
+        b"BT /F1 18 Tf 50 700 Td (Digital preface page three.) Tj ET",
+    ));
+    let _c4 = push_obj(&stream(b"q 600 0 0 800 0 0 cm /Scan Do Q"));
+    let _c5 = push_obj(&stream(
+        b"BT /F1 18 Tf 50 700 Td (Digital body page five.) Tj ET",
+    ));
+
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// Verifies ADR-002 end-to-end PDF marker emission, strict validation, empty OCR slot body
+/// separated by a blank line, verified blank page marker, `--no-markers` suppression, and
+/// plain-text rendering across both native and byte extraction (`V-PWA-02`, `V-PWA-07`).
+#[test]
+fn pdf_mixed_blank_and_ocr_needed_markers_validate_strictly_across_markdown_and_text() {
+    use glassbox_inspect::bodymatter::{ParsedBodymatterMarker, parse_strict_marker_line};
+    use glassbox_inspect::reports::{Completeness, ContentUnitStatus};
+    use glassbox_inspect::selection::render_text;
+    use glassbox_inspect::{ByteExtractOptions, extract_bytes, extract_output};
+
+    let pdf_bytes = build_five_page_mixed_labeled_pdf();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tests/extract-markers-adr002")
+        .join(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf_path = dir.join("mixed_5p.pdf");
+    std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let native_out = extract_output(&pdf_path, &ExtractOptions::default());
+    let byte_out = extract_bytes(&pdf_bytes, "mixed_5p.pdf", &ByteExtractOptions::default());
+
+    for (mode, out) in [("native", &native_out), ("bytes", &byte_out)] {
+        assert_eq!(out.report.status, OperationStatus::Partial, "{mode}");
+        assert_eq!(out.report.completeness, Completeness::Partial, "{mode}");
+        assert_eq!(out.report.pdf_page_count(), Some(5), "{mode}");
+        assert_eq!(out.report.pdf_pages_needing_ocr(), Some(vec![4]), "{mode}");
+        assert_eq!(
+            out.report.selection.returned_indices,
+            vec![1, 2, 3, 4, 5],
+            "{mode}"
+        );
+        assert_eq!(
+            out.report.content.units[1].status,
+            Some(ContentUnitStatus::Blank),
+            "{mode}"
+        );
+        assert_eq!(
+            out.report.content.units[3].status,
+            Some(ContentUnitStatus::OcrNeeded),
+            "{mode}"
+        );
+
+        let md = out.render_markdown_full(true, true);
+        let expected_ocr_marker = concat!(
+            "<!-- bodymatter:v1 <page number=\"4\" label=\"iv\" origin=\"native\" ",
+            "completeness=\"partial\" status=\"ocr_needed\" placeholder=\"OCR needed.\"/> -->",
+        );
+        assert!(
+            md.lines().any(|line| line == expected_ocr_marker),
+            "{mode}: exact column-zero ADR-002 OCR marker missing:\n{md}"
+        );
+        // Empty body after page 4 marker separated by a blank line before page 5 marker.
+        let expected_adjacent = format!(
+            "{expected_ocr_marker}\n\n<!-- bodymatter:v1 <page number=\"5\" label=\"1\" origin=\"native\"/> -->"
+        );
+        assert!(
+            md.contains(&expected_adjacent),
+            "{mode}: OCR-needed slot must have an empty body separated by a blank line:\n{md}"
+        );
+
+        // Verified blank page 2 emits ordinary native marker (not ocr_needed, not partial).
+        assert!(
+            md.lines().any(|line| line
+                == r#"<!-- bodymatter:v1 <page number="2" label="ii" origin="native"/> -->"#),
+            "{mode}: blank page 2 must emit ordinary native page marker:\n{md}"
+        );
+
+        // Every marker line in the rendered Markdown must pass strict validation.
+        let strict_markers: Vec<ParsedBodymatterMarker> = md
+            .lines()
+            .filter(|line| line.contains("bodymatter:v1"))
+            .map(|line| {
+                parse_strict_marker_line(line).unwrap_or_else(|err| {
+                    panic!("{mode}: strict validation failed on {line:?}: {err}")
+                })
+            })
+            .collect();
+        assert_eq!(
+            strict_markers,
+            vec![
+                ParsedBodymatterMarker::Page {
+                    number: 1,
+                    label: Some("i".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 2,
+                    label: Some("ii".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 3,
+                    label: Some("iii".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 4,
+                    label: Some("iv".into()),
+                    origin: "native".into(),
+                    partial: true,
+                    ocr_needed: true,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 5,
+                    label: Some("1".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+            ],
+            "{mode}: parsed marker sequence mismatch"
+        );
+
+        // `--no-markers` omits all markers and emits zero placeholder prose.
+        let no_markers = out.render_markdown_full(false, true);
+        assert!(!no_markers.contains("<!-- bodymatter:v1"), "{mode}");
+        assert!(!no_markers.contains("OCR needed."), "{mode}");
+        assert!(
+            no_markers.contains("Digital front matter page one."),
+            "{mode}"
+        );
+        assert!(no_markers.contains("Digital preface page three."), "{mode}");
+        assert!(no_markers.contains("Digital body page five."), "{mode}");
+
+        // Plain text output retains coverage line and empty unit header without marker/placeholder prose.
+        let text = render_text(&out.report);
+        assert!(
+            text.contains(
+                "Selection: unit=PhysicalPage; available=5 (exact); returned=[1,2,3,4,5]"
+            ),
+            "{mode}: missing coverage line:\n{text}"
+        );
+        assert!(
+            text.contains("[unit 4 PhysicalPage]\n\n[unit 5 PhysicalPage]"),
+            "{mode}: missing empty page 4 unit header:\n{text}"
+        );
+        assert!(!text.contains("<!-- bodymatter:v1"), "{mode}");
+        assert!(!text.contains("OCR needed."), "{mode}");
+    }
+
+    assert_eq!(
+        native_out.render_markdown_full(true, true),
+        byte_out.render_markdown_full(true, true)
+    );
+    assert_eq!(
+        native_out.render_markdown_full(false, true),
+        byte_out.render_markdown_full(false, true)
+    );
+    assert_eq!(
+        render_text(&native_out.report),
+        render_text(&byte_out.report)
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
 }

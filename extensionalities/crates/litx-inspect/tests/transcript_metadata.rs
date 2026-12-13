@@ -110,6 +110,7 @@ fn build_transcript_report(
             marker_index: None,
             start_ms: Some(start_ms),
             end_ms: Some(end_ms),
+            status: None,
             text: Some(text.to_owned()),
             rows: Vec::new(),
             provenance: vec![ExtractionProvenance {

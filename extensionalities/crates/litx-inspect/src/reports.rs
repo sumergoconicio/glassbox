@@ -291,9 +291,13 @@ pub struct Uncertainty {
     pub source: FactSource,
 }
 
-/// PDF document security facts that do not imply body extraction support.
+/// PDF document structural version and security facts that do not imply body extraction support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PdfDocumentSignals {
+    /// Verified effective PDF version (`major.minor`, accounting for catalog `/Version` override);
+    /// omitted when version could not be verified (e.g., encrypted catalog or parse failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub security_handler_revision: Option<i32>,
     pub permissions: Option<u64>,
 }
@@ -695,6 +699,18 @@ pub struct ContentRow {
     pub values: Vec<String>,
 }
 
+/// Additive per-unit extraction state for PDF slots (`blank` or `ocr_needed`).
+///
+/// Omitted on ordinary digital content units so existing wire outputs stay byte-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentUnitStatus {
+    /// Verified blank physical page (absent/empty `/Contents` and no appearance-bearing annotations).
+    Blank,
+    /// Selected physical page whose text requires OCR (`text` is `null`, `provenance` is empty).
+    OcrNeeded,
+}
+
 /// A selected native unit with explicit text/row payloads and provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContentUnit {
@@ -714,6 +730,9 @@ pub struct ContentUnit {
     /// Optional exclusive end timestamp in milliseconds for [`NativeUnit::TimeInterval`] units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_ms: Option<u64>,
+    /// Optional per-unit extraction state (`blank` or `ocr_needed`); omitted on ordinary units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ContentUnitStatus>,
     pub text: Option<String>,
     pub rows: Vec<ContentRow>,
     pub provenance: Vec<ExtractionProvenance>,
@@ -868,6 +887,63 @@ impl ExtractReport {
         } else {
             self.status
         }
+    }
+
+    /// Reports whether this report represents a completed PDF page enumeration
+    /// (excluding non-PDFs, outer iWork packages, and fatal PDF failures).
+    ///
+    /// Accepts `&self`. Returns `true` only when the outer format is PDF, neither
+    /// extraction nor metadata failed fatally, and physical page enumeration succeeded.
+    /// Performs no I/O and cannot fail.
+    fn has_completed_pdf_enumeration(&self) -> bool {
+        crate::detect::bucket_to_format_type(&self.metadata.format.bucket) == "pdf"
+            && self.extraction_status() != OperationStatus::Failed
+            && self.metadata.status != OperationStatus::Failed
+            && self.selection.unit == NativeUnit::PhysicalPage
+            && self
+                .selection
+                .available
+                .value
+                .and_then(|value| u32::try_from(value).ok())
+                .is_some()
+    }
+
+    /// Returns the verified document physical page count for completed PDF extractions.
+    ///
+    /// Accepts `&self`. Returns `Some(total)` for completed PDF enumerations, or `None`
+    /// on non-PDFs (including outer iWork packages) and fatal PDF failures. Performs no I/O.
+    pub fn pdf_page_count(&self) -> Option<u32> {
+        if !self.has_completed_pdf_enumeration() {
+            return None;
+        }
+        self.selection
+            .available
+            .value
+            .and_then(|value| u32::try_from(value).ok())
+    }
+
+    /// Returns the sorted one-based physical ordinals of selected PDF pages needing OCR.
+    ///
+    /// Accepts `&self`. Returns `Some(Vec::new())` for clean completed PDF extractions,
+    /// `Some(sorted_ordinals)` when selected pages require OCR, or `None` on non-PDFs
+    /// (including outer iWork packages) and fatal PDF failures. Performs no I/O.
+    pub fn pdf_pages_needing_ocr(&self) -> Option<Vec<u32>> {
+        if !self.has_completed_pdf_enumeration() {
+            return None;
+        }
+        let mut pages: Vec<u32> = self
+            .content
+            .units
+            .iter()
+            .filter(|unit| {
+                unit.unit == NativeUnit::PhysicalPage
+                    && unit.status == Some(ContentUnitStatus::OcrNeeded)
+            })
+            .filter_map(|unit| u32::try_from(unit.unit_index).ok())
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        Some(pages)
     }
 }
 

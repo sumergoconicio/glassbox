@@ -11,6 +11,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io::{Read, Seek};
 
 pub(crate) const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 pub(crate) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -50,7 +51,11 @@ const DOCX_WRAPPER_DEPTH_CAP: usize = 32;
 /// Explicit partial diagnostic appended when unit text assembly clips.
 const UNIT_TEXT_TRUNCATION_MARKER: &str = "\n[unit text truncated]";
 
-pub(crate) fn read_xml(archive: &mut Archive, name: &str) -> xml::Result<Node> {
+/// Reads and parses a required XML member from any open [`Archive<R>`].
+///
+/// Accepts a mutable [`Archive<R>`] and exact central-directory entry `name`. Returns the parsed
+/// [`Node`] root, or an error when the member is missing, exceeds read caps, or fails XML parsing.
+pub(crate) fn read_xml<R: Read + Seek>(archive: &mut Archive<R>, name: &str) -> xml::Result<Node> {
     xml::parse(
         &archive
             .read(name)?
@@ -96,7 +101,12 @@ pub(crate) fn identify(report: &mut InspectReport, ext: &str, mime: &str, name: 
     report.format.detector = "file-format+package-xml".into();
 }
 
-pub(crate) fn metadata(archive: &mut Archive, report: &mut InspectReport) {
+/// Extracts allowlisted container metadata claims from `docProps/core.xml`, `docProps/app.xml`,
+/// and `meta.xml` inside any open [`Archive<R>`].
+///
+/// Accepts a mutable [`Archive<R>`] and mutable `report`. Appends parsed metadata claims and
+/// records any malformed property part as a `"metadata"` stage error. Never panics.
+pub(crate) fn metadata<R: Read + Seek>(archive: &mut Archive<R>, report: &mut InspectReport) {
     for name in ["docProps/core.xml", "docProps/app.xml", "meta.xml"] {
         if !archive.names.iter().any(|n| n == name) {
             continue;
@@ -156,27 +166,27 @@ pub(crate) fn metadata(archive: &mut Archive, report: &mut InspectReport) {
     }
 }
 
-/// Inspects an OpenDocument or OOXML package inside an open ZIP archive.
+/// Inspects an OpenDocument or OOXML package inside any open ZIP [`Archive<R>`].
 ///
-/// Accepts an open archive, mutable destination report, and extraction options.
-/// Returns `true` when ODF or OOXML recognized the archive (including when a
-/// recognized package fails and records an `"office"` error so downstream ZIP
-/// readers do not run), and `false` when neither ODF nor OOXML matched.
-pub(crate) fn inspect(
-    archive: &mut Archive,
+/// Accepts an open archive over any seekable reader, mutable destination report, and extraction
+/// options. Returns `true` when ODF or OOXML recognized the archive (including when a recognized
+/// package fails and records an `"office"` error so downstream ZIP readers do not run), and
+/// `false` when neither ODF nor OOXML matched.
+pub(crate) fn inspect<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> bool {
     inspect_from_archive(archive, report, options)
 }
 
-/// Inspects an OpenDocument or OOXML package from an already-opened [`Archive`].
+/// Inspects an OpenDocument or OOXML package from an already-opened [`Archive<R>`].
 ///
-/// Accepts an open archive, mutable destination report, and extraction options.
-/// Returns `true` when ODF or OOXML recognized the package (recording any
-/// package error under `"office"`), or `false` when neither matched.
-pub(crate) fn inspect_from_archive(
-    archive: &mut Archive,
+/// Accepts an open archive over any seekable reader, mutable destination report, and extraction
+/// options. Returns `true` when ODF or OOXML recognized the package (recording any package error
+/// under `"office"`), or `false` when neither matched.
+pub(crate) fn inspect_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> bool {
@@ -197,6 +207,7 @@ pub(crate) fn inspect_from_archive(
 /// [`Archive::open_file`] and delegates to [`inspect_from_archive`]. Returns
 /// `Ok(true)` when ODF or OOXML recognized the package, `Ok(false)` otherwise,
 /// or [`ArchiveError`] when ZIP admission fails.
+#[allow(dead_code)]
 pub(crate) fn inspect_from_file(
     file: File,
     file_len: u64,
@@ -207,14 +218,46 @@ pub(crate) fn inspect_from_file(
     Ok(inspect_from_archive(&mut archive, report, options))
 }
 
+/// Inspects an OpenDocument or OOXML package directly from any seekable reader.
+///
+/// Accepts an owned seekable `reader`, its expected byte length `file_len`, mutable destination
+/// report, and extraction options. Opens the central directory via [`Archive::open_reader`] and
+/// delegates to [`inspect_from_archive`]. Returns `Ok(true)` when recognized, `Ok(false)`
+/// otherwise, or [`ArchiveError`] when ZIP admission fails.
+#[allow(dead_code)]
+pub(crate) fn inspect_from_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> Result<bool, ArchiveError> {
+    let mut archive = Archive::open_reader(reader, file_len, report)?;
+    Ok(inspect_from_archive(&mut archive, report, options))
+}
+
+/// Inspects an OpenDocument or OOXML package directly from a borrowed byte slice.
+///
+/// Accepts raw ZIP `bytes`, mutable destination report, and extraction options. Opens the
+/// archive via [`Archive::open_bytes`] and delegates to [`inspect_from_archive`]. Returns
+/// `Ok(true)` when recognized, `Ok(false)` otherwise, or [`ArchiveError`] on ZIP failure.
+#[allow(dead_code)]
+pub(crate) fn inspect_from_bytes(
+    bytes: &[u8],
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> Result<bool, ArchiveError> {
+    let mut archive = Archive::open_bytes(bytes, report)?;
+    Ok(inspect_from_archive(&mut archive, report, options))
+}
+
 /// Dispatches ODF (`mimetype`) and OOXML (`[Content_Types].xml`) package parsing.
 ///
-/// Accepts an open archive, mutable destination report, and extraction options.
-/// Returns `Ok(true)` when ODF or OOXML recognized and inspected the archive,
-/// `Ok(false)` when neither ODF nor OOXML matched, or an error when reading or
-/// validating a recognized Office package fails.
-fn inspect_inner(
-    archive: &mut Archive,
+/// Accepts an open archive over any seekable reader, mutable destination report, and extraction
+/// options. Returns `Ok(true)` when ODF or OOXML recognized and inspected the archive, `Ok(false)`
+/// when neither ODF nor OOXML matched, or an error when reading or validating a recognized Office
+/// package fails.
+fn inspect_inner<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> xml::Result<bool> {
@@ -413,7 +456,14 @@ pub(crate) fn resolve_part(base: &str, target: &str) -> xml::Result<String> {
     Ok(components.join("/"))
 }
 
-pub(crate) fn relationships(archive: &mut Archive, part: &str) -> xml::Result<Node> {
+/// Reads and validates the OPC relationships XML sidecar for `part` from any open [`Archive<R>`].
+///
+/// Accepts a mutable [`Archive<R>`] and package-relative `part` path. Returns the parsed
+/// `<Relationships>` root [`Node`], or an error when missing, malformed, or mismatched.
+pub(crate) fn relationships<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    part: &str,
+) -> xml::Result<Node> {
     let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
     let name = if dir.is_empty() {
         format!("_rels/{file}.rels")
@@ -542,13 +592,13 @@ fn notes_text_capped(notes_root: &Node, char_cap: usize) -> (String, bool) {
 }
 
 /// Resolves and extracts owning speaker notes (`notesSlide` relationship) for one
-/// PresentationML slide part inside an open [`Archive`].
+/// PresentationML slide part inside an open [`Archive<R>`].
 ///
-/// Accepts a mutable [`Archive`], the owning `slide_part` path, and `char_cap`.
+/// Accepts a mutable [`Archive<R>`], the owning `slide_part` path, and `char_cap`.
 /// Returns `(notes_part, notes_text, truncated)`. Missing or malformed optional
 /// notes parts return `(None, None, false)` without failing the owning slide.
-fn extract_slide_notes(
-    archive: &mut Archive,
+fn extract_slide_notes<R: Read + Seek>(
+    archive: &mut Archive<R>,
     slide_part: &str,
     char_cap: usize,
 ) -> (Option<String>, Option<String>, bool) {
@@ -590,8 +640,8 @@ fn extract_slide_notes(
 /// shared boundary-aware walker. Each slide unit's text assembly is bounded;
 /// a clip appends the explicit truncation marker and downgrades that unit's
 /// completeness to partial.
-fn pptx(
-    archive: &mut Archive,
+fn pptx<R: Read + Seek>(
+    archive: &mut Archive<R>,
     root: &Node,
     part: &str,
     report: &mut InspectReport,
@@ -1055,6 +1105,7 @@ fn docx_units(
                 marker_index: None,
                 start_ms: None,
                 end_ms: None,
+                status: None,
                 text: None,
                 rows: Vec::new(),
                 provenance: vec![crate::reports::ExtractionProvenance {
@@ -1367,6 +1418,7 @@ fn docx(root: &Node, report: &mut InspectReport, options: &InspectOptions) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn language(report: &InspectReport) -> &'static str {
     let mut language = None;
     for claim in report
@@ -1400,13 +1452,13 @@ pub(crate) fn language(report: &InspectReport) -> &'static str {
     language.unwrap_or("N/A")
 }
 
-/// Resolves an OOXML main part path inside an open [`Archive`], checking
+/// Resolves an OOXML main part path inside an open [`Archive<R>`], checking
 /// `[Content_Types].xml` case-insensitively, then `_rels/.rels`, then `fallback`.
 ///
-/// Accepts a mutable [`Archive`], allowed content types, and fallback path.
+/// Accepts a mutable [`Archive<R>`], allowed content types, and fallback path.
 /// Returns the validated archive-internal part path or an error.
-fn resolve_ooxml_main_part_in_archive(
-    archive: &mut Archive,
+fn resolve_ooxml_main_part_in_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     allowed_types: &[&str],
     fallback: &str,
 ) -> Result<String, String> {
@@ -1485,16 +1537,16 @@ fn word_table_rows(table: &Node, char_cap: usize) -> (Vec<Vec<String>>, bool) {
 }
 
 /// Recovers selected DOCX/DOCM/DOTX/DOTM units directly from an already-admitted
-/// [`Archive`] without reopening any pathname.
+/// [`Archive<R>`] without reopening any pathname.
 ///
-/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` source
+/// Accepts a mutable [`Archive<R>`], sorted unique 1-based `requested` source
 /// ordinals, and `per_unit_char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
 /// Preserves independent 1-based table and explicit-page-break counters before
 /// slicing, splits mid-paragraph `<w:br w:type="page"/>` while ignoring
 /// `<w:lastRenderedPageBreak/>`, and honors [`DOCX_UNIT_CAP`]. Returns
 /// `(recovered_units, omissions)` or an error if the OOXML document root is invalid.
-pub(crate) fn recover_docx_from_archive(
-    archive: &mut Archive,
+pub(crate) fn recover_docx_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     requested: &BTreeSet<usize>,
     per_unit_char_cap: usize,
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
@@ -1671,6 +1723,7 @@ pub(crate) fn recover_docx_from_archive(
 /// Accepts an owned regular [`File`], verified `file_len`, sorted unique 1-based
 /// `requested` ordinals, and `per_unit_char_cap`. Returns `(recovered_units, omissions)`
 /// or an error if ZIP admission or WordprocessingML parsing fails.
+#[allow(dead_code)]
 pub(crate) fn recover_docx_from_file(
     file: File,
     file_len: u64,
@@ -1682,18 +1735,35 @@ pub(crate) fn recover_docx_from_file(
     recover_docx_from_archive(&mut archive, requested, per_unit_char_cap)
 }
 
-/// Recovers selected PPTX/PPTM/PPSX/PPSM/POTX/POTM slides directly from an
-/// already-admitted [`Archive`] without reopening any pathname.
+/// Recovers selected DOCX/DOCM/DOTX/DOTM units directly from a borrowed byte slice
+/// via [`Archive::audit_bytes`].
 ///
-/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` slide
+/// Accepts raw package `bytes`, sorted unique 1-based `requested` ordinals, and
+/// `per_unit_char_cap`. Returns `(recovered_units, omissions)` or an error if ZIP
+/// admission or WordprocessingML parsing fails.
+#[allow(dead_code)]
+pub(crate) fn recover_docx_from_bytes(
+    bytes: &[u8],
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_bytes(bytes)
+        .map_err(|error| format!("byte ZIP admission failed: {error}"))?;
+    recover_docx_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected PPTX/PPTM/PPSX/PPSM/POTX/POTM slides directly from an
+/// already-admitted [`Archive<R>`] without reopening any pathname.
+///
+/// Accepts a mutable [`Archive<R>`], sorted unique 1-based `requested` slide
 /// ordinals, and `per_unit_char_cap` (clamped to [`UNIT_TEXT_CHAR_CAP`]).
 /// Enumerates slides in `ppt/presentation.xml` order, preserves original 1-based
 /// ordinals and `source_part` across missing or broken earlier slides, attaches
 /// each slide's owning `notesSlide` text in `notes_text`, and records explicit
 /// omissions for missing or unreadable slides. Returns `(recovered_units, omissions)`
 /// or an error if the presentation package root or relationships are invalid.
-pub(crate) fn recover_pptx_from_archive(
-    archive: &mut Archive,
+pub(crate) fn recover_pptx_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     requested: &BTreeSet<usize>,
     per_unit_char_cap: usize,
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
@@ -1799,6 +1869,7 @@ pub(crate) fn recover_pptx_from_archive(
 /// `requested` slide ordinals, and `per_unit_char_cap`. Returns
 /// `(recovered_units, omissions)` or an error if ZIP admission or presentation
 /// parsing fails.
+#[allow(dead_code)]
 pub(crate) fn recover_pptx_from_file(
     file: File,
     file_len: u64,
@@ -1807,6 +1878,23 @@ pub(crate) fn recover_pptx_from_file(
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
     let (mut archive, _) = Archive::audit_file(file, file_len)
         .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_pptx_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected PPTX/PPTM/PPSX/PPSM/POTX/POTM slides directly from a borrowed
+/// byte slice via [`Archive::audit_bytes`].
+///
+/// Accepts raw package `bytes`, sorted unique 1-based `requested` slide ordinals,
+/// and `per_unit_char_cap`. Returns `(recovered_units, omissions)` or an error if
+/// ZIP admission or presentation parsing fails.
+#[allow(dead_code)]
+pub(crate) fn recover_pptx_from_bytes(
+    bytes: &[u8],
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_bytes(bytes)
+        .map_err(|error| format!("byte ZIP admission failed: {error}"))?;
     recover_pptx_from_archive(&mut archive, requested, per_unit_char_cap)
 }
 

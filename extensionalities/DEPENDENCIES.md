@@ -3,8 +3,18 @@
 Install only the helpers that your workflows require.
 Use [the helper installer](scripts/install-helpers.py) with Python 3 from the repository root.
 On Windows, use your available Python command, such as `py -3`.
-Glassbox bundles Tesseract OCR in the binary, so built-in OCR only needs language data packs.
+Pure-Rust `glassbox inspect`, `glassbox extract`, and `glassbox-wasm` require zero PDFium, Tesseract, or LibreOffice runtime dependencies.
+Native `glassbox parse` bundles Tesseract OCR in the binary (needing only language data packs), and `glassbox screenshot` uses PDFium for PDF page rendering.
 Docker and Gotenberg deployments stay outside this installer.
+
+## Pure-Rust core and WebAssembly dependency boundary
+
+Default builds of `glassbox-inspect` and `glassbox-wasm` resolve only pure-Rust crates on both native and `wasm32-unknown-unknown` targets (zero `liteparse`, `pdfium-sys`, `tesseract-rs`, `leptonica-sys`, `ravif`, `rav1e`, `cc`, `cmake`, or `bindgen` dependencies):
+
+- **PDF inspection and extraction**: exact pins `lopdf = "=0.42.0"` (with `wasm_js` on `wasm32`) and `pdf-inspector = "=1.14.2"`. The former `crates/pdf-inspector-stub` patch is removed.
+- **Offline Office, ODF, RTF, and EPUB parsing**: byte-identical pinned MIT `firecrawl/anydoc` (`0.2.5`, commit `6feb6c2aedd69b97fa8af112ffeb187dcf79986e`, 79 files). Verify custody offline with `python3 -B extensionalities/scripts/sync_anydoc.py --check` against [`UPSTREAM.json`](UPSTREAM.json).
+- **Raster image metadata and thumbnails**: 14 pure-Rust `image` (`0.25`) codecs (`bmp`, `dds`, `exr`, `ff`, `gif`, `hdr`, `ico`, `jpeg`, `png`, `pnm`, `qoi`, `tga`, `tiff`, `webp`).
+- **Browser WebAssembly package (`glassbox-wasm`)**: pinned to `wasm-bindgen = "=0.2.130"` (`wasm-bindgen-cli 0.2.130`), verified in CI on Ubuntu x86-64 with `typescript 5.9.3` and Playwright Chromium `1.62.0` (`extensionalities/scripts/wasm/`) with zero native PDF or OCR packages installed. See [`crates/litx-wasm/README.md`](crates/litx-wasm/README.md).
 
 ## Dependency tiers
 
@@ -12,12 +22,12 @@ Glassbox organizes optional helpers into three tiers by actual usage.
 
 ### Invoked by Glassbox
 
-Glassbox or LiteParse invokes these tools directly during document conversion, media handling, or OCR.
+Glassbox CLI routes or upstream LiteParse invoke these tools directly during document conversion, media handling, or native OCR (`glassbox parse`):
 
-- **`libreoffice`**: Converts Office documents in headless mode. On Linux, the installer adds `which` when absent (`debianutils` on APT, `which` on DNF and Pacman).
-- **`ffmpeg`**: Processes audio and video files and supplies `ffprobe` for media metadata.
+- **`libreoffice`**: Converts Office documents in headless mode for upstream `glassbox parse` (`glassbox extract` needs no LibreOffice). On Linux, the installer adds `which` when absent (`debianutils` on APT, `which` on DNF and Pacman).
+- **`ffmpeg`**: Processes audio and video files and supplies `ffprobe` for media metadata and native media extraction (`--imagegrid`, `--asr`, `--extract-audio`).
 - **`imagemagick`**: Converts and edits still images. Detection probes `magick` first on Unix and Windows, then `convert` on Unix for ImageMagick 6.
-- **Tesseract language packs**: Supply `tessdata_fast` OCR data from pinned revision [87416418](https://github.com/tesseract-ocr/tessdata_fast/tree/87416418657359cb625c412a48b6e1d6d41c29bd). Selecting any language also includes English (`eng`) as the baseline.
+- **Tesseract language packs**: Supply `tessdata_fast` OCR data for native `glassbox parse` from pinned revision [87416418](https://github.com/tesseract-ocr/tessdata_fast/tree/87416418657359cb625c412a48b6e1d6d41c29bd). Selecting any language also includes English (`eng`) as the baseline.
 
 ### Document & PDF companions
 

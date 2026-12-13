@@ -1697,3 +1697,54 @@ fn shared_work_budget_leases_cleaned_up_on_rejected_capped_replaced_and_cancelle
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies byte-backed `inspect_bytes` and `extract_bytes` enforce the exact same ZIP
+/// duplicate-entry, unsafe-path-traversal, 4,096-entry, and 256 MiB declared-expansion bounds
+/// as native filesystem admission (`V-PWA-04`).
+#[test]
+fn byte_transport_enforces_identical_zip_container_bounds() {
+    use glassbox_inspect::reports::OperationStatus;
+    use glassbox_inspect::{ByteExtractOptions, ByteInspectOptions, extract_bytes, inspect_bytes};
+
+    // 1. Duplicate raw entry names rejected before parser.
+    let dup_docx = named_zip(
+        &[
+            "[Content_Types].xml".to_owned(),
+            "word/document.xml".to_owned(),
+            "word/document.xml".to_owned(),
+        ],
+        &[],
+    );
+    let dup_ext = extract_bytes(&dup_docx, "dup.docx", &ByteExtractOptions::default());
+    assert_eq!(dup_ext.report.status, OperationStatus::Failed);
+    assert!(dup_ext.report.content.units.is_empty());
+
+    // 2. Unsafe traversal entry rejected.
+    let traversal_docx = named_zip(
+        &[
+            "[Content_Types].xml".to_owned(),
+            "../evil.xml".to_owned(),
+            "word/document.xml".to_owned(),
+        ],
+        &[],
+    );
+    let trav_ext = extract_bytes(&traversal_docx, "trav.docx", &ByteExtractOptions::default());
+    assert_eq!(trav_ext.report.status, OperationStatus::Failed);
+    assert!(trav_ext.report.content.units.is_empty());
+
+    // 3. Over-4096 entries rejected as resource cap on both inspect_bytes and extract_bytes.
+    let over_4096 = multi_entry_zip(4097, &[]);
+    let cap_insp = inspect_bytes(&over_4096, "cap.docx", &ByteInspectOptions::default());
+    assert_ne!(cap_insp.metadata.status, OperationStatus::Complete);
+    let cap_ext = extract_bytes(&over_4096, "cap.docx", &ByteExtractOptions::default());
+    assert_ne!(cap_ext.report.status, OperationStatus::Complete);
+    assert!(cap_ext.report.content.units.is_empty());
+
+    // 4. Declared expansion > 256 MiB rejected cleanly.
+    let bomb_bytes =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bomb.zip"))
+            .unwrap();
+    let bomb_ext = extract_bytes(&bomb_bytes, "bomb.docx", &ByteExtractOptions::default());
+    assert_ne!(bomb_ext.report.status, OperationStatus::Complete);
+    assert!(bomb_ext.report.content.units.is_empty());
+}

@@ -3,7 +3,7 @@ schema: "chai.metadata/v2"
 id: "01M8A8KCH8ZRM84SE24T1C5X0E"
 type: "documentation"
 title: "Installation"
-tags: ["installation", "ships", "rust", "stable", "toolchain", "linker", "leptonica", "languages", "inherited", "contributing"]
+tags: ["installation", "rust", "pure-rust", "wasm", "glassbox-wasm", "toolchain", "tesseract", "platforms", "ci-artifact", "helpers"]
 ---
 # Installation
 
@@ -12,14 +12,21 @@ Build it with Cargo inside a checkout of the Glassbox repository.
 
 ## Prerequisites
 
+### Native CLI (`glassbox-cli`, including `parse` OCR and `screenshot`)
+
 - A current stable Rust toolchain. The shared build directory requires Cargo 1.91 or later.
 - A C/C++ compiler, linker, and CMake.
 - Tesseract and Leptonica development files.
-- Tesseract language data for the languages you OCR.
+- Tesseract language data for the languages you OCR with `glassbox parse`.
 
 See the inherited [native build prerequisites](../../CONTRIBUTING.md#development-prerequisites) for platform details.
-Do not disable Tesseract to make a build pass.
+Do not disable Tesseract on `glassbox-cli` to make a build pass.
 For runtime helpers and OCR language packs, see [Optional helper dependencies](#optional-helper-dependencies).
+
+### Pure-Rust core (`glassbox-inspect`) and WebAssembly package (`glassbox-wasm`)
+
+- Default `glassbox-inspect` and `glassbox-wasm` builds are pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, pinned MIT `anydoc 0.2.5`, 14 pure-Rust `image` codecs) and require zero PDFium, Tesseract, Leptonica, or C/C++ build dependencies.
+- Building and testing `glassbox-wasm` locally additionally requires `rustup target add wasm32-unknown-unknown`, exact `wasm-bindgen-cli 0.2.130` (matching `extensionalities/Cargo.lock`), Node.js with pinned `typescript 5.9.3` (`npm ci --prefix extensionalities/scripts/wasm`), and Playwright Chromium (`1.62.0`) for the loopback worker harness. See [`glassbox-wasm`](../crates/litx-wasm/README.md).
 
 ## Build
 
@@ -71,7 +78,7 @@ This feature is not fully verified yet.
 ## Platform coverage
 
 Local development tests Glassbox on Linux ARM64 (aarch64).
-The blocking Glassbox CI workflow targets Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`).
+The blocking Glassbox CI workflow targets Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`) for native builds, plus a mandatory Ubuntu x86-64 `wasm` job (`WebAssembly browser checks`) that compiles `wasm32-unknown-unknown`, type-checks declarations, runs the headless Chromium Web Worker harness, and uploads the `glassbox-wasm-package` CI artifact.
 macOS Apple Silicon (`macos-latest`) runs non-blocking on demand through `.github/workflows/glassbox-macos-ci.yml` or local macOS verification.
 Linux and macOS support private artifact saving and directory inventory.
 Other platforms report these operations as unsupported and remain unverified.
@@ -114,7 +121,8 @@ Read [Optional dependencies](../DEPENDENCIES.md) for the OS source matrix, CLI f
 
 ## Distribution
 
-This project currently provides no published Glassbox packages; build from source.
+This project currently publishes no Glassbox packages to crates.io, npm, or PyPI.
+Build the native CLI from source, or download the verified `glassbox-wasm-package` ESM + TypeScript + `.wasm` bundle uploaded by the `wasm` job in `.github/workflows/glassbox-ci.yml` (see [`glassbox-wasm`](../crates/litx-wasm/README.md)).
 Published LiteParse packages install upstream tools, not Glassbox.
 Upstream code, license, and attribution stay in the repository root.
 

@@ -4,14 +4,14 @@
 //!
 //! Legacy claims retain their source; they are not verified identities.
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
 
-#[cfg(not(test))]
-const SHARED_OCR_STAGING_BYTES: usize = 128 << 20;
-#[cfg(test)]
-const SHARED_OCR_STAGING_BYTES: usize = 1 << 20;
 #[doc(hidden)]
 pub mod anydoc_bridge;
 #[doc(hidden)]
@@ -21,6 +21,7 @@ mod binary;
 pub mod bodymatter;
 mod comics;
 pub mod detect;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod djvu;
 mod epub;
 pub mod hashing;
@@ -33,7 +34,9 @@ pub mod legacy_office;
 pub mod legacy_sheet;
 mod markdown;
 pub mod metadata;
+#[cfg(not(target_arch = "wasm32"))]
 mod mobi;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod models;
 mod odf;
 mod office;
@@ -41,15 +44,19 @@ mod office;
 pub mod office_admission;
 #[doc(hidden)]
 pub mod office_plan;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod parquet;
 mod pdf;
+mod pdf_gfm;
 mod profile;
+#[cfg(not(target_arch = "wasm32"))]
 mod rar;
 pub mod reports;
 pub mod reports_v3;
 #[doc(hidden)]
 pub mod rich_projection;
 pub mod selection;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod shape;
 mod spreadsheet;
 mod tables;
@@ -58,6 +65,7 @@ mod text;
 mod thumbnail;
 pub mod transcript_markdown;
 mod xml;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod xml_profile;
 pub use djvu::{DjvuAnalysis, DjvuPageSignal};
 pub use images::{ImageAnalysis, OcrProbe};
@@ -76,6 +84,7 @@ pub use xml_profile::{XmlName, XmlPath, XmlProfile};
 pub use ffmpeg_next as linked_ffmpeg;
 
 /// Observable counters for one owned file/OCR work budget.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkBudgetSnapshot {
     /// Maximum simultaneously owned file leases.
@@ -96,6 +105,7 @@ pub struct WorkBudgetSnapshot {
     pub cancelled: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct WorkBudgetState {
     active: usize,
@@ -104,9 +114,9 @@ struct WorkBudgetState {
     files_finished: u64,
     ocr_started: u64,
     ocr_finished: u64,
-    staging_remaining: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct WorkBudgetInner {
     limit: usize,
@@ -116,11 +126,13 @@ struct WorkBudgetInner {
 }
 
 /// One clonable concurrency budget shared by every file worker and OCR operation.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct SharedWorkBudget {
     inner: Arc<WorkBudgetInner>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedWorkBudget {
     /// Creates a budget whose file and nested recognition work shares N slots.
     ///
@@ -141,7 +153,6 @@ impl SharedWorkBudget {
                     files_finished: 0,
                     ocr_started: 0,
                     ocr_finished: 0,
-                    staging_remaining: SHARED_OCR_STAGING_BYTES,
                 }),
                 available: Condvar::new(),
             }),
@@ -194,25 +205,6 @@ impl SharedWorkBudget {
         self.inner.available.notify_all();
     }
 
-    /// Reserves retained raw/encoded raster allocation capacity across all workers.
-    ///
-    /// Accepts the actual Vec capacity, not payload length. Returns a permit that
-    /// releases bytes on Drop, or None without changing the remaining budget when
-    /// capacity would exceed the shared 128 MiB production (small test) limit.
-    pub(crate) fn reserve_staging(&self, capacity: usize) -> Option<OcrStagingPermit> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.staging_remaining = state.staging_remaining.checked_sub(capacity)?;
-        Some(OcrStagingPermit {
-            budget: self.clone(),
-            capacity,
-            released: false,
-        })
-    }
-
     /// Reports whether this session has stopped admitting new work.
     ///
     /// Accepts no parameters. Returns true after cancellation. This atomic read
@@ -245,12 +237,14 @@ impl SharedWorkBudget {
 }
 
 /// Owned file lease; recognition is a nested activity, not another acquired slot.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub struct WorkPermit {
     budget: SharedWorkBudget,
     released: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WorkPermit {
     /// Enters local recognition while retaining the parent file's one slot.
     ///
@@ -275,6 +269,7 @@ impl WorkPermit {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for WorkPermit {
     /// Releases the file slot and wakes one waiting worker.
     ///
@@ -299,44 +294,15 @@ impl Drop for WorkPermit {
     }
 }
 
-/// Retained raster-capacity permit shared by every worker in one session.
-#[derive(Debug)]
-pub(crate) struct OcrStagingPermit {
-    budget: SharedWorkBudget,
-    capacity: usize,
-    released: bool,
-}
-
-impl Drop for OcrStagingPermit {
-    /// Returns retained raster capacity after recognition or report failure.
-    ///
-    /// Accepts the owned permit implicitly. Returns unit after restoring the exact
-    /// Vec capacity. Poisoned counters recover without panicking during cleanup.
-    fn drop(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        let mut state = self
-            .budget
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.staging_remaining = state
-            .staging_remaining
-            .saturating_add(self.capacity)
-            .min(SHARED_OCR_STAGING_BYTES);
-    }
-}
-
 /// Recognition marker held inside an existing [`WorkPermit`].
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub struct OcrPermit {
     budget: SharedWorkBudget,
     released: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for OcrPermit {
     /// Marks ordinary recognition completion without releasing the file lease.
     ///
@@ -578,6 +544,8 @@ pub struct InspectReport {
     pub(crate) terminal_outcome: Option<office_admission::TerminalOutcome>,
     #[serde(skip)]
     pub(crate) pre_budgeted: bool,
+    #[serde(skip)]
+    pub(crate) extraction_unsupported: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -636,6 +604,7 @@ impl Default for InspectReport {
             structured_diagnostics: Vec::new(),
             terminal_outcome: None,
             pre_budgeted: false,
+            extraction_unsupported: false,
         }
     }
 }
@@ -714,12 +683,533 @@ impl InspectReport {
     }
 }
 
+/// Default byte-transport input length ceiling on `wasm32` (64 MiB).
+pub const DEFAULT_BYTE_MAX_INPUT_BYTES: usize = pdf::DEFAULT_PDF_BYTES_WASM as usize;
+/// Maximum byte-transport input length ceiling across native and browser overrides (256 MiB).
+pub const MAX_BYTE_INPUT_BYTES: usize = pdf::MAX_PDF_BYTES_WASM_OVERRIDE as usize;
+
+/// Options for byte-backed metadata-only inspection via [`inspect_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteInspectOptions {
+    /// Controls full SHA-256 versus sampled fingerprinting above 128 MiB.
+    pub hash_policy: hashing::HashPolicy,
+    /// Optional per-call byte ceiling (defaults to 64 MiB on `wasm32`, 256 MiB on native; max 256 MiB).
+    pub max_input_bytes: Option<usize>,
+}
+
+impl Default for ByteInspectOptions {
+    /// Creates default byte inspection controls with sampled-above-threshold hashing.
+    fn default() -> Self {
+        Self {
+            hash_policy: hashing::HashPolicy::SampledAboveThreshold,
+            max_input_bytes: None,
+        }
+    }
+}
+
+/// Options for byte-backed content extraction via [`extract_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteExtractOptions {
+    /// Requested native-unit selection (`All`, `FirstN`, or `Ranges`).
+    pub selection: reports::NativeSelection,
+    /// Optional whitespace-word token budget.
+    pub max_tokens: Option<usize>,
+    /// Maximum retained source characters across the extraction (defaults to 64 MiB).
+    pub max_chars: usize,
+    /// Maximum preview/dataset units retained (defaults to 5).
+    pub max_units: usize,
+    /// Controls full SHA-256 versus sampled fingerprinting above 128 MiB.
+    pub hash_policy: hashing::HashPolicy,
+    /// Optional per-call byte ceiling (defaults to 64 MiB on `wasm32`, 256 MiB on native; max 256 MiB).
+    pub max_input_bytes: Option<usize>,
+}
+
+impl Default for ByteExtractOptions {
+    /// Creates full-document byte extraction defaults matching [`reports::ExtractOptions::default`].
+    fn default() -> Self {
+        Self {
+            selection: reports::NativeSelection::All,
+            max_tokens: None,
+            max_chars: 64 << 20,
+            max_units: 5,
+            hash_policy: hashing::HashPolicy::SampledAboveThreshold,
+            max_input_bytes: None,
+        }
+    }
+}
+
+/// Validates a logical basename supplied to [`inspect_bytes`] or [`extract_bytes`].
+///
+/// Accepts `filename`. Rejects empty strings, `.`, `..`, ASCII/Windows path separators
+/// (`/` or `\`), drive/stream separator `:`, any Unicode control character (including C0/C1
+/// controls and NUL), Unicode line separators (`U+2028`, `U+2029`), and names exceeding 1024
+/// UTF-8 bytes so logical basename semantics stay identical across Linux, macOS, Windows, and
+/// WASM. Returns the validated basename slice or an explanatory error string. Performs no I/O.
+pub fn validate_logical_filename(filename: &str) -> Result<&str, String> {
+    if filename.is_empty() {
+        return Err("logical filename must not be empty".into());
+    }
+    if filename.len() > 1024 {
+        return Err("logical filename exceeds 1024-byte limit".into());
+    }
+    if filename == "." || filename == ".." {
+        return Err("logical filename must be a basename, not `.` or `..`".into());
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return Err("logical filename must not contain path separators".into());
+    }
+    if filename.contains(':') {
+        return Err("logical filename must not contain drive or stream separator `:`".into());
+    }
+    if filename
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("logical filename must not contain control characters".into());
+    }
+    Ok(filename)
+}
+
+fn resolve_byte_input_limit(override_limit: Option<usize>) -> Result<usize, String> {
+    #[cfg(target_arch = "wasm32")]
+    let default_limit = DEFAULT_BYTE_MAX_INPUT_BYTES;
+    #[cfg(not(target_arch = "wasm32"))]
+    let default_limit = MAX_BYTE_INPUT_BYTES;
+
+    match override_limit {
+        None => Ok(default_limit),
+        Some(0) => Err("max_input_bytes must be positive".into()),
+        Some(n) if n > MAX_BYTE_INPUT_BYTES => Err(format!(
+            "max_input_bytes ({n}) exceeds hard ceiling of {MAX_BYTE_INPUT_BYTES} bytes"
+        )),
+        Some(n) => Ok(n),
+    }
+}
+
+fn byte_input_error_metadata(filename: &str, code: &str, message: &str) -> reports::MetadataReport {
+    let mut report = reports::MetadataReport::default();
+    report.metadata.identity.path = PathBuf::from(filename);
+    report.metadata.status = reports::OperationStatus::Failed;
+    report.metadata.completeness = reports::Completeness::Unavailable;
+    report.metadata.diagnostics.push(reports::Diagnostic {
+        stage: reports::DiagnosticStage::Input,
+        severity: reports::DiagnosticSeverity::Error,
+        code: code.to_owned(),
+        message: message.to_owned(),
+        unit_index: None,
+    });
+    report
+}
+
+/// Inspects identity, format, and structure from borrowed bytes without filesystem access or OCR.
+///
+/// Accepts raw `bytes`, a logical basename `filename`, and [`ByteInspectOptions`]. Validates
+/// `filename` via [`validate_logical_filename`] and enforces input-length bounds before format
+/// detection or structural readers run. Uses the validated basename for v3 `file.path` and
+/// `file.name`, omits filesystem-only observations, and shares full/sampled digest policies.
+/// Returns a finalized [`reports::MetadataReport`].
+pub fn inspect_bytes(
+    bytes: &[u8],
+    filename: &str,
+    options: &ByteInspectOptions,
+) -> reports::MetadataReport {
+    let valid_name = match validate_logical_filename(filename) {
+        Ok(name) => name,
+        Err(error) => {
+            return finalize_public_inspection(byte_input_error_metadata(
+                "",
+                "invalid_filename",
+                &error,
+            ));
+        }
+    };
+    let limit = match resolve_byte_input_limit(options.max_input_bytes) {
+        Ok(limit) => limit,
+        Err(error) => {
+            return finalize_public_inspection(byte_input_error_metadata(
+                valid_name,
+                "invalid_options",
+                &error,
+            ));
+        }
+    };
+    if bytes.len() > limit {
+        return finalize_public_inspection(byte_input_error_metadata(
+            valid_name,
+            "input_too_large",
+            &format!(
+                "input length {} bytes exceeds admitted byte limit of {limit} bytes",
+                bytes.len()
+            ),
+        ));
+    }
+    finalize_public_inspection(metadata::inspect_bytes_with_policy(
+        bytes,
+        valid_name,
+        options.hash_policy,
+    ))
+}
+
+/// Extracts requested native units from borrowed bytes without filesystem access or local OCR.
+///
+/// Accepts raw `bytes`, a logical basename `filename`, and [`ByteExtractOptions`]. Validates
+/// `filename` and input length before entering metadata inspection and portable format readers
+/// (PDF, DOCX/DOC, XLSX/XLSM/XLS/XLSB, PPTX/PPT, ODF, RTF, EPUB, iWork, raster, CSV/TSV, JSON,
+/// plain text, and archives). Returns an owned [`reports::ExtractionOutput`] sharing the exact
+/// v3 projection, `bodymatter:v1` Markdown renderer, and plain-text renderer as native paths.
+pub fn extract_bytes(
+    bytes: &[u8],
+    filename: &str,
+    options: &ByteExtractOptions,
+) -> reports::ExtractionOutput {
+    let extract_opts = reports::ExtractOptions {
+        selection: options.selection.clone(),
+        max_tokens: options.max_tokens,
+        max_chars: options.max_chars,
+        max_units: options.max_units,
+        thumbnail: None,
+        ocr: reports::OcrOptions {
+            enabled: false,
+            ..reports::OcrOptions::default()
+        },
+        budget: reports::SessionBudget::default(),
+    };
+    let valid_name = match validate_logical_filename(filename) {
+        Ok(name) => name,
+        Err(error) => {
+            let meta = byte_input_error_metadata("", "invalid_filename", &error);
+            let mut legacy = InspectReport::default();
+            legacy.error("input", error);
+            return reports::ExtractionOutput::from_report(selection::assemble(
+                meta,
+                legacy,
+                &extract_opts,
+            ));
+        }
+    };
+    let limit = match resolve_byte_input_limit(options.max_input_bytes) {
+        Ok(limit) => limit,
+        Err(error) => {
+            let meta = byte_input_error_metadata(valid_name, "invalid_options", &error);
+            let mut legacy = InspectReport {
+                source_path: PathBuf::from(valid_name),
+                ..InspectReport::default()
+            };
+            legacy.error("input", error);
+            return reports::ExtractionOutput::from_report(selection::assemble(
+                meta,
+                legacy,
+                &extract_opts,
+            ));
+        }
+    };
+    if bytes.len() > limit {
+        let message = format!(
+            "input length {} bytes exceeds admitted byte limit of {limit} bytes",
+            bytes.len()
+        );
+        let meta = byte_input_error_metadata(valid_name, "input_too_large", &message);
+        let mut legacy = InspectReport {
+            source_path: PathBuf::from(valid_name),
+            ..InspectReport::default()
+        };
+        legacy.error("input", message);
+        return reports::ExtractionOutput::from_report(selection::assemble(
+            meta,
+            legacy,
+            &extract_opts,
+        ));
+    }
+
+    let mut metadata = metadata::inspect_bytes_with_policy(bytes, valid_name, options.hash_policy);
+    let prep_or_detect_failed = metadata.metadata.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == reports::DiagnosticSeverity::Error
+            && matches!(
+                diagnostic.stage,
+                reports::DiagnosticStage::Input
+                    | reports::DiagnosticStage::Hashing
+                    | reports::DiagnosticStage::Detection
+            )
+    });
+    let inspect_only_model_or_arrow =
+        !prep_or_detect_failed && is_inspect_only_model_or_arrow_format(&metadata.metadata.format);
+    let confirmed_encrypted = if !prep_or_detect_failed && !inspect_only_model_or_arrow {
+        office_admission::check_encryption_readiness(metadata.metadata.encryption).err()
+    } else {
+        None
+    };
+    let unsupported_format = !prep_or_detect_failed
+        && !inspect_only_model_or_arrow
+        && confirmed_encrypted.is_none()
+        && metadata.metadata.status != reports::OperationStatus::Failed
+        && metadata.metadata.extraction_support == reports::SupportStatus::Unsupported;
+
+    let mut legacy = if prep_or_detect_failed {
+        let mut rejected = InspectReport {
+            source_path: PathBuf::from(valid_name),
+            ..InspectReport::default()
+        };
+        rejected.error("input", "input was rejected before extraction");
+        rejected
+    } else if inspect_only_model_or_arrow {
+        metadata.metadata.extraction_support = reports::SupportStatus::IdentificationOnly;
+        let mut stopped = InspectReport {
+            source_path: PathBuf::from(valid_name),
+            ..InspectReport::default()
+        };
+        selection::unsupported(&mut stopped);
+        stopped
+    } else if let Some(ref outcome) = confirmed_encrypted {
+        let mut stopped = InspectReport {
+            source_path: PathBuf::from(valid_name),
+            ..InspectReport::default()
+        };
+        if matches!(
+            metadata.metadata.extraction_support,
+            reports::SupportStatus::IdentificationOnly | reports::SupportStatus::Unsupported
+        ) {
+            selection::unsupported(&mut stopped);
+        } else {
+            stopped.error("encryption", outcome.message());
+        }
+        stopped
+    } else if unsupported_format {
+        let mut stopped = InspectReport {
+            source_path: PathBuf::from(valid_name),
+            ..InspectReport::default()
+        };
+        selection::unsupported(&mut stopped);
+        stopped
+    } else {
+        let legacy_options = InspectOptions {
+            identify: false,
+            max_tokens: options.max_tokens,
+            max_pages: None,
+            max_chars: options.max_chars,
+            max_units: options.max_units,
+            native_selection: Some(options.selection.clone()),
+            ..InspectOptions::default()
+        };
+        extract_from_bytes_inner(
+            bytes,
+            valid_name,
+            &metadata.metadata.format,
+            metadata.metadata.encryption,
+            &legacy_options,
+        )
+    };
+
+    let reader_confirmed_encrypted = legacy
+        .terminal_outcome
+        .as_ref()
+        .is_some_and(office_admission::TerminalOutcome::is_confirmed_encrypted);
+    if metadata.metadata.extraction_support == reports::SupportStatus::IdentificationOnly {
+        legacy.errors.clear();
+        legacy.structured_diagnostics.clear();
+        legacy.terminal_outcome = None;
+        selection::unsupported(&mut legacy);
+    } else if legacy.dataset.is_some() || legacy.json.is_some() || legacy.xml.is_some() {
+        selection::dataset_fallback(&mut legacy, &options.selection);
+    }
+    let mut assembled = selection::assemble_output(metadata, legacy, &extract_opts);
+    if reader_confirmed_encrypted {
+        assembled.report.metadata.encryption = reports::EncryptionStatus::EncryptedInaccessible;
+    }
+    if let Some(outcome) = confirmed_encrypted
+        && !matches!(
+            assembled.report.metadata.extraction_support,
+            reports::SupportStatus::IdentificationOnly | reports::SupportStatus::Unsupported
+        )
+    {
+        assembled.report.status =
+            outcome.operation_status(!assembled.report.content.units.is_empty());
+        assembled
+            .report
+            .diagnostics
+            .retain(|diagnostic| diagnostic.code != "encryption");
+        assembled
+            .report
+            .diagnostics
+            .push(outcome.to_diagnostic(None));
+    }
+    if inspect_only_model_or_arrow
+        && assembled.report.status == reports::OperationStatus::Unsupported
+    {
+        assembled.report.diagnostics.push(reports::Diagnostic {
+            stage: reports::DiagnosticStage::Extraction,
+            severity: reports::DiagnosticSeverity::Info,
+            code: "extract_unsupported_format".to_owned(),
+            message:
+                "format is metadata-only (identification_only); content extraction is unsupported"
+                    .to_owned(),
+            unit_index: None,
+        });
+    }
+    assembled
+}
+
+/// Transport-neutral extraction dispatch over borrowed bytes (native and WASM).
+fn extract_from_bytes_inner(
+    bytes: &[u8],
+    filename: &str,
+    verified_format: &reports::FormatIdentity,
+    encryption_status: reports::EncryptionStatus,
+    options: &InspectOptions,
+) -> InspectReport {
+    let logical_path = PathBuf::from(filename);
+    let extension = detect::extension_from_basename(filename);
+    let mut report = InspectReport {
+        source_path: logical_path,
+        format: Format {
+            extension: verified_format.extension.clone(),
+            detected_mime: verified_format.detected_mime.clone(),
+            detected_name: verified_format.detected_name.clone(),
+            bucket: verified_format.bucket.clone(),
+            basis: verified_format.basis.clone(),
+            disagreement: verified_format.disagreement,
+            detector: verified_format.detector.clone(),
+        },
+        ..InspectReport::default()
+    };
+    report.counts.bytes = bytes.len() as u64;
+
+    if report.format.detected_mime.as_deref() == Some("application/pdf")
+        || (report.format.basis == "extension" && extension == "pdf")
+    {
+        pdf::inspect_bytes(bytes, &mut report, options);
+    } else if report.format.bucket == "Images" {
+        let mime = report.format.detected_mime.as_deref().unwrap_or("");
+        if metadata::is_supported_raster_format(
+            mime,
+            &report.format.extension,
+            &report.format.basis,
+        ) {
+            images::inspect_bytes(bytes, &mut report, options);
+        } else if options.native_selection.is_some() {
+            selection::unsupported(&mut report);
+        }
+    } else if options.native_selection.is_some() && is_modern_xlsx_or_xlsm(&report.format) {
+        if let Err(error) = spreadsheet::xlsx_from_reader(
+            std::io::Cursor::new(bytes),
+            bytes.len() as u64,
+            &mut report,
+            options,
+        ) && !report.errors.iter().any(|e| e.stage == "selection")
+        {
+            report.error("office", error);
+        }
+    } else if options.native_selection.is_some() && is_modern_ods(&report.format) {
+        if let Err(error) = spreadsheet::ods_from_reader(
+            std::io::Cursor::new(bytes),
+            bytes.len() as u64,
+            &mut report,
+            options,
+        ) && !report.errors.iter().any(|e| e.stage == "selection")
+        {
+            report.error("office", error);
+        }
+    } else if options.native_selection.is_some()
+        && let Some(anydoc_format) = anydoc_bridge::AssignedAnydocFormat::from_metadata(&report)
+    {
+        match office_admission::AdmittedSource::from_bytes(bytes, filename) {
+            Ok(admitted) => extract_anydoc_into_report(
+                admitted,
+                anydoc_format,
+                encryption_status,
+                &mut report,
+                options,
+            ),
+            Err(terminal) => {
+                report
+                    .structured_diagnostics
+                    .push(terminal.to_diagnostic(None));
+                report.terminal_outcome = Some(terminal);
+            }
+        }
+    } else if report.format.detected_mime.as_deref().is_some_and(|mime| {
+        mime == "application/zip"
+            || mime == "application/epub+zip"
+            || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+            || mime.starts_with("application/vnd.oasis.opendocument.")
+            || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.macroEnabled.12")
+            || mime.starts_with("application/vnd.apple.")
+    }) || (report.format.basis == "extension"
+        && matches!(
+            report.format.extension.as_str(),
+            "zip"
+                | "cbz"
+                | "epub"
+                | "docx"
+                | "xlsx"
+                | "xlsm"
+                | "pptx"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "pages"
+                | "numbers"
+                | "key"
+        ))
+    {
+        match archive::Archive::open_reader(
+            std::io::Cursor::new(bytes),
+            bytes.len() as u64,
+            &mut report,
+        ) {
+            Ok(mut archive) => {
+                let handled = office::inspect(&mut archive, &mut report, options)
+                    || epub::inspect(&mut archive, &mut report, options)
+                    || iwork::inspect(&mut archive, &mut report, options)
+                    || comics::cbz(&mut archive, &mut report, options);
+                if !handled {
+                    office::identify(&mut report, "zip", "application/zip", "ZIP");
+                }
+                archive::summarize(&mut report, options);
+            }
+            Err(error) => report.error("archive", error),
+        }
+    } else if report.format.basis == "extension" && matches!(extension.as_str(), "csv" | "tsv")
+        || matches!(
+            report.format.detected_mime.as_deref(),
+            Some("text/csv" | "text/tab-separated-values")
+        )
+    {
+        tabular::csv_from_reader(std::io::Cursor::new(bytes), &mut report, options);
+    } else if report.format.detected_mime.as_deref() == Some("application/json")
+        || (report.format.basis == "extension" && extension == "json")
+    {
+        json_profile::inspect_bytes(bytes, &mut report, options);
+    } else if report.format.basis == "extension"
+        && matches!(report.format.bucket.as_str(), "Text" | "Source Code")
+    {
+        text::inspect_bytes(bytes, &mut report, options);
+    }
+
+    if report.sheets.iter().any(|s| s.preview_truncated) {
+        report.text.truncated = true;
+    }
+    if let Some(dataset) = &report.dataset {
+        report.text.truncated |= dataset.has_more || dataset.values_truncated;
+    }
+    if !report.pre_budgeted
+        && let Some(budget) = options.token_budget()
+        && truncate_words(&mut report.text.content, budget)
+    {
+        report.text.chars = report.text.content.chars().count();
+        report.text.truncated = true;
+    }
+    report.text.tokens = report.text.content.split_whitespace().count();
+    markdown::finish(&mut report, options);
+    report
+}
+
 /// Inspects identity and structure without body extraction or OCR.
 ///
 /// Accepts a source path and metadata-only options. Returns a
 /// [`reports::MetadataReport`] using [`hashing::HashPolicy::SampledAboveThreshold`].
 /// Input, hashing, structural, and artifact failures are qualified inside the
 /// report rather than returned as Rust errors.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect(path: &Path, options: &reports::InspectOptions) -> reports::MetadataReport {
     inspect_with_policy(path, options, hashing::HashPolicy::SampledAboveThreshold)
 }
@@ -729,6 +1219,7 @@ pub fn inspect(path: &Path, options: &reports::InspectOptions) -> reports::Metad
 /// Accepts a source path, metadata-only options, and a hash policy controlling
 /// full SHA-256 versus sampled fingerprinting. Returns a [`reports::MetadataReport`].
 /// Budget, input, hashing, structural, and artifact failures are qualified in diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn inspect_with_policy(
     path: &Path,
     options: &reports::InspectOptions,
@@ -789,6 +1280,7 @@ fn finalize_public_inspection(mut report: reports::MetadataReport) -> reports::M
 /// selected content, provenance, and coverage using
 /// [`hashing::HashPolicy::SampledAboveThreshold`]. Input, parser, selection,
 /// safety, and local OCR failures are qualified in report diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract(path: &Path, options: &reports::ExtractOptions) -> reports::ExtractReport {
     extract_with_policy(path, options, hashing::HashPolicy::SampledAboveThreshold)
 }
@@ -800,6 +1292,7 @@ pub fn extract(path: &Path, options: &reports::ExtractOptions) -> reports::Extra
 /// [`hashing::HashPolicy::SampledAboveThreshold`]. Returns an owned
 /// [`reports::ExtractionOutput`]; all operational failures remain qualified in
 /// report diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract_output(path: &Path, options: &reports::ExtractOptions) -> reports::ExtractionOutput {
     extract_output_with_policy(path, options, hashing::HashPolicy::SampledAboveThreshold)
 }
@@ -810,6 +1303,7 @@ pub fn extract_output(path: &Path, options: &reports::ExtractOptions) -> reports
 /// full SHA-256 versus sampled fingerprinting for the embedded metadata block.
 /// Returns a canonical [`reports::ExtractReport`]; all operational failures remain
 /// qualified in report diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract_with_policy(
     path: &Path,
     options: &reports::ExtractOptions,
@@ -826,6 +1320,7 @@ pub fn extract_with_policy(
 /// Returns an owned [`reports::ExtractionOutput`] whose private rich companion
 /// is bound directly to the returned value's lifetime; all operational failures
 /// remain qualified in report diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract_output_with_policy(
     path: &Path,
     options: &reports::ExtractOptions,
@@ -842,27 +1337,25 @@ pub fn extract_output_with_policy(
 /// Runs the transitional body-producing reader for explicit compatibility callers.
 ///
 /// Accepts a source path and legacy content controls. Returns the legacy report
-/// with bounded native/OCR content. Filesystem, parser, renderer, and OCR
-/// failures are recorded in `report.errors`; canonical callers use `extract`.
+/// with bounded native content. Filesystem, parser, and renderer failures are
+/// recorded in `report.errors`; canonical callers use `extract`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract_transitional(path: &Path, options: &InspectOptions) -> InspectReport {
     Inspector::default().extract_transitional(path, options)
 }
 
-/// Per-worker session with content-free inspection and explicitly owned native/OCR work.
+/// Per-worker session with content-free inspection and explicitly owned native work.
 ///
-/// Each operation owns one shared file lease. The lazy OCR session lives inside
-/// that lease and never creates a second nested worker pool or cross-request model.
+/// Each operation owns one shared file lease and performs zero local OCR.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Inspector {
     ocr: images::OcrSession,
     hash_policy: hashing::HashPolicy,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Inspector {
     /// Creates a sequential inspector with no loaded OCR model.
-    ///
-    /// Accepts no parameters. Returns an inspector owning one file/OCR slot and
-    /// using [`hashing::HashPolicy::SampledAboveThreshold`]. No filesystem,
-    /// PDFium, Tesseract, thread, or allocation-heavy work runs.
     fn default() -> Self {
         Self {
             ocr: images::OcrSession::default(),
@@ -872,9 +1365,7 @@ impl Default for Inspector {
 }
 
 /// Builds a failed metadata report without entering the file reader.
-///
-/// Accepts a source path and explanatory diagnostic. Returns a v2 failed report
-/// with the path preserved. No source bytes, PDFium, OCR, or artifact I/O runs.
+#[cfg(not(target_arch = "wasm32"))]
 fn unadmitted_metadata(path: &Path, message: &str) -> reports::MetadataReport {
     let mut report = reports::MetadataReport::default();
     report.metadata.identity.path = path.to_path_buf();
@@ -891,11 +1382,7 @@ fn unadmitted_metadata(path: &Path, message: &str) -> reports::MetadataReport {
 }
 
 /// Builds a failed extraction output without entering the file reader.
-///
-/// Accepts a source path, extraction controls, and an admission diagnostic.
-/// Returns a canonical failed [`reports::ExtractionOutput`] with no fabricated
-/// content or rich companion. Input, hashing, PDFium, OCR, and artifact stages
-/// remain unentered after rejection.
+#[cfg(not(target_arch = "wasm32"))]
 fn unadmitted_extract_output(
     path: &Path,
     options: &reports::ExtractOptions,
@@ -910,6 +1397,7 @@ fn unadmitted_extract_output(
     reports::ExtractionOutput::from_report(selection::assemble(metadata, legacy, options))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Inspector {
     /// Creates one worker session from public queue and job controls.
     ///
@@ -1396,6 +1884,7 @@ fn is_inspect_only_model_or_arrow_format(format: &reports::FormatIdentity) -> bo
 ///
 /// Accepts a source path, inspection limits and output options, and a mutable
 /// session. Delegates to [`inspect_with_pinned_session`] without a pre-admitted handle.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_with_session(
     path: &Path,
     options: &InspectOptions,
@@ -1404,12 +1893,7 @@ fn inspect_with_session(
     inspect_with_pinned_session(path, None, options, ocr)
 }
 
-/// Inspect one file while reusing an optional admitted [`hashing::PinnedFile`] descriptor
-/// and the caller's lazy OCR session when supported.
-///
-/// Accepts a source path, an optional pre-admitted [`hashing::PinnedFile`], inspection limits
-/// and output options, and a mutable OCR session. Delegates to
-/// [`inspect_with_verified_pinned_session`] without pre-verified metadata format identity.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_with_pinned_session(
     path: &Path,
     pinned: Option<&hashing::PinnedFile>,
@@ -1426,11 +1910,7 @@ fn inspect_with_pinned_session(
     )
 }
 
-/// Builds a [`office_admission::PinnedSource`] by duplicating an already-admitted
-/// [`hashing::PinnedFile`] descriptor without reopening any filesystem pathname.
-///
-/// Accepts `&hashing::PinnedFile`. Returns a verified [`office_admission::PinnedSource`] or a
-/// content-free [`office_admission::TerminalOutcome`] on clone, identity, or physical-cap failure.
+#[cfg(not(target_arch = "wasm32"))]
 fn pinned_source_from_pinned_file(
     pinned: &hashing::PinnedFile,
 ) -> Result<office_admission::PinnedSource, office_admission::TerminalOutcome> {
@@ -1479,20 +1959,21 @@ fn is_modern_ods(format: &Format) -> bool {
     format.basis == "extension" && format.extension == "ods"
 }
 
-/// Runs the pinned `anydoc` Office/ODF/RTF/EPUB/legacy-workbook pipeline and populates `report`
-/// with units, private [`rich_projection::RichCompanion`], typed diagnostics, and any ADR-004
-/// terminal outcome.
+/// Runs the transport-neutral `anydoc` Office/ODF/RTF/EPUB/legacy-workbook pipeline and populates
+/// `report` with units, private [`rich_projection::RichCompanion`], typed diagnostics, and any
+/// ADR-004 terminal outcome.
 ///
-/// Accepts the admitted [`office_admission::PinnedSource`], [`anydoc_bridge::AssignedAnydocFormat`],
-/// metadata-stage [`reports::EncryptionStatus`], mutable [`InspectReport`], and [`InspectOptions`].
-/// When an admitted modern package emits empty non-`PageBreak` units without prior recovery or a
+/// Accepts an admitted [`office_admission::AdmittedSource`] (pinned native file descriptor or
+/// borrowed byte slice), [`anydoc_bridge::AssignedAnydocFormat`], metadata-stage
+/// [`reports::EncryptionStatus`], mutable [`InspectReport`], and [`InspectOptions`]. When an
+/// admitted modern package emits empty non-`PageBreak` units without prior recovery or a
 /// resource-cap stop (for example a PPTX slide whose `<p:sp>` omits `<p:txBody>`), executes at
 /// most one bounded native recovery pass within the remaining character/token budget and replaces
 /// only units where the native reader recovers actual content. Preserves original 1-based source
 /// ordinals, marker indices, and diagnostic severity/codes/unit indices without reopening any
 /// filesystem pathname. Never panics.
-fn extract_anydoc_into_report(
-    pinned_source: &office_admission::PinnedSource,
+pub(crate) fn extract_anydoc_into_report(
+    admitted_source: office_admission::AdmittedSource<'_>,
     format: anydoc_bridge::AssignedAnydocFormat,
     encryption_status: reports::EncryptionStatus,
     report: &mut InspectReport,
@@ -1502,17 +1983,17 @@ fn extract_anydoc_into_report(
         .native_selection
         .clone()
         .unwrap_or(reports::NativeSelection::All);
-    let request = anydoc_bridge::AnydocExtractRequest {
-        source: pinned_source,
+    let request = anydoc_bridge::AdmittedAnydocExtractRequest {
+        source: admitted_source,
         format,
         selection,
         max_chars: options.max_chars,
         max_tokens: options.max_tokens,
         encryption_status,
     };
-    let mut outcome = anydoc_bridge::extract_anydoc(&request);
+    let mut outcome = anydoc_bridge::extract_anydoc_admitted(&request);
 
-    maybe_recover_empty_modern_units(pinned_source, format, options, &mut outcome);
+    maybe_recover_empty_modern_units(admitted_source, format, options, &mut outcome);
 
     report.pre_budgeted = true;
     report.native_unit = outcome.primary_unit;
@@ -1574,14 +2055,14 @@ fn extract_anydoc_into_report(
 /// more non-`PageBreak` units of an admitted modern package without hitting a cap or prior
 /// recovery.
 ///
-/// Accepts the admitted [`office_admission::PinnedSource`], [`anydoc_bridge::AssignedAnydocFormat`],
+/// Accepts an admitted [`office_admission::AdmittedSource`], [`anydoc_bridge::AssignedAnydocFormat`],
 /// [`InspectOptions`], and mutable [`anydoc_bridge::AnydocExtractOutcome`]. Uses the remaining
 /// character and token budgets after already-retained units, replaces only units where the native
 /// reader recovered real text (or removes units omitted by remaining-budget exhaustion), preserves
 /// original 1-based ordinals, and records a `native_fallback` warning diagnostic whenever recovery
 /// supplies content. Performs zero pathname reopens and never panics.
 fn maybe_recover_empty_modern_units(
-    pinned_source: &office_admission::PinnedSource,
+    admitted_source: office_admission::AdmittedSource<'_>,
     format: anydoc_bridge::AssignedAnydocFormat,
     options: &InspectOptions,
     outcome: &mut anydoc_bridge::AnydocExtractOutcome,
@@ -1609,7 +2090,7 @@ fn maybe_recover_empty_modern_units(
     if empty_ordinals.is_empty() {
         return;
     }
-    let Ok(bytes) = pinned_source.read_admitted_bytes() else {
+    let Ok(bytes) = admitted_source.read_admitted_bytes() else {
         return;
     };
     let plan = match planned_format {
@@ -1640,9 +2121,9 @@ fn maybe_recover_empty_modern_units(
         per_unit_char_cap: rich_projection::MAX_UNIT_CHARS,
     };
     let empty_committed = std::collections::BTreeSet::new();
-    let Ok(recovery) = office_plan::recover_modern_units(
+    let Ok(recovery) = office_plan::recover_modern_units_from_admitted(
         planned_format,
-        pinned_source,
+        admitted_source,
         &plan,
         &empty_ordinals,
         &empty_committed,
@@ -1701,6 +2182,7 @@ fn maybe_recover_empty_modern_units(
                     .or(unit.marker_index),
                 start_ms: None,
                 end_ms: None,
+                status: None,
                 text: Some(combined),
                 rows: Vec::new(),
                 provenance: vec![reports::ExtractionProvenance {
@@ -1776,13 +2258,14 @@ fn maybe_recover_empty_modern_units(
 ///    existing native/pinned readers.
 ///
 /// Returns [`InspectReport`]; filesystem, parser, admission, and OCR failures stay in diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
 fn inspect_with_verified_pinned_session(
     path: &Path,
     pinned: Option<&hashing::PinnedFile>,
     verified_format: Option<&reports::FormatIdentity>,
     encryption_status: reports::EncryptionStatus,
     options: &InspectOptions,
-    ocr: &mut images::OcrSession,
+    _ocr: &mut images::OcrSession,
 ) -> InspectReport {
     let extension = detect::extension(path);
     let mut report = InspectReport {
@@ -1829,6 +2312,7 @@ fn inspect_with_verified_pinned_session(
         structured_diagnostics: Vec::new(),
         terminal_outcome: None,
         pre_budgeted: false,
+        extraction_unsupported: false,
     };
     // Enforce the validated no-follow regular-file boundary before any reader
     // opens the path; when a pinned descriptor was already admitted upstream,
@@ -1880,17 +2364,35 @@ fn inspect_with_verified_pinned_session(
         } else if report.format.detected_mime.as_deref() == Some("application/pdf")
             || (report.format.basis == "extension" && extension == "pdf")
         {
-            // Priority 1: PDFs ALWAYS route to LiteParse, never to anydoc.
-            pdf::inspect(path, &mut report, options, ocr);
+            // Priority 1: PDFs route to our pure-Rust adapter using the admitted pinned descriptor when available.
+            if let Some(pinned) = pinned {
+                match pinned.try_clone_rewound() {
+                    Ok(mut file) => {
+                        pdf::inspect_from_file(&mut file, pinned.len(), &mut report, options)
+                    }
+                    Err(error) => report.error("pdf", error),
+                }
+            } else {
+                pdf::inspect(path, &mut report, options);
+            }
         } else if report.format.bucket == "Images" {
-            // Priority 2: Raster images ALWAYS route to native image/OCR readers, never to anydoc.
+            // Priority 2: Raster images use admitted descriptor reads and report OCR-needed without running OCR.
             let mime = report.format.detected_mime.as_deref().unwrap_or("");
             if metadata::is_supported_raster_format(
                 mime,
                 &report.format.extension,
                 &report.format.basis,
             ) {
-                images::inspect(path, &mut report, options, ocr);
+                if let Some(pinned) = pinned {
+                    match pinned.try_clone_rewound() {
+                        Ok(file) => {
+                            images::inspect_from_file(file, pinned.len(), &mut report, options)
+                        }
+                        Err(error) => report.error("image", error),
+                    }
+                } else {
+                    images::inspect(path, &mut report, options);
+                }
             } else if options.native_selection.is_some() {
                 selection::unsupported(&mut report);
             }
@@ -1939,7 +2441,7 @@ fn inspect_with_verified_pinned_session(
             };
             match pinned_source {
                 Ok(source) => extract_anydoc_into_report(
-                    &source,
+                    office_admission::AdmittedSource::from_pinned(&source),
                     anydoc_format,
                     encryption_status,
                     &mut report,
@@ -1989,7 +2491,7 @@ fn inspect_with_verified_pinned_session(
                 Ok(mut archive) => {
                     let handled = office::inspect(&mut archive, &mut report, options)
                         || epub::inspect(&mut archive, &mut report, options)
-                        || iwork::inspect(&mut archive, &mut report, options, ocr)
+                        || iwork::inspect(&mut archive, &mut report, options)
                         || comics::cbz(&mut archive, &mut report, options);
                     if !handled {
                         office::identify(&mut report, "zip", "application/zip", "ZIP");
@@ -2278,24 +2780,78 @@ mod session_tests {
     }
 
     #[test]
-    #[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-    fn one_inspector_reuses_its_ocr_engine_between_files() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/image.png");
-        let options = InspectOptions {
-            probe_ocr: true,
-            ..Default::default()
-        };
-        let mut inspector = Inspector::default();
-        let first = inspector.extract_transitional(&path, &options);
-        assert!(first.errors.is_empty(), "{:?}", first.errors);
-        let handle = inspector.ocr.api.as_ref().unwrap().handle.clone();
-        let second = inspector.extract_transitional(&path, &options);
-        assert!(second.errors.is_empty(), "{:?}", second.errors);
-        assert!(std::sync::Arc::ptr_eq(
-            &handle,
-            &inspector.ocr.api.as_ref().unwrap().handle
-        ));
-        assert_eq!(second.image.unwrap().probe.unwrap().word_count, 0);
+    fn logical_filename_validator_accepts_basenames_and_rejects_hostile_names() {
+        assert_eq!(
+            validate_logical_filename("report.pdf").unwrap(),
+            "report.pdf"
+        );
+        assert_eq!(
+            validate_logical_filename("my file (1).docx").unwrap(),
+            "my file (1).docx"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "dir/file.pdf",
+            "dir\\file.pdf",
+            "bad\x00name.pdf",
+            "bad\nname.pdf",
+            "bad\tname.pdf",
+            "bad\u{2028}name.pdf",
+        ] {
+            assert!(
+                validate_logical_filename(bad).is_err(),
+                "must reject logical filename {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_api_inspects_and_extracts_plain_text_and_rejects_oversized_or_invalid_names() {
+        let content = b"line one\nline two\n";
+        let meta = inspect_bytes(content, "notes.txt", &ByteInspectOptions::default());
+        let v3 = meta.to_v3(false);
+        assert_eq!(v3.status, reports::OperationStatus::Complete);
+        assert_eq!(v3.file.path, "notes.txt");
+        assert_eq!(v3.file.name, "notes.txt");
+        assert_eq!(v3.file.bytes, Some(content.len() as u64));
+        assert!(v3.file.sha256.is_some());
+        assert!(v3.file.file_id.is_none());
+
+        let extracted = extract_bytes(content, "notes.txt", &ByteExtractOptions::default());
+        assert_eq!(extracted.report.status, reports::OperationStatus::Complete);
+        assert_eq!(extracted.report.content.units.len(), 2);
+        let ev3 = extracted.to_v3(false);
+        assert!(ev3.page_count.is_none());
+        assert!(ev3.pages_needing_ocr.is_none());
+
+        let bad_name = inspect_bytes(content, "../escape.txt", &ByteInspectOptions::default());
+        assert_eq!(bad_name.metadata.status, reports::OperationStatus::Failed);
+        assert!(
+            bad_name
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_filename")
+        );
+
+        let oversized = inspect_bytes(
+            content,
+            "notes.txt",
+            &ByteInspectOptions {
+                max_input_bytes: Some(4),
+                ..ByteInspectOptions::default()
+            },
+        );
+        assert_eq!(oversized.metadata.status, reports::OperationStatus::Failed);
+        assert!(
+            oversized
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "input_too_large")
+        );
     }
 
     /// Verifies `Inspector::extract` stops before invoking the legacy native reader
@@ -2419,5 +2975,378 @@ mod session_tests {
             reports::SupportStatus::Supported
         );
         assert_eq!(budget.snapshot().active, 0);
+    }
+
+    /// Helper building a minimal 3-page synthetic PDF:
+    /// - page 1 (`i`): digital text
+    /// - page 2 (`ii`): verified blank (no /Contents, no /Annots)
+    /// - page 3 (`iii`): suspect annotation with /AP -> OCR needed
+    fn synthetic_three_page_pdf() -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let mut offsets = Vec::new();
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>\nendobj\n",
+        );
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [5 0 R 7 0 R 8 0 R] /Count 3 /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"4 0 obj\n<< /Title (Mixed Contract PDF) >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+        );
+        let body = b"BT /F1 12 Tf 72 720 Td (Page one digital body) Tj ET";
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            format!("6 0 obj\n<< /Length {} >>\nstream\n", body.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"7 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"8 0 obj\n<< /Type /Page /Parent 2 0 R /Annots [9 0 R] >>\nendobj\n",
+        );
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            b"9 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [10 10 80 40] /AP << /N << >> >> >>\nendobj\n",
+        );
+        let xref = pdf.len();
+        let total = offsets.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {total} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn byte_pdf_full_slice_all_scanned_and_out_of_range_follow_adr002_wire() {
+        let pdf = synthetic_three_page_pdf();
+
+        // 1. Full extraction: page 1 digital, page 2 blank, page 3 OCR-needed -> partial.
+        let full = extract_bytes(&pdf, "mixed.pdf", &ByteExtractOptions::default());
+        let full_v3 = full.to_v3(false);
+        assert_eq!(full_v3.status, reports::OperationStatus::Partial);
+        assert_eq!(full_v3.completeness, reports::Completeness::Partial);
+        assert_eq!(full_v3.page_count, Some(3));
+        assert_eq!(full_v3.pages_needing_ocr, Some(vec![3]));
+        assert_eq!(full_v3.selection.returned_indices, vec![1, 2, 3]);
+        assert_eq!(full_v3.content.units[0].status, None);
+        assert_eq!(
+            full_v3.content.units[1].status,
+            Some(reports::ContentUnitStatus::Blank)
+        );
+        assert_eq!(full_v3.content.units[1].text.as_deref(), Some(""));
+        assert_eq!(
+            full_v3.content.units[2].status,
+            Some(reports::ContentUnitStatus::OcrNeeded)
+        );
+        assert_eq!(full_v3.content.units[2].text, None);
+        assert!(full_v3.content.units[2].provenance.is_empty());
+
+        let md_markers = full.render_markdown_full(true, false);
+        assert!(
+            md_markers
+                .contains(r#"<!-- bodymatter:v1 <page number="1" label="i" origin="native"/> -->"#)
+        );
+        assert!(
+            md_markers.contains(
+                r#"<!-- bodymatter:v1 <page number="2" label="ii" origin="native"/> -->"#
+            )
+        );
+        assert!(md_markers.contains(
+            r#"<!-- bodymatter:v1 <page number="3" label="iii" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+        ));
+        for line in md_markers
+            .lines()
+            .filter(|l| l.starts_with("<!-- bodymatter:v1"))
+        {
+            bodymatter::parse_strict_marker_line(line)
+                .unwrap_or_else(|err| panic!("marker failed strict grammar: {line} ({err})"));
+        }
+
+        let md_no_markers = full.render_markdown_full(false, false);
+        assert!(md_no_markers.contains("Page one digital body"));
+        assert!(!md_no_markers.contains("bodymatter:v1"));
+        assert!(!md_no_markers.contains("OCR needed."));
+
+        let txt = selection::render_text(&full.report);
+        assert!(txt.contains("Selection:"));
+        assert!(txt.contains("[unit 3 PhysicalPage]"));
+        assert!(!txt.contains("OCR needed."));
+        assert!(!txt.contains("bodymatter:v1"));
+
+        // 2. Clean subset (pages 1-2; scan at 3 outside slice) -> Complete, pages_needing_ocr = [].
+        let clean_slice = extract_bytes(
+            &pdf,
+            "mixed.pdf",
+            &ByteExtractOptions {
+                selection: selection::parse_pages("1-2").unwrap(),
+                ..ByteExtractOptions::default()
+            },
+        );
+        let clean_v3 = clean_slice.to_v3(false);
+        assert_eq!(clean_v3.status, reports::OperationStatus::Complete);
+        assert_eq!(clean_v3.completeness, reports::Completeness::Partial);
+        assert_eq!(clean_v3.page_count, Some(3));
+        assert_eq!(clean_v3.pages_needing_ocr, Some(vec![]));
+        let clean_json = serde_json::to_value(&clean_v3).unwrap();
+        assert_eq!(clean_json["page_count"], 3);
+        assert_eq!(clean_json["pages_needing_ocr"], serde_json::json!([]));
+
+        // 3. All-scanned slice (page 3 only) -> Partial, partial completeness, pages_needing_ocr = [3].
+        let scan_only = extract_bytes(
+            &pdf,
+            "mixed.pdf",
+            &ByteExtractOptions {
+                selection: selection::parse_pages("3-3").unwrap(),
+                ..ByteExtractOptions::default()
+            },
+        );
+        let scan_v3 = scan_only.to_v3(false);
+        assert_eq!(scan_v3.status, reports::OperationStatus::Partial);
+        assert_eq!(scan_v3.completeness, reports::Completeness::Partial);
+        assert_eq!(scan_v3.page_count, Some(3));
+        assert_eq!(scan_v3.pages_needing_ocr, Some(vec![3]));
+
+        // 4. Out-of-range slice -> Failed, PDF-only top-level fields omitted.
+        let oor = extract_bytes(
+            &pdf,
+            "mixed.pdf",
+            &ByteExtractOptions {
+                selection: selection::parse_pages("9-10").unwrap(),
+                ..ByteExtractOptions::default()
+            },
+        );
+        let oor_v3 = oor.to_v3(false);
+        assert_eq!(oor_v3.status, reports::OperationStatus::Failed);
+        assert_eq!(oor_v3.page_count, None);
+        assert_eq!(oor_v3.pages_needing_ocr, None);
+    }
+
+    #[test]
+    fn standalone_raster_and_image_only_iwork_return_unsupported_needs_ocr() {
+        // Minimal 1x1 PNG generated via `image`.
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
+            img.write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        }
+        let img_meta = inspect_bytes(&png_bytes, "scan.png", &ByteInspectOptions::default());
+        let img_meta_v3 = img_meta.to_v3(false);
+        assert_eq!(img_meta_v3.status, reports::OperationStatus::Complete);
+        assert_eq!(
+            img_meta_v3.structure.image,
+            Some(reports::RasterDimensions {
+                width_pixels: 2,
+                height_pixels: 2,
+            })
+        );
+
+        let img_ext = extract_bytes(&png_bytes, "scan.png", &ByteExtractOptions::default());
+        let img_ext_v3 = img_ext.to_v3(false);
+        assert_eq!(img_ext_v3.status, reports::OperationStatus::Unsupported);
+        assert_eq!(img_ext_v3.completeness, reports::Completeness::Unavailable);
+        assert_eq!(img_ext_v3.page_count, None);
+        assert_eq!(img_ext_v3.pages_needing_ocr, None);
+        assert!(img_ext_v3.diagnostics.iter().any(|d| {
+            d.stage == reports::DiagnosticStage::Ocr
+                && d.code == "needs_ocr"
+                && d.message.contains("glassbox parse")
+        }));
+
+        // Image-only iWork archive (`QuickLook/Preview.png` only).
+        let mut iwork_bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut iwork_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("Index/Document.iwa", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"iwa").unwrap();
+            zip.start_file("QuickLook/Preview.png", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let iwork_ext = extract_bytes(&iwork_bytes, "deck.pages", &ByteExtractOptions::default());
+        let iwork_v3 = iwork_ext.to_v3(false);
+        assert_eq!(iwork_v3.status, reports::OperationStatus::Unsupported);
+        assert_eq!(iwork_v3.completeness, reports::Completeness::Unavailable);
+        assert!(iwork_v3.diagnostics.iter().any(|d| {
+            d.stage == reports::DiagnosticStage::Ocr
+                && d.code == "needs_ocr"
+                && d.message.contains("embedded preview")
+        }));
+    }
+
+    #[test]
+    fn iwork_b1_prefers_raster_thumbnail_and_leaves_destination_untouched_for_pdf_only() {
+        let dir = workdir("iwork-b1");
+        let pdf_bytes = synthetic_three_page_pdf();
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+            img.write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        }
+
+        // Case 1: PDF-only iWork package -> thumbnail warning `pdf_thumbnail_unsupported`, sentinel untouched.
+        let mut pdf_only_zip = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut pdf_only_zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("Index/Document.iwa", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"iwa").unwrap();
+            zip.start_file("QuickLook/Preview.pdf", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &pdf_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let pdf_only_path = dir.join("pdf_only.pages");
+        std::fs::write(&pdf_only_path, &pdf_only_zip).unwrap();
+        let sentinel_thumb = dir.join("existing_sentinel.png");
+        std::fs::write(&sentinel_thumb, b"SENTINEL-UNTOUCHED").unwrap();
+
+        let inspected_pdf_only = inspect(
+            &pdf_only_path,
+            &reports::InspectOptions {
+                thumbnail: Some(reports::ThumbnailOptions {
+                    path: sentinel_thumb.clone(),
+                    max_edge: 128,
+                }),
+                ..reports::InspectOptions::default()
+            },
+        );
+        assert_eq!(
+            inspected_pdf_only.metadata.status,
+            reports::OperationStatus::Partial
+        );
+        assert!(inspected_pdf_only.metadata.diagnostics.iter().any(|d| {
+            d.stage == reports::DiagnosticStage::Thumbnail && d.code == "pdf_thumbnail_unsupported"
+        }));
+        assert_eq!(
+            std::fs::read(&sentinel_thumb).unwrap(),
+            b"SENTINEL-UNTOUCHED"
+        );
+
+        // Extraction still yields pure-Rust PDF preview text with outer DatasetPreview identity (no PDF top-level fields).
+        let extracted_pdf_only = extract_bytes(
+            &pdf_only_zip,
+            "pdf_only.pages",
+            &ByteExtractOptions::default(),
+        );
+        let ev3 = extracted_pdf_only.to_v3(false);
+        assert_eq!(ev3.page_count, None);
+        assert_eq!(ev3.pages_needing_ocr, None);
+        assert_eq!(ev3.content.units.len(), 1);
+        assert_eq!(
+            ev3.content.units[0].unit,
+            reports::NativeUnit::DatasetPreview
+        );
+        assert!(
+            ev3.content.units[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Page one digital body")
+        );
+
+        // Case 2: Both QuickLook/Preview.pdf and QuickLook/Thumbnail.jpg -> prefers raster thumbnail!
+        let mut both_zip = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut both_zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("Index/Document.iwa", opts).unwrap();
+            std::io::Write::write_all(&mut zip, b"iwa").unwrap();
+            zip.start_file("QuickLook/Preview.pdf", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &pdf_bytes).unwrap();
+            zip.start_file("QuickLook/Thumbnail.jpg", opts).unwrap();
+            std::io::Write::write_all(&mut zip, &png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let both_path = dir.join("both.pages");
+        std::fs::write(&both_path, &both_zip).unwrap();
+        let out_thumb = dir.join("written_thumb.png");
+        let inspected_both = inspect(
+            &both_path,
+            &reports::InspectOptions {
+                thumbnail: Some(reports::ThumbnailOptions {
+                    path: out_thumb.clone(),
+                    max_edge: 128,
+                }),
+                ..reports::InspectOptions::default()
+            },
+        );
+        assert_eq!(
+            inspected_both.metadata.status,
+            reports::OperationStatus::Complete
+        );
+        assert!(out_thumb.is_file());
+        assert_eq!(inspected_both.metadata.artifacts.len(), 1);
+    }
+
+    #[test]
+    fn byte_api_covers_csv_and_json_parity_and_rejects_cyclic_pdf() {
+        let csv_bytes = b"id,name\n1,Alice\n2,Bob\n";
+        let csv_meta = inspect_bytes(csv_bytes, "data.csv", &ByteInspectOptions::default());
+        assert_eq!(csv_meta.metadata.status, reports::OperationStatus::Complete);
+        let csv_ext = extract_bytes(csv_bytes, "data.csv", &ByteExtractOptions::default());
+        assert_eq!(csv_ext.report.content.headers, vec!["id", "name"]);
+        assert_eq!(csv_ext.report.content.units.len(), 2);
+
+        let json_bytes = br#"{"alpha": 1, "beta": "hello"}"#;
+        let json_meta = inspect_bytes(json_bytes, "cfg.json", &ByteInspectOptions::default());
+        assert_eq!(
+            json_meta.metadata.status,
+            reports::OperationStatus::Complete
+        );
+        let json_ext = extract_bytes(json_bytes, "cfg.json", &ByteExtractOptions::default());
+        assert_eq!(json_ext.report.content.units.len(), 1);
+
+        // Cyclic /Pages tree (2 0 R has /Kids [2 0 R]) must fail cleanly without stack overflow.
+        let mut cyclic = Vec::new();
+        cyclic.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = cyclic.len();
+        cyclic.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = cyclic.len();
+        cyclic.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [2 0 R] /Count 1 >>\nendobj\n");
+        let xref = cyclic.len();
+        cyclic.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n\
+                 trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let cyclic_meta = inspect_bytes(&cyclic, "cyclic.pdf", &ByteInspectOptions::default());
+        assert_eq!(
+            cyclic_meta.metadata.status,
+            reports::OperationStatus::Failed
+        );
+        let cyclic_ext = extract_bytes(&cyclic, "cyclic.pdf", &ByteExtractOptions::default());
+        let cyclic_v3 = cyclic_ext.to_v3(false);
+        assert_eq!(cyclic_v3.status, reports::OperationStatus::Failed);
+        assert_eq!(cyclic_v3.page_count, None);
+        assert_eq!(cyclic_v3.pages_needing_ocr, None);
     }
 }

@@ -5,10 +5,16 @@ use crate::{
     InspectOptions, InspectReport,
     archive::Archive,
     office::{self, PKG, R, S},
+    office_admission::AdmittedSource,
     profile::{Budget, Grid, WorkBudget, accumulate},
     xml::{self, Node},
 };
-use std::{borrow::Cow, collections::HashMap, fs::File};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek},
+};
 
 /// Highest valid worksheet row (the 1,048,576-row sheet grid limit).
 const MAX_ROWS: usize = 1_048_576;
@@ -102,11 +108,9 @@ fn rich_text(node: &Node) -> String {
 ///
 /// Accepts an owned regular [`File`], its verified physical byte length `file_len`, the
 /// mutable [`InspectReport`], and [`InspectOptions`]. Opens the ZIP via
-/// [`Archive::open_file`], verifies `[Content_Types].xml` identifies a supported XLSX/XLSM
-/// main workbook part, records identification and container metadata, and delegates to
-/// [`xlsx_from_archive`]. Returns `Ok(())` on success or an error on archive, content-type,
-/// or workbook-level structural failure.
-#[allow(dead_code)] // Wave 5 pinned-descriptor entry point
+/// [`Archive::open_file`] and delegates to [`xlsx_from_opened_archive`]. Returns `Ok(())` on
+/// success or an error on archive, content-type, or workbook-level structural failure.
+#[allow(dead_code)]
 pub(crate) fn xlsx_from_file(
     file: File,
     file_len: u64,
@@ -114,7 +118,74 @@ pub(crate) fn xlsx_from_file(
     options: &InspectOptions,
 ) -> xml::Result<()> {
     let mut archive = Archive::open_file(file, file_len, report)?;
-    let types = office::read_xml(&mut archive, "[Content_Types].xml")?;
+    xlsx_from_opened_archive(&mut archive, report, options)
+}
+
+/// Profiles an OOXML workbook (`.xlsx` or `.xlsm`) from any seekable reader.
+///
+/// Accepts an owned seekable `reader`, its verified byte length `file_len`, mutable `report`,
+/// and `options`. Opens the ZIP via [`Archive::open_reader`] and delegates to
+/// [`xlsx_from_opened_archive`]. Returns `Ok(())` or a ZIP/XML/workbook error.
+#[allow(dead_code)]
+pub(crate) fn xlsx_from_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut archive = Archive::open_reader(reader, file_len, report)?;
+    xlsx_from_opened_archive(&mut archive, report, options)
+}
+
+/// Profiles an OOXML workbook (`.xlsx` or `.xlsm`) directly from a borrowed byte slice.
+///
+/// Accepts raw workbook `bytes`, mutable `report`, and `options`. Opens the ZIP via
+/// [`Archive::open_bytes`] and delegates to [`xlsx_from_opened_archive`]. Returns `Ok(())`
+/// or a ZIP/XML/workbook error.
+#[allow(dead_code)]
+pub(crate) fn xlsx_from_bytes(
+    bytes: &[u8],
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut archive = Archive::open_bytes(bytes, report)?;
+    xlsx_from_opened_archive(&mut archive, report, options)
+}
+
+/// Profiles an OOXML workbook (`.xlsx` or `.xlsm`) from a transport-neutral [`AdmittedSource`]
+/// (pinned native file descriptor or borrowed byte slice) without reopening any pathname.
+///
+/// Accepts an admitted `source`, mutable `report`, and `options`. Revalidates source stability
+/// before and after opening/reading via [`AdmittedSource::open_archive`] and delegates to
+/// [`xlsx_from_opened_archive`]. Returns `Ok(())` or an admission/ZIP/workbook error.
+#[allow(dead_code)]
+pub(crate) fn xlsx_from_admitted(
+    source: AdmittedSource<'_>,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    source
+        .verify_source()
+        .map_err(|outcome| outcome.to_string())?;
+    let mut archive = source.open_archive(report)?;
+    xlsx_from_opened_archive(&mut archive, report, options)?;
+    source
+        .verify_source()
+        .map_err(|outcome| outcome.to_string())?;
+    Ok(())
+}
+
+/// Shared OOXML workbook entry-point operating on any already-opened [`Archive<R>`].
+///
+/// Accepts a mutable [`Archive<R>`], mutable `report`, and `options`. Verifies
+/// `[Content_Types].xml`, resolves the canonical workbook part, records identification and
+/// metadata, and delegates to [`xlsx_from_archive`]. Returns `Ok(())` or a structural error.
+fn xlsx_from_opened_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let types = office::read_xml(archive, "[Content_Types].xml")?;
     if !types.is(CT_NS, "Types") {
         return Err("invalid OOXML content types root".into());
     }
@@ -143,11 +214,11 @@ pub(crate) fn xlsx_from_file(
     let Some((ext, ct_part)) = main else {
         return Err("ZIP package does not declare an XLSX/XLSM workbook main part".into());
     };
-    let part = resolve_canonical_ooxml_workbook_part(&mut archive, &ct_part);
+    let part = resolve_canonical_ooxml_workbook_part(archive, &ct_part);
     if part.split('/').any(|p| matches!(p, ".." | "." | "")) || part.contains('\\') {
         return Err("unsafe OOXML main part name".into());
     }
-    let root = office::read_xml(&mut archive, &part)?;
+    let root = office::read_xml(archive, &part)?;
     if !root.is(S, "workbook") {
         return Err("OOXML main part namespace/root mismatch".into());
     }
@@ -161,17 +232,17 @@ pub(crate) fn xlsx_from_file(
         },
         "Excel workbook",
     );
-    office::metadata(&mut archive, report);
-    xlsx_from_archive(&mut archive, &root, &part, report, options)
+    office::metadata(archive, report);
+    xlsx_from_archive(archive, &root, &part, report, options)
 }
 
 /// Resolves the canonical OOXML workbook part path uniformly via `_rels/.rels` `officeDocument`
 /// relationship first, falling back to the unambiguous `[Content_Types].xml` `<Override>` part.
 ///
-/// Accepts the open `archive` and the `[Content_Types].xml` override path `ct_part`. Returns the
-/// canonical package-relative workbook part path. Cannot fail.
-pub(crate) fn resolve_canonical_ooxml_workbook_part(
-    archive: &mut Archive,
+/// Accepts an open `archive` over any seekable reader and the `[Content_Types].xml` override path
+/// `ct_part`. Returns the canonical package-relative workbook part path. Cannot fail.
+pub(crate) fn resolve_canonical_ooxml_workbook_part<R: Read + Seek>(
+    archive: &mut Archive<R>,
     ct_part: &str,
 ) -> String {
     if archive.names.iter().any(|n| n == "_rels/.rels")
@@ -191,10 +262,9 @@ pub(crate) fn resolve_canonical_ooxml_workbook_part(
 ///
 /// Accepts an owned regular [`File`], its verified physical byte length `file_len`, the
 /// mutable [`InspectReport`], and [`InspectOptions`]. Opens the ZIP via
-/// [`Archive::open_file`], verifies the `mimetype` member matches OpenDocument Spreadsheet,
-/// and delegates to the bounded native ODF spreadsheet reader. Returns `Ok(())` on success
-/// or an error when the archive or mimetype is invalid.
-#[allow(dead_code)] // Wave 5 pinned-descriptor entry point
+/// [`Archive::open_file`] and delegates to [`ods_from_opened_archive`]. Returns `Ok(())` on
+/// success or an error when the archive or mimetype is invalid.
+#[allow(dead_code)]
 pub(crate) fn ods_from_file(
     file: File,
     file_len: u64,
@@ -202,6 +272,73 @@ pub(crate) fn ods_from_file(
     options: &InspectOptions,
 ) -> xml::Result<()> {
     let mut archive = Archive::open_file(file, file_len, report)?;
+    ods_from_opened_archive(&mut archive, report, options)
+}
+
+/// Profiles an OpenDocument Spreadsheet (`.ods`) from any seekable reader.
+///
+/// Accepts an owned seekable `reader`, its verified byte length `file_len`, mutable `report`,
+/// and `options`. Opens the ZIP via [`Archive::open_reader`] and delegates to
+/// [`ods_from_opened_archive`]. Returns `Ok(())` or a ZIP/mimetype/ODF error.
+#[allow(dead_code)]
+pub(crate) fn ods_from_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut archive = Archive::open_reader(reader, file_len, report)?;
+    ods_from_opened_archive(&mut archive, report, options)
+}
+
+/// Profiles an OpenDocument Spreadsheet (`.ods`) directly from a borrowed byte slice.
+///
+/// Accepts raw workbook `bytes`, mutable `report`, and `options`. Opens the ZIP via
+/// [`Archive::open_bytes`] and delegates to [`ods_from_opened_archive`]. Returns `Ok(())`
+/// or a ZIP/mimetype/ODF error.
+#[allow(dead_code)]
+pub(crate) fn ods_from_bytes(
+    bytes: &[u8],
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    let mut archive = Archive::open_bytes(bytes, report)?;
+    ods_from_opened_archive(&mut archive, report, options)
+}
+
+/// Profiles an OpenDocument Spreadsheet (`.ods`) from a transport-neutral [`AdmittedSource`]
+/// (pinned native file descriptor or borrowed byte slice) without reopening any pathname.
+///
+/// Accepts an admitted `source`, mutable `report`, and `options`. Revalidates source stability
+/// before and after opening/reading via [`AdmittedSource::open_archive`] and delegates to
+/// [`ods_from_opened_archive`]. Returns `Ok(())` or an admission/ZIP/ODF error.
+#[allow(dead_code)]
+pub(crate) fn ods_from_admitted(
+    source: AdmittedSource<'_>,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
+    source
+        .verify_source()
+        .map_err(|outcome| outcome.to_string())?;
+    let mut archive = source.open_archive(report)?;
+    ods_from_opened_archive(&mut archive, report, options)?;
+    source
+        .verify_source()
+        .map_err(|outcome| outcome.to_string())?;
+    Ok(())
+}
+
+/// Shared OpenDocument Spreadsheet entry-point operating on any already-opened [`Archive<R>`].
+///
+/// Accepts a mutable [`Archive<R>`], mutable `report`, and `options`. Verifies the `mimetype`
+/// entry matches OpenDocument Spreadsheet and delegates to `odf::inspect_from_archive`. Returns
+/// `Ok(())` or a mimetype/ODF error.
+fn ods_from_opened_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> xml::Result<()> {
     let bytes = archive
         .read("mimetype")?
         .ok_or("ODS package missing mimetype entry")?;
@@ -209,7 +346,7 @@ pub(crate) fn ods_from_file(
     if mime != ODS_MIMETYPE {
         return Err("ZIP package mimetype is not OpenDocument spreadsheet".into());
     }
-    let handled = crate::odf::inspect(&mut archive, report, options)?;
+    let handled = crate::odf::inspect_from_archive(archive, report, options)?;
     if !handled {
         return Err("ODS reader did not accept OpenDocument spreadsheet".into());
     }
@@ -218,10 +355,10 @@ pub(crate) fn ods_from_file(
 
 /// Profiles every worksheet of an OOXML workbook into the report.
 ///
-/// Accepts the open archive, the parsed workbook root, its part path, the report
-/// under construction, and the inspection options. Delegates to [`xlsx_from_archive`].
-pub(crate) fn xlsx(
-    archive: &mut Archive,
+/// Accepts an open archive over any seekable reader, the parsed workbook root, its part path, the
+/// report under construction, and the inspection options. Delegates to [`xlsx_from_archive`].
+pub(crate) fn xlsx<R: Read + Seek>(
+    archive: &mut Archive<R>,
     root: &Node,
     part: &str,
     report: &mut InspectReport,
@@ -230,17 +367,17 @@ pub(crate) fn xlsx(
     xlsx_from_archive(archive, root, part, report, options)
 }
 
-/// Profiles every worksheet of an OOXML workbook from an open [`Archive`] into the report.
+/// Profiles every worksheet of an OOXML workbook from an open [`Archive<R>`] into the report.
 ///
-/// Accepts the open archive, the parsed workbook root, its part path, the report
-/// under construction, and the inspection options. Enforces the uniform 6 non-empty row
-/// by 256-column preview ceiling, preserves original 1-based sheet ordinals and names,
-/// omits hidden/veryHidden and chart sheets with explicit diagnostics during canonical
-/// selection, and enforces the 262,144-cell work budget. Returns unit on success or an
-/// error when workbook-level relationships or shared strings are invalid; per-sheet
-/// failures are recorded as `sheet` stage errors with partial coverage flagged.
-pub(crate) fn xlsx_from_archive(
-    archive: &mut Archive,
+/// Accepts the open archive over any seekable reader, the parsed workbook root, its part path, the
+/// report under construction, and the inspection options. Enforces the uniform 6 non-empty row by
+/// 256-column preview ceiling, preserves original 1-based sheet ordinals and names, omits
+/// hidden/veryHidden and chart sheets with explicit diagnostics during canonical selection, and
+/// enforces the 262,144-cell work budget. Returns unit on success or an error when workbook-level
+/// relationships or shared strings are invalid; per-sheet failures are recorded as `sheet` stage
+/// errors with partial coverage flagged.
+pub(crate) fn xlsx_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     root: &Node,
     part: &str,
     report: &mut InspectReport,
@@ -674,5 +811,189 @@ mod bounds_tests {
         ods_from_file(file, len, &mut ods_report, &options).unwrap();
         assert_eq!(ods_report.native_units.len(), 1);
         assert_eq!(ods_report.native_units[0].unit_index, 1);
+
+        let _ = std::fs::remove_file(&xlsx_path);
+        let _ = std::fs::remove_file(&ods_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// V-PWA-04 / V-PWA-05: verifies `xlsx_from_bytes` / `xlsx_from_admitted` and
+    /// `ods_from_bytes` / `ods_from_admitted` match `xlsx_from_file` / `ods_from_file` at the
+    /// uniform 6 non-empty rows (including header) by 256 columns workbook preview boundary.
+    #[test]
+    fn xlsx_and_ods_bytes_match_file_at_6_row_by_256_col_preview_bounds() {
+        use std::io::{Cursor, Write};
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests/spreadsheet-bytes-parity");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_zip_bytes = |entries: &[(&str, String)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            {
+                let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+                let opts = zip::write::SimpleFileOptions::default();
+                for (name, body) in entries {
+                    zip.start_file(*name, opts).unwrap();
+                    zip.write_all(body.as_bytes()).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            buf
+        };
+
+        // Build XLSX with 8 non-empty rows x 260 columns (> 6 rows and > 256 cols).
+        let mut xlsx_rows = String::new();
+        for r in 1..=8 {
+            xlsx_rows.push_str(&format!("<row r=\"{r}\">"));
+            for c in 1..=260 {
+                let col_ref = crate::profile::column_name(c);
+                let val = if r == 1 {
+                    format!("H{c}")
+                } else {
+                    format!("R{r}C{c}")
+                };
+                xlsx_rows.push_str(&format!(
+                    "<c r=\"{col_ref}{r}\" t=\"inlineStr\"><is><t>{val}</t></is></c>"
+                ));
+            }
+            xlsx_rows.push_str("</row>");
+        }
+        let xlsx_bytes = make_zip_bytes(&[
+            (
+                "[Content_Types].xml",
+                format!(
+                    "<Types xmlns=\"{CT_NS}\"><Override PartName=\"/xl/workbook.xml\" ContentType=\"{XLSX_MAIN_CT}\"/></Types>"
+                ),
+            ),
+            (
+                "xl/workbook.xml",
+                format!(
+                    "<workbook xmlns=\"{S}\" xmlns:r=\"{R}\"><sheets><sheet name=\"WideSheet\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+                ),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                format!(
+                    "<Relationships xmlns=\"{PKG}\"><Relationship Id=\"rId1\" Type=\"{R}/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                format!("<worksheet xmlns=\"{S}\"><sheetData>{xlsx_rows}</sheetData></worksheet>"),
+            ),
+        ]);
+        let xlsx_path = dir.join("wide.xlsx");
+        std::fs::write(&xlsx_path, &xlsx_bytes).unwrap();
+
+        let options = InspectOptions {
+            native_selection: Some(crate::reports::NativeSelection::All),
+            max_chars: 1 << 20,
+            ..Default::default()
+        };
+        let mut xlsx_file_rep = InspectReport::default();
+        let file = File::open(&xlsx_path).unwrap();
+        xlsx_from_file(file, xlsx_bytes.len() as u64, &mut xlsx_file_rep, &options).unwrap();
+
+        let mut xlsx_bytes_rep = InspectReport::default();
+        xlsx_from_bytes(&xlsx_bytes, &mut xlsx_bytes_rep, &options).unwrap();
+
+        let mut xlsx_admitted_rep = InspectReport::default();
+        let admitted_xlsx = AdmittedSource::from_bytes(&xlsx_bytes, "wide.xlsx").unwrap();
+        xlsx_from_admitted(admitted_xlsx, &mut xlsx_admitted_rep, &options).unwrap();
+
+        for rep in [&xlsx_file_rep, &xlsx_bytes_rep, &xlsx_admitted_rep] {
+            assert_eq!(rep.sheets.len(), 1);
+            assert_eq!(rep.sheets[0].preview_rows.len(), MAX_PREVIEW_ROWS - 1);
+            assert_eq!(rep.sheets[0].preview_rows[0].len(), MAX_PREVIEW_COLS);
+            assert!(rep.sheets[0].preview_truncated);
+            assert_eq!(rep.native_units.len(), 1);
+            assert_eq!(rep.native_units[0].unit_index, 1);
+            assert_eq!(rep.native_units[0].label.as_deref(), Some("WideSheet"));
+            assert_eq!(rep.native_units[0].rows.len(), MAX_PREVIEW_ROWS);
+            assert_eq!(rep.native_units[0].rows[0].values.len(), MAX_PREVIEW_COLS);
+            assert_eq!(rep.native_units[0].rows[0].values[0], "H1");
+            assert_eq!(rep.native_units[0].rows[5].values[255], "R6C256");
+            assert_eq!(
+                rep.native_units[0].completeness,
+                crate::reports::Completeness::Partial
+            );
+        }
+        assert_eq!(
+            xlsx_file_rep.sheets[0].preview_rows,
+            xlsx_bytes_rep.sheets[0].preview_rows
+        );
+        assert_eq!(
+            xlsx_file_rep.native_units[0].rows,
+            xlsx_admitted_rep.native_units[0].rows
+        );
+
+        // Build ODS with 8 non-empty rows x 260 columns (> 6 rows and > 256 cols).
+        let mut ods_rows = String::new();
+        for r in 1..=8 {
+            ods_rows.push_str("<table:table-row>");
+            for c in 1..=260 {
+                let val = if r == 1 {
+                    format!("H{c}")
+                } else {
+                    format!("R{r}C{c}")
+                };
+                ods_rows.push_str(&format!(
+                    "<table:table-cell office:value-type=\"string\"><text:p>{val}</text:p></table:table-cell>"
+                ));
+            }
+            ods_rows.push_str("</table:table-row>");
+        }
+        let ods_bytes = make_zip_bytes(&[
+            ("mimetype", ODS_MIMETYPE.to_owned()),
+            (
+                "content.xml",
+                format!(
+                    "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\"><office:body><office:spreadsheet><table:table table:name=\"OdsWide\">{ods_rows}</table:table></office:spreadsheet></office:body></office:document-content>"
+                ),
+            ),
+        ]);
+        let ods_path = dir.join("wide.ods");
+        std::fs::write(&ods_path, &ods_bytes).unwrap();
+
+        let mut ods_file_rep = InspectReport::default();
+        ods_from_file(
+            File::open(&ods_path).unwrap(),
+            ods_bytes.len() as u64,
+            &mut ods_file_rep,
+            &options,
+        )
+        .unwrap();
+
+        let mut ods_bytes_rep = InspectReport::default();
+        ods_from_bytes(&ods_bytes, &mut ods_bytes_rep, &options).unwrap();
+
+        let mut ods_admitted_rep = InspectReport::default();
+        let admitted_ods = AdmittedSource::from_bytes(&ods_bytes, "wide.ods").unwrap();
+        ods_from_admitted(admitted_ods, &mut ods_admitted_rep, &options).unwrap();
+
+        for rep in [&ods_file_rep, &ods_bytes_rep, &ods_admitted_rep] {
+            assert_eq!(rep.sheets.len(), 1);
+            assert_eq!(rep.sheets[0].preview_rows.len(), MAX_PREVIEW_ROWS - 1);
+            assert_eq!(rep.sheets[0].preview_rows[0].len(), MAX_PREVIEW_COLS);
+            assert!(rep.sheets[0].preview_truncated);
+            assert_eq!(rep.native_units.len(), 1);
+            assert_eq!(rep.native_units[0].unit_index, 1);
+            assert_eq!(rep.native_units[0].rows.len(), MAX_PREVIEW_ROWS);
+            assert_eq!(rep.native_units[0].rows[0].values.len(), MAX_PREVIEW_COLS);
+            assert_eq!(rep.native_units[0].rows[0].values[0], "H1");
+            assert_eq!(rep.native_units[0].rows[5].values[255], "R6C256");
+        }
+        assert_eq!(
+            ods_file_rep.sheets[0].preview_rows,
+            ods_bytes_rep.sheets[0].preview_rows
+        );
+        assert_eq!(
+            ods_file_rep.native_units[0].rows,
+            ods_admitted_rep.native_units[0].rows
+        );
+
+        let _ = std::fs::remove_file(&xlsx_path);
+        let _ = std::fs::remove_file(&ods_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

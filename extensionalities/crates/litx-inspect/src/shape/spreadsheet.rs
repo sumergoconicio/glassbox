@@ -18,7 +18,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, XmlVersion};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -345,22 +345,19 @@ impl SheetAcc {
     }
 }
 
-/// Opens a ZIP archive from `reader` and verifies entry-count and duplicate-name bounds.
+/// Opens a ZIP archive from `reader` through the shared [`crate::archive::Archive::audit_reader`]
+/// preflight so physical (256 MiB), declared-expansion (256 MiB), entry-count (4,096), EOCD,
+/// raw/normalized duplicate-name, and safe-path bounds match identically across file and byte inputs.
 ///
-/// Accepts any seekable [`Read`] stream. Returns a validated [`ZipArchive`] or
-/// an error if the archive is malformed, exceeds [`MAX_ZIP_ENTRIES`], or
-/// contains ambiguous duplicate entry names.
+/// Accepts any seekable [`Read`] stream. Returns the validated [`ZipArchive<R>`] or an error
+/// when the archive is malformed, truncated, or exceeds any container safety cap.
 fn open_validated_zip<R: Read + Seek>(
-    reader: R,
+    mut reader: R,
 ) -> Result<ZipArchive<R>, Box<dyn std::error::Error>> {
-    let archive = ZipArchive::new(reader)?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err("ZIP entry-count cap exceeded".into());
-    }
-    if archive.has_duplicate_names() {
-        return Err("duplicate ZIP entry names are ambiguous".into());
-    }
-    Ok(archive)
+    let stream_len = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    let (archive, _summary) = crate::archive::Archive::audit_reader(reader, stream_len)?;
+    Ok(archive.into_inner())
 }
 
 /// Checks whether `entry_name` exists in `archive` without decompressing any member.
@@ -1573,10 +1570,23 @@ pub(crate) fn profile_xlsx_file(
 }
 
 /// Profiles an XLSX or XLSM workbook from any seekable [`Read`] stream under default ADR-003 bounds.
+///
+/// Accepts an owned seekable `reader`. Delegates to [`profile_xlsx_reader_with_limits`] using
+/// [`SpreadsheetLimits::DEFAULT`]. Returns [`SpreadsheetShapeOutput`] or a ZIP/XML error.
 pub(crate) fn profile_xlsx_reader<R: Read + Seek>(
     reader: R,
 ) -> Result<SpreadsheetShapeOutput, Box<dyn std::error::Error>> {
     profile_xlsx_reader_with_limits(reader, SpreadsheetLimits::DEFAULT)
+}
+
+/// Profiles an XLSX or XLSM workbook directly from a borrowed byte slice under default ADR-003 bounds.
+///
+/// Accepts raw workbook `bytes`. Delegates to [`profile_xlsx_reader`] over [`Cursor<&[u8]>`].
+/// Returns [`SpreadsheetShapeOutput`] or a ZIP/XML error.
+pub(crate) fn profile_xlsx_bytes(
+    bytes: &[u8],
+) -> Result<SpreadsheetShapeOutput, Box<dyn std::error::Error>> {
+    profile_xlsx_reader(Cursor::new(bytes))
 }
 
 /// Internal XLSX streaming implementation parameterized by explicit [`SpreadsheetLimits`] for deterministic testing.
@@ -1778,10 +1788,23 @@ pub(crate) fn profile_ods_file(
 }
 
 /// Profiles an ODS workbook from any seekable [`Read`] stream under default ADR-003 bounds.
+///
+/// Accepts an owned seekable `reader`. Delegates to [`profile_ods_reader_with_limits`] using
+/// [`SpreadsheetLimits::DEFAULT`]. Returns [`SpreadsheetShapeOutput`] or a ZIP/XML error.
 pub(crate) fn profile_ods_reader<R: Read + Seek>(
     reader: R,
 ) -> Result<SpreadsheetShapeOutput, Box<dyn std::error::Error>> {
     profile_ods_reader_with_limits(reader, SpreadsheetLimits::DEFAULT)
+}
+
+/// Profiles an ODS workbook directly from a borrowed byte slice under default ADR-003 bounds.
+///
+/// Accepts raw workbook `bytes`. Delegates to [`profile_ods_reader`] over [`Cursor<&[u8]>`].
+/// Returns [`SpreadsheetShapeOutput`] or a ZIP/XML error.
+pub(crate) fn profile_ods_bytes(
+    bytes: &[u8],
+) -> Result<SpreadsheetShapeOutput, Box<dyn std::error::Error>> {
+    profile_ods_reader(Cursor::new(bytes))
 }
 
 /// Internal ODS streaming implementation parameterized by explicit [`SpreadsheetLimits`].

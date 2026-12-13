@@ -19,7 +19,6 @@
       "content_types": [
         "API Reference",
         "Guide",
-        "Other",
         "Runbook",
         "documentation"
       ]
@@ -36,49 +35,24 @@
         "glassbox",
         "documentation",
         "guides",
-        "unified",
-        "output",
-        "authoritative",
-        "prerequisites",
-        "platforms",
+        "pure-rust",
+        "pdf",
+        "ocr",
+        "wasm",
+        "glassbox-wasm",
         "alpacacpp",
-        "cross"
+        "cli"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "glassbox",
-          "documentation",
-          "guides",
-          "unified",
-          "output",
-          "authoritative",
-          "prerequisites",
-          "platforms",
-          "alpacacpp",
-          "cross"
-        ],
-        "generated_tags": [
-          "glassbox",
-          "documentation",
-          "guides",
-          "unified",
-          "output",
-          "authoritative",
-          "prerequisites",
-          "platforms",
-          "alpacacpp",
-          "cross"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "9b26338a460ac6726cd0765ea4878c6ea8d23c8d279c0bcb724793aad5a4171e",
-      "size": 2256,
-      "body_sha256": "7c4ebf93ada4ac034e0eb3561c7d6e4daf549fa1ed1044e183709fdf627d2a21",
+      "sha256": "dcc207a847b2a08aa74fcfe2166bc68d8bf8cf790e5bea0ef2e5f036447a77cb",
+      "size": 2750,
+      "body_sha256": "8b0188196622e20b69d0e7314ab5c735fb8a9e7744849c960091b995de4e9928",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -90,13 +64,13 @@
             "glassbox",
             "documentation",
             "guides",
-            "unified",
-            "output",
-            "authoritative",
-            "prerequisites",
-            "platforms",
+            "pure-rust",
+            "pdf",
+            "ocr",
+            "wasm",
+            "glassbox-wasm",
             "alpacacpp",
-            "cross"
+            "cli"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -105,10 +79,10 @@
           "anchors": [
             {
               "anchor": "glassbox-user-documentation",
-              "end_line": 27,
-              "parent": null,
+              "title": "Glassbox user documentation",
               "start_line": 8,
-              "title": "Glassbox user documentation"
+              "end_line": 28,
+              "parent": null
             }
           ],
           "path_base": "collection-root",
@@ -122,9 +96,9 @@
             "output",
             "authoritative",
             "prerequisites",
+            "toolchains",
             "platforms",
-            "alpacacpp",
-            "cross"
+            "alpacacpp"
           ],
           "collection_root": ".."
         }
@@ -137,51 +111,26 @@
       "content_type": "Runbook",
       "tags": [
         "automation",
-        "directory",
-        "inventories",
-        "dircompanioncache",
-        "command",
-        "scoped",
-        "directories",
-        "error",
-        "optional",
-        "duplicated"
+        "batch",
+        "inventory",
+        "ci",
+        "wasm",
+        "glassbox-wasm",
+        "playwright",
+        "anydoc",
+        "modelfit",
+        "cleanup"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "automation",
-          "directory",
-          "inventories",
-          "dircompanioncache",
-          "command",
-          "scoped",
-          "directories",
-          "error",
-          "optional",
-          "duplicated"
-        ],
-        "generated_tags": [
-          "automation",
-          "directory",
-          "inventories",
-          "dircompanioncache",
-          "command",
-          "scoped",
-          "directories",
-          "error",
-          "optional",
-          "duplicated"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "automation.md",
       "url": "./automation.md",
-      "sha256": "f10330f14eab95c4b9b60fbee9dc7de2177ca4848ba39e8331f7723a88a023a5",
-      "size": 18211,
-      "body_sha256": "647359799f8ed3b5dcf8e50092e1ea1e026ca0ecc97fc4585e95eb40470db5c8",
+      "sha256": "d5d1d6d9f1d1275d8bffe7aaf9ea1cfcfc5969cffdc75b92bf436fb9f6d321f6",
+      "size": 19859,
+      "body_sha256": "d84de33fd6525260900dd5bef47014b5f13f43e3b9daa7387c056b40d886d94b",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -191,15 +140,15 @@
           "source_content_type": "Runbook",
           "curated_tags": [
             "automation",
-            "directory",
-            "inventories",
-            "dircompanioncache",
-            "command",
-            "scoped",
-            "directories",
-            "error",
-            "optional",
-            "duplicated"
+            "batch",
+            "inventory",
+            "ci",
+            "wasm",
+            "glassbox-wasm",
+            "playwright",
+            "anydoc",
+            "modelfit",
+            "cleanup"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -208,115 +157,115 @@
           "anchors": [
             {
               "anchor": "automation-and-directory-inventories",
-              "end_line": 330,
-              "parent": null,
+              "title": "Automation and directory inventories",
               "start_line": 11,
-              "title": "Automation and directory inventories"
+              "end_line": 334,
+              "parent": null
             },
             {
               "anchor": "jsonl-batch-mode",
-              "end_line": 53,
-              "parent": "automation-and-directory-inventories",
+              "title": "JSONL batch mode",
               "start_line": 18,
-              "title": "JSONL batch mode"
+              "end_line": 55,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "directory-inventory",
-              "end_line": 99,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 54,
-              "title": "Directory inventory"
+              "title": "Directory inventory",
+              "start_line": 56,
+              "end_line": 101,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "save-artifacts",
-              "end_line": 114,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 100,
-              "title": "Save artifacts"
+              "title": "Save artifacts",
+              "start_line": 102,
+              "end_line": 116,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "concurrency-and-backpressure",
-              "end_line": 126,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 115,
-              "title": "Concurrency and backpressure"
+              "title": "Concurrency and backpressure",
+              "start_line": 117,
+              "end_line": 128,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "exit-codes",
-              "end_line": 138,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 127,
-              "title": "Exit codes"
+              "title": "Exit codes",
+              "start_line": 129,
+              "end_line": 140,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "offline-and-ci-model-fit-checks-calc-modelfit",
-              "end_line": 178,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 139,
-              "title": "Offline and CI model-fit checks (calc modelfit)"
+              "title": "Offline and CI model-fit checks (calc modelfit)",
+              "start_line": 141,
+              "end_line": 180,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "origin-restricted-hugging-face-authentication",
-              "end_line": 168,
-              "parent": "offline-and-ci-model-fit-checks-calc-modelfit",
-              "start_line": 160,
-              "title": "Origin-restricted Hugging Face authentication"
+              "title": "Origin-restricted Hugging Face authentication",
+              "start_line": 162,
+              "end_line": 170,
+              "parent": "offline-and-ci-model-fit-checks-calc-modelfit"
             },
             {
               "anchor": "scripted-exit-code-handling-calc-modelfit",
-              "end_line": 178,
-              "parent": "offline-and-ci-model-fit-checks-calc-modelfit",
-              "start_line": 169,
-              "title": "Scripted exit-code handling (calc modelfit)"
+              "title": "Scripted exit-code handling (calc modelfit)",
+              "start_line": 171,
+              "end_line": 180,
+              "parent": "offline-and-ci-model-fit-checks-calc-modelfit"
             },
             {
               "anchor": "continuous-integration",
-              "end_line": 207,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 179,
-              "title": "Continuous integration"
+              "title": "Continuous integration",
+              "start_line": 181,
+              "end_line": 211,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "local-build-cleanup",
-              "end_line": 222,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 208,
-              "title": "Local build cleanup"
+              "title": "Local build cleanup",
+              "start_line": 212,
+              "end_line": 226,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "branch-and-merge-policy",
-              "end_line": 236,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 223,
-              "title": "Branch and merge policy"
+              "title": "Branch and merge policy",
+              "start_line": 227,
+              "end_line": 240,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "weekly-upstream-synchronization",
-              "end_line": 257,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 237,
-              "title": "Weekly upstream synchronization"
+              "title": "Weekly upstream synchronization",
+              "start_line": 241,
+              "end_line": 261,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "one-time-activation-checklist",
-              "end_line": 280,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 258,
-              "title": "One-time activation checklist"
+              "title": "One-time activation checklist",
+              "start_line": 262,
+              "end_line": 284,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "drive-glassbox-from-python",
-              "end_line": 324,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 281,
-              "title": "Drive Glassbox from Python"
+              "title": "Drive Glassbox from Python",
+              "start_line": 285,
+              "end_line": 328,
+              "parent": "automation-and-directory-inventories"
             },
             {
               "anchor": "where-to-go-next",
-              "end_line": 330,
-              "parent": "automation-and-directory-inventories",
-              "start_line": 325,
-              "title": "Where to go next"
+              "title": "Where to go next",
+              "start_line": 329,
+              "end_line": 334,
+              "parent": "automation-and-directory-inventories"
             }
           ],
           "path_base": "collection-root",
@@ -330,9 +279,9 @@
             "command",
             "scoped",
             "directories",
-            "error",
             "optional",
-            "duplicated"
+            "duplicated",
+            "carrying"
           ],
           "collection_root": ".."
         }
@@ -347,49 +296,24 @@
         "cli",
         "reference",
         "parsing",
-        "args",
-        "liteparse",
-        "authoritative",
-        "manage",
-        "persistent",
-        "estimate",
-        "complex"
+        "inspect",
+        "extract",
+        "screenshot",
+        "ocr",
+        "thumbnails",
+        "migrations",
+        "modelfit"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "cli",
-          "reference",
-          "parsing",
-          "args",
-          "liteparse",
-          "authoritative",
-          "manage",
-          "persistent",
-          "estimate",
-          "complex"
-        ],
-        "generated_tags": [
-          "cli",
-          "reference",
-          "parsing",
-          "args",
-          "liteparse",
-          "authoritative",
-          "manage",
-          "persistent",
-          "estimate",
-          "complex"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "cli.md",
       "url": "./cli.md",
-      "sha256": "c8390a6f5606301dede29444705c78389f3dc87cb6582ded5cc844fdc692fa7d",
-      "size": 22904,
-      "body_sha256": "9abe432c7f9a32521f024ed9fa3ad31bc6be599851e05040ccab9995f1c76553",
+      "sha256": "08b1f12d8b12060b232bb59e3d777b062156ad2cbf6a5752a45180f6abcd42fd",
+      "size": 28272,
+      "body_sha256": "b5c812eb68ce2d3b0d6f9db8575775c1ffa88059c2dda7a991b4a8838c08266a",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -401,13 +325,13 @@
             "cli",
             "reference",
             "parsing",
-            "args",
-            "liteparse",
-            "authoritative",
-            "manage",
-            "persistent",
-            "estimate",
-            "complex"
+            "inspect",
+            "extract",
+            "screenshot",
+            "ocr",
+            "thumbnails",
+            "migrations",
+            "modelfit"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -416,94 +340,94 @@
           "anchors": [
             {
               "anchor": "cli-reference-and-parsing",
-              "end_line": 288,
-              "parent": null,
+              "title": "CLI reference and parsing",
               "start_line": 8,
-              "title": "CLI reference and parsing"
+              "end_line": 303,
+              "parent": null
             },
             {
               "anchor": "command-surface",
-              "end_line": 23,
-              "parent": "cli-reference-and-parsing",
+              "title": "Command surface",
               "start_line": 13,
-              "title": "Command surface"
+              "end_line": 23,
+              "parent": "cli-reference-and-parsing"
             },
             {
-              "anchor": "upstream-parsing-parse",
-              "end_line": 38,
-              "parent": "cli-reference-and-parsing",
+              "anchor": "upstream-parsing-and-rendering-parse-and-screenshot",
+              "title": "Upstream parsing and rendering: parse and screenshot",
               "start_line": 24,
-              "title": "Upstream parsing: parse"
+              "end_line": 41,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "inspection-inspect",
-              "end_line": 78,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 39,
-              "title": "Inspection: inspect"
+              "title": "Inspection: inspect",
+              "start_line": 42,
+              "end_line": 81,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "extraction-extract",
-              "end_line": 152,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 79,
-              "title": "Extraction: extract"
+              "title": "Extraction: extract",
+              "start_line": 82,
+              "end_line": 161,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "common-extraction-examples",
-              "end_line": 152,
-              "parent": "extraction-extract",
-              "start_line": 133,
-              "title": "Common extraction examples"
+              "title": "Common extraction examples",
+              "start_line": 140,
+              "end_line": 161,
+              "parent": "extraction-extract"
             },
             {
               "anchor": "model-configuration-models",
-              "end_line": 192,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 153,
-              "title": "Model configuration: models"
+              "title": "Model configuration: models",
+              "start_line": 162,
+              "end_line": 201,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "media-and-asr-environment-variables",
-              "end_line": 192,
-              "parent": "model-configuration-models",
-              "start_line": 173,
-              "title": "Media and ASR environment variables"
+              "title": "Media and ASR environment variables",
+              "start_line": 182,
+              "end_line": 201,
+              "parent": "model-configuration-models"
             },
             {
               "anchor": "inference-calculator-calc-modelfit",
-              "end_line": 250,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 193,
-              "title": "Inference calculator: calc modelfit"
+              "title": "Inference calculator: calc modelfit",
+              "start_line": 202,
+              "end_line": 259,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "calc-modelfit-exit-codes-and-recovery",
-              "end_line": 250,
-              "parent": "inference-calculator-calc-modelfit",
-              "start_line": 240,
-              "title": "calc modelfit exit codes and recovery"
+              "title": "calc modelfit exit codes and recovery",
+              "start_line": 249,
+              "end_line": 259,
+              "parent": "inference-calculator-calc-modelfit"
             },
             {
               "anchor": "exit-statuses",
-              "end_line": 269,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 251,
-              "title": "Exit statuses"
+              "title": "Exit statuses",
+              "start_line": 260,
+              "end_line": 282,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "command-and-file-collisions",
-              "end_line": 274,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 270,
-              "title": "Command and file collisions"
+              "title": "Command and file collisions",
+              "start_line": 283,
+              "end_line": 287,
+              "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "migrations",
-              "end_line": 288,
-              "parent": "cli-reference-and-parsing",
-              "start_line": 275,
-              "title": "Migrations"
+              "title": "Migrations",
+              "start_line": 288,
+              "end_line": 303,
+              "parent": "cli-reference-and-parsing"
             }
           ],
           "path_base": "collection-root",
@@ -515,11 +439,11 @@
             "parsing",
             "args",
             "liteparse",
+            "includes",
             "authoritative",
+            "libreoffice",
             "manage",
-            "persistent",
-            "estimate",
-            "complex"
+            "opt"
           ],
           "collection_root": ".."
         }
@@ -533,50 +457,25 @@
       "tags": [
         "content",
         "extraction",
-        "libreoffice",
-        "dependency",
-        "synchronized",
-        "github",
-        "flavored",
-        "opendocument",
-        "emphasis",
-        "checkboxes"
+        "pure-rust",
+        "pdf",
+        "ocr",
+        "bodymatter",
+        "markdown",
+        "anydoc",
+        "thumbnails",
+        "limits"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "content",
-          "extraction",
-          "libreoffice",
-          "dependency",
-          "synchronized",
-          "github",
-          "flavored",
-          "opendocument",
-          "emphasis",
-          "checkboxes"
-        ],
-        "generated_tags": [
-          "content",
-          "extraction",
-          "libreoffice",
-          "dependency",
-          "synchronized",
-          "github",
-          "flavored",
-          "opendocument",
-          "emphasis",
-          "checkboxes"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "extract.md",
       "url": "./extract.md",
-      "sha256": "dde3792bcaeb1663cd1734dbf0cbf3ca7ed9cf901b22f85c305be5e472f92d0e",
-      "size": 20606,
-      "body_sha256": "18134ae286e3f4f2ed820c4c220e9977cca5310f6a201a53268c38852340e37f",
+      "sha256": "57eb65f0f23831ace0418d406403fa6e152712ab1033a822b5fd357de069efe3",
+      "size": 26829,
+      "body_sha256": "682155ddaeace5b67b5650cca3c9dbbb2080af57a8715551ddae7b14cc7032a7",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -587,14 +486,14 @@
           "curated_tags": [
             "content",
             "extraction",
-            "libreoffice",
-            "dependency",
-            "synchronized",
-            "github",
-            "flavored",
-            "opendocument",
-            "emphasis",
-            "checkboxes"
+            "pure-rust",
+            "pdf",
+            "ocr",
+            "bodymatter",
+            "markdown",
+            "anydoc",
+            "thumbnails",
+            "limits"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -603,171 +502,185 @@
           "anchors": [
             {
               "anchor": "content-extraction",
-              "end_line": 272,
-              "parent": null,
+              "title": "Content extraction",
               "start_line": 11,
-              "title": "Content extraction"
+              "end_line": 290,
+              "parent": null
             },
             {
               "anchor": "choose-an-output-view",
-              "end_line": 25,
-              "parent": "content-extraction",
+              "title": "Choose an output view",
               "start_line": 18,
-              "title": "Choose an output view"
+              "end_line": 25,
+              "parent": "content-extraction"
             },
             {
               "anchor": "select-units-with---pages",
-              "end_line": 52,
-              "parent": "content-extraction",
+              "title": "Select units with --pages",
               "start_line": 26,
-              "title": "Select units with --pages"
+              "end_line": 52,
+              "parent": "content-extraction"
             },
             {
               "anchor": "coverage-is-disclosed-never-guessed",
-              "end_line": 63,
-              "parent": "content-extraction",
+              "title": "Coverage is disclosed, never guessed",
               "start_line": 53,
-              "title": "Coverage is disclosed, never guessed"
+              "end_line": 63,
+              "parent": "content-extraction"
             },
             {
               "anchor": "bodymatterv1-markdown-structure-markers",
-              "end_line": 125,
-              "parent": "content-extraction",
+              "title": "bodymatter:v1 Markdown structure markers",
               "start_line": 64,
-              "title": "bodymatter:v1 Markdown structure markers"
+              "end_line": 126,
+              "parent": "content-extraction"
             },
             {
               "anchor": "marker-syntax",
-              "end_line": 76,
-              "parent": "bodymatterv1-markdown-structure-markers",
+              "title": "Marker syntax",
               "start_line": 69,
-              "title": "Marker syntax"
+              "end_line": 76,
+              "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "elements",
-              "end_line": 89,
-              "parent": "bodymatterv1-markdown-structure-markers",
+              "title": "Elements",
               "start_line": 77,
-              "title": "Elements"
+              "end_line": 89,
+              "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "placement-escaping-and-anti-forgery-rules",
-              "end_line": 100,
-              "parent": "bodymatterv1-markdown-structure-markers",
+              "title": "Placement, escaping, and anti-forgery rules",
               "start_line": 90,
-              "title": "Placement, escaping, and anti-forgery rules"
+              "end_line": 100,
+              "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "example-markdown-output",
-              "end_line": 112,
-              "parent": "bodymatterv1-markdown-structure-markers",
+              "title": "Example Markdown output",
               "start_line": 101,
-              "title": "Example Markdown output"
+              "end_line": 113,
+              "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "consumer-recipe",
-              "end_line": 120,
-              "parent": "bodymatterv1-markdown-structure-markers",
-              "start_line": 113,
-              "title": "Consumer recipe"
+              "title": "Consumer recipe",
+              "start_line": 114,
+              "end_line": 121,
+              "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "suppressing-markers-with---no-markers",
-              "end_line": 125,
-              "parent": "bodymatterv1-markdown-structure-markers",
-              "start_line": 121,
-              "title": "Suppressing markers with --no-markers"
+              "title": "Suppressing markers with --no-markers",
+              "start_line": 122,
+              "end_line": 126,
+              "parent": "bodymatterv1-markdown-structure-markers"
             },
             {
               "anchor": "shared-metadata-consumers",
-              "end_line": 160,
-              "parent": "content-extraction",
-              "start_line": 126,
-              "title": "Shared metadata consumers"
+              "title": "Shared metadata consumers",
+              "start_line": 127,
+              "end_line": 161,
+              "parent": "content-extraction"
             },
             {
               "anchor": "registered-chai-bodymatter-extensions",
-              "end_line": 160,
-              "parent": "shared-metadata-consumers",
-              "start_line": 142,
-              "title": "Registered ChAI bodymatter extensions"
+              "title": "Registered ChAI bodymatter extensions",
+              "start_line": 143,
+              "end_line": 161,
+              "parent": "shared-metadata-consumers"
             },
             {
               "anchor": "shared-budgeting-safety-caps-and-recovery",
-              "end_line": 182,
-              "parent": "content-extraction",
-              "start_line": 161,
-              "title": "Shared budgeting, safety caps, and recovery"
+              "title": "Shared budgeting, safety caps, and recovery",
+              "start_line": 162,
+              "end_line": 183,
+              "parent": "content-extraction"
             },
             {
               "anchor": "terminal-locks-caps-and-bounded-recovery",
-              "end_line": 182,
-              "parent": "shared-budgeting-safety-caps-and-recovery",
-              "start_line": 174,
-              "title": "Terminal locks, caps, and bounded recovery"
+              "title": "Terminal locks, caps, and bounded recovery",
+              "start_line": 175,
+              "end_line": 183,
+              "parent": "shared-budgeting-safety-caps-and-recovery"
             },
             {
-              "anchor": "pdf-rich-markdown-and-ocr",
-              "end_line": 194,
-              "parent": "content-extraction",
-              "start_line": 183,
-              "title": "PDF rich Markdown and OCR"
+              "anchor": "pdf-extraction-blank-pages-and-ocr-recovery",
+              "title": "PDF extraction, blank pages, and OCR recovery",
+              "start_line": 184,
+              "end_line": 211,
+              "parent": "content-extraction"
+            },
+            {
+              "anchor": "stderr-summary-and-exit-codes",
+              "title": "Stderr summary and exit codes",
+              "start_line": 193,
+              "end_line": 204,
+              "parent": "pdf-extraction-blank-pages-and-ocr-recovery"
+            },
+            {
+              "anchor": "deprecated-ocr-flags-and-thumbnail-boundary",
+              "title": "Deprecated OCR flags and thumbnail boundary",
+              "start_line": 205,
+              "end_line": 211,
+              "parent": "pdf-extraction-blank-pages-and-ocr-recovery"
             },
             {
               "anchor": "media-extraction",
-              "end_line": 225,
-              "parent": "content-extraction",
-              "start_line": 195,
-              "title": "Media extraction"
+              "title": "Media extraction",
+              "start_line": 212,
+              "end_line": 242,
+              "parent": "content-extraction"
             },
             {
               "anchor": "video-contact-sheets---imagegrid",
-              "end_line": 208,
-              "parent": "media-extraction",
-              "start_line": 200,
-              "title": "Video contact sheets (--imagegrid)"
+              "title": "Video contact sheets (--imagegrid)",
+              "start_line": 217,
+              "end_line": 225,
+              "parent": "media-extraction"
             },
             {
               "anchor": "piped-asr---asr-and-audio-export---extract-audio",
-              "end_line": 220,
-              "parent": "media-extraction",
-              "start_line": 209,
-              "title": "Piped ASR (--asr) and audio export (--extract-audio)"
+              "title": "Piped ASR (--asr) and audio export (--extract-audio)",
+              "start_line": 226,
+              "end_line": 237,
+              "parent": "media-extraction"
             },
             {
               "anchor": "combined-triage",
-              "end_line": 225,
-              "parent": "media-extraction",
-              "start_line": 221,
-              "title": "Combined triage"
+              "title": "Combined triage",
+              "start_line": 238,
+              "end_line": 242,
+              "parent": "media-extraction"
             },
             {
               "anchor": "output-forms-and-hashing",
-              "end_line": 235,
-              "parent": "content-extraction",
-              "start_line": 226,
-              "title": "Output forms and hashing"
+              "title": "Output forms and hashing",
+              "start_line": 243,
+              "end_line": 252,
+              "parent": "content-extraction"
             },
             {
               "anchor": "provenance-per-unit",
-              "end_line": 252,
-              "parent": "content-extraction",
-              "start_line": 236,
-              "title": "Provenance per unit"
+              "title": "Provenance per unit",
+              "start_line": 253,
+              "end_line": 270,
+              "parent": "content-extraction"
             },
             {
               "anchor": "example",
-              "end_line": 266,
-              "parent": "content-extraction",
-              "start_line": 253,
-              "title": "Example"
+              "title": "Example",
+              "start_line": 271,
+              "end_line": 284,
+              "parent": "content-extraction"
             },
             {
               "anchor": "where-to-go-next",
-              "end_line": 272,
-              "parent": "content-extraction",
-              "start_line": 267,
-              "title": "Where to go next"
+              "title": "Where to go next",
+              "start_line": 285,
+              "end_line": 290,
+              "parent": "content-extraction"
             }
           ],
           "path_base": "collection-root",
@@ -776,14 +689,14 @@
           "keywords": [
             "content",
             "extraction",
-            "libreoffice",
-            "dependency",
+            "anydoc",
+            "mit",
             "synchronized",
+            "libreoffice",
             "github",
             "flavored",
             "opendocument",
-            "emphasis",
-            "checkboxes"
+            "emphasis"
           ],
           "collection_root": ".."
         }
@@ -797,50 +710,25 @@
       "tags": [
         "formats",
         "limits",
-        "identifies",
-        "implies",
-        "classifies",
-        "overrides",
-        "signatures",
-        "ollama",
-        "runs",
-        "root"
+        "pdf",
+        "pure-rust",
+        "anydoc",
+        "iwork",
+        "wasm",
+        "glassbox-wasm",
+        "encryption",
+        "caps"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "formats",
-          "limits",
-          "identifies",
-          "implies",
-          "classifies",
-          "overrides",
-          "signatures",
-          "ollama",
-          "runs",
-          "root"
-        ],
-        "generated_tags": [
-          "formats",
-          "limits",
-          "identifies",
-          "implies",
-          "classifies",
-          "overrides",
-          "signatures",
-          "ollama",
-          "runs",
-          "root"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "formats.md",
       "url": "./formats.md",
-      "sha256": "3f7feae24d8f68dab6f9ab4ed96c46935d01860a725c3f2a8cf97048d979725b",
-      "size": 22860,
-      "body_sha256": "86fdea22f4458e3ce9d4eb5404b7c5b47a7a05464f2c25031d70245d585664a7",
+      "sha256": "569de2bb08e655a6c76ddfc66405347a509354c84e7adde00ce9bfdc55f2c83b",
+      "size": 26846,
+      "body_sha256": "39bc0ee771208f23c0c24f528077d8c7f48fe3631330abfe9176ed1302538dcf",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -851,14 +739,14 @@
           "curated_tags": [
             "formats",
             "limits",
-            "identifies",
-            "implies",
-            "classifies",
-            "overrides",
-            "signatures",
-            "ollama",
-            "runs",
-            "root"
+            "pdf",
+            "pure-rust",
+            "anydoc",
+            "iwork",
+            "wasm",
+            "glassbox-wasm",
+            "encryption",
+            "caps"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -867,66 +755,66 @@
           "anchors": [
             {
               "anchor": "formats-and-limits",
-              "end_line": 213,
-              "parent": null,
+              "title": "Formats and limits",
               "start_line": 11,
-              "title": "Formats and limits"
+              "end_line": 216,
+              "parent": null
             },
             {
               "anchor": "canonical-formattype-families",
-              "end_line": 62,
-              "parent": "formats-and-limits",
+              "title": "Canonical format.type families",
               "start_line": 17,
-              "title": "Canonical format.type families"
+              "end_line": 62,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "support-matrix",
-              "end_line": 113,
-              "parent": "formats-and-limits",
+              "title": "Support matrix",
               "start_line": 63,
-              "title": "Support matrix"
+              "end_line": 113,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "dataset-and-workbook-outputs-stay-previews",
-              "end_line": 132,
-              "parent": "formats-and-limits",
+              "title": "Dataset and workbook outputs stay previews",
               "start_line": 114,
-              "title": "Dataset and workbook outputs stay previews"
+              "end_line": 132,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "schema-path-budgets",
-              "end_line": 141,
-              "parent": "formats-and-limits",
+              "title": "Schema-path budgets",
               "start_line": 133,
-              "title": "Schema-path budgets"
+              "end_line": 141,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "encryption",
-              "end_line": 158,
-              "parent": "formats-and-limits",
+              "title": "Encryption",
               "start_line": 142,
-              "title": "Encryption"
+              "end_line": 160,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "unsupported-and-identification-only-inputs",
-              "end_line": 175,
-              "parent": "formats-and-limits",
-              "start_line": 159,
-              "title": "Unsupported and identification-only inputs"
+              "title": "Unsupported and identification-only inputs",
+              "start_line": 161,
+              "end_line": 177,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "safety-cap-inventory",
-              "end_line": 207,
-              "parent": "formats-and-limits",
-              "start_line": 176,
-              "title": "Safety cap inventory"
+              "title": "Safety cap inventory",
+              "start_line": 178,
+              "end_line": 210,
+              "parent": "formats-and-limits"
             },
             {
               "anchor": "where-to-go-next",
-              "end_line": 213,
-              "parent": "formats-and-limits",
-              "start_line": 208,
-              "title": "Where to go next"
+              "title": "Where to go next",
+              "start_line": 211,
+              "end_line": 216,
+              "parent": "formats-and-limits"
             }
           ],
           "path_base": "collection-root",
@@ -937,12 +825,12 @@
             "limits",
             "identifies",
             "implies",
+            "lists",
             "classifies",
             "overrides",
             "signatures",
             "ollama",
-            "runs",
-            "root"
+            "runs"
           ],
           "collection_root": ".."
         }
@@ -956,50 +844,25 @@
       "tags": [
         "metadata",
         "inspection",
-        "subject",
-        "keywords",
-        "serializes",
-        "properties",
-        "advice",
-        "hop",
-        "routing",
-        "block"
+        "pure-rust",
+        "pdf",
+        "thumbnails",
+        "iwork",
+        "readiness",
+        "shape",
+        "ai-models",
+        "fingerprints"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "metadata",
-          "inspection",
-          "subject",
-          "keywords",
-          "serializes",
-          "properties",
-          "advice",
-          "hop",
-          "routing",
-          "block"
-        ],
-        "generated_tags": [
-          "metadata",
-          "inspection",
-          "subject",
-          "keywords",
-          "serializes",
-          "properties",
-          "advice",
-          "hop",
-          "routing",
-          "block"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "inspect.md",
       "url": "./inspect.md",
-      "sha256": "3b384b121e2106f1f84f88c21d75173d17da51d7752a55ba839327f128fbbfc2",
-      "size": 23219,
-      "body_sha256": "980a22ff6a41eee7140baedb768fbfd96fe7de840829b2cc00a499888683bb16",
+      "sha256": "c1b44713f112f060a77e42ce2ab9e6838bf2746e552585ec6799ea5ad3647411",
+      "size": 25597,
+      "body_sha256": "4f9998e2e63a43b89e615e181549cfb0df3293a64f0a8fd835dc66028f660c39",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1010,14 +873,14 @@
           "curated_tags": [
             "metadata",
             "inspection",
-            "subject",
-            "keywords",
-            "serializes",
-            "properties",
-            "advice",
-            "hop",
-            "routing",
-            "block"
+            "pure-rust",
+            "pdf",
+            "thumbnails",
+            "iwork",
+            "readiness",
+            "shape",
+            "ai-models",
+            "fingerprints"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -1026,115 +889,115 @@
           "anchors": [
             {
               "anchor": "metadata-inspection",
-              "end_line": 326,
-              "parent": null,
+              "title": "Metadata inspection",
               "start_line": 11,
-              "title": "Metadata inspection"
+              "end_line": 335,
+              "parent": null
             },
             {
               "anchor": "report-structure-schema-v3",
-              "end_line": 32,
-              "parent": "metadata-inspection",
+              "title": "Report structure (schema v3)",
               "start_line": 18,
-              "title": "Report structure (schema v3)"
+              "end_line": 32,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "format-classification",
-              "end_line": 88,
-              "parent": "metadata-inspection",
+              "title": "Format classification",
               "start_line": 33,
-              "title": "Format classification"
+              "end_line": 88,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "description-and-date-normalization",
-              "end_line": 100,
-              "parent": "metadata-inspection",
+              "title": "Description and date normalization",
               "start_line": 89,
-              "title": "Description and date normalization"
+              "end_line": 100,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "structure-and-readiness",
-              "end_line": 233,
-              "parent": "metadata-inspection",
+              "title": "Structure and readiness",
               "start_line": 101,
-              "title": "Structure and readiness"
+              "end_line": 238,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "structural-shape-structureshape",
-              "end_line": 163,
-              "parent": "structure-and-readiness",
-              "start_line": 119,
-              "title": "Structural shape (structure.shape)"
+              "title": "Structural shape (structure.shape)",
+              "start_line": 124,
+              "end_line": 168,
+              "parent": "structure-and-readiness"
             },
             {
               "anchor": "ai-model-metadata-structuremodel",
-              "end_line": 210,
-              "parent": "structure-and-readiness",
-              "start_line": 164,
-              "title": "AI model metadata (structure.model)"
+              "title": "AI model metadata (structure.model)",
+              "start_line": 169,
+              "end_line": 215,
+              "parent": "structure-and-readiness"
             },
             {
               "anchor": "extraction-readiness-readiness",
-              "end_line": 233,
-              "parent": "structure-and-readiness",
-              "start_line": 211,
-              "title": "Extraction readiness (readiness)"
+              "title": "Extraction readiness (readiness)",
+              "start_line": 216,
+              "end_line": 238,
+              "parent": "structure-and-readiness"
             },
             {
               "anchor": "digest-and-sampled-fingerprint",
-              "end_line": 251,
-              "parent": "metadata-inspection",
-              "start_line": 234,
-              "title": "Digest and sampled fingerprint"
+              "title": "Digest and sampled fingerprint",
+              "start_line": 239,
+              "end_line": 256,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "status-and-exit-codes",
-              "end_line": 281,
-              "parent": "metadata-inspection",
-              "start_line": 252,
-              "title": "Status and exit codes"
+              "title": "Status and exit codes",
+              "start_line": 257,
+              "end_line": 286,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "model-and-arrow-diagnostic-codes",
-              "end_line": 281,
-              "parent": "status-and-exit-codes",
-              "start_line": 271,
-              "title": "Model and Arrow diagnostic codes"
+              "title": "Model and Arrow diagnostic codes",
+              "start_line": 276,
+              "end_line": 286,
+              "parent": "status-and-exit-codes"
             },
             {
               "anchor": "read-a-report",
-              "end_line": 298,
-              "parent": "metadata-inspection",
-              "start_line": 282,
-              "title": "Read a report"
+              "title": "Read a report",
+              "start_line": 287,
+              "end_line": 304,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "thumbnails-are-opt-in",
-              "end_line": 305,
-              "parent": "metadata-inspection",
-              "start_line": 299,
-              "title": "Thumbnails are opt-in"
+              "title": "Thumbnails are opt-in",
+              "start_line": 305,
+              "end_line": 314,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "privacy",
-              "end_line": 311,
-              "parent": "metadata-inspection",
-              "start_line": 306,
-              "title": "Privacy"
+              "title": "Privacy",
+              "start_line": 315,
+              "end_line": 320,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "content-flags-are-rejected",
-              "end_line": 319,
-              "parent": "metadata-inspection",
-              "start_line": 312,
-              "title": "Content flags are rejected"
+              "title": "Content flags are rejected",
+              "start_line": 321,
+              "end_line": 328,
+              "parent": "metadata-inspection"
             },
             {
               "anchor": "where-to-go-next",
-              "end_line": 326,
-              "parent": "metadata-inspection",
-              "start_line": 320,
-              "title": "Where to go next"
+              "title": "Where to go next",
+              "start_line": 329,
+              "end_line": 335,
+              "parent": "metadata-inspection"
             }
           ],
           "path_base": "collection-root",
@@ -1163,51 +1026,26 @@
       "content_type": "documentation",
       "tags": [
         "installation",
-        "ships",
         "rust",
-        "stable",
+        "pure-rust",
+        "wasm",
+        "glassbox-wasm",
         "toolchain",
-        "linker",
-        "leptonica",
-        "languages",
-        "inherited",
-        "contributing"
+        "tesseract",
+        "platforms",
+        "ci-artifact",
+        "helpers"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "installation",
-          "ships",
-          "rust",
-          "stable",
-          "toolchain",
-          "linker",
-          "leptonica",
-          "languages",
-          "inherited",
-          "contributing"
-        ],
-        "generated_tags": [
-          "installation",
-          "ships",
-          "rust",
-          "stable",
-          "toolchain",
-          "linker",
-          "leptonica",
-          "languages",
-          "inherited",
-          "contributing"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "installation.md",
       "url": "./installation.md",
-      "sha256": "35ab8b3f259065da50c3864f5d19fddc65d3e7720f594745f5da8abbf2468c65",
-      "size": 6509,
-      "body_sha256": "a4c371707cde31fe5671dfd35b4ec53c8833d2d455161d02a2223f6fc5203aca",
+      "sha256": "a4d408070936eabbf4f223e38195d306f3a0a8afe3f6c5f6a1ba193614e93899",
+      "size": 7850,
+      "body_sha256": "196b8021a8278e601b84d0abf54e32c6eae339a56cc9e956a25b2cece58e26c3",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1217,15 +1055,15 @@
           "source_content_type": null,
           "curated_tags": [
             "installation",
-            "ships",
             "rust",
-            "stable",
+            "pure-rust",
+            "wasm",
+            "glassbox-wasm",
             "toolchain",
-            "linker",
-            "leptonica",
-            "languages",
-            "inherited",
-            "contributing"
+            "tesseract",
+            "platforms",
+            "ci-artifact",
+            "helpers"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -1234,73 +1072,87 @@
           "anchors": [
             {
               "anchor": "installation",
-              "end_line": 130,
-              "parent": null,
+              "title": "Installation",
               "start_line": 8,
-              "title": "Installation"
+              "end_line": 138,
+              "parent": null
             },
             {
               "anchor": "prerequisites",
-              "end_line": 23,
-              "parent": "installation",
+              "title": "Prerequisites",
               "start_line": 13,
-              "title": "Prerequisites"
+              "end_line": 30,
+              "parent": "installation"
+            },
+            {
+              "anchor": "native-cli-glassbox-cli-including-parse-ocr-and-screenshot",
+              "title": "Native CLI (glassbox-cli, including parse OCR and screenshot)",
+              "start_line": 15,
+              "end_line": 25,
+              "parent": "prerequisites"
+            },
+            {
+              "anchor": "pure-rust-core-glassbox-inspect-and-webassembly-package-glassbox-wasm",
+              "title": "Pure-Rust core (glassbox-inspect) and WebAssembly package (glassbox-wasm)",
+              "start_line": 26,
+              "end_line": 30,
+              "parent": "prerequisites"
             },
             {
               "anchor": "build",
-              "end_line": 55,
-              "parent": "installation",
-              "start_line": 24,
-              "title": "Build"
+              "title": "Build",
+              "start_line": 31,
+              "end_line": 62,
+              "parent": "installation"
             },
             {
               "anchor": "offline-builds",
-              "end_line": 63,
-              "parent": "installation",
-              "start_line": 56,
-              "title": "Offline builds"
+              "title": "Offline builds",
+              "start_line": 63,
+              "end_line": 70,
+              "parent": "installation"
             },
             {
               "anchor": "optional-ffmpeg-linking",
-              "end_line": 70,
-              "parent": "installation",
-              "start_line": 64,
-              "title": "Optional FFmpeg linking"
+              "title": "Optional FFmpeg linking",
+              "start_line": 71,
+              "end_line": 77,
+              "parent": "installation"
             },
             {
               "anchor": "platform-coverage",
-              "end_line": 85,
-              "parent": "installation",
-              "start_line": 71,
-              "title": "Platform coverage"
+              "title": "Platform coverage",
+              "start_line": 78,
+              "end_line": 92,
+              "parent": "installation"
             },
             {
               "anchor": "verify-the-build",
-              "end_line": 97,
-              "parent": "installation",
-              "start_line": 86,
-              "title": "Verify the build"
+              "title": "Verify the build",
+              "start_line": 93,
+              "end_line": 104,
+              "parent": "installation"
             },
             {
               "anchor": "optional-helper-dependencies",
-              "end_line": 114,
-              "parent": "installation",
-              "start_line": 98,
-              "title": "Optional helper dependencies"
+              "title": "Optional helper dependencies",
+              "start_line": 105,
+              "end_line": 121,
+              "parent": "installation"
             },
             {
               "anchor": "distribution",
-              "end_line": 120,
-              "parent": "installation",
-              "start_line": 115,
-              "title": "Distribution"
+              "title": "Distribution",
+              "start_line": 122,
+              "end_line": 128,
+              "parent": "installation"
             },
             {
               "anchor": "optional-magika-2-detector",
-              "end_line": 130,
-              "parent": "installation",
-              "start_line": 121,
-              "title": "Optional Magika 2 detector"
+              "title": "Optional Magika 2 detector",
+              "start_line": 129,
+              "end_line": 138,
+              "parent": "installation"
             }
           ],
           "path_base": "collection-root",
@@ -1309,14 +1161,14 @@
           "keywords": [
             "installation",
             "ships",
-            "rust",
             "stable",
             "toolchain",
             "linker",
-            "leptonica",
             "languages",
             "inherited",
-            "contributing"
+            "contributing",
+            "disable",
+            "lopdf"
           ],
           "collection_root": ".."
         }
@@ -1330,50 +1182,25 @@
       "tags": [
         "ocr",
         "troubleshooting",
-        "configuration",
-        "downstream",
-        "http",
-        "servers",
-        "retains",
-        "readable",
-        "rendered",
-        "pixel"
+        "parse",
+        "screenshot",
+        "pdf",
+        "thumbnails",
+        "iwork",
+        "wasm",
+        "deprecated-flags",
+        "recovery"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "ocr",
-          "troubleshooting",
-          "configuration",
-          "downstream",
-          "http",
-          "servers",
-          "retains",
-          "readable",
-          "rendered",
-          "pixel"
-        ],
-        "generated_tags": [
-          "ocr",
-          "troubleshooting",
-          "configuration",
-          "downstream",
-          "http",
-          "servers",
-          "retains",
-          "readable",
-          "rendered",
-          "pixel"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "ocr-and-troubleshooting.md",
       "url": "./ocr-and-troubleshooting.md",
-      "sha256": "57b03dcf49677e614c5b623c7b5bebb6607e983edb41b7539cb475cb3527cbd3",
-      "size": 8890,
-      "body_sha256": "b0af3aee0f36ae05fbc337877329063832779696e750344d3a5f0b9e4c2ea0fa",
+      "sha256": "d9f5ab49bf7040f984d7e44631264b462e73eb7b5b25315b1ea89cd280ffbaad",
+      "size": 12030,
+      "body_sha256": "2c8a26e26a2adc664ebafb00c7d3b0a7a34d2c78b4814a100351b38181dda1ca",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1384,14 +1211,14 @@
           "curated_tags": [
             "ocr",
             "troubleshooting",
-            "configuration",
-            "downstream",
-            "http",
-            "servers",
-            "retains",
-            "readable",
-            "rendered",
-            "pixel"
+            "parse",
+            "screenshot",
+            "pdf",
+            "thumbnails",
+            "iwork",
+            "wasm",
+            "deprecated-flags",
+            "recovery"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -1400,59 +1227,59 @@
           "anchors": [
             {
               "anchor": "ocr-and-troubleshooting",
-              "end_line": 99,
-              "parent": null,
+              "title": "OCR and troubleshooting",
               "start_line": 11,
-              "title": "OCR and troubleshooting"
+              "end_line": 101,
+              "parent": null
             },
             {
-              "anchor": "how-ocr-runs",
-              "end_line": 24,
-              "parent": "ocr-and-troubleshooting",
+              "anchor": "choose-the-right-command-or-api",
+              "title": "Choose the right command or API",
               "start_line": 16,
-              "title": "How OCR runs"
+              "end_line": 24,
+              "parent": "ocr-and-troubleshooting"
             },
             {
-              "anchor": "models-and-languages",
-              "end_line": 44,
-              "parent": "ocr-and-troubleshooting",
+              "anchor": "why-ocr-or-rendering-recovery-is-required",
+              "title": "Why OCR or rendering recovery is required",
               "start_line": 25,
-              "title": "Models and languages"
+              "end_line": 37,
+              "parent": "ocr-and-troubleshooting"
+            },
+            {
+              "anchor": "native-ocr-models-and-languages-glassbox-parse",
+              "title": "Native OCR models and languages (glassbox parse)",
+              "start_line": 38,
+              "end_line": 51,
+              "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "resource-limits",
-              "end_line": 48,
-              "parent": "ocr-and-troubleshooting",
-              "start_line": 45,
-              "title": "Resource limits"
-            },
-            {
-              "anchor": "choosing-parse-or-extract",
-              "end_line": 55,
-              "parent": "ocr-and-troubleshooting",
-              "start_line": 49,
-              "title": "Choosing parse or extract"
+              "title": "Resource limits",
+              "start_line": 52,
+              "end_line": 56,
+              "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "troubleshooting",
-              "end_line": 89,
-              "parent": "ocr-and-troubleshooting",
-              "start_line": 56,
-              "title": "Troubleshooting"
+              "title": "Troubleshooting",
+              "start_line": 57,
+              "end_line": 91,
+              "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "diagnostics-first",
-              "end_line": 93,
-              "parent": "ocr-and-troubleshooting",
-              "start_line": 90,
-              "title": "Diagnostics first"
+              "title": "Diagnostics first",
+              "start_line": 92,
+              "end_line": 95,
+              "parent": "ocr-and-troubleshooting"
             },
             {
               "anchor": "where-to-go-next",
-              "end_line": 99,
-              "parent": "ocr-and-troubleshooting",
-              "start_line": 94,
-              "title": "Where to go next"
+              "title": "Where to go next",
+              "start_line": 96,
+              "end_line": 101,
+              "parent": "ocr-and-troubleshooting"
             }
           ],
           "path_base": "collection-root",
@@ -1461,14 +1288,14 @@
           "keywords": [
             "ocr",
             "troubleshooting",
-            "configuration",
-            "downstream",
+            "upstream",
             "http",
             "servers",
-            "retains",
-            "readable",
-            "rendered",
-            "pixel"
+            "explicitly",
+            "configured",
+            "renders",
+            "structure",
+            "encryption"
           ],
           "collection_root": ".."
         }
@@ -1481,51 +1308,26 @@
       "content_type": "API Reference",
       "tags": [
         "reports",
-        "programmatic",
-        "separates",
-        "liteparse",
-        "upstream",
-        "examples",
-        "placeholders",
-        "larger",
-        "accessible",
-        "identification"
+        "schema-v3",
+        "pdf",
+        "ocr",
+        "bodymatter",
+        "byte-api",
+        "wasm",
+        "glassbox-wasm",
+        "rust-api",
+        "modelfit"
       ],
       "domains": [],
       "systems": [],
       "classification": {
-        "status": "not_run",
-        "authored_tags": [
-          "reports",
-          "programmatic",
-          "separates",
-          "liteparse",
-          "upstream",
-          "examples",
-          "placeholders",
-          "larger",
-          "accessible",
-          "identification"
-        ],
-        "generated_tags": [
-          "reports",
-          "programmatic",
-          "separates",
-          "liteparse",
-          "upstream",
-          "examples",
-          "placeholders",
-          "larger",
-          "accessible",
-          "identification"
-        ],
-        "tags_source": "atlas"
+        "status": "not_run"
       },
       "filename": "reports.md",
       "url": "./reports.md",
-      "sha256": "b624d92b47a9a97490c7a0e751ec7b020bfc2c72feb4902418b2cd69137292fb",
-      "size": 31847,
-      "body_sha256": "69cacde204fbed51fb0bf01adb04d65ef2b88838fec572e2626e5bf1b9d5b601",
+      "sha256": "486fbce1c52b29eab05c0c3a9cf3bc2702bae758f6601d4908de7b3645196217",
+      "size": 41434,
+      "body_sha256": "7b89e5298141be0cbddf844c42778d8254ec95e4370d24d2bb365259275fd5c7",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1535,15 +1337,15 @@
           "source_content_type": "API Reference",
           "curated_tags": [
             "reports",
-            "programmatic",
-            "separates",
-            "liteparse",
-            "upstream",
-            "examples",
-            "placeholders",
-            "larger",
-            "accessible",
-            "identification"
+            "schema-v3",
+            "pdf",
+            "ocr",
+            "bodymatter",
+            "byte-api",
+            "wasm",
+            "glassbox-wasm",
+            "rust-api",
+            "modelfit"
           ],
           "canonical_tags": [],
           "primary_feature": null,
@@ -1552,108 +1354,115 @@
           "anchors": [
             {
               "anchor": "reports-and-programmatic-use",
-              "end_line": 559,
-              "parent": null,
+              "title": "Reports and programmatic use",
               "start_line": 11,
-              "title": "Reports and programmatic use"
+              "end_line": 610,
+              "parent": null
             },
             {
               "anchor": "inspect-report-schema-v3",
-              "end_line": 249,
-              "parent": "reports-and-programmatic-use",
+              "title": "Inspect report (schema v3)",
               "start_line": 22,
-              "title": "Inspect report (schema v3)"
+              "end_line": 250,
+              "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "structured-shape-example-structureshape",
-              "end_line": 162,
-              "parent": "inspect-report-schema-v3",
-              "start_line": 81,
-              "title": "Structured shape example (structure.shape)"
+              "title": "Structured shape example (structure.shape)",
+              "start_line": 82,
+              "end_line": 163,
+              "parent": "inspect-report-schema-v3"
             },
             {
               "anchor": "ai-model-example-structuremodel",
-              "end_line": 249,
-              "parent": "inspect-report-schema-v3",
-              "start_line": 163,
-              "title": "AI model example (structure.model)"
+              "title": "AI model example (structure.model)",
+              "start_line": 164,
+              "end_line": 250,
+              "parent": "inspect-report-schema-v3"
             },
             {
               "anchor": "extract-report-schema-v3",
-              "end_line": 338,
-              "parent": "reports-and-programmatic-use",
-              "start_line": 250,
-              "title": "Extract report (schema v3)"
+              "title": "Extract report (schema v3)",
+              "start_line": 251,
+              "end_line": 373,
+              "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "office-workbook-and-recovery-diagnostics",
-              "end_line": 320,
-              "parent": "extract-report-schema-v3",
-              "start_line": 310,
-              "title": "Office, workbook, and recovery diagnostics"
+              "title": "Office, workbook, and recovery diagnostics",
+              "start_line": 339,
+              "end_line": 350,
+              "parent": "extract-report-schema-v3"
             },
             {
               "anchor": "downstream-exit-codes-inspect-and-extract",
-              "end_line": 329,
-              "parent": "extract-report-schema-v3",
-              "start_line": 321,
-              "title": "Downstream exit codes (inspect and extract)"
+              "title": "Downstream exit codes (inspect and extract)",
+              "start_line": 351,
+              "end_line": 364,
+              "parent": "extract-report-schema-v3"
             },
             {
               "anchor": "media-extraction-receipts-media",
-              "end_line": 338,
-              "parent": "extract-report-schema-v3",
-              "start_line": 330,
-              "title": "Media extraction receipts (media)"
+              "title": "Media extraction receipts (media)",
+              "start_line": 365,
+              "end_line": 373,
+              "parent": "extract-report-schema-v3"
             },
             {
               "anchor": "inference-calculator-reports-calc-modelfit",
-              "end_line": 483,
-              "parent": "reports-and-programmatic-use",
-              "start_line": 339,
-              "title": "Inference calculator reports (calc modelfit)"
+              "title": "Inference calculator reports (calc modelfit)",
+              "start_line": 374,
+              "end_line": 518,
+              "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "default-text-layout-99-column-jargon-firewall",
-              "end_line": 388,
-              "parent": "inference-calculator-reports-calc-modelfit",
-              "start_line": 345,
-              "title": "Default text layout (99-column Jargon Firewall)"
+              "title": "Default text layout (99-column Jargon Firewall)",
+              "start_line": 380,
+              "end_line": 423,
+              "parent": "inference-calculator-reports-calc-modelfit"
             },
             {
               "anchor": "projectionreport-json-schema_version-1",
-              "end_line": 483,
-              "parent": "inference-calculator-reports-calc-modelfit",
-              "start_line": 389,
-              "title": "ProjectionReport JSON (schema_version: 1)"
+              "title": "ProjectionReport JSON (schema_version: 1)",
+              "start_line": 424,
+              "end_line": 518,
+              "parent": "inference-calculator-reports-calc-modelfit"
             },
             {
               "anchor": "migration-from-v2-and-legacy-shapes",
-              "end_line": 494,
-              "parent": "reports-and-programmatic-use",
-              "start_line": 484,
-              "title": "Migration from v2 and legacy shapes"
+              "title": "Migration from v2 and legacy shapes",
+              "start_line": 519,
+              "end_line": 529,
+              "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "rust-api",
-              "end_line": 541,
-              "parent": "reports-and-programmatic-use",
-              "start_line": 495,
-              "title": "Rust API"
+              "title": "Rust API",
+              "start_line": 530,
+              "end_line": 580,
+              "parent": "reports-and-programmatic-use"
+            },
+            {
+              "anchor": "browser-webassembly-api-glassbox-wasm",
+              "title": "Browser WebAssembly API (glassbox-wasm)",
+              "start_line": 581,
+              "end_line": 592,
+              "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "build-from-source",
-              "end_line": 554,
-              "parent": "reports-and-programmatic-use",
-              "start_line": 542,
-              "title": "Build from source"
+              "title": "Build from source",
+              "start_line": 593,
+              "end_line": 605,
+              "parent": "reports-and-programmatic-use"
             },
             {
               "anchor": "where-to-go-next",
-              "end_line": 559,
-              "parent": "reports-and-programmatic-use",
-              "start_line": 555,
-              "title": "Where to go next"
+              "title": "Where to go next",
+              "start_line": 606,
+              "end_line": 610,
+              "parent": "reports-and-programmatic-use"
             }
           ],
           "path_base": "collection-root",
@@ -1667,9 +1476,9 @@
             "upstream",
             "examples",
             "placeholders",
-            "larger",
-            "accessible",
-            "identification"
+            "lopdf",
+            "leaves",
+            "unsubstantiated"
           ],
           "collection_root": ".."
         }

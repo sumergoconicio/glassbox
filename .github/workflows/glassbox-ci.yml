@@ -93,10 +93,106 @@ jobs:
         run: python3 -B extensionalities/scripts/sync_anydoc.py --check
       - run: python3 -B extensionalities/scripts/ci.py check
 
+  wasm:
+    name: WebAssembly browser checks
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+      WASM_BINDGEN_VERSION: "0.2.130"
+      PLAYWRIGHT_VERSION: "1.62.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain, clippy, and wasm32 target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - name: Verify wasm-bindgen pin matches extensionalities/Cargo.lock
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          lock = tomllib.loads(pathlib.Path("extensionalities/Cargo.lock").read_text(encoding="utf-8"))
+          versions = sorted({p["version"] for p in lock.get("package", []) if p.get("name") == "wasm-bindgen"})
+          expected = os.environ["WASM_BINDGEN_VERSION"]
+          assert versions == [expected], f"wasm-bindgen lock mismatch: {versions!r} != [{expected!r}]"
+          PY
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: glassbox-wasm-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('extensionalities/Cargo.lock') }}
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: wasm-bindgen-cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: glassbox-wasm-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ env.WASM_BINDGEN_VERSION }}
+      - name: Install pinned wasm-bindgen-cli
+        if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
+      - name: Create isolated Python venv for Playwright
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/wasm-venv"
+          "${RUNNER_TEMP}/wasm-venv/bin/python" -m pip install --upgrade pip
+          "${RUNNER_TEMP}/wasm-venv/bin/python" -m pip install "playwright==${PLAYWRIGHT_VERSION}"
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: glassbox-playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Playwright Chromium browser and runtime libraries
+        run: |
+          "${RUNNER_TEMP}/wasm-venv/bin/python" -m playwright install --with-deps chromium
+      - name: Check wasm32-unknown-unknown target compilation
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/extensionalities/target/ci-wasm
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/extensionalities/target/ci-wasm
+        run: RUSTFLAGS="-D warnings" cargo check --locked --manifest-path extensionalities/Cargo.toml -p glassbox-inspect -p glassbox-wasm --target wasm32-unknown-unknown
+      - name: Run Clippy on glassbox-wasm
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/extensionalities/target/ci-wasm
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/extensionalities/target/ci-wasm
+        run: cargo clippy --locked --manifest-path extensionalities/Cargo.toml -p glassbox-wasm --all-targets -- -D warnings
+      - name: Run unit tests for glassbox-wasm
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/extensionalities/target/ci-wasm
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/extensionalities/target/ci-wasm
+        run: cargo test --locked --manifest-path extensionalities/Cargo.toml -p glassbox-wasm
+      - name: Build release WASM binding and audit locked dependency graphs
+        run: python3 -B extensionalities/scripts/wasm/build.py core --run-id ci-core
+      - name: Run headless Chromium Web Worker smoke suite
+        run: |
+          "${RUNNER_TEMP}/wasm-venv/bin/python" -B extensionalities/scripts/wasm/worker_smoke.py --mode core --run-id ci-core
+      - name: Set up Node.js for pinned TypeScript consumer check
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: extensionalities/scripts/wasm/package-lock.json
+      - name: Install pinned TypeScript consumer toolchain
+        run: npm ci --prefix extensionalities/scripts/wasm
+      - name: Build typed glassbox-wasm ESM package and verify packaged declarations
+        run: python3 -B extensionalities/scripts/wasm/build.py package --run-id ci-package
+      - name: Run strict TypeScript consumer type check
+        run: npx --prefix extensionalities/scripts/wasm tsc --project extensionalities/scripts/wasm/tsconfig.json --noEmit
+      - name: Run headless Chromium Web Worker package smoke suite
+        run: |
+          "${RUNNER_TEMP}/wasm-venv/bin/python" -B extensionalities/scripts/wasm/worker_smoke.py --mode package --run-id ci-package --suite smoke
+      - name: Upload verified glassbox-wasm CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glassbox-wasm-package
+          path: extensionalities/target/verification/20261213_pure-wasm-anydoc-extract/ci-package/dist/package/
+          if-no-files-found: error
+
   gate:
     name: Glassbox downstream gate
     if: always()
-    needs: [changes, format, workflows, checks]
+    needs: [changes, format, workflows, checks, wasm]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -107,6 +203,7 @@ jobs:
           FORMAT: ${{ needs.format.result }}
           WORKFLOWS: ${{ needs.workflows.result }}
           CHECKS: ${{ needs.checks.result }}
+          WASM: ${{ needs.wasm.result }}
         run: |
           python3 - <<'PY'
           import os
@@ -117,4 +214,5 @@ jobs:
           assert os.environ["FORMAT"] == expected, "Formatting did not pass"
           assert os.environ["WORKFLOWS"] == expected, "Workflow validation did not pass"
           assert os.environ["CHECKS"] == expected, "Build/test matrix did not pass"
+          assert os.environ["WASM"] == expected, "WASM/browser checks did not pass"
           PY

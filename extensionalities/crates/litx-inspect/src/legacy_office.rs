@@ -180,45 +180,52 @@ pub struct OleInspection {
 
 /// Inspects an OLE2 compound file directly from an in-memory byte slice.
 ///
-/// Accepts a byte slice representing an OLE2 compound file. Validates the 8-byte
-/// MS-CFB signature and physical size cap, enumerates root-level streams, checks
-/// format-specific encryption indicators (`EncryptedPackage`, `FILEPASS`, Word FIB
-/// `fEncrypted`, PowerPoint `Current User` / `EncryptedSummary`), and parses the
-/// BIFF `BoundSheet8` directory for Excel workbooks without decoding cell payloads.
-/// Returns `Ok(OleInspection)` or an `Err(String)` when the container header or
-/// directory structure is invalid or exceeds bounds.
+/// Accepts a byte slice representing an OLE2 compound file. Delegates directly to
+/// [`inspect_ole_from_reader`] over [`Cursor<&[u8]>`] so physical bounds, MS-CFB signature
+/// validation, encryption detection, and BIFF sheet directory parsing match pinned-file
+/// inspection identically. Returns `Ok(OleInspection)` or `Err(String)`.
 pub fn inspect_ole_bytes(bytes: &[u8]) -> Result<OleInspection, String> {
-    let len = bytes.len() as u64;
+    let mut cursor = Cursor::new(bytes);
+    inspect_ole_from_reader(&mut cursor, bytes.len() as u64)
+}
+
+/// Inspects an OLE2 compound file through any seekable reader without decoding payload streams.
+///
+/// Accepts a mutable seekable `reader` and its verified byte length `len`. Enforces the 256 MiB
+/// physical cap, validates the 8-byte MS-CFB header signature, reads only directory entries and
+/// bounded control streams via `cfb::CompoundFile`, and rewinds `reader` to offset `0` before
+/// returning `Ok(OleInspection)` or a bounded `Err(String)`.
+pub fn inspect_ole_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+) -> Result<OleInspection, String> {
     validate_ole_bounds(len)?;
-    if !bytes.starts_with(&OLE_MAGIC) {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| format!("failed to seek OLE2 stream: {err}"))?;
+    let mut magic = [0u8; 8];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|err| format!("failed to read OLE2 signature: {err}"))?;
+    if magic != OLE_MAGIC {
+        let _ = reader.seek(SeekFrom::Start(0));
         return Err("missing OLE2 compound file signature".into());
     }
-    inspect_ole_reader(Cursor::new(bytes))
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| format!("failed to rewind OLE2 stream: {err}"))?;
+    let result = inspect_ole_reader(&mut *reader);
+    let _ = reader.seek(SeekFrom::Start(0));
+    result
 }
 
 /// Inspects an OLE2 compound file through an already-opened pinned [`File`] handle.
 ///
-/// Accepts a mutable regular file handle and its verified byte length `len`.
-/// Enforces the 256 MiB physical cap, validates the MS-CFB header signature, and
-/// reads only directory entries and bounded control streams via `cfb::CompoundFile`
-/// without loading full payload streams or reopening by pathname. Rewinds `file`
-/// to offset `0` before returning `Ok(OleInspection)` or a bounded `Err(String)`.
+/// Accepts a mutable regular file handle and its verified byte length `len`. Delegates directly
+/// to [`inspect_ole_from_reader`] without reopening by pathname and rewinds `file` to offset `0`.
+/// Returns `Ok(OleInspection)` or a bounded `Err(String)`.
 pub fn inspect_ole_file(file: &mut File, len: u64) -> Result<OleInspection, String> {
-    validate_ole_bounds(len)?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| format!("failed to seek OLE2 file: {err}"))?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)
-        .map_err(|err| format!("failed to read OLE2 signature: {err}"))?;
-    if magic != OLE_MAGIC {
-        let _ = file.seek(SeekFrom::Start(0));
-        return Err("missing OLE2 compound file signature".into());
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| format!("failed to rewind OLE2 file: {err}"))?;
-    let result = inspect_ole_reader(&mut *file);
-    let _ = file.seek(SeekFrom::Start(0));
-    result
+    inspect_ole_from_reader(file, len)
 }
 
 /// Inspects a binary Word (`.doc`) OLE2 container's FIB header and stream sizes before
@@ -337,56 +344,68 @@ pub fn parse_biff8_workbook_directory(stream: &[u8]) -> Result<WorkbookSheetDire
 /// Inspects a legacy BIFF `.xls` compound file from bytes for sheet directory metadata,
 /// confirmed encryption, and unreadable worksheet substreams without decoding cell payloads.
 ///
-/// Accepts the raw OLE2 `.xls` bytes. Validates physical bounds and the MS-CFB signature,
-/// detects `EncryptedPackage`/`EncryptionInfo` and BIFF `FILEPASS` before touching sheet
-/// substreams, decodes `BoundSheet8` records in original 1-based order, and verifies only
-/// the 8-byte `BOF` header at each visible worksheet's `lbPlyPos` offset to flag missing or
-/// non-worksheet substreams in `unreadable_indices`. Returns `Ok(LegacyDirectoryInspection)`
-/// or `Err(String)` when the container or workbook stream header is invalid.
+/// Accepts the raw OLE2 `.xls` bytes. Delegates directly to [`inspect_xls_directory_from_reader`]
+/// over [`Cursor<&[u8]>`] so physical bounds, encryption checks, and substream `BOF` probing
+/// match pinned-file inspection identically. Returns `Ok(LegacyDirectoryInspection)` or `Err(String)`.
 pub fn inspect_xls_directory_bytes(bytes: &[u8]) -> Result<LegacyDirectoryInspection, String> {
-    validate_ole_bounds(bytes.len() as u64)?;
-    if !bytes.starts_with(&OLE_MAGIC) {
+    let mut cursor = Cursor::new(bytes);
+    inspect_xls_directory_from_reader(&mut cursor, bytes.len() as u64)
+}
+
+/// Inspects a legacy BIFF `.xls` compound file through any seekable reader without decoding cell payloads.
+///
+/// Accepts a mutable seekable `reader` and its verified byte length `len`. Enforces physical
+/// bounds, validates the 8-byte MS-CFB signature, detects `EncryptedPackage`/`EncryptionInfo`
+/// and BIFF `FILEPASS`, decodes `BoundSheet8` records in original 1-based order, and verifies
+/// each visible worksheet substream's 8-byte `BOF` header. Rewinds `reader` to offset `0` before
+/// returning `Ok(LegacyDirectoryInspection)` or `Err(String)`.
+pub fn inspect_xls_directory_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+) -> Result<LegacyDirectoryInspection, String> {
+    validate_ole_bounds(len)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| format!("failed to seek OLE2 stream: {err}"))?;
+    let mut magic = [0u8; 8];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|err| format!("failed to read OLE2 signature: {err}"))?;
+    if magic != OLE_MAGIC {
+        let _ = reader.seek(SeekFrom::Start(0));
         return Err("missing OLE2 compound file signature".into());
     }
-    inspect_xls_directory_reader(Cursor::new(bytes))
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| format!("failed to rewind OLE2 stream: {err}"))?;
+    let result = inspect_xls_directory_reader(&mut *reader);
+    let _ = reader.seek(SeekFrom::Start(0));
+    result
 }
 
 /// Inspects a legacy BIFF `.xls` compound file through a pinned [`File`] descriptor without
 /// reopening any pathname or decoding cell payloads.
 ///
-/// Accepts a mutable regular file handle and its verified byte length `len`. Rewinds `file`
-/// to offset `0` before returning `Ok(LegacyDirectoryInspection)` or `Err(String)`.
+/// Accepts a mutable regular file handle and its verified byte length `len`. Delegates directly
+/// to [`inspect_xls_directory_from_reader`] and rewinds `file` to offset `0`. Returns
+/// `Ok(LegacyDirectoryInspection)` or `Err(String)`.
 pub fn inspect_xls_directory_file(
     file: &mut File,
     len: u64,
 ) -> Result<LegacyDirectoryInspection, String> {
-    validate_ole_bounds(len)?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| format!("failed to seek OLE2 file: {err}"))?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)
-        .map_err(|err| format!("failed to read OLE2 signature: {err}"))?;
-    if magic != OLE_MAGIC {
-        let _ = file.seek(SeekFrom::Start(0));
-        return Err("missing OLE2 compound file signature".into());
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| format!("failed to rewind OLE2 file: {err}"))?;
-    let result = inspect_xls_directory_reader(&mut *file);
-    let _ = file.seek(SeekFrom::Start(0));
-    result
+    inspect_xls_directory_from_reader(file, len)
 }
 
 /// Inspects an `.xlsb` OPC ZIP package from an already-opened [`crate::archive::Archive`]
 /// for `BrtBundleSh` directory metadata, sheet kinds, and missing worksheet targets.
 ///
-/// Accepts a mutable audited archive. Resolves the binary workbook main part, parses
-/// `BrtBundleSh` records in original 1-based order, and enriches sheet kinds (`Chart`,
-/// `Dialog`, `Macro`, `Worksheet`) and missing-part detection from the workbook
+/// Accepts a mutable audited archive over any seekable reader. Resolves the binary workbook main
+/// part, parses `BrtBundleSh` records in original 1-based order, and enriches sheet kinds
+/// (`Chart`, `Dialog`, `Macro`, `Worksheet`) and missing-part detection from the workbook
 /// relationships part without decoding worksheet cell streams. Returns
 /// `Ok(LegacyDirectoryInspection)` or `Err(String)` on missing or malformed metadata.
-pub(crate) fn inspect_xlsb_directory_from_archive(
-    archive: &mut crate::archive::Archive,
+pub(crate) fn inspect_xlsb_directory_from_archive<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
 ) -> Result<LegacyDirectoryInspection, String> {
     let wb_part = resolve_xlsb_workbook_part_from_archive(archive)?;
     let workbook_bin = archive
@@ -411,10 +430,11 @@ pub(crate) fn inspect_xlsb_directory_from_archive(
 /// bounded ZIP admission, `BrtBundleSh` directory metadata, and missing worksheet targets.
 ///
 /// Accepts raw `.xlsb` bytes (or an OLE2-wrapped `EncryptedPackage`). Stops immediately on
-/// confirmed OLE2 encryption, enforces physical (256 MiB), declared-expansion (256 MiB),
-/// entry-count (4,096), duplicate-name, and safe-path ZIP bounds, and parses only the
-/// workbook directory and relationships without decoding worksheet cell streams. Returns
-/// `Ok(LegacyDirectoryInspection)` or `Err(String)`.
+/// confirmed OLE2 encryption, audits the ZIP via [`crate::archive::Archive::audit_bytes`]
+/// enforcing identical physical (256 MiB), declared-expansion (256 MiB), entry-count (4,096),
+/// EOCD preflight, duplicate-name, and safe-path bounds as pinned-file admission, and delegates
+/// to [`inspect_xlsb_directory_from_archive`]. Returns `Ok(LegacyDirectoryInspection)` or
+/// `Err(String)`.
 pub fn inspect_xlsb_directory_bytes(bytes: &[u8]) -> Result<LegacyDirectoryInspection, String> {
     if bytes.starts_with(&OLE_MAGIC) {
         let ole = inspect_ole_bytes(bytes)?;
@@ -429,66 +449,9 @@ pub fn inspect_xlsb_directory_bytes(bytes: &[u8]) -> Result<LegacyDirectoryInspe
         }
         return Err("OLE2 container is not an unencrypted XLSB package".into());
     }
-    if bytes.len() as u64 > crate::archive::MAX_PHYSICAL_BYTES {
-        return Err("ZIP physical byte cap exceeded".into());
-    }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|err| format!("invalid XLSB ZIP container: {err}"))?;
-    if zip.len() > crate::archive::MAX_ENTRIES {
-        return Err("ZIP entry-count cap exceeded".into());
-    }
-    if zip.has_duplicate_names() {
-        return Err("duplicate ZIP entry names are ambiguous".into());
-    }
-
-    let mut declared_expansion = 0u64;
-    let mut names = Vec::with_capacity(zip.len());
-    let mut seen_raw = std::collections::HashSet::with_capacity(zip.len());
-    let mut seen_norm = std::collections::HashSet::with_capacity(zip.len());
-    for i in 0..zip.len() {
-        let entry = zip
-            .by_index_data(i)
-            .map_err(|err| format!("invalid XLSB ZIP directory entry: {err}"))?;
-        let name = entry
-            .name()
-            .map_err(|err| format!("invalid XLSB ZIP entry name: {err}"))?
-            .into_owned();
-        declared_expansion = declared_expansion
-            .checked_add(entry.size())
-            .ok_or_else(|| "ZIP size overflow".to_owned())?;
-        if declared_expansion > crate::archive::MAX_DECLARED_EXPANSION_BYTES {
-            return Err("ZIP total-uncompressed-bytes cap exceeded".into());
-        }
-        if entry.enclosed_name().is_none() || name.contains('\\') || name.starts_with('/') {
-            return Err("ZIP entry path traversal rejected".into());
-        }
-        let norm = normalize_zip_entry_name(&name);
-        if !seen_raw.insert(name.clone()) || !seen_norm.insert(norm) {
-            return Err("duplicate ZIP entry names are ambiguous".into());
-        }
-        names.push(name);
-    }
-
-    let wb_part = resolve_xlsb_workbook_part_from_zip(&mut zip, &names)?;
-    let workbook_bin = read_bounded_zip_entry(&mut zip, &wb_part, MAX_XLSB_PART_BYTES)?;
-    let rels_part = workbook_rels_part_path(&wb_part);
-    let rels_bytes = if names.iter().any(|n| n == &rels_part) {
-        Some(read_bounded_zip_entry(
-            &mut zip,
-            &rels_part,
-            MAX_XLSB_PART_BYTES,
-        )?)
-    } else {
-        None
-    };
-    let available_parts: std::collections::HashSet<&str> =
-        names.iter().map(String::as_str).collect();
-    build_xlsb_directory_inspection(
-        &workbook_bin,
-        &wb_part,
-        rels_bytes.as_deref(),
-        &available_parts,
-    )
+    let (mut archive, _) =
+        crate::archive::Archive::audit_bytes(bytes).map_err(|err| err.to_string())?;
+    inspect_xlsb_directory_from_archive(&mut archive)
 }
 
 /// Parses an XLSB (`xl/workbook.bin`) BIFF12 stream into a bounded sheet directory.
@@ -1197,28 +1160,6 @@ fn inspect_xls_directory_reader<R: Read + Seek>(
     })
 }
 
-/// Normalizes a ZIP entry name for duplicate-alias checking without folding `..` segments.
-///
-/// Accepts a raw ZIP entry name. Returns a normalized forward-slash path string.
-/// Performs no I/O and cannot fail.
-fn normalize_zip_entry_name(name: &str) -> String {
-    let is_dir = name.ends_with('/') || name.ends_with('\\');
-    let mut normalized = String::with_capacity(name.len());
-    for segment in name.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if !normalized.is_empty() {
-            normalized.push('/');
-        }
-        normalized.push_str(segment);
-    }
-    if is_dir && !normalized.is_empty() {
-        normalized.push('/');
-    }
-    normalized
-}
-
 /// Computes the OPC relationships sidecar path for a workbook part (e.g. `xl/_rels/workbook.bin.rels`).
 ///
 /// Accepts the package-relative workbook part path. Returns its relationships part path.
@@ -1281,12 +1222,13 @@ fn extract_xlsb_workbook_part_from_content_types(
 
 /// Resolves the canonical `.xlsb` binary workbook part from an audited [`crate::archive::Archive`].
 ///
-/// Accepts a mutable archive. Checks `_rels/.rels` `officeDocument` relationship first,
-/// falling back to an unambiguous case-insensitive `[Content_Types].xml` XLSB `<Override>`,
-/// and finally `xl/workbook.bin` when present. Returns the resolved package-relative path
-/// or `Err(String)` when no binary workbook part is found or content types are ambiguous.
-pub(crate) fn resolve_xlsb_workbook_part_from_archive(
-    archive: &mut crate::archive::Archive,
+/// Accepts a mutable archive over any seekable reader. Checks `_rels/.rels` `officeDocument`
+/// relationship first, falling back to an unambiguous case-insensitive `[Content_Types].xml`
+/// XLSB `<Override>`, and finally `xl/workbook.bin` when present. Returns the resolved
+/// package-relative path or `Err(String)` when no binary workbook part is found or content types
+/// are ambiguous.
+pub(crate) fn resolve_xlsb_workbook_part_from_archive<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
 ) -> Result<String, String> {
     if let Ok(Some(rels_bytes)) = archive.read("_rels/.rels")
         && let Some(target) = extract_office_document_rel(&rels_bytes)
@@ -1888,5 +1830,83 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("exceeds cap"))
         );
+    }
+
+    /// V-PWA-04 / V-PWA-05: verifies `inspect_ole_bytes` / `inspect_xls_directory_bytes` and
+    /// `inspect_xlsb_directory_bytes` match `File`-backed readers across DOC, encrypted DOC, XLS,
+    /// and duplicate/valid XLSB containers.
+    #[test]
+    fn ole_xls_and_xlsb_bytes_match_file_readers() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests/legacy-office-bytes-parity");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unencrypted & encrypted Word .doc OLE2 parity.
+        let mut fib_clear = vec![0u8; 64];
+        fib_clear[0..2].copy_from_slice(&WORD_FIB_IDENT_97.to_le_bytes());
+        let mut fib_locked = fib_clear.clone();
+        fib_locked[0x0A..0x0C].copy_from_slice(&WORD_FIB_FLAG_ENCRYPTED.to_le_bytes());
+        for (name, fib) in [("clear.doc", &fib_clear), ("locked.doc", &fib_locked)] {
+            let ole_bytes = build_ole(&[("WordDocument", fib)]);
+            let path = dir.join(name);
+            std::fs::write(&path, &ole_bytes).unwrap();
+            let mut file = File::open(&path).unwrap();
+            let file_res = inspect_ole_file(&mut file, ole_bytes.len() as u64).unwrap();
+            let bytes_res = inspect_ole_bytes(&ole_bytes).unwrap();
+            assert_eq!(file_res, bytes_res, "{name}");
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // 2. BIFF8 .xls directory parity.
+        let bof_body = [0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0];
+        let mut bs = vec![0, 0, 0, 0, 0x00, 0x00, 5, 0x00];
+        bs.extend_from_slice(b"Alpha");
+        let mut biff_stream = Vec::new();
+        biff_stream.extend(biff_rec(BIFF_BOF_V8, &bof_body));
+        biff_stream.extend(biff_rec(BIFF_BOUNDSHEET, &bs));
+        biff_stream.extend(biff_rec(BIFF_EOF, &[]));
+        let xls_bytes = build_ole(&[("Workbook", &biff_stream)]);
+        let xls_path = dir.join("sample.xls");
+        std::fs::write(&xls_path, &xls_bytes).unwrap();
+        let mut xls_file = File::open(&xls_path).unwrap();
+        let xls_file_res =
+            inspect_xls_directory_file(&mut xls_file, xls_bytes.len() as u64).unwrap();
+        let xls_bytes_res = inspect_xls_directory_bytes(&xls_bytes).unwrap();
+        assert_eq!(xls_file_res, xls_bytes_res);
+        let _ = std::fs::remove_file(&xls_path);
+
+        // 3. XLSB ZIP audit parity (valid + traversal rejection through Archive::audit_bytes).
+        let mut wb_bin = Vec::new();
+        wb_bin.extend(xlsb_rec(153, &0u32.to_le_bytes()));
+        let mut sh = Vec::new();
+        sh.extend_from_slice(&0u32.to_le_bytes());
+        sh.extend_from_slice(&1u32.to_le_bytes());
+        sh.extend(xlsb_wstr("rId1"));
+        sh.extend(xlsb_wstr("Beta"));
+        wb_bin.extend(xlsb_rec(BRT_BUNDLE_SH, &sh));
+
+        let mut xlsb_bytes = Vec::new();
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut xlsb_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("xl/workbook.bin", opts).unwrap();
+            zip.write_all(&wb_bin).unwrap();
+            zip.finish().unwrap();
+        }
+        let xlsb_path = dir.join("sample.xlsb");
+        std::fs::write(&xlsb_path, &xlsb_bytes).unwrap();
+        let (mut file_arc, _) = crate::archive::Archive::audit_file(
+            File::open(&xlsb_path).unwrap(),
+            xlsb_bytes.len() as u64,
+        )
+        .unwrap();
+        let xlsb_file_res = inspect_xlsb_directory_from_archive(&mut file_arc).unwrap();
+        let xlsb_bytes_res = inspect_xlsb_directory_bytes(&xlsb_bytes).unwrap();
+        assert_eq!(xlsb_file_res, xlsb_bytes_res);
+        assert_eq!(xlsb_bytes_res.directory.entries.len(), 1);
+        assert_eq!(xlsb_bytes_res.directory.entries[0].name, "Beta");
+        let _ = std::fs::remove_file(&xlsb_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

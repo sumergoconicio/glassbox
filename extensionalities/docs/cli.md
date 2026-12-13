@@ -3,7 +3,7 @@ schema: "chai.metadata/v2"
 id: "01M8A8KCH8J8GPJAW1JN0BTZ9S"
 type: "documentation"
 title: "CLI reference and parsing"
-tags: ["cli", "reference", "parsing", "args", "liteparse", "authoritative", "manage", "persistent", "estimate", "complex"]
+tags: ["cli", "reference", "parsing", "inspect", "extract", "screenshot", "ocr", "thumbnails", "migrations", "modelfit"]
 ---
 # CLI reference and parsing
 
@@ -14,27 +14,30 @@ The runtime `--help` output of your build is the authoritative reference.
 
 | Command | Purpose |
 | --- | --- |
-| `glassbox parse FILE [ARGS]` | Upstream LiteParse parsing, unchanged. |
-| `glassbox inspect PATH` | Schema v3 metadata-only inspection (file or directory). |
-| `glassbox extract PATH` | Offline schema v3 content and media extraction with rich GFM `bodymatter:v1` Markdown. |
+| `glassbox parse FILE [ARGS]` | Upstream LiteParse parsing and native built-in Tesseract OCR. Includes `glassbox screenshot` for PDFium page rendering. |
+| `glassbox inspect PATH` | Pure-Rust schema v3 metadata-only inspection (file or directory; zero PDFium or OCR). |
+| `glassbox extract PATH` | Pure-Rust offline schema v3 content extraction (zero PDFium, Tesseract, or LibreOffice) with rich GFM `bodymatter:v1` Markdown and explicit PDF OCR-needed slots, plus opt-in FFmpeg media extraction. |
 | `glassbox models SUBCOMMAND` | Manage persistent model endpoints and capability bindings (`models.json`). |
 | `glassbox calc SUBCOMMAND` | Estimate local LLM memory fit, context capacity, and inference speed (`modelfit`). |
 | `glassbox defaults` | Print the upstream library default configuration as JSON. |
 
-## Upstream parsing: `parse`
+## Upstream parsing and rendering: `parse` and `screenshot`
 
-`glassbox parse` routes directly to the upstream CLI without changes.
-It preserves every upstream command, option, default, exit status, and output file.
+`glassbox parse` and `glassbox screenshot` route directly to the upstream CLI without changes.
+Use `glassbox parse` for native built-in Tesseract OCR on scanned PDFs or raster images.
+Use `glassbox screenshot` for PDFium page rendering.
+They preserve every upstream command, option, default, exit status, and output file.
 Hidden and future upstream commands work through automatic discovery.
 
 ```sh
-"$GLASSBOX" parse /path/to/document.pdf
+"$GLASSBOX" parse /path/to/scanned.pdf --target-pages 4
+"$GLASSBOX" screenshot /path/to/document.pdf --target-pages 1
 "$GLASSBOX" parse --help
 ```
 
 Nested commands keep their upstream names, such as `glassbox parse is-complex /path/to/document.pdf`.
 Help and error labels show Glassbox branding while output and attribution remain upstream.
-Downstream flags do not apply to `parse`.
+Downstream flags do not apply to `parse` or `screenshot`.
 
 ## Inspection: `inspect`
 
@@ -44,8 +47,8 @@ Downstream flags do not apply to `parse`.
 | `--batch` | Read one `{"id":...,"path":"..."}` JSON request per stdin line. Conflicts with `--pretty`, `--format`, and `--thumbnail`. |
 | `--output-dir DIR` | Save a content-free Markdown summary and a v3 JSON report per file. Never overwrites. |
 | `--recursive` | With a directory, recurse into same-mount real subdirectories. Links and other mounts are skipped. |
-| `--jobs N` | Concurrent worker limit from 1 to 32. Default 1. Shared file and OCR budget. |
-| `--thumbnail PATH` | Render one bounded thumbnail where supported. No OCR. Off by default. |
+| `--jobs N` | Concurrent worker limit from 1 to 32. Default 1. Shared file budget. |
+| `--thumbnail PATH` | Write one bounded thumbnail for eligible raster or embedded previews (no OCR; off by default). Valid PDFs and PDF-only iWork packages return `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched; use `glassbox screenshot`. |
 | `--thumbnail-max-edge N` | Thumbnail edge cap in pixels. Default 320. Range 1–4096. |
 | `--format` | `json` (default), `text`, or `markdown`. Text and Markdown print content-free v3 summaries. |
 | `--pretty` | Indent JSON output. Single-file JSON only. |
@@ -83,14 +86,14 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `PATH` | File to extract. Required without `--batch`. |
 | `--pages [SELECTION]` | Select native units. Bare flag: first five. Integer: first N. Ranges: `3-7,10`. |
 | `--max-pages N` | Deprecated alias for `--pages N`. Conflicts with `--pages`. |
-| `--no-ocr` | Disable local OCR. Conflicts with `--probe-ocr` and `--identify`. |
-| `--ocr-language LANG` | OCR language, such as `en`, `eng`, or `deu+fra`. Default `eng`. Reports the canonical code. |
-| `--identify` | Compatibility flag. Local OCR stays limited to pages that need it. |
-| `--probe-ocr` | Compatibility flag. Automatic local OCR behavior stays unchanged. |
+| `--no-ocr` | Deprecated compatibility flag (stays quiet; `extract` never runs OCR). Conflicts with `--probe-ocr` and `--identify`. |
+| `--ocr-language LANG` | Deprecated compatibility flag (retained for one migration period; no longer runs OCR). Explicit command-line use emits one deprecation warning per invocation pointing to `glassbox parse`. |
+| `--identify` | Deprecated compatibility flag (retained for one migration period; no longer runs OCR). Emits one deprecation warning per invocation pointing to `glassbox parse`. |
+| `--probe-ocr` | Deprecated compatibility flag (retained for one migration period; no longer runs OCR). Emits one deprecation warning per invocation pointing to `glassbox parse`. |
 | `--max-tokens N` | Bound whitespace-delimited word tokens. Not model subword tokens. |
 | `--max-chars N` | Bound output characters. Default 67,108,864. Fixed reader caps still apply. |
 | `--max-units N` | Bound processed preview or probe units. Default 5. |
-| `--thumbnail PATH` | Save a bounded thumbnail alongside extraction. |
+| `--thumbnail PATH` | Save a bounded thumbnail for eligible raster or embedded previews alongside extraction. Valid PDFs and PDF-only iWork packages return `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched; use `glassbox screenshot`. |
 | `--thumbnail-max-edge N` | Thumbnail edge cap in pixels. Default 320. Range 1–4096. |
 | `--packet` | Deprecated. Schema v3 `content.units` carries the extracted payload. |
 | `--output-dir DIR` | Save Markdown content (byte-for-byte identical to stdout `--format markdown`) and a v3 JSON report atomically (`0600`) without overwriting. Existing directories must have mode `0700` or stricter; missing directories are created with mode `0700`. |
@@ -114,7 +117,7 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `--asr-model-dir PATH` | Local Whisper ONNX model directory override. |
 | `--asr-device DEV` | Local Whisper ONNX device override: `cpu` (default) or `cuda`. |
 | `--asr-language LANG` | Optional BCP-47 or ISO language hint sent to the ASR backend. |
-| `--format FORMAT` | `json` (default, schema v3 extract report), `text` (coverage line plus plain `[unit N ...]` blocks, preserving spatial layout for PDF), or `markdown` (offline rich GFM Markdown with `bodymatter:v1` markers unless `--no-markers` is set). |
+| `--format FORMAT` | `json` (default, schema v3 extract report with PDF-only `page_count` and `pages_needing_ocr`), `text` (coverage line plus plain `[unit N ...]` blocks, including empty headers for OCR-needed PDF pages), or `markdown` (offline rich GFM Markdown with `bodymatter:v1` markers unless `--no-markers` is set). |
 | `--batch`, `--jobs N`, `--pretty` | Same flags as `inspect`. `--batch` preserves pinned admission, rich Markdown rendering, `--output-dir` parity, and severity-ordered exit codes. |
 
 Selection, format, and limit rules:
@@ -122,10 +125,14 @@ Selection, format, and limit rules:
 - Selection indices are one-based, inclusive, deduplicated, and returned in source order (preserving ordinal holes when earlier source parts are omitted).
 - Place `PATH` before bare `--pages`, `--imagegrid`, `--asr`, or `--extract-audio` (or use `--flag=value`). Otherwise Glassbox parses `PATH` as a flag value.
 - A bare count above the document total completes with all available units and exits 0. An explicit range wholly past the document total fails with exit 1.
+- **Pure-Rust PDF extraction and OCR slots**: `glassbox extract` uses pure Rust (`lopdf` and `pdf-inspector`) with zero PDFium or Tesseract OCR. A clean selected PDF slice (even when scanned pages exist outside the slice) returns `status: "complete"`, `pages_needing_ocr: []`, and exit 0. Any selected scanned or undecodable PDF page (including all-scanned PDFs) returns `status: "partial"`, exit 2, unit `status: "ocr_needed"`, `text: null`, diagnostic `needs_ocr`, and column-zero marker `<!-- bodymatter:v1 <page number="N" ... origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->`. On text and Markdown output (including `--no-markers`, saved single output, and batch `--output-dir` in output order), Glassbox prints `OCR needed on PDF pages <ordinals> of <total>. Use glassbox parse or external OCR.` to stderr. Pure JSON stdout and non-saved batch JSONL keep stderr clean.
+- **Standalone raster and image-only iWork extraction**: Returns `status: "unsupported"`, `completeness: "unavailable"`, diagnostic `needs_ocr`, and exit 2. Route raster files to `glassbox parse` and image-only iWork previews to OCR.
+- **PDF and iWork thumbnails**: Valid PDF `--thumbnail` returns `pdf_thumbnail_unsupported` (`status: "partial"`, exit 2) without opening or modifying the target path, directing callers to `glassbox screenshot`. For Apple iWork packages, Glassbox prefers eligible embedded raster thumbnails (`QuickLook/Thumbnail.jpg`, `preview.jpg`, etc.); when `QuickLook/Preview.pdf` is the sole thumbnail source, it returns `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched while still extracting usable pure-Rust PDF preview text within preview bounds.
+- **Deprecated `extract` OCR flags**: Default `extract` and explicit `--no-ocr` stay quiet. Explicit `--probe-ocr`, `--identify`, or command-line `--ocr-language` emits one deprecation warning per invocation directing callers to `glassbox parse`.
 - **Binary presentation decks (`.ppt`, `.pps`, `.pot`)**: extract as one `document` unit without `<slide>` markers. A bare first-N count (`--pages 3`) saturates at 1 and exits 0; an explicit range reaching beyond unit 1 (`--pages 2-3`) fails with exit 1 (`unsupported_binary_deck_selection`).
 - **Workbook previews (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`)**: bounded to at most 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet with `derived_preview` provenance. Truncated rows or columns or omitted sheets return `status: "partial"` and exit 2.
 - **Unsupported templates and inspect-only formats**: Out-of-scope spreadsheet templates (`.xltx`, `.xltm`, `.ots`), AI models, and Arrow/Feather files return `status: "unsupported"` (exit 2) with empty content units.
-- **Terminal locks and caps**: Confirmed encryption (`readiness.encrypted: "locked"`), duplicate ZIP entries, and admission rejections fail immediately with `status: "failed"` (exit 1). Unit or resource caps return `status: "partial"` (exit 2) with verified units and no looser retry.
+- **Terminal locks and caps**: Confirmed encryption (`readiness.encrypted: "locked"`), duplicate ZIP entries, and admission rejections fail immediately with `status: "failed"` (exit 1). Safety-limit truncation (including unified PDF GFM retention bounds of depth `32`, `100,000` events, and `64 MiB` bytes) and unit or resource caps return `status: "partial"` (exit 2) with verified units and no looser retry.
 - `--extract-audio` requires `--output-dir`. It runs standalone or with `--asr full` only, and exits 64 with `--asr short` or `--asr adaptive`.
 - `glassbox inspect` rejects all media flags with exit 64.
 - See [Formats and limits](formats.md) for native units per format and [Content extraction](extract.md) for rich Markdown, budgeting, recovery, and media workflows.
@@ -145,9 +152,11 @@ mkdir -m 0700 -p ./out
 # Bounded 6x256 workbook preview across modern and binary workbooks (exit 2 when truncated)
 "$GLASSBOX" extract /path/to/budget.xlsb --format markdown
 
-# Rich PDF Markdown (links, headings, tables, OCR origins) vs preserved spatial text
+# Pure-Rust PDF extraction (digital Markdown/text, OCR-needed slots) vs native OCR and rendering
 "$GLASSBOX" extract /path/to/paper.pdf --format markdown
-"$GLASSBOX" extract /path/to/paper.pdf --format text
+"$GLASSBOX" extract /path/to/paper.pdf --pages 1-3 --format text
+"$GLASSBOX" parse /path/to/scanned.pdf --target-pages 4
+"$GLASSBOX" screenshot /path/to/paper.pdf --target-pages 1
 ```
 
 ## Model configuration: `models`
@@ -257,9 +266,13 @@ See [Automation](automation.md#offline-and-ci-model-fit-checks-calc-modelfit) fo
 | Operational failure | 1 |
 | Invalid invocation | 64 |
 
-Both `inspect` and `extract` map final status directly: `complete` exits 0, `partial` or `unsupported` exits 2, `failed` exits 1.
-For `extract`, exit 2 covers truncated 6x256 workbook previews, omitted parts, resource or unit caps, and unsupported formats or templates (`.xltx`, `.xltm`, `.ots`).
+Both native `glassbox inspect` and `glassbox extract` map final document status directly to process exit codes: `complete` exits 0, `partial` or `unsupported` exits 2, `failed` exits 1, and CLI usage or flag conflicts exit 64.
+For native `extract`, exit 2 covers selected OCR-needed PDF pages (including all-scanned PDFs), standalone raster or image-only iWork `needs_ocr`, valid PDF or PDF-only iWork `--thumbnail` (`pdf_thumbnail_unsupported`), safety-limit truncation (including unified PDF GFM retention bounds), truncated 6x256 workbook previews, omitted parts, resource or unit caps, and unsupported formats or templates (`.xltx`, `.xltm`, `.ots`).
+A clean PDF `--pages` subset exits 0 (`status: "complete"`, `pages_needing_ocr: []`) even when scanned pages exist outside the selected slice.
 Exit 1 covers admission rejections, duplicate ZIP entries, confirmed encryption locks, invalid out-of-range or binary-deck selections (`unsupported_binary_deck_selection`), and fatal reader or cap errors (such as `metadata_cap_exceeded`).
+Browser `glassbox-wasm` has no process exit code and uses a separate `Result<T>` envelope: every trustworthy document outcome — including `complete`, `partial` (selected OCR-needed PDF pages, safety-limit truncation), `unsupported` (standalone raster, image-only iWork), and document-level `failed` reports — returns `{ ok: true, value }` containing the canonical v3 report (`value.status` or `value.report.status`).
+Only boundary or pre-copy admission failures where a trustworthy report cannot be produced (pre-init calls, non-`Uint8Array` input, invalid logical filename, invalid options or page grammar, `maxInputBytes` oversize rejection, or internal error) return `{ ok: false, error: { code, message, field? } }`, and `init()` failures reject its promise.
+See [Reports](reports.md#downstream-exit-codes-inspect-and-extract) and [`glassbox-wasm`](../crates/litx-wasm/README.md#return-types-and-error-boundary).
 `glassbox calc modelfit` uses exit codes `0` (valid), `1` (invalid flags or registries), and `2` (target or geometry error).
 See [`calc modelfit` exit codes](#calc-modelfit-exit-codes-and-recovery).
 `glassbox parse` keeps upstream exit codes.
@@ -278,6 +291,8 @@ Pass `./screenshot`, an absolute path, or `glassbox parse FILE` when a filename 
 | --- | --- |
 | `inspect --identify`, `--max-pages`, `--max-tokens`, `--max-chars`, `--probe-ocr`, `--no-ocr`, `--ocr-language`, `--packet`, `--no-markers`, and all media flags (`--imagegrid`, `--every-seconds`, `--quality`, `--performance`, `--imagegrid-format`, `--asr`, `--asr-*`, `--extract-audio`, `--no-frontmatter`) | Rejected with exit 64 and migration advice. Use `glassbox extract`. |
 | `inspect` body previews | Removed. Inspection is metadata-only. Use `glassbox extract`. |
+| `extract --probe-ocr`, `--identify`, `--ocr-language` | Deprecated for one migration period; no longer runs OCR. Explicit invocation emits one warning pointing to `glassbox parse`. Defaults and `--no-ocr` stay quiet. |
+| `inspect --thumbnail` or `extract --thumbnail` on PDFs (or PDF-only iWork) | Returns `pdf_thumbnail_unsupported` (`status: "partial"`, exit 2) with destination untouched. Use `glassbox screenshot` to render PDF pages. |
 | `extract --max-pages N` | Deprecated; maps to `--pages N` with a warning. |
 | `extract --packet` | Deprecated; read v3 `content.units`. |
 | Schema v1 or v2 `inspect` and `extract` reports | Schema v3 replaces v1 and v2 for `inspect` and `extract`. No `--schema 2` flag exists. `calc modelfit` emits `ProjectionReport` (schema v1). See [Reports](reports.md). |

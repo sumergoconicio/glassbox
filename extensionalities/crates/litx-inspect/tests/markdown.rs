@@ -126,13 +126,30 @@ fn presentation_markdown_keeps_slide_order_and_tables() {
 
 #[test]
 fn pdf_markdown_uses_layout_projection_and_page_boundaries() {
+    // Transitional preview falls back cleanly to escaped pure-Rust PDF text.
     let r = inspect(&fixture("native.pdf"), &InspectOptions::default());
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(v["markdown"]["basis"], "inferred_layout");
-    let md = v["markdown"]["content"].as_str().unwrap();
-    assert!(md.contains("## Page 1"), "{md}");
-    assert!(md.contains("## Page 2"), "{md}");
+    assert_eq!(v["markdown"]["basis"], "text_fallback");
+    let legacy_md = v["markdown"]["content"].as_str().unwrap();
+    assert!(legacy_md.contains("Native PDF"), "{legacy_md}");
+
+    // Canonical extraction emits pure-Rust GFM with explicit `bodymatter:v1` physical page boundaries.
+    let out = glassbox_inspect::extract_output(
+        &fixture("native.pdf"),
+        &glassbox_inspect::reports::ExtractOptions::default(),
+    );
+    let md = out.render_markdown_full(true, true);
+    assert!(
+        md.contains(r#"<!-- bodymatter:v1 <page number="1" origin="native"/> -->"#),
+        "{md}"
+    );
+    assert!(
+        md.contains(
+            r#"<!-- bodymatter:v1 <page number="2" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+        ),
+        "{md}"
+    );
     assert!(md.contains("Native PDF"), "{md}");
 }
 

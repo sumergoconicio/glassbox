@@ -2,8 +2,9 @@
 //! File: office_plan.rs.
 //! Responsibility: Enumerate source-order native units with original 1-based ordinals before selection, verify whole-model versus bounded-part-isolation correspondence against `anydoc`, suppress synthetic anchors, preserve explicit omissions without shifting ordinals, and execute single bounded native recovery on admitted modern packages.
 
+use crate::archive::Archive;
 use crate::office;
-use crate::office_admission::{PinnedSource, sanitize_diagnostic_message};
+use crate::office_admission::{AdmittedSource, PinnedSource, sanitize_diagnostic_message};
 use crate::reports::{NativeSelection, NativeUnit};
 use crate::xml::{self, Content, Node};
 use anydoc::model::{Block, CellSlot, Document, Inline, Note, TableKind, inlines_to_plain_text};
@@ -11,9 +12,9 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::name::{LocalName, ResolveResult};
 use quick_xml::{NsReader, Reader, Writer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 /// Maximum number of native units enumerated from one DOCX body.
 pub const DOCX_UNIT_CAP: usize = 4096;
@@ -29,9 +30,6 @@ pub const NATIVE_RECOVERY_UNIT_CHAR_CAP: usize = 65_536;
 /// during one correspondence operation (256 MiB).
 pub const MAX_CUMULATIVE_ISOLATION_BYTES: usize = 256 << 20;
 
-const MAX_ZIP_ENTRIES: usize = 4096;
-const MAX_ZIP_ENTRY_BYTES: u64 = 16 << 20;
-const MAX_ZIP_TOTAL_BYTES: u64 = 256 << 20;
 const MAX_ISOLATED_ENTRIES: usize = 512;
 const MAX_ISOLATED_ZIP_BYTES: usize = 32 << 20;
 
@@ -380,64 +378,28 @@ impl IsolationBudget {
     }
 }
 
-/// Bounded in-memory ZIP reader honoring Glassbox archive entry and expansion caps.
+/// Bounded in-memory ZIP reader backed by [`Archive<Cursor<&[u8]>>`] so EOCD preflight,
+/// physical/declared-expansion caps, entry-count caps, raw/normalized duplicate rejection,
+/// safe-path admission, and per-entry/cumulative decompression budgets match native files identically.
 struct MemZip<'a> {
-    inner: ZipArchive<Cursor<&'a [u8]>>,
+    archive: Archive<Cursor<&'a [u8]>>,
     names: Vec<String>,
     name_set: HashSet<String>,
-    entry_sizes: HashMap<String, u64>,
-    read_bytes: u64,
 }
 
 impl<'a> MemZip<'a> {
-    /// Opens an in-memory ZIP slice after enforcing physical, entry-count,
-    /// duplicate-name, and declared-uncompressed-byte limits.
+    /// Opens an in-memory ZIP slice through [`Archive::audit_bytes`].
     ///
-    /// Accepts raw ZIP bytes. Returns a bounded [`MemZip`] handle or an error
-    /// message when container bounds or ZIP structure checks fail.
+    /// Accepts raw ZIP bytes. Returns a bounded [`MemZip`] handle or an error message when
+    /// container bounds, EOCD preflight, duplicate-name, or safe-path checks fail.
     fn open(bytes: &'a [u8]) -> Result<Self, String> {
-        if bytes.len() as u64 > MAX_ZIP_TOTAL_BYTES {
-            return Err("ZIP physical byte cap exceeded".into());
-        }
-        let inner = ZipArchive::new(Cursor::new(bytes))
-            .map_err(|error| format!("invalid ZIP package: {error}"))?;
-        if inner.len() > MAX_ZIP_ENTRIES {
-            return Err("ZIP entry-count cap exceeded".into());
-        }
-        if inner.has_duplicate_names() {
-            return Err("duplicate ZIP entry names are ambiguous".into());
-        }
-        let mut total_uncompressed = 0u64;
-        let mut names = Vec::with_capacity(inner.len());
-        let mut name_set = HashSet::with_capacity(inner.len());
-        let mut entry_sizes = HashMap::with_capacity(inner.len());
-        for i in 0..inner.len() {
-            let entry = inner
-                .by_index_data(i)
-                .map_err(|error| format!("corrupt ZIP directory entry: {error}"))?;
-            let name = entry
-                .name()
-                .map_err(|error| format!("invalid ZIP entry name: {error}"))?
-                .into_owned();
-            let size = entry.size();
-            total_uncompressed = total_uncompressed
-                .checked_add(size)
-                .ok_or_else(|| "ZIP size overflow".to_string())?;
-            if total_uncompressed > MAX_ZIP_TOTAL_BYTES {
-                return Err("ZIP total-uncompressed-bytes cap exceeded".into());
-            }
-            if !name_set.insert(name.clone()) {
-                return Err("duplicate ZIP entry names are ambiguous".into());
-            }
-            entry_sizes.insert(name.clone(), size);
-            names.push(name);
-        }
+        let (archive, _summary) = Archive::audit_bytes(bytes).map_err(|err| err.to_string())?;
+        let names = archive.names.clone();
+        let name_set: HashSet<String> = names.iter().cloned().collect();
         Ok(Self {
-            inner,
+            archive,
             names,
             name_set,
-            entry_sizes,
-            read_bytes: 0,
         })
     }
 
@@ -452,7 +414,7 @@ impl<'a> MemZip<'a> {
     ///
     /// Accepts a package-internal entry path. Returns `Some(bytes)` when present or `None`.
     fn entry_size(&self, name: &str) -> Option<u64> {
-        self.entry_sizes.get(name).copied()
+        self.archive.declared_size(name)
     }
 
     /// Ensures `name` is loaded once into `cache`, reading from the underlying ZIP only on miss.
@@ -478,35 +440,14 @@ impl<'a> MemZip<'a> {
         }
     }
 
-    /// Reads one ZIP member within per-entry and cumulative byte caps.
+    /// Reads one ZIP member within per-entry and cumulative byte caps via [`Archive::read`].
     ///
-    /// Accepts a package-internal entry path. Returns `Ok(Some(bytes))` when
-    /// present, `Ok(None)` when absent, or an error on cap violation or corrupt entry.
+    /// Accepts a package-internal entry path. Returns `Ok(Some(bytes))` when present,
+    /// `Ok(None)` when absent, or an error on cap violation or corrupt entry.
     fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        if !self.name_set.contains(name) {
-            return Ok(None);
-        }
-        let entry = self
-            .inner
-            .by_name(name)
-            .map_err(|error| format!("failed to open ZIP part {name}: {error}"))?;
-        if entry.size() > MAX_ZIP_ENTRY_BYTES {
-            return Err(format!("ZIP per-entry read cap exceeded for {name}"));
-        }
-        let prospective = entry.size().min(MAX_ZIP_ENTRY_BYTES) + 1;
-        if self.read_bytes + prospective > MAX_ZIP_TOTAL_BYTES {
-            return Err("ZIP cumulative read cap exceeded".into());
-        }
-        let mut bytes = Vec::new();
-        if let Err(error) = entry.take(MAX_ZIP_ENTRY_BYTES + 1).read_to_end(&mut bytes) {
-            self.read_bytes = (self.read_bytes + MAX_ZIP_ENTRY_BYTES + 1).min(MAX_ZIP_TOTAL_BYTES);
-            return Err(format!("failed to read ZIP part {name}: {error}"));
-        }
-        self.read_bytes = (self.read_bytes + bytes.len() as u64).min(MAX_ZIP_TOTAL_BYTES);
-        if bytes.len() as u64 > MAX_ZIP_ENTRY_BYTES {
-            return Err(format!("ZIP expanded entry exceeds read cap for {name}"));
-        }
-        Ok(Some(bytes))
+        self.archive
+            .read(name)
+            .map_err(|error| format!("failed to read ZIP part {name}: {error}"))
     }
 
     /// Reads and parses a required XML member using the bounded `crate::xml` parser.
@@ -5882,12 +5823,25 @@ fn clip_text_to_budget(value: &mut String, char_cap: usize, token_cap: Option<us
 /// without reopening its filesystem pathname.
 ///
 /// Accepts a modern [`PlannedOfficeFormat`] (`Docx`, `Pptx`, `Odt`, `Odp`, `Epub`)
-/// and `&PinnedSource`. Audits the pinned ZIP container, reads admitted bytes from
-/// the pinned descriptor, and builds the pre-selection [`SourcePlan`]. Returns an
-/// error for legacy formats, admission failures, or invalid package structure.
+/// and `&PinnedSource`. Delegates directly to [`plan_modern_from_admitted`]. Returns
+/// [`SourcePlan`] or an error for legacy formats, admission failures, or invalid structure.
 pub fn plan_modern_from_pinned(
     format: PlannedOfficeFormat,
     pinned: &PinnedSource,
+) -> Result<SourcePlan, String> {
+    plan_modern_from_admitted(format, AdmittedSource::from_pinned(pinned))
+}
+
+/// Plans a modern OOXML/ODF/EPUB package directly from a transport-neutral [`AdmittedSource`]
+/// (either a pinned native file descriptor or a borrowed byte slice) without reopening pathnames.
+///
+/// Accepts a modern [`PlannedOfficeFormat`] (`Docx`, `Pptx`, `Odt`, `Odp`, `Epub`) and
+/// [`AdmittedSource`]. Audits the ZIP container, reads admitted bytes (zero-copy for bytes,
+/// descriptor-verified for native files), and builds the pre-selection [`SourcePlan`]. Returns an
+/// error for legacy formats, admission failures, or invalid package structure.
+pub fn plan_modern_from_admitted(
+    format: PlannedOfficeFormat,
+    source: AdmittedSource<'_>,
 ) -> Result<SourcePlan, String> {
     if !matches!(
         format,
@@ -5898,12 +5852,12 @@ pub fn plan_modern_from_pinned(
             | PlannedOfficeFormat::Epub
     ) {
         return Err(
-            "plan_modern_from_pinned only accepts modern ZIP-backed formats (DOCX, PPTX, ODT, ODP, EPUB)"
+            "plan_modern_from_admitted only accepts modern ZIP-backed formats (DOCX, PPTX, ODT, ODP, EPUB)"
                 .into(),
         );
     }
-    pinned.audit_zip().map_err(|outcome| outcome.to_string())?;
-    let bytes = pinned
+    source.audit_zip().map_err(|outcome| outcome.to_string())?;
+    let bytes = source
         .read_admitted_bytes()
         .map_err(|outcome| outcome.to_string())?;
     match format {
@@ -5920,13 +5874,29 @@ pub fn plan_modern_from_pinned(
 /// [`PinnedSource`] descriptor without reopening its filesystem pathname.
 ///
 /// Accepts a modern [`PlannedOfficeFormat`], `&PinnedSource`, mutable
-/// [`crate::InspectReport`], and `&crate::InspectOptions`. Clones and rewinds
-/// the pinned descriptor, dispatches to the format's `inspect_from_file` reader,
-/// and re-verifies descriptor identity post-read. Returns `Ok(true)` when handled,
-/// `Ok(false)` when unrecognized, or an error on descriptor/ZIP failure.
+/// [`crate::InspectReport`], and `&crate::InspectOptions`. Delegates directly to
+/// [`inspect_modern_from_admitted`]. Returns `Ok(true)` when handled, `Ok(false)` when
+/// unrecognized, or an error on descriptor/ZIP failure.
 pub fn inspect_modern_from_pinned(
     format: PlannedOfficeFormat,
     pinned: &PinnedSource,
+    report: &mut crate::InspectReport,
+    options: &crate::InspectOptions,
+) -> Result<bool, String> {
+    inspect_modern_from_admitted(format, AdmittedSource::from_pinned(pinned), report, options)
+}
+
+/// Inspects a modern OOXML, ODF, or EPUB package directly from a transport-neutral
+/// [`AdmittedSource`] without reopening any filesystem pathname.
+///
+/// Accepts a modern [`PlannedOfficeFormat`], [`AdmittedSource`], mutable
+/// [`crate::InspectReport`], and `&crate::InspectOptions`. Verifies source stability before and
+/// after reading, opens the ZIP through [`AdmittedSource::open_archive`], and dispatches to the
+/// format's `inspect_from_archive` reader. Returns `Ok(true)` when handled, `Ok(false)` when
+/// unrecognized, or an error on descriptor/ZIP failure.
+pub fn inspect_modern_from_admitted(
+    format: PlannedOfficeFormat,
+    source: AdmittedSource<'_>,
     report: &mut crate::InspectReport,
     options: &crate::InspectOptions,
 ) -> Result<bool, String> {
@@ -5939,31 +5909,31 @@ pub fn inspect_modern_from_pinned(
             | PlannedOfficeFormat::Epub
     ) {
         return Err(
-            "inspect_modern_from_pinned only accepts modern ZIP-backed formats (DOCX, PPTX, ODT, ODP, EPUB)"
+            "inspect_modern_from_admitted only accepts modern ZIP-backed formats (DOCX, PPTX, ODT, ODP, EPUB)"
                 .into(),
         );
     }
-    pinned
-        .verify_descriptor()
+    source
+        .verify_source()
         .map_err(|outcome| outcome.to_string())?;
-    let file = pinned.try_clone().map_err(|outcome| outcome.to_string())?;
+    let mut archive = source
+        .open_archive(report)
+        .map_err(|error| format!("admitted ZIP open failed: {error}"))?;
     let handled = match format {
         PlannedOfficeFormat::Docx | PlannedOfficeFormat::Pptx => {
-            crate::office::inspect_from_file(file, pinned.len(), report, options)
-                .map_err(|error| format!("pinned OOXML inspection failed: {error}"))?
+            crate::office::inspect_from_archive(&mut archive, report, options)
         }
         PlannedOfficeFormat::Odt | PlannedOfficeFormat::Odp => {
-            crate::odf::inspect_from_file(file, pinned.len(), report, options)
-                .map_err(|error| format!("pinned ODF inspection failed: {error}"))?
+            crate::odf::inspect_from_archive(&mut archive, report, options)
+                .map_err(|error| format!("admitted ODF inspection failed: {error}"))?
         }
         PlannedOfficeFormat::Epub => {
-            crate::epub::inspect_from_file(file, pinned.len(), report, options)
-                .map_err(|error| format!("pinned EPUB inspection failed: {error}"))?
+            crate::epub::inspect_from_archive(&mut archive, report, options)
         }
         _ => unreachable!(),
     };
-    pinned
-        .verify_descriptor()
+    source
+        .verify_source()
         .map_err(|outcome| outcome.to_string())?;
     Ok(handled)
 }
@@ -5972,23 +5942,51 @@ pub fn inspect_modern_from_pinned(
 /// package (`DOCX`/`DOCM`/`DOTX`/`DOTM`, `PPTX`/`PPTM`/`PPSX`/`PPSM`/`POTX`/`POTM`,
 /// `ODT`/`OTT`, `ODP`/`OTP`, `EPUB`) per ADR-004.
 ///
-/// Accepts the modern `format`, admitted `&PinnedSource` (never reopening the
-/// filesystem pathname), pre-selection `&SourcePlan`, requested 1-based source
-/// ordinals, set of `already_committed` source ordinals to skip (guaranteeing
-/// at-most-once commit per `unit_index`), remaining [`NativeRecoveryBudget`],
-/// and the first trigger diagnostic `trigger_code` and `trigger_reason`.
-///
-/// Enforces `remaining_chars`, `remaining_tokens`, and the 65,536-character
-/// per-unit ceiling across all recovered units, preserves original 1-based
-/// ordinals, `source_part`, `marker_index`, `label`, and slide speaker-notes
-/// ownership, and records explicit [`PlanOmission`] entries for any requested
-/// ordinal that is omitted, unrecoverable, or blocked by budget exhaustion.
-/// Returns [`NativeRecoveryResult`] or an error for legacy formats, mismatched
-/// plan format, descriptor mutation, or invalid container/root XML.
+/// Accepts the modern `format`, admitted `&PinnedSource`, pre-selection `&SourcePlan`,
+/// requested 1-based source ordinals, `already_committed` ordinals, remaining
+/// [`NativeRecoveryBudget`], and first trigger diagnostic `trigger_code` and `trigger_reason`.
+/// Delegates directly to [`recover_modern_units_from_admitted`] over
+/// [`AdmittedSource::from_pinned`]. Returns [`NativeRecoveryResult`] or an error.
 #[allow(clippy::too_many_arguments)]
 pub fn recover_modern_units(
     format: PlannedOfficeFormat,
     pinned: &PinnedSource,
+    plan: &SourcePlan,
+    requested_ordinals: &[usize],
+    already_committed: &BTreeSet<usize>,
+    budget: NativeRecoveryBudget,
+    trigger_code: &str,
+    trigger_reason: &str,
+) -> Result<NativeRecoveryResult, String> {
+    recover_modern_units_from_admitted(
+        format,
+        AdmittedSource::from_pinned(pinned),
+        plan,
+        requested_ordinals,
+        already_committed,
+        budget,
+        trigger_code,
+        trigger_reason,
+    )
+}
+
+/// Runs a single bounded native recovery pass on a transport-neutral [`AdmittedSource`]
+/// (pinned native file descriptor or borrowed byte slice) for a modern package per ADR-004.
+///
+/// Accepts the modern `format`, [`AdmittedSource`], pre-selection `&SourcePlan`, requested
+/// 1-based source ordinals, `already_committed` source ordinals (guaranteeing at-most-once
+/// commit per `unit_index`), remaining [`NativeRecoveryBudget`], and the first trigger
+/// diagnostic `trigger_code` and `trigger_reason`. Enforces `remaining_chars`,
+/// `remaining_tokens`, and the 65,536-character per-unit ceiling across all recovered units,
+/// preserves original 1-based ordinals, `source_part`, `marker_index`, `label`, and slide
+/// speaker-notes ownership, and records explicit [`PlanOmission`] entries for any requested
+/// ordinal that is omitted, unrecoverable, or blocked by budget exhaustion. Returns
+/// [`NativeRecoveryResult`] or an error for legacy formats, mismatched plan format, descriptor
+/// mutation, or invalid container/root XML.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_modern_units_from_admitted(
+    format: PlannedOfficeFormat,
+    source: AdmittedSource<'_>,
     plan: &SourcePlan,
     requested_ordinals: &[usize],
     already_committed: &BTreeSet<usize>,
@@ -6055,8 +6053,8 @@ pub fn recover_modern_units(
         }
     }
 
-    pinned
-        .verify_descriptor()
+    source
+        .verify_source()
         .map_err(|outcome| outcome.to_string())?;
 
     let mut remaining_chars = budget.remaining_chars;
@@ -6077,28 +6075,30 @@ pub fn recover_modern_units(
         });
     }
 
-    let cloned = pinned.try_clone().map_err(|outcome| outcome.to_string())?;
+    let (mut archive, _) = source
+        .open_audited_archive()
+        .map_err(|outcome| outcome.to_string())?;
     let (raw_units, native_omissions) = match format {
         PlannedOfficeFormat::Docx => {
-            crate::office::recover_docx_from_file(cloned, pinned.len(), &to_recover, unit_cap)?
+            crate::office::recover_docx_from_archive(&mut archive, &to_recover, unit_cap)?
         }
         PlannedOfficeFormat::Pptx => {
-            crate::office::recover_pptx_from_file(cloned, pinned.len(), &to_recover, unit_cap)?
+            crate::office::recover_pptx_from_archive(&mut archive, &to_recover, unit_cap)?
         }
         PlannedOfficeFormat::Odt => {
-            crate::odf::recover_odt_from_file(cloned, pinned.len(), &to_recover, unit_cap)?
+            crate::odf::recover_odt_from_archive(&mut archive, &to_recover, unit_cap)?
         }
         PlannedOfficeFormat::Odp => {
-            crate::odf::recover_odp_from_file(cloned, pinned.len(), &to_recover, unit_cap)?
+            crate::odf::recover_odp_from_archive(&mut archive, &to_recover, unit_cap)?
         }
         PlannedOfficeFormat::Epub => {
-            crate::epub::recover_epub_from_file(cloned, pinned.len(), &to_recover, unit_cap)?
+            crate::epub::recover_epub_from_archive(&mut archive, &to_recover, unit_cap)?
         }
         _ => unreachable!(),
     };
 
-    pinned
-        .verify_descriptor()
+    source
+        .verify_source()
         .map_err(|outcome| outcome.to_string())?;
 
     let mut raw_by_index: BTreeMap<usize, RecoveredUnit> = BTreeMap::new();

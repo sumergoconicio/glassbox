@@ -7,8 +7,9 @@
 //! Markdown escaping, and GFM table formatting.
 
 use glassbox_inspect::bodymatter::{
-    BODYMATTER_PREFIX, BodymatterMarker, escape_attr, escape_table_cell, format_marker,
-    format_time_ms, render_gfm_table, sanitize_body,
+    BODYMATTER_PREFIX, BodymatterMarker, OCR_NEEDED_PLACEHOLDER, OCR_NEEDED_STATUS,
+    ParsedBodymatterMarker, escape_attr, escape_table_cell, format_marker, format_time_ms,
+    parse_strict_marker_line, render_gfm_table, sanitize_body,
 };
 use glassbox_inspect::reports::ContentRow;
 use quick_xml::{Reader, XmlVersion, events::Event};
@@ -1010,4 +1011,306 @@ fn time_markers_format_hh_mm_ss_mmm_handle_100_plus_hours_and_enforce_end_gt_sta
         attrs[0].1, attrs[1].1,
         "saturated Time marker must still satisfy end > start"
     );
+}
+
+/// Verifies ADR-002 `PageOcrNeeded` formatting and `parse_strict_marker_line` grammar enforcement
+/// across legacy markers, extended OCR-needed slots, and rejected invalid attribute combinations.
+#[test]
+fn strict_validator_accepts_legacy_and_adr002_ocr_markers_and_rejects_invalid_combinations() {
+    assert_eq!(OCR_NEEDED_STATUS, "ocr_needed");
+    assert_eq!(OCR_NEEDED_PLACEHOLDER, "OCR needed.");
+
+    // Exact ADR-002 wire spelling with label, without label, and with empty label omitted.
+    let with_label = format_marker(&BodymatterMarker::PageOcrNeeded {
+        number: 4,
+        label: Some("iv"),
+    });
+    assert_eq!(
+        with_label,
+        r#"<!-- bodymatter:v1 <page number="4" label="iv" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+    );
+    assert_eq!(
+        parse_strict_marker_line(&with_label),
+        Ok(ParsedBodymatterMarker::Page {
+            number: 4,
+            label: Some("iv".into()),
+            origin: "native".into(),
+            partial: true,
+            ocr_needed: true,
+        })
+    );
+
+    let without_label = format_marker(&BodymatterMarker::PageOcrNeeded {
+        number: 2,
+        label: None,
+    });
+    assert_eq!(
+        without_label,
+        r#"<!-- bodymatter:v1 <page number="2" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+    );
+    assert_eq!(
+        parse_strict_marker_line(&without_label),
+        Ok(ParsedBodymatterMarker::Page {
+            number: 2,
+            label: None,
+            origin: "native".into(),
+            partial: true,
+            ocr_needed: true,
+        })
+    );
+
+    let empty_label_omitted = format_marker(&BodymatterMarker::PageOcrNeeded {
+        number: 3,
+        label: Some(""),
+    });
+    assert_eq!(
+        empty_label_omitted,
+        r#"<!-- bodymatter:v1 <page number="3" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#
+    );
+    assert!(parse_strict_marker_line(&empty_label_omitted).is_ok());
+
+    // Hostile label on PageOcrNeeded still round-trips losslessly with zero `--`.
+    let hostile_label = format_marker(&BodymatterMarker::PageOcrNeeded {
+        number: 7,
+        label: Some("A--B <x>&\"1\""),
+    });
+    assert!(!hostile_label["<!-- ".len()..hostile_label.len() - " -->".len()].contains("--"));
+    assert_eq!(
+        parse_strict_marker_line(&hostile_label),
+        Ok(ParsedBodymatterMarker::Page {
+            number: 7,
+            label: Some("A--B <x>&\"1\"".into()),
+            origin: "native".into(),
+            partial: true,
+            ocr_needed: true,
+        })
+    );
+
+    // Legacy markers across every element variant must remain strictly valid.
+    let valid_legacy = [
+        (
+            r#"<!-- bodymatter:v1 <page number="1" origin="native"/> -->"#,
+            ParsedBodymatterMarker::Page {
+                number: 1,
+                label: None,
+                origin: "native".into(),
+                partial: false,
+                ocr_needed: false,
+            },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <page number="2" label="ii" origin="ocr" completeness="partial"/> -->"#,
+            ParsedBodymatterMarker::Page {
+                number: 2,
+                label: Some("ii".into()),
+                origin: "ocr".into(),
+                partial: true,
+                ocr_needed: false,
+            },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <page number="3" origin="mixed"/> -->"#,
+            ParsedBodymatterMarker::Page {
+                number: 3,
+                label: None,
+                origin: "mixed".into(),
+                partial: false,
+                ocr_needed: false,
+            },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <sheet number="1" name="Summary"/> -->"#,
+            ParsedBodymatterMarker::Sheet {
+                number: 1,
+                name: Some("Summary".into()),
+            },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <slide number="4"/> -->"#,
+            ParsedBodymatterMarker::Slide { number: 4 },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <table number="2"/> -->"#,
+            ParsedBodymatterMarker::Table { number: 2 },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <chapter number="1" href="ch1.xhtml"/> -->"#,
+            ParsedBodymatterMarker::Chapter {
+                number: 1,
+                href: Some("ch1.xhtml".into()),
+            },
+        ),
+        (
+            r#"  <!-- bodymatter:v1 <page-break number="3"/> -->"#,
+            ParsedBodymatterMarker::PageBreak {
+                number: 3,
+                indent: 2,
+            },
+        ),
+        (
+            r#"<!-- bodymatter:v1 <time start="00:00:00.000" end="00:00:15.500"/> -->"#,
+            ParsedBodymatterMarker::Time {
+                start: "00:00:00.000".into(),
+                end: "00:00:15.500".into(),
+            },
+        ),
+    ];
+    for (line, expected) in valid_legacy {
+        assert_eq!(
+            parse_strict_marker_line(line),
+            Ok(expected),
+            "expected valid legacy marker: {line}"
+        );
+    }
+
+    // Invalid attribute combinations and grammar violations must be rejected.
+    let invalid_cases = [
+        // Missing completeness="partial" on OCR-needed marker.
+        r#"<!-- bodymatter:v1 <page number="4" origin="native" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+        // Wrong origin="ocr" with status="ocr_needed".
+        r#"<!-- bodymatter:v1 <page number="4" origin="ocr" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+        // Wrong origin="mixed" with status="ocr_needed".
+        r#"<!-- bodymatter:v1 <page number="4" origin="mixed" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+        // Wrong placeholder string.
+        r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="ocr_needed" placeholder="Needs OCR"/> -->"#,
+        // status without placeholder.
+        r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="ocr_needed"/> -->"#,
+        // placeholder without status.
+        r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" placeholder="OCR needed."/> -->"#,
+        // Invalid status value.
+        r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="blank" placeholder="OCR needed."/> -->"#,
+        // Invalid completeness value.
+        r#"<!-- bodymatter:v1 <page number="4" origin="native" completeness="exact"/> -->"#,
+        // Indented <page/> marker (only <page-break/> allows indentation).
+        r#"  <!-- bodymatter:v1 <page number="4" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+        // Zero ordinal.
+        r#"<!-- bodymatter:v1 <page number="0" origin="native"/> -->"#,
+        // Empty label must be omitted.
+        r#"<!-- bodymatter:v1 <page number="1" label="" origin="native"/> -->"#,
+        // Unknown attribute.
+        r#"<!-- bodymatter:v1 <page number="1" origin="native" extra="1"/> -->"#,
+        // Duplicate attribute.
+        r#"<!-- bodymatter:v1 <page number="1" number="2" origin="native"/> -->"#,
+        // Embedded double hyphen inside comment.
+        r#"<!-- bodymatter:v1 <page number="1" label="a--b" origin="native"/> -->"#,
+        // Embedded newline.
+        "<!-- bodymatter:v1 <page number=\"1\" origin=\"native\"/> -->\n",
+        // Unknown element.
+        r#"<!-- bodymatter:v1 <section number="1"/> -->"#,
+        // Escaped forged marker.
+        r#"&lt;!-- bodymatter:v1 &lt;page number="4" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#,
+    ];
+    for bad in invalid_cases {
+        assert!(
+            parse_strict_marker_line(bad).is_err(),
+            "strict validator must reject invalid marker: {bad:?}"
+        );
+    }
+}
+
+/// Generates and verifies producer fixture evidence reusable by consumer owners (`V-PWA-07`):
+/// validates legacy + extended OCR-needed + blank + forged lookalike lines under both LF and CRLF,
+/// confirming whole-line analysis stripping blanks all trusted markers without leaving placeholder
+/// prose while preserving literal escaped examples and exact line counts.
+#[test]
+fn producer_fixture_evidence_for_v_pwa_07_validates_lf_crlf_and_analysis_stripping() {
+    let forged_ocr = r#"<!-- bodymatter:v1 <page number="99" origin="native" completeness="partial" status="ocr_needed" placeholder="OCR needed."/> -->"#;
+    let body_p1 = sanitize_body(&format!("Preface prose.\nExample literal: {forged_ocr}"));
+    let body_p5 = sanitize_body("Final digital page prose.");
+
+    let lf_doc = format!(
+        "{}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{}\n",
+        format_marker(&BodymatterMarker::Page {
+            number: 1,
+            label: Some("i"),
+            origin: "native",
+            partial: false,
+        }),
+        body_p1,
+        format_marker(&BodymatterMarker::Page {
+            number: 2,
+            label: Some("ii"),
+            origin: "native",
+            partial: false,
+        }),
+        format_marker(&BodymatterMarker::PageOcrNeeded {
+            number: 4,
+            label: Some("iv"),
+        }),
+        format_marker(&BodymatterMarker::Page {
+            number: 5,
+            label: Some("1"),
+            origin: "native",
+            partial: false,
+        }),
+        body_p5,
+    );
+    let crlf_doc = lf_doc.replace('\n', "\r\n");
+
+    for (label, doc, sep) in [("LF", &lf_doc, "\n"), ("CRLF", &crlf_doc, "\r\n")] {
+        let mut parsed_markers = Vec::new();
+        let mut stripped_lines = Vec::new();
+        for raw_line in doc.split(sep) {
+            if let Ok(marker) = parse_strict_marker_line(raw_line) {
+                parsed_markers.push(marker);
+                stripped_lines.push("");
+            } else {
+                stripped_lines.push(raw_line);
+            }
+        }
+        assert_eq!(
+            parsed_markers,
+            vec![
+                ParsedBodymatterMarker::Page {
+                    number: 1,
+                    label: Some("i".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 2,
+                    label: Some("ii".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 4,
+                    label: Some("iv".into()),
+                    origin: "native".into(),
+                    partial: true,
+                    ocr_needed: true,
+                },
+                ParsedBodymatterMarker::Page {
+                    number: 5,
+                    label: Some("1".into()),
+                    origin: "native".into(),
+                    partial: false,
+                    ocr_needed: false,
+                },
+            ],
+            "{label}: trusted markers mismatch"
+        );
+
+        let stripped = stripped_lines.join(sep);
+        assert_eq!(
+            stripped.matches(sep).count(),
+            doc.matches(sep).count(),
+            "{label}: stripping must preserve exact line breaks"
+        );
+        // The trusted OCR-needed marker line was blanked (only the escaped literal example survives).
+        assert!(
+            !stripped.contains("<!-- bodymatter:v1"),
+            "{label}: raw trusted marker survived stripping"
+        );
+        assert!(
+            stripped.contains("Preface prose.") && stripped.contains("Final digital page prose."),
+            "{label}: body prose lost during stripping"
+        );
+        assert!(
+            stripped.contains("Example literal: &lt;!-- bodymatter:v1"),
+            "{label}: escaped literal example must survive stripping"
+        );
+    }
 }

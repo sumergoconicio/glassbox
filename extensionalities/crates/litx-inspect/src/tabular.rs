@@ -1,7 +1,9 @@
 use crate::{InspectOptions, InspectReport, xml};
 use serde::Serialize;
 use serde_json::Value;
-use std::{io::Read, path::Path};
+use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 
 #[derive(Debug, Serialize)]
 pub struct DatasetPreview {
@@ -68,18 +70,32 @@ pub(crate) fn render(
 /// retained data rows. Open failures, invalid CSV, byte/column caps, and
 /// invalid selections become reader diagnostics; a sixth row only marks more
 /// source data.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn csv(path: &Path, report: &mut InspectReport, options: &InspectOptions) {
+    match crate::hashing::open_no_follow(path) {
+        Ok(file) => csv_from_reader(file, report, options),
+        Err(error) => report.error("csv", error),
+    }
+}
+
+/// Reads a bounded CSV/TSV preview from any [`Read`] source and selects native preview rows.
+pub(crate) fn csv_from_reader<R: Read>(
+    source: R,
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) {
     let result = (|| -> xml::Result<()> {
         const MAX_BYTES: u64 = 1 << 20;
-        let file = crate::hashing::open_no_follow(path)?;
-        let delimiter = if report.format.extension == "tsv" {
+        let delimiter = if report.format.extension == "tsv"
+            || report.format.detected_mime.as_deref() == Some("text/tab-separated-values")
+        {
             b'\t'
         } else {
             b','
         };
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
-            .from_reader(file.take(MAX_BYTES + 1));
+            .from_reader(source.take(MAX_BYTES + 1));
         let headers = reader
             .headers()?
             .iter()

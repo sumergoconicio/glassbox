@@ -1,62 +1,52 @@
-// Module: glassbox-inspect integration tests.
-// File: images.rs.
-// Responsibility: Exercise image inspection and OCR behavior without changing reader behavior.
+//! Module: glassbox-inspect integration tests.
+//! File: images.rs.
+//! Responsibility: Verify standalone raster header/heuristic inspection, native thumbnail
+//! downscaling with no-overwrite guarantees, and ADR-002 OCR-needed unsupported extraction
+//! boundaries across native and byte transports (`V-PWA-04`).
+
 use glassbox_inspect::reports::{
-    ContentOrigin, ExtractOptions, NativeUnit, OcrOptions, OperationStatus,
+    Completeness, DiagnosticSeverity, DiagnosticStage, ExtractOptions,
+    InspectOptions as MetadataInspectOptions, OcrOptions, OperationStatus, RasterDimensions,
+    ThumbnailOptions,
 };
-use glassbox_inspect::{InspectOptions, Inspector, extract, extract_transitional as inspect};
+use glassbox_inspect::{
+    ByteExtractOptions, InspectOptions, extract, extract_bytes,
+    extract_transitional as inspect_transitional, inspect,
+};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
+/// Returns a checked-in fixture path under `extensionalities/fixtures/`.
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(name)
 }
 
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn identify_images_extracts_text_and_reports_clean_negative_scans() {
+/// Creates a unique test-owned directory under the ignored target tree.
+fn workdir(label: &str) -> PathBuf {
     let directory = fixture("../target/tests").join(format!(
-        "identify-image-{}",
+        "{label}-{}-{}",
+        std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
     std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("text.png");
-    let rendered = inspect(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(path.clone()),
-            thumbnail_max_edge: 800,
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert!(rendered.errors.is_empty(), "{:?}", rendered.errors);
-    let options = InspectOptions {
-        identify: true,
-        ..Default::default()
-    };
-    let r = inspect(&path, &options);
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(v["image"]["ocr_status"], "text_detected");
-    assert_eq!(r.text.origin, "ocr");
-    assert!(r.text.content.contains("Native PDF"), "{}", r.text.content);
-    let blank = inspect(&fixture("image.png"), &options);
-    assert!(blank.errors.is_empty(), "{:?}", blank.errors);
-    assert_eq!(
-        serde_json::to_value(&blank).unwrap()["image"]["ocr_status"],
-        "no_text_detected"
-    );
-    assert!(blank.text.content.is_empty());
+    directory
+}
+
+/// Computes lowercase SHA-256 hex digest of a byte slice.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
 }
 
 #[test]
 fn scan_like_histogram_and_dpi_are_heuristics_not_ocr_evidence() {
-    let r = inspect(&fixture("document-image.png"), &Default::default());
+    let r = inspect_transitional(&fixture("document-image.png"), &Default::default());
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     let v = serde_json::to_value(&r).unwrap();
     let a = &v["image"];
@@ -74,7 +64,7 @@ fn scan_like_histogram_and_dpi_are_heuristics_not_ocr_evidence() {
     );
     assert!(r.preflight[0].needs_ocr);
     assert!(!r.preflight[0].coverage_available);
-    let zero = inspect(
+    let zero = inspect_transitional(
         &fixture("document-image.png"),
         &InspectOptions {
             max_units: 0,
@@ -87,7 +77,7 @@ fn scan_like_histogram_and_dpi_are_heuristics_not_ocr_evidence() {
 
 #[test]
 fn image_heuristics_run_without_thumbnail_or_ocr() {
-    let r = inspect(&fixture("image.png"), &Default::default());
+    let r = inspect_transitional(&fixture("image.png"), &Default::default());
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     let v = serde_json::to_value(&r).unwrap();
     assert_eq!(v["image"]["width"], 640);
@@ -95,47 +85,18 @@ fn image_heuristics_run_without_thumbnail_or_ocr() {
     assert_eq!(v["image"]["basis"], "heuristic");
     assert_eq!(v["image"]["white_fraction"], 1.0);
     assert_eq!(v["image"]["classification"], "blank_or_near_blank");
+    assert_eq!(v["image"]["ocr_status"], "ocr_needed");
     assert!(v["image"]["probe"].is_null());
     assert_eq!(r.counts.pages, Some(1));
     assert_eq!(r.preflight[0].confidence, "heuristic");
-    assert!(!r.preflight[0].needs_ocr);
+    assert!(r.preflight[0].needs_ocr);
     assert!(r.quick_look().contains("blank_or_near_blank [heuristic]"));
-}
-
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn opt_in_ocr_probe_reports_word_count_and_mean_confidence() {
-    let r = inspect(
-        &fixture("image.png"),
-        &InspectOptions {
-            probe_ocr: true,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(v["image"]["probe"]["basis"], "probed");
-    assert_eq!(v["image"]["probe"]["engine"], "tesseract");
-    assert_eq!(v["image"]["probe"]["word_count"], 0);
-    assert_eq!(v["image"]["probe"]["mean_confidence"], 0.0);
-    assert_eq!(v["image"]["basis"], "heuristic");
-    assert!(
-        r.quick_look()
-            .contains("0 words, mean confidence 0.00 [probed]")
-    );
 }
 
 #[test]
 fn jpeg_density_units_distinguish_dpi_from_pixel_aspect_ratio() {
     use image::codecs::jpeg::{JpegEncoder, PixelDensity, PixelDensityUnit};
-    let directory = fixture("../target/tests").join(format!(
-        "jpeg-density-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = workdir("jpeg-density");
     for (index, unit, expected) in [
         (0, PixelDensityUnit::Inches, Some([100.0, 100.0])),
         (1, PixelDensityUnit::Centimeters, Some([254.0, 254.0])),
@@ -152,283 +113,163 @@ fn jpeg_density_units_distinguish_dpi_from_pixel_aspect_ratio() {
             .unwrap();
         let path = directory.join(format!("{index}.jpg"));
         std::fs::write(&path, bytes).unwrap();
-        let r = inspect(&path, &Default::default());
+        let r = inspect_transitional(&path, &Default::default());
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.image.as_ref().unwrap().sampled_pixels, 64);
         assert_eq!(r.image.unwrap().dpi, expected);
     }
+    std::fs::remove_dir_all(&directory).ok();
 }
 
 #[test]
 fn transparent_background_is_composited_as_white() {
-    let directory = fixture("../target/tests").join(format!(
-        "alpha-image-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = workdir("alpha-image");
     let path = directory.join("transparent.png");
     image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]))
         .save(&path)
         .unwrap();
-    let r = inspect(&path, &Default::default());
+    let r = inspect_transitional(&path, &Default::default());
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     let image = r.image.unwrap();
     assert_eq!(image.white_fraction, 1.0);
     assert_eq!(image.sampled_pixels, 64);
+    std::fs::remove_dir_all(&directory).ok();
 }
 
+/// Verifies ADR-002 standalone raster extraction returns `unsupported`, `unavailable` completeness,
+/// and a `needs_ocr` warning pointing to `glassbox parse` regardless of legacy `ocr.enabled` flags,
+/// while omitting PDF-only top-level fields and matching byte transport parity.
 #[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn ocr_text_images_emit_ocr_markdown_provenance() {
-    // LITX-AUD-009: OCR-recovered image text must land in the Markdown
-    // output labeled ocr_text_fallback, not the plain text_fallback.
-    let directory = fixture("../target/tests").join(format!(
-        "ocr-markdown-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("text.png");
-    let pdf = inspect(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(path.clone()),
-            thumbnail_max_edge: 800,
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert!(pdf.errors.is_empty(), "{:?}", pdf.errors);
-    let r = inspect(
-        &path,
-        &InspectOptions {
-            identify: true,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    assert!(r.text.content.contains("Native PDF"));
-    assert_eq!(r.text.origin, "ocr");
-    assert_eq!(r.markdown.basis, "ocr_text_fallback");
-    assert!(
-        r.markdown.content.contains("Native PDF"),
-        "{}",
-        r.markdown.content
-    );
+fn standalone_raster_extract_returns_unsupported_needs_ocr_without_running_local_ocr() {
+    for (fixture_name, expected_dims) in [
+        (
+            "image.png",
+            RasterDimensions {
+                width_pixels: 640,
+                height_pixels: 400,
+            },
+        ),
+        (
+            "document-image.png",
+            RasterDimensions {
+                width_pixels: 600,
+                height_pixels: 800,
+            },
+        ),
+    ] {
+        let path = fixture(fixture_name);
+        for (ocr_enabled, language) in [(false, "eng"), (true, "eng"), (true, "zz")] {
+            let report = extract(
+                &path,
+                &ExtractOptions {
+                    ocr: OcrOptions {
+                        enabled: ocr_enabled,
+                        language: language.into(),
+                        ..OcrOptions::default()
+                    },
+                    ..ExtractOptions::default()
+                },
+            );
+            assert_eq!(
+                report.status,
+                OperationStatus::Unsupported,
+                "{fixture_name}"
+            );
+            assert_eq!(
+                report.completeness,
+                Completeness::Unavailable,
+                "{fixture_name}"
+            );
+            assert_eq!(
+                report.metadata.status,
+                OperationStatus::Complete,
+                "{fixture_name}"
+            );
+            assert_eq!(
+                report.metadata.raster,
+                Some(expected_dims),
+                "{fixture_name}"
+            );
+            assert!(report.content.units.is_empty(), "{fixture_name}");
+            assert_eq!(report.pdf_page_count(), None, "{fixture_name}");
+            assert_eq!(report.pdf_pages_needing_ocr(), None, "{fixture_name}");
+            assert!(
+                report.diagnostics.iter().any(|d| {
+                    d.stage == DiagnosticStage::Ocr
+                        && d.severity == DiagnosticSeverity::Warning
+                        && d.code == "needs_ocr"
+                        && d.message.contains("glassbox parse")
+                }),
+                "{fixture_name}: expected needs_ocr warning pointing to glassbox parse, got {:?}",
+                report.diagnostics
+            );
+
+            let v3 = report.to_v3(false);
+            let json = serde_json::to_value(&v3).unwrap();
+            assert_eq!(json["status"], "unsupported");
+            assert_eq!(json["completeness"], "unavailable");
+            assert!(json.get("page_count").is_none());
+            assert!(json.get("pages_needing_ocr").is_none());
+        }
+
+        // Byte-backed extraction matches native ADR-002 raster boundary.
+        let bytes = std::fs::read(&path).unwrap();
+        let byte_out = extract_bytes(&bytes, fixture_name, &ByteExtractOptions::default());
+        assert_eq!(byte_out.report.status, OperationStatus::Unsupported);
+        assert_eq!(byte_out.report.completeness, Completeness::Unavailable);
+        assert_eq!(byte_out.report.metadata.raster, Some(expected_dims));
+        assert!(byte_out.report.content.units.is_empty());
+        assert!(byte_out.report.diagnostics.iter().any(|d| {
+            d.stage == DiagnosticStage::Ocr
+                && d.severity == DiagnosticSeverity::Warning
+                && d.code == "needs_ocr"
+                && d.message.contains("glassbox parse")
+        }));
+    }
 }
 
+/// Verifies native raster `inspect --thumbnail` continues to write bounded thumbnails cleanly
+/// while refusing to overwrite a pre-existing destination file (preserving its SHA-256).
 #[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn ocr_probe_recognizes_native_pdf_rendered_words() {
-    let directory = fixture("../target/tests").join(format!(
-        "real-ocr-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("text.png");
-    let pdf = inspect(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(path.clone()),
-            thumbnail_max_edge: 800,
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert!(pdf.errors.is_empty(), "{:?}", pdf.errors);
-    let r = inspect(
-        &path,
-        &InspectOptions {
-            probe_ocr: true,
-            ..Default::default()
-        },
-    );
-    assert!(r.errors.is_empty(), "{:?}", r.errors);
-    let probe = r.image.unwrap().probe.unwrap();
-    assert!(probe.word_count >= 5, "{probe:?}");
-    assert!(probe.mean_confidence > 0.5, "{probe:?}");
-}
+fn raster_inspect_thumbnail_writes_bounded_output_and_preserves_existing_destination() {
+    let dir = workdir("raster-thumb");
+    let dest = dir.join("thumb.png");
 
-/// Creates a unique test-owned directory under the ignored target tree.
-///
-/// Accepts a test label. Returns the created directory path. Creation failures
-/// panic; checked-in fixtures and production data are untouched.
-fn workdir(label: &str) -> PathBuf {
-    let directory = fixture("../target/tests").join(format!(
-        "{label}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    directory
-}
-
-/// Renders one raster with real text from the checked-in native PDF page.
-///
-/// Accepts a test-owned directory. Returns the written PNG path. Thumbnail
-/// rendering and filesystem failures panic; no checked-in fixture is modified.
-fn rendered_text_png(directory: &std::path::Path) -> PathBuf {
-    let path = directory.join("text.png");
-    let rendered = inspect(
-        &fixture("native.pdf"),
-        &InspectOptions {
-            thumbnail: Some(path.clone()),
-            thumbnail_max_edge: 800,
-            max_units: 0,
-            ..Default::default()
-        },
-    );
-    assert!(rendered.errors.is_empty(), "{:?}", rendered.errors);
-    path
-}
-
-#[test]
-fn extract_without_ocr_does_not_claim_recognition() {
-    // COND-10: an image unit extracted with OCR disabled must keep its
-    // provenance free of OCR engine, language, confidence, and raster facts.
-    let report = extract(
+    let first = inspect(
         &fixture("image.png"),
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: false,
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: dest.clone(),
+                max_edge: 160,
+            }),
+            ..MetadataInspectOptions::default()
         },
     );
-    assert_eq!(report.status, OperationStatus::Complete);
-    assert_eq!(report.metadata.status, OperationStatus::Complete);
-    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-    assert!(
-        report.metadata.diagnostics.is_empty(),
-        "{:?}",
-        report.metadata.diagnostics
-    );
-    assert_eq!(report.content.units.len(), 1);
-    let unit = &report.content.units[0];
-    assert_eq!(unit.unit, NativeUnit::Image);
-    assert_eq!(unit.provenance[0].origin, ContentOrigin::Native);
-    assert_eq!(unit.provenance[0].ocr, None);
-}
+    assert_eq!(first.metadata.status, OperationStatus::Complete);
+    assert_eq!(first.metadata.artifacts.len(), 1);
+    assert_eq!(first.metadata.artifacts[0].width, Some(160));
+    assert_eq!(first.metadata.artifacts[0].height, Some(100));
+    assert!(dest.is_file());
 
-#[test]
-fn extract_with_unavailable_ocr_model_keeps_native_unit_unclaimed() {
-    // COND-10: OCR enabled with a missing model records the failure and keeps
-    // the native image unit without any recognition claim.
-    let report = extract(
+    // Pre-existing sentinel destination must stay untouched on collision.
+    let sentinel = dir.join("existing.png");
+    let sentinel_bytes = b"PRE_EXISTING_THUMBNAIL_SENTINEL_BYTES";
+    std::fs::write(&sentinel, sentinel_bytes).unwrap();
+    let before_hash = sha256_hex(sentinel_bytes);
+
+    let collision = inspect(
         &fixture("image.png"),
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: true,
-                language: "zz".into(),
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
+        &MetadataInspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: sentinel.clone(),
+                max_edge: 160,
+            }),
+            ..MetadataInspectOptions::default()
         },
     );
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "probe_ocr"),
-        "{:?}",
-        report.diagnostics
-    );
-    assert_eq!(report.content.units.len(), 1);
-    let unit = &report.content.units[0];
-    assert_eq!(unit.provenance[0].origin, ContentOrigin::Native);
-    assert_eq!(unit.provenance[0].ocr, None);
-    assert_eq!(report.status, OperationStatus::Partial);
-    assert_eq!(report.metadata.status, OperationStatus::Complete);
-}
+    assert_eq!(collision.metadata.status, OperationStatus::Partial);
+    assert!(collision.metadata.artifacts.is_empty());
+    assert_eq!(sha256_hex(&std::fs::read(&sentinel).unwrap()), before_hash);
 
-#[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn enabled_english_alias_ocr_reports_canonical_provenance_facts() {
-    // COND-10: the 'en' alias must initialize the canonical 'eng' model, and
-    // the image unit must carry engine, language, confidence, and raster facts.
-    let directory = workdir("ocr-provenance");
-    let path = rendered_text_png(&directory);
-    let mut inspector = Inspector::default();
-    let aliased = inspector.extract(
-        &path,
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: true,
-                language: "en".into(),
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    assert!(
-        !aliased
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "probe_ocr"),
-        "{:?}",
-        aliased.diagnostics
-    );
-    assert_eq!(aliased.status, OperationStatus::Complete);
-    assert_eq!(aliased.metadata.status, OperationStatus::Complete);
-    assert_eq!(aliased.content.units.len(), 1);
-    let unit = &aliased.content.units[0];
-    assert_eq!(unit.provenance[0].origin, ContentOrigin::Ocr);
-    let facts = unit.provenance[0]
-        .ocr
-        .as_ref()
-        .expect("OCR provenance facts");
-    assert_eq!(facts.engine, "tesseract");
-    assert_eq!(facts.language, "eng");
-    let confidence = facts.mean_confidence.expect("observed confidence");
-    assert!(confidence > 0.5, "{confidence}");
-    assert_eq!(
-        facts.raster_long_edge,
-        Some(OcrOptions::default().raster_long_edge)
-    );
-    assert!(unit.text.as_deref().unwrap_or("").contains("Native PDF"));
-
-    // The canonical spelling reuses the model loaded for the alias and reports
-    // the same canonical facts from the same worker session.
-    let canonical = inspector.extract(
-        &path,
-        &ExtractOptions {
-            ocr: OcrOptions {
-                enabled: true,
-                language: "eng".into(),
-                ..OcrOptions::default()
-            },
-            ..ExtractOptions::default()
-        },
-    );
-    assert_eq!(canonical.content.units.len(), 1);
-    let facts = canonical.content.units[0].provenance[0]
-        .ocr
-        .as_ref()
-        .expect("OCR provenance facts");
-    assert_eq!(facts.language, "eng");
-
-    // The transitional probe observation also reports the canonical model.
-    let legacy = inspect(
-        &path,
-        &InspectOptions {
-            identify: true,
-            ocr_language: "en".into(),
-            ..Default::default()
-        },
-    );
-    assert!(legacy.errors.is_empty(), "{:?}", legacy.errors);
-    let probe = legacy.image.unwrap().probe.unwrap();
-    assert_eq!(probe.language, "eng");
-    assert!(probe.word_count >= 5, "{probe:?}");
+    std::fs::remove_dir_all(&dir).ok();
 }

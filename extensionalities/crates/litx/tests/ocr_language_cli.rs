@@ -1,10 +1,11 @@
-// Module: glassbox-cli OCR language integration tests.
+// Module: glassbox-cli deprecated OCR flag and native recovery integration tests.
 // File: ocr_language_cli.rs.
-// Responsibility: Verify --ocr-language parsing, defaults, and local OCR flow through both binaries.
+// Responsibility: Verify Clap value provenance for deprecated extract OCR flags, standalone raster needs_ocr, alias parity, and native parse/screenshot recovery.
 
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const BINARIES: [&str; 2] = [env!("CARGO_BIN_EXE_glassbox"), env!("CARGO_BIN_EXE_litx")];
 
@@ -58,89 +59,155 @@ fn json(output: &Output) -> Value {
     })
 }
 
-/// Verifies the OCR language default and spellings reach local model checks.
-///
-/// Accepts no parameters and exercises the tracked image fixture against an
-/// empty isolated tessdata directory. Returns unit after checking the default
-/// `eng` and alias `en` spellings both fail on the canonical `eng.traineddata`
-/// file, the explicit `zz` spelling fails on `zz.traineddata`, each report
-/// keeps its native image unit unclaimed with a `probe_ocr` diagnostic and
-/// exit 2, and both binary names emit the same report. A wrong model file in
-/// a diagnostic, a claimed OCR provenance, a different exit, or divergent
-/// alias output panics.
+/// Counts deprecation warning lines emitted on stderr for deprecated `extract` OCR flags.
+fn count_ocr_deprecation_warnings(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .filter(|line| line.contains("deprecated") && line.contains("glassbox parse"))
+        .count()
+}
+
+/// Verifies standalone raster extraction returns `unsupported` + `needs_ocr` with exit 2
+/// offline without OCR models, while Clap provenance distinguishes explicit `--ocr-language eng`
+/// from the quiet default `eng` across both `glassbox` and `litx`.
 #[test]
-fn ocr_language_spellings_reach_local_model_checks_offline() {
-    let tessdata = workdir("offline").join("tessdata");
-    std::fs::create_dir_all(&tessdata).unwrap();
+fn deprecated_ocr_flags_use_value_provenance_and_standalone_raster_returns_needs_ocr() {
+    let tessdata = workdir("offline").join("missing-tessdata");
+    assert!(!tessdata.exists());
     let fixture = "../../fixtures/image.png";
-    let mut aliased_report = None;
-    for (label, arguments, expected_model) in [
+    let mut reference_report = None;
+
+    for (label, arguments, expect_warning) in [
+        ("default eng (quiet)", vec!["extract", fixture], false),
         (
-            "default eng",
-            vec!["extract", fixture] as Vec<&str>,
-            "eng.traineddata",
+            "explicit --no-ocr (quiet)",
+            vec!["extract", fixture, "--no-ocr"],
+            false,
         ),
         (
-            "alias en",
-            vec!["extract", fixture, "--ocr-language", "en"],
-            "eng.traineddata",
+            "explicit --no-ocr + --ocr-language eng (quiet)",
+            vec!["extract", fixture, "--no-ocr", "--ocr-language", "eng"],
+            false,
         ),
         (
-            "explicit eng",
+            "explicit --ocr-language eng (warns once)",
             vec!["extract", fixture, "--ocr-language", "eng"],
-            "eng.traineddata",
+            true,
         ),
         (
-            "explicit zz",
+            "explicit --ocr-language=eng (warns once)",
+            vec!["extract", fixture, "--ocr-language=eng"],
+            true,
+        ),
+        (
+            "explicit --ocr-language en (warns once)",
+            vec!["extract", fixture, "--ocr-language", "en"],
+            true,
+        ),
+        (
+            "explicit --ocr-language zz (warns once)",
             vec!["extract", fixture, "--ocr-language", "zz"],
-            "zz.traineddata",
+            true,
+        ),
+        (
+            "explicit --probe-ocr (warns once)",
+            vec!["extract", fixture, "--probe-ocr"],
+            true,
+        ),
+        (
+            "explicit --identify (warns once)",
+            vec!["extract", fixture, "--identify"],
+            true,
+        ),
+        (
+            "combined --probe-ocr --identify --ocr-language eng (warns ONCE)",
+            vec![
+                "extract",
+                fixture,
+                "--probe-ocr",
+                "--identify",
+                "--ocr-language",
+                "eng",
+            ],
+            true,
         ),
     ] {
         let output = run(BINARIES[0], &arguments, Some(&tessdata));
         assert_eq!(output.status.code(), Some(2), "{label}: {output:?}");
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        let warning_count = count_ocr_deprecation_warnings(&stderr);
+        if expect_warning {
+            assert_eq!(
+                warning_count, 1,
+                "{label}: expected exactly one deprecation warning, got stderr={stderr:?}"
+            );
+        } else {
+            assert!(
+                stderr.is_empty(),
+                "{label}: expected quiet stderr, got {stderr:?}"
+            );
+        }
         let report = json(&output);
         assert_eq!(report["schema_version"], 3, "{label}");
-        assert_eq!(report["status"], "partial", "{label}");
+        assert_eq!(report["status"], "unsupported", "{label}");
+        assert_eq!(report["completeness"], "unavailable", "{label}");
         assert_eq!(report["metadata"]["status"], "complete", "{label}");
+        assert!(report.get("page_count").is_none(), "{label}");
+        assert!(report.get("pages_needing_ocr").is_none(), "{label}");
         assert!(
             report["diagnostics"]
                 .as_array()
                 .expect("diagnostics array")
                 .iter()
-                .any(|diagnostic| diagnostic["code"] == "probe_ocr"
+                .any(|diagnostic| diagnostic["stage"] == "ocr"
+                    && diagnostic["code"] == "needs_ocr"
                     && diagnostic["message"]
                         .as_str()
-                        .is_some_and(|message| message.contains(expected_model))),
+                        .is_some_and(|message| message.contains("glassbox parse"))),
             "{label}: {}",
             report["diagnostics"]
         );
-        let unit = &report["content"]["units"][0];
-        assert_eq!(unit["provenance"][0]["origin"], "native", "{label}");
-        assert!(unit["provenance"][0]["ocr"].is_null(), "{label}");
-        if label == "alias en" {
-            aliased_report = Some(report);
+        if label == "explicit --ocr-language eng (warns once)" {
+            reference_report = Some(report);
         }
     }
+
+    // Both `glassbox` and `litx` emit identical JSON and the same single warning.
     let alias = run(
         BINARIES[1],
-        &["extract", fixture, "--ocr-language", "en"],
+        &["extract", fixture, "--ocr-language", "eng"],
         Some(&tessdata),
     );
     assert_eq!(alias.status.code(), Some(2));
-    assert_eq!(aliased_report.expect("alias report"), json(&alias));
+    assert_eq!(
+        count_ocr_deprecation_warnings(&String::from_utf8(alias.stderr.clone()).unwrap()),
+        1
+    );
+    assert_eq!(reference_report.expect("reference report"), json(&alias));
+    assert!(
+        !tessdata.exists(),
+        "extract must never touch TESSDATA_PREFIX"
+    );
+
+    // Existing flag conflicts remain enforced by Clap with exit 64.
+    for conflicting in [
+        vec!["extract", fixture, "--no-ocr", "--probe-ocr"],
+        vec!["extract", fixture, "--no-ocr", "--identify"],
+    ] {
+        let output = run(BINARIES[0], &conflicting, Some(&tessdata));
+        assert_eq!(output.status.code(), Some(64), "{conflicting:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot be used with"),
+            "{conflicting:?}"
+        );
+    }
 }
 
-/// Verifies an invalid OCR language fails closed without losing native content.
-///
-/// Accepts no parameters and exercises the tracked image fixture with one
-/// non-ASCII language spelling. Returns unit after checking the report keeps
-/// its native image unit unclaimed, records a `probe_ocr` diagnostic naming
-/// the invalid model name, and exits 2. A claimed OCR provenance, a lost
-/// diagnostic, or a different exit panics.
+/// Verifies deprecated non-ASCII `--ocr-language` never triggers OCR model lookup,
+/// warns once pointing to `glassbox parse`, and returns `unsupported` + `needs_ocr` exit 2.
 #[test]
-fn invalid_ocr_language_fails_closed_without_losing_content() {
-    let tessdata = workdir("invalid").join("tessdata");
-    std::fs::create_dir_all(&tessdata).unwrap();
+fn invalid_ocr_language_warns_once_and_returns_needs_ocr_without_model_lookup() {
+    let tessdata = workdir("invalid").join("absent-tessdata");
     let output = run(
         BINARIES[0],
         &[
@@ -152,37 +219,43 @@ fn invalid_ocr_language_fails_closed_without_losing_content() {
         Some(&tessdata),
     );
     assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert_eq!(count_ocr_deprecation_warnings(&stderr), 1, "{stderr}");
     let report = json(&output);
     assert_eq!(report["schema_version"], 3);
-    assert_eq!(report["status"], "partial");
+    assert_eq!(report["status"], "unsupported");
+    assert_eq!(report["completeness"], "unavailable");
     assert_eq!(report["metadata"]["status"], "complete");
     assert!(
         report["diagnostics"]
             .as_array()
             .expect("diagnostics array")
             .iter()
-            .any(|diagnostic| diagnostic["code"] == "probe_ocr"
+            .any(|diagnostic| diagnostic["stage"] == "ocr"
+                && diagnostic["code"] == "needs_ocr"
                 && diagnostic["message"]
                     .as_str()
-                    .is_some_and(|message| message.contains("invalid local OCR language"))),
+                    .is_some_and(|message| message.contains("glassbox parse"))),
         "{}",
         report["diagnostics"]
     );
-    let unit = &report["content"]["units"][0];
-    assert_eq!(unit["provenance"][0]["origin"], "native");
-    assert!(unit["provenance"][0]["ocr"].is_null());
+    assert!(!tessdata.exists());
 }
 
-/// Verifies the OCR language leaves extraction without OCR untouched.
-///
-/// Accepts no parameters and exercises the tracked text fixture. Returns unit
-/// after checking one enabled and one disabled OCR request both complete with
-/// exit 0 while the disabled request claims no OCR provenance. A broken
-/// ordinary extraction or a claimed provenance panics.
+/// Verifies deprecated OCR flags leave non-OCR extraction complete, keep defaults and
+/// `--no-ocr` quiet, and emit only one deprecation warning across a multi-item batch invocation.
 #[test]
-fn ocr_language_leaves_non_ocr_extraction_untouched() {
-    let tessdata = workdir("text").join("tessdata");
-    std::fs::create_dir_all(&tessdata).unwrap();
+fn ocr_language_leaves_non_ocr_extraction_untouched_and_warns_once_per_batch() {
+    let tessdata = workdir("text").join("absent-tessdata");
+    let quiet_default = run(
+        BINARIES[0],
+        &["extract", "../../fixtures/hello.txt"],
+        Some(&tessdata),
+    );
+    assert_eq!(quiet_default.status.code(), Some(0));
+    assert!(quiet_default.stderr.is_empty());
+    assert_eq!(json(&quiet_default)["status"], "complete");
+
     let enabled = run(
         BINARIES[0],
         &[
@@ -194,9 +267,14 @@ fn ocr_language_leaves_non_ocr_extraction_untouched() {
         Some(&tessdata),
     );
     assert_eq!(enabled.status.code(), Some(0));
+    assert_eq!(
+        count_ocr_deprecation_warnings(&String::from_utf8(enabled.stderr.clone()).unwrap()),
+        1
+    );
     let enabled = json(&enabled);
     assert_eq!(enabled["status"], "complete");
     assert_eq!(enabled["metadata"]["status"], "complete");
+
     let disabled = run(
         BINARIES[0],
         &[
@@ -209,72 +287,96 @@ fn ocr_language_leaves_non_ocr_extraction_untouched() {
         Some(&tessdata),
     );
     assert_eq!(disabled.status.code(), Some(0));
+    assert!(disabled.stderr.is_empty());
     let disabled = json(&disabled);
     assert_eq!(disabled["status"], "complete");
     assert_eq!(disabled["metadata"]["status"], "complete");
     assert!(disabled["content"]["units"][0]["provenance"][0]["ocr"].is_null());
+
+    // Multi-item batch with explicit `--probe-ocr` emits ONE deprecation warning per invocation.
+    let mut child = Command::new(BINARIES[0])
+        .args(["extract", "--batch", "--probe-ocr"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("TESSDATA_PREFIX", &tessdata)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let input = child.stdin.as_mut().unwrap();
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"id": 1, "path": "../../fixtures/hello.txt"})
+        )
+        .unwrap();
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"id": 2, "path": "../../fixtures/hello.txt"})
+        )
+        .unwrap();
+    }
+    drop(child.stdin.take());
+    let batch_output = child.wait_with_output().unwrap();
+    assert_eq!(batch_output.status.code(), Some(0));
+    let batch_stderr = String::from_utf8(batch_output.stderr).unwrap();
+    assert_eq!(
+        count_ocr_deprecation_warnings(&batch_stderr),
+        1,
+        "batch invocation must emit at most one deprecation warning: {batch_stderr}"
+    );
+    assert!(!tessdata.exists());
 }
 
-/// Verifies the alias spelling recognizes text and reports canonical facts.
-///
-/// Accepts no parameters and renders the tracked native PDF page to a raster,
-/// then extracts it with `--ocr-language en`. Returns unit after checking the
-/// image unit origin turns OCR, the provenance reports the canonical `eng`
-/// language with a Tesseract engine, observed confidence, and raster edge,
-/// and the recognized text contains the rendered marker. A missing OCR claim,
-/// a non-canonical language, or lost recognized text panics.
+/// Verifies upstream native `glassbox screenshot` renders PDF pages and `glassbox parse`
+/// performs local Tesseract OCR recognition on the rendered raster page.
 #[test]
-#[ignore = "requires local eng.traineddata, set TESSDATA_PREFIX"]
-fn english_alias_ocr_uses_local_model_and_reports_canonical_language() {
-    let directory = workdir("canonical");
-    let raster = directory.join("text.png");
+#[ignore = "requires local eng.traineddata and pdfium cache, set TESSDATA_PREFIX"]
+fn native_screenshot_and_parse_perform_pdf_rendering_and_ocr() {
+    let directory = workdir("native-parse-screenshot");
+    let shots_dir = directory.join("shots");
     let rendered = run(
         BINARIES[0],
         &[
-            "inspect",
+            "screenshot",
             "../../fixtures/native.pdf",
-            "--thumbnail",
-            raster.to_str().unwrap(),
-            "--thumbnail-max-edge",
-            "800",
+            "--output-dir",
+            shots_dir.to_str().unwrap(),
+            "--target-pages",
+            "1",
+            "--dpi",
+            "200",
+            "--quiet",
         ],
         None,
     );
     assert_eq!(rendered.status.code(), Some(0), "{rendered:?}");
-    let extracted = run(
+    let pngs: Vec<PathBuf> = std::fs::read_dir(&shots_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("png"))
+        .collect();
+    assert_eq!(pngs.len(), 1, "expected one rendered PNG in {shots_dir:?}");
+    assert!(std::fs::metadata(&pngs[0]).unwrap().len() > 0);
+
+    let parsed = run(
         BINARIES[0],
-        &["extract", raster.to_str().unwrap(), "--ocr-language", "en"],
+        &[
+            "parse",
+            pngs[0].to_str().unwrap(),
+            "--ocr-language",
+            "eng",
+            "--quiet",
+        ],
         None,
     );
-    assert_eq!(extracted.status.code(), Some(0), "{extracted:?}");
-    let report = json(&extracted);
-    assert_eq!(report["schema_version"], 3);
-    assert_eq!(report["status"], "complete");
-    assert_eq!(report["metadata"]["status"], "complete");
+    assert_eq!(parsed.status.code(), Some(0), "{parsed:?}");
+    let stdout = String::from_utf8(parsed.stdout).unwrap();
     assert!(
-        report
-            .get("diagnostics")
-            .and_then(Value::as_array)
-            .is_none_or(|items| !items
-                .iter()
-                .any(|diagnostic| diagnostic["code"] == "probe_ocr")),
-        "{}",
-        report["diagnostics"]
+        stdout.to_lowercase().contains("native pdf"),
+        "expected Tesseract OCR to recognize rendered PDF text, got: {stdout}"
     );
-    let unit = &report["content"]["units"][0];
-    assert_eq!(unit["provenance"][0]["origin"], "ocr");
-    let facts = &unit["provenance"][0]["ocr"];
-    assert_eq!(facts["engine"], "tesseract");
-    assert_eq!(facts["language"], "eng");
-    assert!(facts["mean_confidence"].as_f64().unwrap() > 0.5);
-    assert_eq!(facts["raster_long_edge"], 3072);
-    assert!(
-        unit["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_lowercase()
-            .contains("native pdf"),
-        "{}",
-        unit["text"]
-    );
+    let _ = std::fs::remove_dir_all(&directory);
 }

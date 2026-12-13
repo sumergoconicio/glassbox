@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::io::{Read, Seek};
 
 const CONTAINER: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
 const OPF: &str = "http://www.idpf.org/2007/opf";
@@ -20,26 +21,25 @@ const EPUB_RECOVERY_UNIT_CHAR_CAP: usize = 65_536;
 
 /// Inspects an EPUB archive if `META-INF/container.xml` is present.
 ///
-/// Accepts an open ZIP archive, destination report, and extraction options.
-/// Delegates to [`inspect_from_archive`]. Returns `true` when
-/// `META-INF/container.xml` is present (including when container or OPF
-/// failures are recorded under stage `"epub"` so downstream archive readers
-/// do not run), and `false` when `META-INF/container.xml` is absent.
-pub(crate) fn inspect(
-    archive: &mut Archive,
+/// Accepts an open ZIP archive over any seekable reader, destination report, and extraction
+/// options. Delegates to [`inspect_from_archive`]. Returns `true` when `META-INF/container.xml`
+/// is present (including when container or OPF failures are recorded under stage `"epub"` so
+/// downstream archive readers do not run), and `false` when `META-INF/container.xml` is absent.
+pub(crate) fn inspect<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> bool {
     inspect_from_archive(archive, report, options)
 }
 
-/// Inspects an EPUB package directly from an already-opened [`Archive`].
+/// Inspects an EPUB package directly from an already-opened [`Archive<R>`].
 ///
-/// Accepts an open ZIP archive, mutable destination report, and extraction
-/// options. Returns `true` when `META-INF/container.xml` is present (recording
+/// Accepts an open ZIP archive over any seekable reader, mutable destination report, and
+/// extraction options. Returns `true` when `META-INF/container.xml` is present (recording
 /// package failures under `"epub"`), or `false` when absent.
-pub(crate) fn inspect_from_archive(
-    archive: &mut Archive,
+pub(crate) fn inspect_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> bool {
@@ -59,6 +59,7 @@ pub(crate) fn inspect_from_archive(
 /// report, and extraction options. Opens the archive via [`Archive::open_file`]
 /// and delegates to [`inspect_from_archive`]. Returns `Ok(true)` when EPUB
 /// matched, `Ok(false)` when absent, or [`ArchiveError`] on ZIP admission failure.
+#[allow(dead_code)]
 pub(crate) fn inspect_from_file(
     file: File,
     file_len: u64,
@@ -69,14 +70,29 @@ pub(crate) fn inspect_from_file(
     Ok(inspect_from_archive(&mut archive, report, options))
 }
 
+/// Inspects an EPUB package directly from a borrowed byte slice.
+///
+/// Accepts raw ZIP `bytes`, mutable destination report, and extraction options. Opens the
+/// archive via [`Archive::open_bytes`] and delegates to [`inspect_from_archive`]. Returns
+/// `Ok(true)` when EPUB matched, `Ok(false)` when absent, or [`ArchiveError`] on ZIP failure.
+#[allow(dead_code)]
+pub(crate) fn inspect_from_bytes(
+    bytes: &[u8],
+    report: &mut InspectReport,
+    options: &InspectOptions,
+) -> Result<bool, ArchiveError> {
+    let mut archive = Archive::open_bytes(bytes, report)?;
+    Ok(inspect_from_archive(&mut archive, report, options))
+}
+
 /// Parses EPUB package structure and extracts selected native spine items.
 ///
-/// Accepts an open archive, destination report, and extraction controls. Returns
-/// unit after metadata and selected XHTML text. Invalid packages, missing parts,
-/// unsupported spine media, and unsatisfiable selections return reader errors;
-/// individual selected-item failures remain partial-output diagnostics.
-fn inner(
-    archive: &mut Archive,
+/// Accepts an open archive over any seekable reader, destination report, and extraction controls.
+/// Returns unit after metadata and selected XHTML text. Invalid packages, missing parts,
+/// unsupported spine media, and unsatisfiable selections return reader errors; individual
+/// selected-item failures remain partial-output diagnostics.
+fn inner<R: Read + Seek>(
+    archive: &mut Archive<R>,
     report: &mut InspectReport,
     options: &InspectOptions,
 ) -> xml::Result<()> {
@@ -334,17 +350,17 @@ fn visible(node: &Node, out: &mut String) {
 }
 
 /// Recovers selected EPUB spine chapters directly from an already-admitted
-/// [`Archive`] without reopening any pathname.
+/// [`Archive<R>`] without reopening any pathname.
 ///
-/// Accepts a mutable [`Archive`], sorted unique 1-based `requested` spine
+/// Accepts a mutable [`Archive<R>`], sorted unique 1-based `requested` spine
 /// ordinals, and `per_unit_char_cap` (clamped to [`EPUB_RECOVERY_UNIT_CHAR_CAP`]).
 /// Enumerates OPF `<manifest>` and `<spine>` in exact spine order, preserves
 /// original 1-based chapter ordinals, resolved `source_part`, and raw `href`
 /// labels across empty/missing/unreadable earlier spine items, and records
 /// explicit omissions with original ordinal and href for any unrecoverable item.
 /// Returns `(recovered_units, omissions)` or an error if container/OPF XML is invalid.
-pub(crate) fn recover_epub_from_archive(
-    archive: &mut Archive,
+pub(crate) fn recover_epub_from_archive<R: Read + Seek>(
+    archive: &mut Archive<R>,
     requested: &BTreeSet<usize>,
     per_unit_char_cap: usize,
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
@@ -549,6 +565,7 @@ pub(crate) fn recover_epub_from_archive(
 /// `requested` spine ordinals, and `per_unit_char_cap`. Returns
 /// `(recovered_units, omissions)` or an error if ZIP admission or container/OPF
 /// parsing fails.
+#[allow(dead_code)]
 pub(crate) fn recover_epub_from_file(
     file: File,
     file_len: u64,
@@ -557,5 +574,22 @@ pub(crate) fn recover_epub_from_file(
 ) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
     let (mut archive, _) = Archive::audit_file(file, file_len)
         .map_err(|error| format!("pinned ZIP admission failed: {error}"))?;
+    recover_epub_from_archive(&mut archive, requested, per_unit_char_cap)
+}
+
+/// Recovers selected EPUB spine chapters directly from a borrowed byte slice via
+/// [`Archive::audit_bytes`].
+///
+/// Accepts raw package `bytes`, sorted unique 1-based `requested` spine ordinals,
+/// and `per_unit_char_cap`. Returns `(recovered_units, omissions)` or an error if
+/// ZIP admission or container/OPF parsing fails.
+#[allow(dead_code)]
+pub(crate) fn recover_epub_from_bytes(
+    bytes: &[u8],
+    requested: &BTreeSet<usize>,
+    per_unit_char_cap: usize,
+) -> Result<(Vec<RecoveredUnit>, Vec<PlanOmission>), String> {
+    let (mut archive, _) = Archive::audit_bytes(bytes)
+        .map_err(|error| format!("byte ZIP admission failed: {error}"))?;
     recover_epub_from_archive(&mut archive, requested, per_unit_char_cap)
 }

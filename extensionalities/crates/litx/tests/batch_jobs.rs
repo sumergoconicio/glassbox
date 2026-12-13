@@ -71,11 +71,11 @@ fn jsonl(output: &Output) -> Vec<Value> {
         .collect()
 }
 
-/// Verifies actual mixed file/OCR operations never exceed the shared N-slot lease.
+/// Verifies actual mixed file operations never exceed the shared N-slot lease and run zero extract OCR.
 ///
 /// Accepts no parameters. Runs jobs 1, 2, and 4 against repeated native text,
-/// native PDF, and raster OCR inputs. Returns unit after join; counter mismatch,
-/// unfinished recognition, or peak>N panics with the actual snapshot.
+/// native PDF, and raster inputs. Returns unit after join; counter mismatch,
+/// nonzero extract OCR activity, or peak>N panics with the actual snapshot.
 #[test]
 fn instrumented_real_file_and_ocr_budget_peaks_stay_within_jobs() {
     for jobs in [1, 2, 4] {
@@ -117,20 +117,21 @@ fn instrumented_real_file_and_ocr_budget_peaks_stay_within_jobs() {
         assert!(snapshot.peak_active <= jobs, "{snapshot:?}");
         assert_eq!(snapshot.active, 0, "{snapshot:?}");
         assert_eq!(snapshot.files_started, snapshot.files_finished);
-        assert_eq!(snapshot.ocr_started, snapshot.ocr_finished);
-        assert!(snapshot.ocr_started > 0, "{snapshot:?}");
+        assert_eq!(snapshot.ocr_started, 0, "{snapshot:?}");
+        assert_eq!(snapshot.ocr_finished, 0, "{snapshot:?}");
         assert_eq!(snapshot.files_started, (jobs * 2 * 3 * 2) as u64);
     }
 }
 
-/// Verifies repeated overlapping operations isolate OCR options and recover models.
+/// Verifies repeated overlapping operations isolate options, run zero extract OCR, and never leak diagnostics.
 ///
-/// Accepts no parameters. Returns unit after an unavailable-language request and
-/// ordinary English retry on the same image/session. Cross-request model reuse,
-/// missing-model success, or wrong reported language panics.
+/// Accepts no parameters. Returns unit after repeated raster and text calls with
+/// varying deprecated OCR options on the same session. Any extract OCR activity,
+/// wrong unsupported/needs_ocr status, or cross-request diagnostic leakage panics.
 #[test]
 fn repeated_same_file_does_not_contaminate_model_or_option_sessions() {
     let image = fixture("document-image.png");
+    let text = fixture("hello.txt");
     let budget = SharedWorkBudget::new(2).unwrap();
     let mut inspector = Inspector::with_shared_budget(budget.clone());
     let missing = ExtractOptions {
@@ -140,18 +141,29 @@ fn repeated_same_file_does_not_contaminate_model_or_option_sessions() {
         },
         ..Default::default()
     };
-    let failed = inspector.extract(&image, &missing);
-    assert!(failed.diagnostics.iter().any(|diagnostic| {
-        diagnostic.message.contains("unavailable") && diagnostic.message.contains("no downloads")
-    }));
-    let before_ordinary = budget.snapshot().ocr_started;
+    let raster_missing = inspector.extract(&image, &missing);
+    assert_eq!(
+        raster_missing.extraction_status(),
+        OperationStatus::Unsupported
+    );
+    assert!(
+        raster_missing
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "needs_ocr"
+                && diagnostic.message.contains("glassbox parse"))
+    );
+    assert_eq!(budget.snapshot().ocr_started, 0);
+
     let ordinary = inspector.extract(&image, &ExtractOptions::default());
+    assert_eq!(ordinary.extraction_status(), OperationStatus::Unsupported);
     assert!(!ordinary.diagnostics.iter().any(|diagnostic| {
         diagnostic
             .message
             .contains("definitely_missing_glassbox_model")
     }));
-    assert_eq!(budget.snapshot().ocr_started, before_ordinary + 1);
+    assert_eq!(budget.snapshot().ocr_started, 0);
+
     let no_ocr = inspector.extract(
         &image,
         &ExtractOptions {
@@ -162,8 +174,19 @@ fn repeated_same_file_does_not_contaminate_model_or_option_sessions() {
             ..Default::default()
         },
     );
-    assert!(no_ocr.content.units[0].provenance[0].ocr.is_none());
-    assert_eq!(budget.snapshot().ocr_started, before_ordinary + 1);
+    assert_eq!(no_ocr.extraction_status(), OperationStatus::Unsupported);
+    assert_eq!(budget.snapshot().ocr_started, 0);
+    assert_eq!(budget.snapshot().ocr_finished, 0);
+
+    let clean_text = inspector.extract(&text, &ExtractOptions::default());
+    assert_eq!(clean_text.extraction_status(), OperationStatus::Complete);
+    assert!(clean_text.diagnostics.is_empty());
+    let snapshot = budget.snapshot();
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(snapshot.files_started, 4);
+    assert_eq!(snapshot.files_finished, 4);
+    assert_eq!(snapshot.ocr_started, 0);
+    assert_eq!(snapshot.ocr_finished, 0);
 }
 
 /// Verifies public jobs validation and ordered severity across real JSONL entrypoints.
@@ -426,9 +449,19 @@ fn batch_and_directory_modes_emit_v3_and_honor_verbose_full_hash_and_no_markers(
         ],
         pdf_request.as_bytes(),
     );
-    assert_eq!(extract_batch.status.code(), Some(0));
+    assert_eq!(extract_batch.status.code(), Some(2));
     let extract_records = jsonl(&extract_batch);
     assert_eq!(extract_records[0]["report"]["schema_version"], 3);
+    assert_eq!(extract_records[0]["report"]["status"], "partial");
+    assert_eq!(extract_records[0]["report"]["page_count"], 6);
+    assert_eq!(
+        extract_records[0]["report"]["pages_needing_ocr"],
+        serde_json::json!([2])
+    );
+    assert_eq!(
+        String::from_utf8(extract_batch.stderr).unwrap(),
+        "OCR needed on PDF pages 2 of 6. Use glassbox parse or external OCR.\n"
+    );
     assert!(
         extract_records[0]["report"]["provenance"]
             .as_array()
@@ -444,8 +477,148 @@ fn batch_and_directory_modes_emit_v3_and_honor_verbose_full_hash_and_no_markers(
         .unwrap();
     let saved_md = std::fs::read_to_string(md_path).unwrap();
     assert!(!saved_md.contains("<!-- bodymatter:v1"), "{saved_md}");
+    assert!(!saved_md.contains("OCR needed."), "{saved_md}");
     assert!(saved_md.contains("Final page confirms full-document extraction."));
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+/// Builds a minimal 5-page PDF whose specified 1-based pages carry a suspect
+/// appearance annotation (triggering `ocr_needed`) while other pages hold digital text.
+fn synthetic_five_page_pdf(ocr_pages: &[usize]) -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    // 1: Catalog, 2: Pages, 3: Font, 4: Info, 5..=9: Page dicts, 10..: streams/annots
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 /MediaBox [0 0 612 792] >>\nendobj\n",
+    );
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    );
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"4 0 obj\n<< /Title (Batch Mixed PDF) >>\nendobj\n");
+
+    let mut extras: Vec<Vec<u8>> = Vec::new();
+    for page in 1..=5usize {
+        let obj_id = 4 + page;
+        let extra_id = 10 + (page - 1);
+        offsets.push(pdf.len());
+        if ocr_pages.contains(&page) {
+            pdf.extend_from_slice(
+                format!(
+                    "{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /Annots [{extra_id} 0 R] >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+            extras.push(
+                format!(
+                    "{extra_id} 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [10 10 80 40] /AP << /N << >> >> >>\nendobj\n"
+                )
+                .into_bytes(),
+            );
+        } else {
+            pdf.extend_from_slice(
+                format!(
+                    "{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents {extra_id} 0 R >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+            let body = format!("BT /F1 12 Tf 72 720 Td (Batch digital page {page}) Tj ET");
+            extras.push(
+                format!(
+                    "{extra_id} 0 obj\n<< /Length {} >>\nstream\n{body}\nendstream\nendobj\n",
+                    body.len()
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    for extra in extras {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(&extra);
+    }
+    let xref = pdf.len();
+    let total = offsets.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {total} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    pdf
+}
+
+/// Verifies batch JSONL stays quiet without `--output-dir` and prints per-document
+/// PDF OCR-needed summaries on stderr in exact output order under `--jobs 4` when saving Markdown.
+#[test]
+fn batch_extract_emits_ordered_pdf_ocr_summaries_only_when_saving_markdown() {
+    let dir = workdir("batch-ocr-order");
+    let pdf_two_scans = dir.join("scans_1_4.pdf");
+    std::fs::write(&pdf_two_scans, synthetic_five_page_pdf(&[1, 4])).unwrap();
+    let pdf_one_scan = dir.join("scan_4.pdf");
+    std::fs::write(&pdf_one_scan, synthetic_five_page_pdf(&[4])).unwrap();
+
+    let mut input = Vec::new();
+    for (id, path) in [
+        ("first", fixture("multipage.pdf")),
+        ("second", fixture("hello.txt")),
+        ("third", pdf_two_scans.clone()),
+        ("fourth", pdf_one_scan.clone()),
+    ] {
+        writeln!(input, "{}", serde_json::json!({"id": id, "path": path})).unwrap();
+    }
+
+    // Pure JSONL batch (no --output-dir): clean machine-readable stdout, empty stderr.
+    let jsonl_only = run(&["extract", "--batch", "--jobs", "4"], &input);
+    assert_eq!(jsonl_only.status.code(), Some(2));
+    assert!(
+        jsonl_only.stderr.is_empty(),
+        "pure JSONL batch must not emit OCR summaries on stderr: {}",
+        String::from_utf8_lossy(&jsonl_only.stderr)
+    );
+    let jsonl_records = jsonl(&jsonl_only);
+    assert_eq!(jsonl_records.len(), 4);
+    assert_eq!(jsonl_records[0]["id"], "first");
+    assert_eq!(jsonl_records[1]["id"], "second");
+    assert_eq!(jsonl_records[2]["id"], "third");
+    assert_eq!(jsonl_records[3]["id"], "fourth");
+    assert_eq!(
+        jsonl_records[2]["report"]["pages_needing_ocr"],
+        serde_json::json!([1, 4])
+    );
+
+    // Saved Markdown batch (--output-dir): stderr prints each affected PDF summary in exact output order.
+    let out_dir = dir.join("saved");
+    let saved = run(
+        &[
+            "extract",
+            "--batch",
+            "--jobs",
+            "4",
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+        ],
+        &input,
+    );
+    assert_eq!(saved.status.code(), Some(2));
+    let saved_records = jsonl(&saved);
+    assert_eq!(saved_records.len(), 4);
+    assert_eq!(
+        String::from_utf8(saved.stderr).unwrap(),
+        concat!(
+            "OCR needed on PDF pages 2 of 6. Use glassbox parse or external OCR.\n",
+            "OCR needed on PDF pages 1, 4 of 5. Use glassbox parse or external OCR.\n",
+            "OCR needed on PDF pages 4 of 5. Use glassbox parse or external OCR.\n",
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1081,6 +1081,7 @@ fn extract_report_v3_inspector_hash_policy_and_v3_summaries() {
     geo_report.metadata.status = OperationStatus::Complete;
     geo_report.metadata.format.bucket = "PDF".into();
     geo_report.metadata.pdf = Some(PdfDocumentSignals {
+        version: None,
         security_handler_revision: None,
         permissions: Some(0xffff),
     });
@@ -2134,6 +2135,8 @@ fn extract_report_v3_allows_external_struct_literal_and_update_construction() {
         kind: "extract".to_owned(),
         status: OperationStatus::Complete,
         completeness: Completeness::Exact,
+        page_count: None,
+        pages_needing_ocr: None,
         metadata: base_meta,
         selection: SelectionReport::default(),
         content: ExtractedContent::default(),
@@ -2145,15 +2148,339 @@ fn extract_report_v3_allows_external_struct_literal_and_update_construction() {
     let updated = ExtractReportV3 {
         status: OperationStatus::Partial,
         completeness: Completeness::Partial,
+        page_count: Some(5),
+        pages_needing_ocr: Some(vec![4]),
         ..constructed.clone()
     };
     assert_eq!(constructed.status, OperationStatus::Complete);
     assert_eq!(updated.status, OperationStatus::Partial);
     assert_eq!(updated.completeness, Completeness::Partial);
     assert_eq!(updated.schema_version, REPORT_SCHEMA_VERSION_V3);
+    assert_eq!(updated.page_count, Some(5));
+    assert_eq!(updated.pages_needing_ocr, Some(vec![4]));
+
+    let constructed_json = serde_json::to_value(&constructed).unwrap();
+    assert!(constructed_json.get("page_count").is_none());
+    assert!(constructed_json.get("pages_needing_ocr").is_none());
 
     let json = serde_json::to_string(&updated).unwrap();
     assert!(!json.contains("rich_companion"));
+    let updated_val: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(updated_val["page_count"], 5);
+    assert_eq!(updated_val["pages_needing_ocr"], serde_json::json!([4]));
     let decoded: ExtractReportV3 = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, updated);
+}
+
+/// Builds a compact deterministic PDF for v3 wire contract tests.
+///
+/// Each page spec is `(Option<digital_text>, draw_scan_image)`.
+fn build_v3_test_pdf(pages: &[(Option<&str>, bool)], page_labels: Option<&str>) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets: Vec<usize> = vec![0];
+    let mut push_obj = |body: &[u8]| -> usize {
+        let num = offsets.len();
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+        num
+    };
+
+    let labels = page_labels
+        .map(|nums| format!(" /PageLabels << /Nums [{nums}] >>"))
+        .unwrap_or_default();
+    let _catalog = push_obj(format!("<< /Type /Catalog /Pages 2 0 R{labels} >>").as_bytes());
+    let first_page_obj = 5usize;
+    let mut kids = Vec::new();
+    let mut next_obj = first_page_obj;
+    let mut page_ids = Vec::new();
+    let mut content_ids: Vec<Option<usize>> = Vec::new();
+    for &(text, scan) in pages {
+        let pid = next_obj;
+        next_obj += 1;
+        page_ids.push(pid);
+        kids.push(format!("{pid} 0 R"));
+        if text.is_some() || scan {
+            content_ids.push(Some(next_obj));
+            next_obj += 1;
+        } else {
+            content_ids.push(None);
+        }
+    }
+    let _pages = push_obj(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} /MediaBox [0 0 600 800] >>",
+            kids.join(" "),
+            pages.len()
+        )
+        .as_bytes(),
+    );
+    let _font = push_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let _img = push_obj(
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\xff\xff\nendstream",
+    );
+
+    for (idx, &(text, scan)) in pages.iter().enumerate() {
+        let _pid = page_ids[idx];
+        let contents_ref = content_ids[idx]
+            .map(|cid| format!(" /Contents {cid} 0 R"))
+            .unwrap_or_default();
+        let res = match (text.is_some(), scan) {
+            (true, true) => " /Resources << /Font << /F1 3 0 R >> /XObject << /Scan 4 0 R >> >>",
+            (true, false) => " /Resources << /Font << /F1 3 0 R >> >>",
+            (false, true) => " /Resources << /XObject << /Scan 4 0 R >> >>",
+            (false, false) => "",
+        };
+        let _ = push_obj(format!("<< /Type /Page /Parent 2 0 R{res}{contents_ref} >>").as_bytes());
+        if content_ids[idx].is_some() {
+            let mut body = String::new();
+            if scan {
+                body.push_str("q 600 0 0 800 0 0 cm /Scan Do Q\n");
+            }
+            if let Some(t) = text {
+                body.push_str(&format!("BT /F1 18 Tf 50 700 Td ({t}) Tj ET"));
+            }
+            let stream = format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len());
+            let _ = push_obj(stream.as_bytes());
+        }
+    }
+
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// Verifies ADR-002 and ADR-003 schema v3 semantics across digital, blank, mixed-scan,
+/// clean-subset, all-scanned, fatal-PDF, raster, iWork, and non-PDF extractions (`V-PWA-02`, `V-PWA-03`, `V-PWA-04`).
+#[test]
+fn adr002_and_adr003_v3_pdf_slots_omissions_and_unsupported_boundaries() {
+    use glassbox_inspect::reports::{NativeRange, NativeSelection, ThumbnailOptions};
+    use glassbox_inspect::{ByteExtractOptions, extract_bytes};
+
+    let dir = scratch("adr002-v3");
+
+    // 1. Clean 2-page digital PDF (page 1 digital, page 2 verified blank).
+    let digital_blank_pdf =
+        build_v3_test_pdf(&[(Some("Clean digital text."), false), (None, false)], None);
+    let digital_v3 = extract_bytes(
+        &digital_blank_pdf,
+        "digital_blank.pdf",
+        &ByteExtractOptions::default(),
+    )
+    .report
+    .to_v3(false);
+    let digital_json = serde_json::to_value(&digital_v3).unwrap();
+    assert_eq!(digital_json["status"], "complete");
+    assert_eq!(digital_json["completeness"], "exact");
+    assert_eq!(digital_json["page_count"], 2);
+    assert_eq!(digital_json["pages_needing_ocr"], serde_json::json!([]));
+    assert_eq!(digital_json["content"]["units"][0]["unit"], "physical_page");
+    assert_eq!(digital_json["content"]["units"][0]["unit_index"], 1);
+    assert_eq!(digital_json["content"]["units"][0]["source_part"], "page 1");
+    assert!(digital_json["content"]["units"][0].get("status").is_none());
+    assert_eq!(digital_json["content"]["units"][1]["status"], "blank");
+    assert_eq!(digital_json["content"]["units"][1]["text"], "");
+    assert_eq!(digital_json["content"]["units"][1]["completeness"], "exact");
+
+    // 2. Mixed 5-page labeled PDF with scanned page 4 (`i, ii, iii, iv, 1`).
+    let mixed_pdf = build_v3_test_pdf(
+        &[
+            (Some("Page one digital"), false),
+            (Some("Page two digital"), false),
+            (Some("Page three digital"), false),
+            (None, true),
+            (Some("Page five digital"), false),
+        ],
+        Some("0 << /S /r /St 1 >> 4 << /S /D /St 1 >>"),
+    );
+    let mixed_full_v3 = extract_bytes(&mixed_pdf, "mixed.pdf", &ByteExtractOptions::default())
+        .report
+        .to_v3(false);
+    let mixed_json = serde_json::to_value(&mixed_full_v3).unwrap();
+    assert_eq!(mixed_json["status"], "partial");
+    assert_eq!(mixed_json["completeness"], "partial");
+    assert_eq!(mixed_json["page_count"], 5);
+    assert_eq!(mixed_json["pages_needing_ocr"], serde_json::json!([4]));
+    assert_eq!(
+        mixed_json["selection"]["returned_indices"],
+        serde_json::json!([1, 2, 3, 4, 5])
+    );
+    let u4 = &mixed_json["content"]["units"][3];
+    assert_eq!(u4["unit"], "physical_page");
+    assert_eq!(u4["unit_index"], 4);
+    assert_eq!(u4["source_part"], "page 4");
+    assert_eq!(u4["label"], "iv");
+    assert_eq!(u4["status"], "ocr_needed");
+    assert!(u4["text"].is_null());
+    assert_eq!(u4["rows"], serde_json::json!([]));
+    assert_eq!(u4["provenance"], serde_json::json!([]));
+    assert_eq!(u4["completeness"], "partial");
+    assert!(
+        mixed_full_v3.diagnostics.iter().any(|d| {
+            d.stage == DiagnosticStage::Ocr
+                && d.severity == DiagnosticSeverity::Warning
+                && d.code == "needs_ocr"
+                && d.unit_index == Some(4)
+        }),
+        "missing needs_ocr warning for page 4: {:?}",
+        mixed_full_v3.diagnostics
+    );
+
+    // 3. Clean subset excluding page 4 (`1-3,5`): Complete, pages_needing_ocr == [], source completeness partial.
+    let subset_v3 = extract_bytes(
+        &mixed_pdf,
+        "mixed.pdf",
+        &ByteExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![
+                    NativeRange { start: 1, end: 3 },
+                    NativeRange { start: 5, end: 5 },
+                ],
+            },
+            ..ByteExtractOptions::default()
+        },
+    )
+    .report
+    .to_v3(false);
+    let subset_json = serde_json::to_value(&subset_v3).unwrap();
+    assert_eq!(subset_json["status"], "complete");
+    assert_eq!(subset_json["completeness"], "partial");
+    assert_eq!(subset_json["page_count"], 5);
+    assert_eq!(subset_json["pages_needing_ocr"], serde_json::json!([]));
+
+    // 4. All-scanned 2-page PDF: Partial, pages_needing_ocr == [1, 2].
+    let all_scanned_pdf = build_v3_test_pdf(&[(None, true), (None, true)], None);
+    let scanned_v3 = extract_bytes(&all_scanned_pdf, "scan.pdf", &ByteExtractOptions::default())
+        .report
+        .to_v3(false);
+    let scanned_json = serde_json::to_value(&scanned_v3).unwrap();
+    assert_eq!(scanned_json["status"], "partial");
+    assert_eq!(scanned_json["completeness"], "partial");
+    assert_eq!(scanned_json["page_count"], 2);
+    assert_eq!(scanned_json["pages_needing_ocr"], serde_json::json!([1, 2]));
+
+    // 5. Fatal PDF failures (corrupt PDF and out-of-range selection) MUST omit page_count & pages_needing_ocr.
+    let broken_v3 =
+        extract(&fixtures().join("broken.pdf"), &ExtractOptions::default()).to_v3(false);
+    let broken_json = serde_json::to_value(&broken_v3).unwrap();
+    assert_eq!(broken_json["status"], "failed");
+    assert!(broken_json.get("page_count").is_none());
+    assert!(broken_json.get("pages_needing_ocr").is_none());
+
+    let oor_v3 = extract_bytes(
+        &mixed_pdf,
+        "mixed.pdf",
+        &ByteExtractOptions {
+            selection: NativeSelection::Ranges {
+                ranges: vec![NativeRange { start: 9, end: 10 }],
+            },
+            ..ByteExtractOptions::default()
+        },
+    )
+    .report
+    .to_v3(false);
+    let oor_json = serde_json::to_value(&oor_v3).unwrap();
+    assert_eq!(oor_json["status"], "failed");
+    assert!(oor_json.get("page_count").is_none());
+    assert!(oor_json.get("pages_needing_ocr").is_none());
+
+    // 6. Non-PDF reports (including outer iWork packages with Preview.pdf) MUST omit page_count & pages_needing_ocr.
+    for fixture_name in ["notes.docx", "hello.txt", "grid.xlsx", "image.png"] {
+        let non_pdf_v3 =
+            extract(&fixtures().join(fixture_name), &ExtractOptions::default()).to_v3(false);
+        let non_pdf_json = serde_json::to_value(&non_pdf_v3).unwrap();
+        assert!(
+            non_pdf_json.get("page_count").is_none(),
+            "{fixture_name} must omit page_count"
+        );
+        assert!(
+            non_pdf_json.get("pages_needing_ocr").is_none(),
+            "{fixture_name} must omit pages_needing_ocr"
+        );
+    }
+
+    // Standalone raster extraction: unsupported + unavailable + needs_ocr.
+    let raster_v3 = extract(&fixtures().join("image.png"), &ExtractOptions::default()).to_v3(false);
+    let raster_json = serde_json::to_value(&raster_v3).unwrap();
+    assert_eq!(raster_json["status"], "unsupported");
+    assert_eq!(raster_json["completeness"], "unavailable");
+    assert!(raster_v3.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+            && d.message.contains("glassbox parse")
+    }));
+
+    // Outer iWork package with Preview.pdf: omits page_count & pages_needing_ocr.
+    let iwork_pdf_path = write_zip_fixture(
+        &dir,
+        "memo.pages",
+        &[
+            ("Index/Document.iwa", b"iwa"),
+            ("QuickLook/Preview.pdf", &digital_blank_pdf),
+        ],
+    );
+    let iwork_pdf_v3 = extract(&iwork_pdf_path, &ExtractOptions::default()).to_v3(false);
+    let iwork_pdf_json = serde_json::to_value(&iwork_pdf_v3).unwrap();
+    assert!(iwork_pdf_json.get("page_count").is_none());
+    assert!(iwork_pdf_json.get("pages_needing_ocr").is_none());
+    assert_eq!(iwork_pdf_json["status"], "partial");
+
+    // Image-only iWork extraction: unsupported + unavailable + needs_ocr + omits PDF fields.
+    let png_bytes = std::fs::read(fixtures().join("image.png")).unwrap();
+    let iwork_img_path = write_zip_fixture(
+        &dir,
+        "scan.pages",
+        &[
+            ("Index/Document.iwa", b"iwa"),
+            ("QuickLook/Thumbnail.jpg", &png_bytes),
+        ],
+    );
+    let iwork_img_v3 = extract(&iwork_img_path, &ExtractOptions::default()).to_v3(false);
+    let iwork_img_json = serde_json::to_value(&iwork_img_v3).unwrap();
+    assert_eq!(iwork_img_json["status"], "unsupported");
+    assert_eq!(iwork_img_json["completeness"], "unavailable");
+    assert!(iwork_img_json.get("page_count").is_none());
+    assert!(iwork_img_json.get("pages_needing_ocr").is_none());
+    assert!(iwork_img_v3.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Ocr
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "needs_ocr"
+    }));
+
+    // 7. Valid PDF inspect --thumbnail: partial, pdf_thumbnail_unsupported, destination untouched.
+    let absent_thumb = dir.join("never-created.png");
+    let pdf_thumb_v3 = inspect(
+        &fixtures().join("native.pdf"),
+        &InspectOptions {
+            thumbnail: Some(ThumbnailOptions {
+                path: absent_thumb.clone(),
+                max_edge: 320,
+            }),
+            ..InspectOptions::default()
+        },
+    )
+    .to_v3(false);
+    assert_eq!(pdf_thumb_v3.status, OperationStatus::Partial);
+    assert!(pdf_thumb_v3.artifacts.is_empty());
+    assert!(!absent_thumb.exists());
+    assert!(pdf_thumb_v3.diagnostics.iter().any(|d| {
+        d.stage == DiagnosticStage::Thumbnail
+            && d.severity == DiagnosticSeverity::Warning
+            && d.code == "pdf_thumbnail_unsupported"
+            && d.message.contains("glassbox screenshot")
+    }));
+
+    std::fs::remove_dir_all(&dir).ok();
 }
