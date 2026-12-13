@@ -9,8 +9,9 @@ tags: ["glassbox", "documentation", "guides", "pure-rust", "pdf", "ocr", "wasm",
 
 Glassbox provides local parsing, metadata inspection, content extraction, and local LLM fit calculation.
 
-Use these guides for the unified `glassbox` CLI.
+Use these guides for the `glassbox` CLI or the browser package.
 The `--help` output of your build is the authoritative reference for that build.
+Open the [offline documentation portal](portal/index.html) from a local checkout to browse or search the guides.
 
 - [Installation](installation.md) — build from source, prerequisites, pure-Rust and WASM toolchains, optional helpers, platforms, and build verification.
 - [Optional dependencies](../DEPENDENCIES.md) — pure-Rust/WASM crate boundary plus cross-platform installer for 14 opt-in helpers, OCR language packs, `alpacacpp`, receipts, and `--run`.

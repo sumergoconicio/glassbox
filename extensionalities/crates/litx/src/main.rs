@@ -13,6 +13,7 @@ use glassbox_inspect::reports::{
     ReportKind, SelectionReport, SessionBudget, SourcedMetadata, ThumbnailOptions,
 };
 use glassbox_inspect::{Inspector, extract_output_with_policy, inspect_with_policy};
+#[cfg(feature = "native-parse")]
 use liteparse::LiteParseConfig;
 use serde_json::Value;
 use std::io::{BufRead, Read, Write};
@@ -33,6 +34,7 @@ mod output;
 /// Clap rejects larger values at parse time with the documented 1..=32 range.
 const MAX_JOBS: usize = 32;
 
+#[cfg(feature = "native-parse")]
 mod upstream {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/upstream.rs"));
 }
@@ -40,9 +42,10 @@ mod upstream {
 #[derive(Parser, Debug)]
 #[command(
     name = "glassbox",
-    version = env!("GLASSBOX_UPSTREAM_VERSION"),
     about = "What's in the box?! Local file inspection and extraction."
 )]
+#[cfg_attr(feature = "native-parse", command(version = env!("GLASSBOX_UPSTREAM_VERSION")))]
+#[cfg_attr(not(feature = "native-parse"), command(version))]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -51,8 +54,10 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Parse with every upstream liteparse command, option, and default.
+    #[cfg(feature = "native-parse")]
     Parse,
     /// Render page screenshots with every upstream liteparse option and default.
+    #[cfg(feature = "native-parse")]
     Screenshot,
     /// Inspect file identity, properties, and native structure without body extraction or OCR.
     Inspect(MetadataArgs),
@@ -63,6 +68,7 @@ enum Commands {
     /// Estimate local LLM memory fit, context capacity, and inference speed.
     Calc(calc::CalcArgs),
     /// Print the upstream library's default configuration as JSON.
+    #[cfg(feature = "native-parse")]
     Defaults,
 }
 
@@ -603,6 +609,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         args[0] = std::ffi::OsString::from("glassbox");
     }
+    #[cfg(feature = "native-parse")]
     if args
         .get(1)
         .is_some_and(|argument| argument == "parse" || argument == "screenshot")
@@ -627,7 +634,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     match cli.command {
+        #[cfg(feature = "native-parse")]
         Commands::Parse => unreachable!("parse is routed before downstream Clap"),
+        #[cfg(feature = "native-parse")]
         Commands::Screenshot => unreachable!("screenshot is routed before downstream Clap"),
         Commands::Inspect(args) => {
             validate_jobs(args.jobs);
@@ -917,6 +926,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(code);
             }
         }
+        #[cfg(feature = "native-parse")]
         Commands::Defaults => {
             writeln!(
                 std::io::stdout().lock(),
@@ -2326,6 +2336,7 @@ mod tests {
     use super::*;
 
     /// Checks that the defaults route remains available under both binary aliases.
+    #[cfg(feature = "native-parse")]
     #[test]
     fn defaults_command_is_available() {
         for name in ["glassbox", "litx"] {
@@ -2335,6 +2346,7 @@ mod tests {
     }
 
     /// Checks that upstream defaults retain their public JSON representation.
+    #[cfg(feature = "native-parse")]
     #[test]
     fn upstream_defaults_serialize_as_json() {
         let config = serde_json::to_value(LiteParseConfig::default()).unwrap();

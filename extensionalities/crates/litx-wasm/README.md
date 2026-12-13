@@ -116,8 +116,8 @@ Unlike the native `glassbox` CLI — which maps document status to process exit 
 
 ## Measured footprint and resource bounds
 
-- **Package binary size** (`wasm-release` profile, `wasm-bindgen 0.2.130`, without `wasm-opt`): `9.07 MiB` raw (`9,514,982` B) / `3.54 MiB` gzip (`3,713,296` B). The `data` section includes `1.11 MiB` of embedded CJK `bcmaps` in `pdf-inspector 1.14.2`, and the `code` section (`6.52 MiB`) covers all pure-Rust multi-format readers.
-- **Runtime memory**: verified at `6.56 MiB` peak WebAssembly linear memory across the 83-case headless Chromium acceptance suite (under the binding `256 MiB` ceiling), with `46.4 ms` cold initialization.
+- **Package binary size**: The audited `wasm-release` build used `wasm-bindgen 0.2.130` and measured `9.08 MiB` raw (`9,522,663` bytes) and `3.54 MiB` gzip (`3,715,434` bytes). Both exceed the advisory targets of `6 MiB` raw and `2.5 MiB` gzip.
+- **Runtime memory**: The 108-case headless Chromium acceptance replay reached `115 MiB` of WebAssembly linear memory. The 24-case core replay reached `20 MiB`. Both stayed below the `256 MiB` verification ceiling.
 - **Shared caps and transport parity**: enforces the same PDF structural limits (`4,096` pages, depth `64`, `100,000` xref objects, `16 MiB` single / `64 MiB` total `/ObjStm` expansion, `128 MiB` decoded stream preflight on `wasm32`), unified PDF GFM retention bounds (depth `32`, `100,000` events, `64 MiB` decoded Markdown bytes — closing open markup cleanly and reporting `selection.omitted: "safety_limit"`, `status: "partial"`, `completeness: "partial"`, and deterministic warning diagnostics `pdf_gfm_retention_limit` or `pdf_text_byte_cap`), shared transport caps (`16 MiB` single-range cap for raster, JSON extract, and plain-text metadata; `16,384 px` raster dimension cap; `256 MiB` physical cap with `64 MiB` default / `256 MiB` max override pre-copy cap), archive limits (`4,096` entries, `256 MiB` expansion), workbook `6x256` preview bounds, and safe PDF link allowlist (`http://`, `https://`, `mailto:`, `#fragment`).
 
 ## Local build and verification

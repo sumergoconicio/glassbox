@@ -50,9 +50,9 @@
       },
       "filename": "README.md",
       "url": "./README.md",
-      "sha256": "dcc207a847b2a08aa74fcfe2166bc68d8bf8cf790e5bea0ef2e5f036447a77cb",
-      "size": 2750,
-      "body_sha256": "8b0188196622e20b69d0e7314ab5c735fb8a9e7744849c960091b995de4e9928",
+      "sha256": "0f6b9a1668a0e0f5bd934b6c442ce0ddb7191aab474858cc10aeb9d2d00d4d12",
+      "size": 2878,
+      "body_sha256": "a2592eca8200a54778b799a2d43c67c9aa1eec7f708a787eac6f07011152ba4b",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -81,7 +81,7 @@
               "anchor": "glassbox-user-documentation",
               "title": "Glassbox user documentation",
               "start_line": 8,
-              "end_line": 28,
+              "end_line": 29,
               "parent": null
             }
           ],
@@ -91,14 +91,14 @@
           "keywords": [
             "glassbox",
             "documentation",
-            "guides",
-            "unified",
             "output",
             "authoritative",
+            "html",
+            "checkout",
+            "browse",
+            "search",
             "prerequisites",
-            "toolchains",
-            "platforms",
-            "alpacacpp"
+            "toolchains"
           ],
           "collection_root": ".."
         }
@@ -311,9 +311,9 @@
       },
       "filename": "cli.md",
       "url": "./cli.md",
-      "sha256": "08b1f12d8b12060b232bb59e3d777b062156ad2cbf6a5752a45180f6abcd42fd",
-      "size": 28272,
-      "body_sha256": "b5c812eb68ce2d3b0d6f9db8575775c1ffa88059c2dda7a991b4a8838c08266a",
+      "sha256": "88f6cf31e66df33fda81ea876f8ae0a4570a141cc2625c1c9946f2aefd9bf46c",
+      "size": 28453,
+      "body_sha256": "47bca321e28b9421e1fbaff2ac388ce546eaf5cc9b433a16a0a563e17d9f1981",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -342,91 +342,91 @@
               "anchor": "cli-reference-and-parsing",
               "title": "CLI reference and parsing",
               "start_line": 8,
-              "end_line": 303,
+              "end_line": 306,
               "parent": null
             },
             {
               "anchor": "command-surface",
               "title": "Command surface",
               "start_line": 13,
-              "end_line": 23,
+              "end_line": 26,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "upstream-parsing-and-rendering-parse-and-screenshot",
               "title": "Upstream parsing and rendering: parse and screenshot",
-              "start_line": 24,
-              "end_line": 41,
+              "start_line": 27,
+              "end_line": 44,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "inspection-inspect",
               "title": "Inspection: inspect",
-              "start_line": 42,
-              "end_line": 81,
+              "start_line": 45,
+              "end_line": 84,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "extraction-extract",
               "title": "Extraction: extract",
-              "start_line": 82,
-              "end_line": 161,
+              "start_line": 85,
+              "end_line": 164,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "common-extraction-examples",
               "title": "Common extraction examples",
-              "start_line": 140,
-              "end_line": 161,
+              "start_line": 143,
+              "end_line": 164,
               "parent": "extraction-extract"
             },
             {
               "anchor": "model-configuration-models",
               "title": "Model configuration: models",
-              "start_line": 162,
-              "end_line": 201,
+              "start_line": 165,
+              "end_line": 204,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "media-and-asr-environment-variables",
               "title": "Media and ASR environment variables",
-              "start_line": 182,
-              "end_line": 201,
+              "start_line": 185,
+              "end_line": 204,
               "parent": "model-configuration-models"
             },
             {
               "anchor": "inference-calculator-calc-modelfit",
               "title": "Inference calculator: calc modelfit",
-              "start_line": 202,
-              "end_line": 259,
+              "start_line": 205,
+              "end_line": 262,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "calc-modelfit-exit-codes-and-recovery",
               "title": "calc modelfit exit codes and recovery",
-              "start_line": 249,
-              "end_line": 259,
+              "start_line": 252,
+              "end_line": 262,
               "parent": "inference-calculator-calc-modelfit"
             },
             {
               "anchor": "exit-statuses",
               "title": "Exit statuses",
-              "start_line": 260,
-              "end_line": 282,
+              "start_line": 263,
+              "end_line": 285,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "command-and-file-collisions",
               "title": "Command and file collisions",
-              "start_line": 283,
-              "end_line": 287,
+              "start_line": 286,
+              "end_line": 290,
               "parent": "cli-reference-and-parsing"
             },
             {
               "anchor": "migrations",
               "title": "Migrations",
-              "start_line": 288,
-              "end_line": 303,
+              "start_line": 291,
+              "end_line": 306,
               "parent": "cli-reference-and-parsing"
             }
           ],
@@ -438,12 +438,12 @@
             "reference",
             "parsing",
             "args",
-            "liteparse",
-            "includes",
             "authoritative",
             "libreoffice",
             "manage",
-            "opt"
+            "opt",
+            "estimate",
+            "persistent"
           ],
           "collection_root": ".."
         }
@@ -1043,9 +1043,9 @@
       },
       "filename": "installation.md",
       "url": "./installation.md",
-      "sha256": "a4d408070936eabbf4f223e38195d306f3a0a8afe3f6c5f6a1ba193614e93899",
-      "size": 7850,
-      "body_sha256": "196b8021a8278e601b84d0abf54e32c6eae339a56cc9e956a25b2cece58e26c3",
+      "sha256": "7d2ff001ea21e6f87b355a1556f583eb0cae04031d129505bfe9b5b534238203",
+      "size": 8702,
+      "body_sha256": "1928582ab659b06e602146a90bbd272d1d63bf018302f19893d176036c0edc8a",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1074,7 +1074,7 @@
               "anchor": "installation",
               "title": "Installation",
               "start_line": 8,
-              "end_line": 138,
+              "end_line": 154,
               "parent": null
             },
             {
@@ -1102,56 +1102,63 @@
               "anchor": "build",
               "title": "Build",
               "start_line": 31,
-              "end_line": 62,
+              "end_line": 78,
               "parent": "installation"
+            },
+            {
+              "anchor": "build-the-cli-without-liteparse",
+              "title": "Build the CLI without LiteParse",
+              "start_line": 63,
+              "end_line": 78,
+              "parent": "build"
             },
             {
               "anchor": "offline-builds",
               "title": "Offline builds",
-              "start_line": 63,
-              "end_line": 70,
+              "start_line": 79,
+              "end_line": 86,
               "parent": "installation"
             },
             {
               "anchor": "optional-ffmpeg-linking",
               "title": "Optional FFmpeg linking",
-              "start_line": 71,
-              "end_line": 77,
+              "start_line": 87,
+              "end_line": 93,
               "parent": "installation"
             },
             {
               "anchor": "platform-coverage",
               "title": "Platform coverage",
-              "start_line": 78,
-              "end_line": 92,
+              "start_line": 94,
+              "end_line": 108,
               "parent": "installation"
             },
             {
               "anchor": "verify-the-build",
               "title": "Verify the build",
-              "start_line": 93,
-              "end_line": 104,
+              "start_line": 109,
+              "end_line": 120,
               "parent": "installation"
             },
             {
               "anchor": "optional-helper-dependencies",
               "title": "Optional helper dependencies",
-              "start_line": 105,
-              "end_line": 121,
+              "start_line": 121,
+              "end_line": 137,
               "parent": "installation"
             },
             {
               "anchor": "distribution",
               "title": "Distribution",
-              "start_line": 122,
-              "end_line": 128,
+              "start_line": 138,
+              "end_line": 144,
               "parent": "installation"
             },
             {
               "anchor": "optional-magika-2-detector",
               "title": "Optional Magika 2 detector",
-              "start_line": 129,
-              "end_line": 138,
+              "start_line": 145,
+              "end_line": 154,
               "parent": "installation"
             }
           ],
@@ -1198,9 +1205,9 @@
       },
       "filename": "ocr-and-troubleshooting.md",
       "url": "./ocr-and-troubleshooting.md",
-      "sha256": "d9f5ab49bf7040f984d7e44631264b462e73eb7b5b25315b1ea89cd280ffbaad",
-      "size": 12030,
-      "body_sha256": "2c8a26e26a2adc664ebafb00c7d3b0a7a34d2c78b4814a100351b38181dda1ca",
+      "sha256": "a90f14a993cf5bd73e91aa3fec5474cad1dcc27818671141eeab514d3f16c508",
+      "size": 12151,
+      "body_sha256": "80ef10a319cd536c833308ade1d119573e494e0f74f5190be619bf3992e652c2",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {
@@ -1325,9 +1332,9 @@
       },
       "filename": "reports.md",
       "url": "./reports.md",
-      "sha256": "486fbce1c52b29eab05c0c3a9cf3bc2702bae758f6601d4908de7b3645196217",
-      "size": 41434,
-      "body_sha256": "7b89e5298141be0cbddf844c42778d8254ec95e4370d24d2bb365259275fd5c7",
+      "sha256": "f739ca72c9ba1707dabebd62d5179beade848af05c39797784112a7264be224b",
+      "size": 41358,
+      "body_sha256": "e1588dbb29c9321faeab6ee3e09d8ddc3899f4ed638ac69cf2f6142e9c05c3c0",
       "schema": "chai.metadata/v2",
       "metadata_profile": "docs",
       "extensions": {

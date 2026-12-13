@@ -9,7 +9,7 @@ It builds on [LiteParse](https://github.com/run-llama/liteparse) and adds a loca
 
 This directory holds the isolated downstream workspace inside the Glassbox fork.
 
-**Development status:** build from source.
+Build the native CLI from source or use the Web Worker package from a successful Glassbox CI run.
 Downstream reports use schema version 3, sampled fingerprints above 128 MiB, and `bodymatter:v1` Markdown markers.
 Read the [user guides](docs/README.md) for installation, commands, formats, and troubleshooting.
 
@@ -40,6 +40,7 @@ It contains no body text.
 ### Prerequisites
 
 Read [Installation](docs/installation.md) for toolchain, OCR data, platform coverage, and verification steps.
+Choose the [build without LiteParse](docs/installation.md#build-the-cli-without-liteparse) for inspection, extraction, model configuration, and memory estimates without native OCR or PDF rendering.
 Use [the optional-dependencies guide](DEPENDENCIES.md) to preview and install 14 opt-in helpers, OCR language packs, and saved `--run` environments.
 Read [Local build cleanup](docs/automation.md#local-build-cleanup) for disposable test and build trees.
 
@@ -58,6 +59,13 @@ Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
 Pass `--batch` to `inspect` or `extract` to read JSONL requests from stdin.
 Pass `--no-companions` to `glassbox inspect` to disable sibling companion reads for AI models.
 See the [CLI reference](docs/cli.md) for every flag and migration note.
+
+### Read files in a browser
+
+Download the `glassbox-wasm-package` artifact from a successful Glassbox CI run.
+Load its ES module in a Web Worker and call `inspect` or `extract` with the file bytes and a logical filename.
+Read the report status to distinguish complete output from an OCR-needed or otherwise partial result.
+See the [browser package guide](crates/litx-wasm/README.md) for initialization and examples.
 
 ### Check local LLM fit before downloading
 
@@ -139,6 +147,7 @@ Moved to [Automation](docs/automation.md#one-time-activation-checklist).
 ## Docs and support
 
 - [User guides](docs/README.md): installation, CLI, inspection, extraction, formats, automation, reports, and troubleshooting.
+- [Offline documentation portal](docs/portal/index.html): browse and search the user guides from a local checkout.
 - [Browser WebAssembly package (`glassbox-wasm`)](crates/litx-wasm/README.md): bundler-free ESM, TypeScript declarations, `init`/`inspect`/`extract` API, pre-copy limits, and browser boundary.
 - [Optional dependencies](DEPENDENCIES.md): cross-platform helper installer (`scripts/install-helpers.py`), 14 opt-in tools, `tessdata_fast` packs, `--update`, `--prune`, `alpacacpp`, `--run`, and pure-Rust crate boundaries.
 - [CLI implementation](crates/litx/src/main.rs) and [CLI tests](crates/litx/tests/inspect_cli.rs).

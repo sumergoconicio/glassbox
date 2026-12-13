@@ -87,7 +87,7 @@ Pure-Rust `inspect` and `extract` bound PDF input at `256 MiB` aggregate native 
 | `asr_asset_missing` for ONNX Runtime (`libonnxruntime`) | Set `ORT_DYLIB_PATH` to `libonnxruntime.so` or `libonnxruntime.dylib`, or install the cached runtime via `glassbox parse models pull ocria-nano`. |
 | `asr_config_failed` on `--asr-device cuda` | CUDA refuses silent CPU fallback. Rebuild `glassbox-cli` with `--features whisper-onnx-cuda`, or pass `--asr-device cpu`. |
 | Exit 64 on ambiguous ASR environment variables | Both `GLASSBOX_ASR_URL` and `GLASSBOX_ASR_MODEL_DIR` are set without a backend selector. Set `--asr-backend` or `GLASSBOX_ASR_BACKEND` (`openai` or `whisper-onnx`). |
-| Compile error enabling `--features magika` with default features | Default `whisper-onnx` and optional `magika` pin incompatible `ort` versions. Build `magika` with `--no-default-features --features magika`. |
+| Compile error enabling `--features magika` with default features | Default `whisper-onnx` and optional `magika` pin incompatible `ort` versions. Build with `--no-default-features --features magika` for the CLI without LiteParse. Use `--no-default-features --features native-parse,magika` to include native parsing and rendering. |
 
 ## Diagnostics first
 

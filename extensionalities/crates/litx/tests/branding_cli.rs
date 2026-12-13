@@ -20,16 +20,24 @@ fn both_commands_expose_glassbox_branding_and_the_same_version() {
         let help = String::from_utf8(help.stdout).unwrap();
         assert!(help.contains("What's in the box?!"));
         assert!(help.contains("Usage: glassbox"));
-        for command in ["parse", "inspect", "extract", "defaults"] {
+        for command in ["inspect", "extract", "calc", "models"] {
             assert!(help.contains(command));
+        }
+        for command in ["parse", "screenshot", "defaults"] {
+            let output = Command::new(binary)
+                .args([command, "--help"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), cfg!(feature = "native-parse"));
         }
         let version = Command::new(binary).arg("--version").output().unwrap();
         assert!(version.status.success());
         let version = String::from_utf8(version.stdout).unwrap();
-        assert_eq!(
-            version,
-            format!("glassbox {}\n", env!("GLASSBOX_UPSTREAM_VERSION"))
-        );
+        #[cfg(feature = "native-parse")]
+        let expected = env!("GLASSBOX_UPSTREAM_VERSION");
+        #[cfg(not(feature = "native-parse"))]
+        let expected = env!("CARGO_PKG_VERSION");
+        assert_eq!(version, format!("glassbox {expected}\n"));
         versions.push(version);
     }
     assert_eq!(versions[0], versions[1]);
@@ -40,6 +48,7 @@ fn both_commands_expose_glassbox_branding_and_the_same_version() {
 /// Accepts no parameters and uses the tracked native PDF fixture with OCR disabled.
 /// Returns unit after asserting generated upstream help and byte-identical alias output.
 /// Panics on process failures, missing generated flags, unsuccessful parsing, or output divergence.
+#[cfg(feature = "native-parse")]
 #[test]
 fn upstream_parse_routes_include_generated_flags_hidden_commands_and_alias_parity() {
     let fixture =
@@ -90,6 +99,7 @@ fn compatibility_command_preserves_inspection_extraction_and_defaults() {
     for arguments in [
         vec!["inspect".as_ref(), fixture.as_os_str()],
         vec!["extract".as_ref(), fixture.as_os_str()],
+        #[cfg(feature = "native-parse")]
         vec!["defaults".as_ref()],
     ] {
         let reports: Vec<serde_json::Value> = BINARIES

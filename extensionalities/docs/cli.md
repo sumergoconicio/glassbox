@@ -21,6 +21,9 @@ The runtime `--help` output of your build is the authoritative reference.
 | `glassbox calc SUBCOMMAND` | Estimate local LLM memory fit, context capacity, and inference speed (`modelfit`). |
 | `glassbox defaults` | Print the upstream library default configuration as JSON. |
 
+The default build includes the full command set.
+The [build without LiteParse](installation.md#build-the-cli-without-liteparse) exposes `inspect`, `extract`, `models`, and `calc`.
+
 ## Upstream parsing and rendering: `parse` and `screenshot`
 
 `glassbox parse` and `glassbox screenshot` route directly to the upstream CLI without changes.

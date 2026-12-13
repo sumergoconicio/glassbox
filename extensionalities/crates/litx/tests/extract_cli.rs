@@ -1378,13 +1378,16 @@ fn extract_fails_closed_on_encrypted_duplicate_zip_templates_and_keeps_parse_hel
     let _ = std::fs::remove_dir_all(&dir);
 
     // Existing `glassbox parse --help` regression check.
-    let parse_help = run(&["parse", "--help"]);
-    assert_eq!(parse_help.status.code(), Some(0));
-    let help_text = String::from_utf8(parse_help.stdout).unwrap();
-    assert!(
-        help_text.contains("parse") || help_text.contains("Usage"),
-        "unexpected parse --help output: {help_text}"
-    );
+    #[cfg(feature = "native-parse")]
+    {
+        let parse_help = run(&["parse", "--help"]);
+        assert_eq!(parse_help.status.code(), Some(0));
+        let help_text = String::from_utf8(parse_help.stdout).unwrap();
+        assert!(
+            help_text.contains("parse") || help_text.contains("Usage"),
+            "unexpected parse --help output: {help_text}"
+        );
+    }
 }
 
 /// Packs one BIFF8 record (`rec_type`, `u16` length, `body`) for synthetic `.xls` CLI fixtures.
@@ -3886,6 +3889,7 @@ fn extract_pdf_ocr_slots_stderr_parity_text_no_markers_and_screenshot_route() {
     );
 
     // 9. Upstream `screenshot` route works directly and via `parse screenshot` on both binaries.
+    #[cfg(feature = "native-parse")]
     for binary in [env!("CARGO_BIN_EXE_glassbox"), env!("CARGO_BIN_EXE_litx")] {
         for args in [
             &["screenshot", "--help"][..],

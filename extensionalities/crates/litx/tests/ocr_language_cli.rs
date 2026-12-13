@@ -332,6 +332,7 @@ fn ocr_language_leaves_non_ocr_extraction_untouched_and_warns_once_per_batch() {
 
 /// Verifies upstream native `glassbox screenshot` renders PDF pages and `glassbox parse`
 /// performs local Tesseract OCR recognition on the rendered raster page.
+#[cfg(feature = "native-parse")]
 #[test]
 #[ignore = "requires local eng.traineddata and pdfium cache, set TESSDATA_PREFIX"]
 fn native_screenshot_and_parse_perform_pdf_rendering_and_ocr() {

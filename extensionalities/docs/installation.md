@@ -60,6 +60,22 @@ See [Local build cleanup](automation.md#local-build-cleanup) for isolated verifi
 This recipe follows the setup used for the current local ARM64 builds.
 A complete fresh-machine installation, with new network downloads and prerequisite installs, has not been validated yet.
 
+### Build the CLI without LiteParse
+
+Use this build for local document inspection and extraction, model configuration, or LLM memory estimates without linking LiteParse, PDFium, or Tesseract.
+Keep its output in a separate target directory so both builds are easy to find.
+
+```sh
+GLASSBOX_LEAN_TARGET="$PWD/extensionalities/target/lean"
+CARGO_TARGET_DIR="$GLASSBOX_LEAN_TARGET" CARGO_BUILD_BUILD_DIR="$GLASSBOX_LEAN_TARGET" \
+  cargo build --locked --release --manifest-path extensionalities/Cargo.toml \
+  -p glassbox-cli --bin glassbox --no-default-features
+"$GLASSBOX_LEAN_TARGET/release/glassbox" inspect extensionalities/fixtures/hello.txt --format text
+```
+
+The inspection exits 0 and prints a summary beginning with `Schema: 3`.
+Use the default build above for `parse`, `screenshot`, `defaults`, or the default Whisper and OCRia media backends.
+
 ## Offline builds
 
 Fetch all dependencies before going offline.
