@@ -355,8 +355,15 @@ fn read_admitted_pdf_bytes<'a>(
 /// - Traditional `xref` and `/XRef` stream object count bounds (`MAX_XREF_INDIRECT_OBJECTS`)
 /// - Streaming Flate decompression limits for `/ObjStm` streams (`MAX_SINGLE_OBJSTM_EXPANDED_BYTES`,
 ///   `MAX_TOTAL_OBJSTM_EXPANDED_BYTES`, `OBJSTM_RATIO_GUARD` above 64 KiB) and total decoded
-///   streams (`MAX_TOTAL_DECODED_STREAM_BYTES`), without retaining decompressed payloads.
-pub(crate) fn preflight_pdf_bounds(bytes: &[u8]) -> Result<(), PdfAdapterError> {
+///   non-image streams (`MAX_TOTAL_DECODED_STREAM_BYTES`), without retaining decompressed payloads.
+///
+/// Verified top-level `/Subtype /Image` XObjects (neither `/Type /ObjStm` nor `/Type /XRef`, with
+/// `/Width` and `/Height`) are skipped here because text-only `inspect` and `extract` never decode
+/// raster bitmaps; post-load structural inspection still enforces the remaining decoded-stream
+/// budget on any stream referenced in a text/content/metadata role that spoofs `/Subtype /Image`.
+///
+/// Returns cumulative non-image decoded stream bytes accounted for during preflight.
+pub(crate) fn preflight_pdf_bounds(bytes: &[u8]) -> Result<usize, PdfAdapterError> {
     let header_window = &bytes[..bytes.len().min(1024)];
     if !header_window.windows(5).any(|w| w == b"%PDF-") {
         return Err(PdfAdapterError::Parse("missing %PDF- file header".into()));
@@ -376,11 +383,8 @@ pub(crate) fn preflight_pdf_bounds(bytes: &[u8]) -> Result<(), PdfAdapterError> 
         let kw_pos = pos + rel;
         let after_kw = kw_pos + 6;
         // Must not be preceded by `end` (i.e. `endstream`) or identifier byte.
-        let prev_ok = kw_pos == 0
-            || matches!(
-                bytes[kw_pos - 1],
-                b'>' | b'\r' | b'\n' | b' ' | b'\t' | b'\x0C'
-            );
+        let prev_ok =
+            kw_pos == 0 || bytes[kw_pos - 1] == b'>' || is_pdf_whitespace(bytes[kw_pos - 1]);
         if !prev_ok || after_kw >= bytes.len() {
             pos = after_kw;
             continue;
@@ -401,7 +405,21 @@ pub(crate) fn preflight_pdf_bounds(bytes: &[u8]) -> Result<(), PdfAdapterError> 
         let is_objstm = dict_slice.is_some_and(|d| dict_has_type_name(d, b"ObjStm"));
         let is_xref = dict_slice.is_some_and(|d| dict_has_type_name(d, b"XRef"));
         let is_flate = dict_slice.is_some_and(dict_mentions_flate);
+        let is_image_xobject =
+            !is_objstm && !is_xref && dict_slice.is_some_and(dict_is_top_level_image_xobject);
 
+        if (is_objstm || is_xref)
+            && let Some(dict) = dict_slice
+            && let Some(cols) = parse_direct_dict_usize(dict, b"/Columns")
+        {
+            let colors = parse_direct_dict_usize(dict, b"/Colors").unwrap_or(1);
+            let max_row = cols.checked_mul(colors).and_then(|v| v.checked_mul(4));
+            if max_row.is_none_or(|b| b > MAX_SINGLE_OBJSTM_EXPANDED_BYTES) {
+                return Err(PdfAdapterError::SafetyLimit(format!(
+                    "PDF structural stream /DecodeParms /Columns ({cols}) exceeds predictor scratch cap ({MAX_SINGLE_OBJSTM_EXPANDED_BYTES} bytes)"
+                )));
+            }
+        }
         if is_xref
             && let Some(dict) = dict_slice
             && let Some(size) = parse_direct_dict_usize(dict, b"/Size")
@@ -436,7 +454,7 @@ pub(crate) fn preflight_pdf_bounds(bytes: &[u8]) -> Result<(), PdfAdapterError> 
             bytes.len()
         };
 
-        if is_flate && data_end > data_start {
+        if is_flate && !is_image_xobject && data_end > data_start {
             let compressed = &bytes[data_start..data_end];
             let compressed_len = compressed.len();
             let single_cap = if is_objstm {
@@ -494,7 +512,7 @@ pub(crate) fn preflight_pdf_bounds(bytes: &[u8]) -> Result<(), PdfAdapterError> 
         pos = data_end.max(data_start);
     }
 
-    Ok(())
+    Ok(total_decoded_streams)
 }
 
 /// Checks traditional `xref` table subsection headers for excessive indirect object counts.
@@ -580,97 +598,448 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn extract_preceding_dict(window: &[u8]) -> Option<&[u8]> {
-    let trimmed_end = window
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map(|i| i + 1)?;
-    let trimmed = &window[..trimmed_end];
-    if !trimmed.ends_with(b">>") {
+/// ISO 32000-1 §7.2.2 PDF whitespace characters (includes NUL `0x00`).
+fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, b'\0' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
+}
+
+/// Forward token-aware matcher for a balanced PDF dictionary `<< ... >>`, skipping literal
+/// strings, hex strings, and `%` comments. Returns the exact byte length of the balanced dict.
+fn match_balanced_pdf_dict(slice: &[u8]) -> Option<usize> {
+    if !slice.starts_with(b"<<") {
         return None;
     }
-    // Walk backwards matching nested `<<` and `>>`.
-    let mut depth = 0i32;
-    let mut i = trimmed.len();
-    while i >= 2 {
-        if &trimmed[i - 2..i] == b">>" {
-            depth += 1;
-            i -= 2;
-        } else if &trimmed[i - 2..i] == b"<<" {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&trimmed[i - 2..]);
+    let mut i = 2usize;
+    let mut depth = 1usize;
+    while i < slice.len() && depth > 0 {
+        match slice[i] {
+            b'(' => i = skip_pdf_literal_string(slice, i)?,
+            b'%' => {
+                let next = skip_pdf_ws_and_comments(slice, i);
+                if next <= i {
+                    return None;
+                }
+                i = next;
             }
-            i -= 2;
-        } else {
-            i -= 1;
+            b'<' if slice.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if slice.get(i + 1) == Some(&b'>') => {
+                depth -= 1;
+                i += 2;
+            }
+            b'<' => {
+                i += 1;
+                while i < slice.len() && slice[i] != b'>' {
+                    i += 1;
+                }
+                if i >= slice.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (depth == 0).then_some(i)
+}
+
+/// Token-aware extraction of the outermost balanced `<< ... >>` dictionary immediately preceding
+/// `stream`, allowing ISO 32000-1 PDF whitespace (including NUL) and `%` comments between `>>`
+/// and `stream`, and ignoring `<<` / `>>` or keywords inside strings or comments.
+fn extract_preceding_dict(window: &[u8]) -> Option<&[u8]> {
+    let mut i = 0usize;
+    while i + 1 < window.len() {
+        match window[i] {
+            b'(' => {
+                i = skip_pdf_literal_string(window, i).unwrap_or(window.len());
+            }
+            b'%' => {
+                let next = skip_pdf_ws_and_comments(window, i);
+                i = next.max(i + 1);
+            }
+            b'<' if window.get(i + 1) == Some(&b'<') => {
+                if let Some(dict_len) = match_balanced_pdf_dict(&window[i..]) {
+                    let dict_end = i + dict_len;
+                    if skip_pdf_ws_and_comments(window, dict_end) == window.len() {
+                        return Some(&window[i..dict_end]);
+                    }
+                    i = dict_end;
+                } else {
+                    i += 2;
+                }
+            }
+            _ => i += 1,
         }
     }
     None
 }
 
-fn dict_has_type_name(dict: &[u8], target_name: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while let Some(rel) = find_subslice(&dict[pos..], b"/Type") {
-        let mut cursor = pos + rel + 5;
-        // Ensure `/Type` is not a prefix of another name like `/Type1`.
-        if cursor < dict.len() && !dict[cursor].is_ascii_whitespace() && dict[cursor] != b'/' {
-            pos = cursor;
+fn is_pdf_name_delimiter(b: u8) -> bool {
+    is_pdf_whitespace(b)
+        || matches!(
+            b,
+            b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'%'
+        )
+}
+
+fn decode_pdf_name_equals(raw_name: &[u8], target: &[u8]) -> bool {
+    if !raw_name.contains(&b'#') {
+        return raw_name == target;
+    }
+    let mut decoded = Vec::with_capacity(raw_name.len());
+    let mut i = 0usize;
+    while i < raw_name.len() {
+        if raw_name[i] == b'#'
+            && i + 2 < raw_name.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw_name[i + 1]), hex_nibble(raw_name[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
             continue;
         }
-        while cursor < dict.len() && dict[cursor].is_ascii_whitespace() {
-            cursor += 1;
+        decoded.push(raw_name[i]);
+        i += 1;
+    }
+    decoded == target
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn skip_pdf_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if is_pdf_whitespace(bytes[i]) {
+            i += 1;
+        } else if bytes[i] == b'%' {
+            while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                i += 1;
+            }
+        } else {
+            break;
         }
-        if dict.get(cursor) == Some(&b'/') {
-            let name_start = cursor + 1;
-            let name_end = dict[name_start..]
-                .iter()
-                .position(|&b| {
-                    b.is_ascii_whitespace()
-                        || matches!(b, b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')')
-                })
-                .map(|o| name_start + o)
-                .unwrap_or(dict.len());
-            if &dict[name_start..name_end] == target_name {
+    }
+    i
+}
+
+fn read_pdf_name_token(bytes: &[u8], slash_pos: usize) -> Option<(&[u8], usize)> {
+    if bytes.get(slash_pos) != Some(&b'/') {
+        return None;
+    }
+    let start = slash_pos + 1;
+    let end = bytes[start..]
+        .iter()
+        .position(|&b| is_pdf_name_delimiter(b))
+        .map(|o| start + o)
+        .unwrap_or(bytes.len());
+    Some((&bytes[start..end], end))
+}
+
+fn skip_pdf_literal_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'(') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (depth == 0).then_some(i)
+}
+
+fn is_valid_pdf_uint(tok: &[u8]) -> bool {
+    !tok.is_empty() && tok.iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_pdf_number(tok: &[u8]) -> bool {
+    let body = tok
+        .strip_prefix(b"+")
+        .or_else(|| tok.strip_prefix(b"-"))
+        .unwrap_or(tok);
+    if body.is_empty() {
+        return false;
+    }
+    let mut digits = 0usize;
+    let mut dots = 0usize;
+    for &b in body {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+fn is_valid_pdf_positive_int_or_ref(tokens: &[&[u8]]) -> bool {
+    match tokens {
+        [t0] => {
+            let body = t0.strip_prefix(b"+").unwrap_or(t0);
+            is_valid_pdf_uint(body) && body.iter().any(|&b| b != b'0')
+        }
+        [t0, t1, t2] => {
+            is_valid_pdf_uint(t0)
+                && t0.iter().any(|&b| b != b'0')
+                && is_valid_pdf_uint(t1)
+                && *t2 == b"R"
+        }
+        _ => false,
+    }
+}
+
+fn skip_pdf_scalar_or_ref(bytes: &[u8], start: usize) -> Option<(usize, [&[u8]; 3], usize)> {
+    let mut i = start;
+    let mut tokens: [&[u8]; 3] = [b"", b"", b""];
+    let mut token_count = 0usize;
+    while i < bytes.len() {
+        i = skip_pdf_ws_and_comments(bytes, i);
+        if i >= bytes.len() || bytes[i] == b'/' || bytes.get(i..i + 2) == Some(b">>") {
+            break;
+        }
+        if is_pdf_name_delimiter(bytes[i]) {
+            return None;
+        }
+        let token_start = i;
+        while i < bytes.len() && !is_pdf_name_delimiter(bytes[i]) {
+            i += 1;
+        }
+        if i <= token_start || token_count >= 3 {
+            return None;
+        }
+        tokens[token_count] = &bytes[token_start..i];
+        token_count += 1;
+    }
+    let valid = match token_count {
+        1 => {
+            let t0 = tokens[0];
+            t0 == b"true" || t0 == b"false" || t0 == b"null" || is_valid_pdf_number(t0)
+        }
+        3 => is_valid_pdf_positive_int_or_ref(&tokens[..3]),
+        _ => false,
+    };
+    valid.then_some((i, tokens, token_count))
+}
+fn skip_pdf_dict_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = skip_pdf_ws_and_comments(bytes, start);
+    if i >= bytes.len() {
+        return None;
+    }
+    match bytes[i] {
+        b'/' => read_pdf_name_token(bytes, i).map(|(_, end)| end),
+        b'(' => skip_pdf_literal_string(bytes, i),
+        b'<' if bytes.get(i + 1) == Some(&b'<') => {
+            match_balanced_pdf_dict(&bytes[i..]).map(|len| i + len)
+        }
+        b'<' => {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            (i < bytes.len()).then_some(i + 1)
+        }
+        b'[' => {
+            i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'(' => i = skip_pdf_literal_string(bytes, i)?,
+                    b'%' => {
+                        let next = skip_pdf_ws_and_comments(bytes, i);
+                        if next <= i {
+                            return None;
+                        }
+                        i = next;
+                    }
+                    b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            (depth == 0).then_some(i)
+        }
+        b']' | b')' | b'>' | b'{' | b'}' => None,
+        _ => skip_pdf_scalar_or_ref(bytes, i).map(|(end, _, _)| end),
+    }
+}
+
+/// Checks whether a raw PDF stream dictionary represents a top-level `/Subtype /Image` XObject.
+///
+/// Walks only top-level `Key Value` entries inside `<< ... >>` (skipping nested dictionaries,
+/// arrays, strings, and comments), canonicalizes legal PDF `#XX` name escapes identically to
+/// `lopdf`, validates scalar/indirect-reference grammar (including positive integer or indirect
+/// `/Width` and `/Height`), and fails closed on malformed syntax or structural-stream keys
+/// (`/First`, `/W`, or any `/Type` other than `/XObject`).
+fn dict_is_top_level_image_xobject(dict: &[u8]) -> bool {
+    let Some(inner) = dict.strip_prefix(b"<<").and_then(|d| d.strip_suffix(b">>")) else {
+        return false;
+    };
+    let mut has_subtype_image = false;
+    let mut has_width = false;
+    let mut has_height = false;
+    let mut i = 0usize;
+    while i < inner.len() {
+        i = skip_pdf_ws_and_comments(inner, i);
+        if i >= inner.len() {
+            break;
+        }
+        let Some((raw_key, after_key)) = read_pdf_name_token(inner, i) else {
+            return false;
+        };
+        let val_start = skip_pdf_ws_and_comments(inner, after_key);
+        if val_start >= inner.len() {
+            return false;
+        }
+        if decode_pdf_name_equals(raw_key, b"Type") {
+            let Some((raw_val, after_val)) = read_pdf_name_token(inner, val_start) else {
+                return false;
+            };
+            if !decode_pdf_name_equals(raw_val, b"XObject") {
+                return false;
+            }
+            i = after_val;
+            continue;
+        }
+        if decode_pdf_name_equals(raw_key, b"First") || decode_pdf_name_equals(raw_key, b"W") {
+            return false;
+        }
+        if decode_pdf_name_equals(raw_key, b"Subtype") {
+            let Some((raw_val, after_val)) = read_pdf_name_token(inner, val_start) else {
+                return false;
+            };
+            if decode_pdf_name_equals(raw_val, b"Image") {
+                has_subtype_image = true;
+            } else {
+                return false;
+            }
+            i = after_val;
+            continue;
+        }
+        if decode_pdf_name_equals(raw_key, b"Width") {
+            let Some((next, tokens, count)) = skip_pdf_scalar_or_ref(inner, val_start) else {
+                return false;
+            };
+            if !is_valid_pdf_positive_int_or_ref(&tokens[..count]) {
+                return false;
+            }
+            has_width = true;
+            i = next;
+            continue;
+        }
+        if decode_pdf_name_equals(raw_key, b"Height") {
+            let Some((next, tokens, count)) = skip_pdf_scalar_or_ref(inner, val_start) else {
+                return false;
+            };
+            if !is_valid_pdf_positive_int_or_ref(&tokens[..count]) {
+                return false;
+            }
+            has_height = true;
+            i = next;
+            continue;
+        }
+        let Some(next) = skip_pdf_dict_value(inner, val_start) else {
+            return false;
+        };
+        if next <= val_start {
+            return false;
+        }
+        i = next;
+    }
+    has_subtype_image && has_width && has_height
+}
+
+fn dict_has_type_name(dict: &[u8], target_name: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < dict.len() {
+        let Some(rel) = dict[pos..].iter().position(|&b| b == b'/') else {
+            break;
+        };
+        let slash = pos + rel;
+        let Some((raw_key, after_key)) = read_pdf_name_token(dict, slash) else {
+            pos = slash + 1;
+            continue;
+        };
+        if decode_pdf_name_equals(raw_key, b"Type") {
+            let val_start = skip_pdf_ws_and_comments(dict, after_key);
+            if let Some((raw_val, _)) = read_pdf_name_token(dict, val_start)
+                && decode_pdf_name_equals(raw_val, target_name)
+            {
                 return true;
             }
         }
-        pos = cursor;
+        pos = after_key;
     }
     false
 }
 
 fn dict_mentions_flate(dict: &[u8]) -> bool {
-    find_subslice(dict, b"/FlateDecode").is_some()
-        || find_subslice(dict, b"/Fl ")
-            .or_else(|| find_subslice(dict, b"/Fl/"))
-            .or_else(|| find_subslice(dict, b"/Fl]"))
-            .or_else(|| find_subslice(dict, b"/Fl>"))
-            .is_some()
+    let mut pos = 0usize;
+    while pos < dict.len() {
+        let Some(rel) = dict[pos..].iter().position(|&b| b == b'/') else {
+            break;
+        };
+        let slash = pos + rel;
+        let Some((raw_name, after_name)) = read_pdf_name_token(dict, slash) else {
+            pos = slash + 1;
+            continue;
+        };
+        if decode_pdf_name_equals(raw_name, b"FlateDecode")
+            || decode_pdf_name_equals(raw_name, b"Fl")
+        {
+            return true;
+        }
+        pos = after_name;
+    }
+    false
 }
 
 fn parse_direct_dict_usize(dict: &[u8], key: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while let Some(rel) = find_subslice(&dict[pos..], key) {
         let mut cursor = pos + rel + key.len();
-        if cursor < dict.len() && !dict[cursor].is_ascii_whitespace() {
+        if cursor < dict.len() && !is_pdf_whitespace(dict[cursor]) && dict[cursor] != b'%' {
             pos = cursor;
             continue;
         }
-        while cursor < dict.len() && dict[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
+        cursor = skip_pdf_ws_and_comments(dict, cursor);
         if let Some((value, next)) = read_ascii_usize(dict, cursor) {
             // Make sure it's NOT an indirect reference (`N G R`)!
-            let mut ws = next;
-            while ws < dict.len() && dict[ws].is_ascii_whitespace() {
-                ws += 1;
-            }
+            let ws = skip_pdf_ws_and_comments(dict, next);
             if let Some((_, after_gen)) = read_ascii_usize(dict, ws) {
-                let mut ws2 = after_gen;
-                while ws2 < dict.len() && dict[ws2].is_ascii_whitespace() {
-                    ws2 += 1;
-                }
+                let ws2 = skip_pdf_ws_and_comments(dict, after_gen);
                 if dict.get(ws2) == Some(&b'R') {
                     return None;
                 }
@@ -739,7 +1108,7 @@ struct StructuralAnalysis {
 /// `/PageLabels`, allowlisted `/Info` properties, and encryption state (`none`, `accessible`,
 /// `locked`). Never extracts page prose or invokes OCR.
 fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterError> {
-    preflight_pdf_bounds(bytes)?;
+    let mut total_decoded_streams = preflight_pdf_bounds(bytes)?;
 
     let doc = match Document::load_mem_with_options(bytes, LoadOptions::default()) {
         Ok(doc) => doc,
@@ -814,11 +1183,13 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
     };
 
     // For empty-password encrypted PDFs, lopdf decrypted streams after our raw preflight;
-    // verify cumulative in-memory stream sizes stay within the decoded stream cap.
+    // verify cumulative in-memory non-image stream sizes stay within the decoded stream cap.
     if encryption == EncryptionStatus::EncryptedAccessible {
         let mut total_stream_bytes: usize = 0;
         for obj in doc.objects.values() {
-            if let Ok(stream) = obj.as_stream() {
+            if let Ok(stream) = obj.as_stream()
+                && !stream_dict_is_image_xobject(&stream.dict)
+            {
                 total_stream_bytes = total_stream_bytes.saturating_add(stream.content.len());
                 if total_stream_bytes > MAX_TOTAL_DECODED_STREAM_BYTES {
                     return Err(PdfAdapterError::SafetyLimit(format!(
@@ -828,6 +1199,15 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
             }
         }
     }
+
+    // Verify whole-document image-only reference roles, `/DecodeParms` predictor scratch bounds,
+    // and occurrence-weighted `/Contents` materialization before any downstream decoder runs.
+    let exempt_image_ids = verify_image_xobject_roles(&doc, &mut total_decoded_streams)?;
+    verify_non_exempt_decode_parms_and_repeated_contents(
+        &doc,
+        &exempt_image_ids,
+        total_decoded_streams,
+    )?;
 
     let catalog = resolve_catalog(&doc)?;
     let version = effective_pdf_version(&doc, catalog);
@@ -978,6 +1358,633 @@ struct InheritedPageProps {
     media_box: Option<[f64; 4]>,
     crop_box: Option<[f64; 4]>,
     rotate: Option<i64>,
+}
+
+/// Maximum AST nodes inspected across `doc.objects` and `doc.trailer` during post-load image-role verification.
+const MAX_AST_AUDIT_NODES: usize = 1_000_000;
+
+/// Checks whether a parsed `lopdf` stream dictionary matches the `/Subtype /Image` XObject shape
+/// skipped during raw preflight.
+fn stream_dict_is_image_xobject(dict: &Dictionary) -> bool {
+    let subtype_is_image =
+        dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image");
+    let type_ok = match dict.get(b"Type") {
+        Ok(obj) => obj.as_name().ok() == Some(b"XObject"),
+        Err(_) => true,
+    };
+    subtype_is_image
+        && type_ok
+        && dict.has(b"Width")
+        && dict.has(b"Height")
+        && !dict.has(b"First")
+        && !dict.has(b"W")
+}
+
+/// Classifies a stream's `/Filter` entry for bounded decoded-byte accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamFilterKind {
+    None,
+    SingleFlate,
+    UnsupportedOrChained,
+}
+
+fn classify_stream_filter(doc: &Document, dict: &Dictionary) -> StreamFilterKind {
+    let Ok(filter_obj) = dict.get(b"Filter") else {
+        return StreamFilterKind::None;
+    };
+    let resolved = doc
+        .dereference(filter_obj)
+        .map(|(_, obj)| obj)
+        .unwrap_or(filter_obj);
+    match resolved {
+        Object::Null => StreamFilterKind::None,
+        Object::Name(name) if name == b"FlateDecode" || name == b"Fl" => {
+            StreamFilterKind::SingleFlate
+        }
+        Object::Array(items) if items.is_empty() => StreamFilterKind::None,
+        Object::Array(items) if items.len() == 1 => {
+            let item_resolved = doc
+                .dereference(&items[0])
+                .map(|(_, obj)| obj)
+                .unwrap_or(&items[0]);
+            if matches!(item_resolved, Object::Name(name) if name == b"FlateDecode" || name == b"Fl")
+            {
+                StreamFilterKind::SingleFlate
+            } else {
+                StreamFilterKind::UnsupportedOrChained
+            }
+        }
+        _ => StreamFilterKind::UnsupportedOrChained,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleScanParent {
+    TopLevel(Option<ObjectId>),
+    ResourcesValue,
+    XObjectInResources,
+    TopLevelXObject(ObjectId),
+    AlternatesOnImage,
+    AlternatesInlineArrayElement,
+    TopLevelArrayElement(ObjectId),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageAuditContext {
+    Other,
+    ImageStreamDict,
+    AlternatesArray,
+    AlternatesEntryDict,
+    PageDict,
+    ResourcesDict,
+    XObjectMapDict,
+    SafeImageRef,
+}
+
+fn bump_ast_audit_nodes(visited: &mut usize) -> Result<(), PdfAdapterError> {
+    *visited = visited.saturating_add(1);
+    if *visited > MAX_AST_AUDIT_NODES {
+        return Err(PdfAdapterError::SafetyLimit(format!(
+            "PDF structural audit node cap exceeded ({MAX_AST_AUDIT_NODES})"
+        )));
+    }
+    Ok(())
+}
+
+/// Exhaustively verifies over `doc.objects` and `doc.trailer` that every stream skipped in raw
+/// preflight via `/Subtype /Image` is referenced exclusively in non-decoded raster roles
+/// (`/Resources -> /XObject`, image `/SMask` / `/Mask` / `/Alternates -> /Image` including
+/// exclusive indirect `/Alternates` arrays and entry dictionaries, or page `/Thumb`).
+///
+/// Any `/Subtype /Image` stream referenced anywhere else (such as `/Contents`, font `/ToUnicode`,
+/// `/Encoding`, `/CIDToGIDMap`, `/FontFile*`, `/Metadata`, `/AP`, or aliased `/Resources`/`/XObject`
+/// dictionaries — regardless of Form nesting depth or `/Parent` vs `/Kids` tree structure) is
+/// charged against `MAX_TOTAL_DECODED_STREAM_BYTES` before any downstream decoder runs. Fails
+/// closed with [`PdfAdapterError::SafetyLimit`] if AST traversal bounds are exceeded or if a
+/// disguised stream uses an unverified non-Flate / chained filter pipeline.
+///
+/// Returns the set of verified raster-only exempt image stream `ObjectId`s.
+fn verify_image_xobject_roles(
+    doc: &Document,
+    total_decoded_streams: &mut usize,
+) -> Result<HashSet<ObjectId>, PdfAdapterError> {
+    let mut image_stream_ids: HashSet<ObjectId> = HashSet::new();
+    for (&id, obj) in &doc.objects {
+        if let Ok(stream) = obj.as_stream()
+            && stream_dict_is_image_xobject(&stream.dict)
+        {
+            image_stream_ids.insert(id);
+        }
+    }
+    if image_stream_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    // Pass 1 (flat over doc.objects + trailer): identify indirect `/Resources`, `/XObject` map,
+    // `/Alternates` array, and `/Alternates` entry dictionaries referenced exclusively in those
+    // roles so aliased containers cannot grant exemption.
+    let mut resources_refs: HashSet<ObjectId> = HashSet::new();
+    let mut non_resources_refs: HashSet<ObjectId> = HashSet::new();
+    let mut inline_resources_xobj_refs: HashSet<ObjectId> = HashSet::new();
+    let mut top_level_xobj_refs: Vec<(ObjectId, ObjectId)> = Vec::new();
+    let mut non_xobj_refs: HashSet<ObjectId> = HashSet::new();
+    let mut alt_array_refs: HashSet<ObjectId> = HashSet::new();
+    let mut non_alt_array_refs: HashSet<ObjectId> = HashSet::new();
+    let mut inline_alt_entry_refs: HashSet<ObjectId> = HashSet::new();
+    let mut top_level_array_elem_refs: Vec<(ObjectId, ObjectId)> = Vec::new();
+    let mut non_alt_entry_refs: HashSet<ObjectId> = HashSet::new();
+    let mut visited_nodes: usize = 0;
+
+    let mut scan_pass1 = |owner_id: Option<ObjectId>,
+                          root: &Object|
+     -> Result<(), PdfAdapterError> {
+        let mut stack: Vec<(&Object, usize, RoleScanParent)> =
+            vec![(root, 0, RoleScanParent::TopLevel(owner_id))];
+        while let Some((node, depth, parent_role)) = stack.pop() {
+            if depth > MAX_PAGE_TREE_DEPTH {
+                return Err(PdfAdapterError::SafetyLimit(format!(
+                    "PDF object nesting depth cap exceeded ({MAX_PAGE_TREE_DEPTH})"
+                )));
+            }
+            bump_ast_audit_nodes(&mut visited_nodes)?;
+            match node {
+                Object::Reference(target) => {
+                    if parent_role == RoleScanParent::ResourcesValue {
+                        resources_refs.insert(*target);
+                    } else {
+                        non_resources_refs.insert(*target);
+                    }
+                    match parent_role {
+                        RoleScanParent::XObjectInResources => {
+                            inline_resources_xobj_refs.insert(*target);
+                        }
+                        RoleScanParent::TopLevelXObject(owner) => {
+                            top_level_xobj_refs.push((owner, *target));
+                        }
+                        _ => {
+                            non_xobj_refs.insert(*target);
+                        }
+                    }
+                    if parent_role == RoleScanParent::AlternatesOnImage {
+                        alt_array_refs.insert(*target);
+                    } else {
+                        non_alt_array_refs.insert(*target);
+                    }
+                    match parent_role {
+                        RoleScanParent::AlternatesInlineArrayElement => {
+                            inline_alt_entry_refs.insert(*target);
+                        }
+                        RoleScanParent::TopLevelArrayElement(owner) => {
+                            top_level_array_elem_refs.push((owner, *target));
+                        }
+                        _ => {
+                            non_alt_entry_refs.insert(*target);
+                        }
+                    }
+                }
+                Object::Dictionary(dict) | Object::Stream(lopdf::Stream { dict, .. }) => {
+                    let is_bare_dict = matches!(node, Object::Dictionary(_));
+                    let is_top_image = matches!(
+                        parent_role,
+                        RoleScanParent::TopLevel(Some(owner)) if image_stream_ids.contains(&owner)
+                    );
+                    for (key, val) in dict.iter() {
+                        let child_role = if key == b"Resources" {
+                            RoleScanParent::ResourcesValue
+                        } else if key == b"XObject" && parent_role == RoleScanParent::ResourcesValue
+                        {
+                            RoleScanParent::XObjectInResources
+                        } else if key == b"XObject"
+                            && is_bare_dict
+                            && let RoleScanParent::TopLevel(Some(owner)) = parent_role
+                        {
+                            RoleScanParent::TopLevelXObject(owner)
+                        } else if key == b"Alternates" && is_top_image {
+                            RoleScanParent::AlternatesOnImage
+                        } else {
+                            RoleScanParent::Other
+                        };
+                        stack.push((val, depth + 1, child_role));
+                    }
+                }
+                Object::Array(items) => {
+                    let elem_role = match parent_role {
+                        RoleScanParent::AlternatesOnImage => {
+                            RoleScanParent::AlternatesInlineArrayElement
+                        }
+                        RoleScanParent::TopLevel(Some(owner)) => {
+                            RoleScanParent::TopLevelArrayElement(owner)
+                        }
+                        _ => RoleScanParent::Other,
+                    };
+                    for item in items {
+                        stack.push((item, depth + 1, elem_role));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    for (&id, obj) in &doc.objects {
+        scan_pass1(Some(id), obj)?;
+    }
+    let trailer_obj = Object::Dictionary(doc.trailer.clone());
+    scan_pass1(None, &trailer_obj)?;
+
+    let safe_resources_ids: HashSet<ObjectId> = resources_refs
+        .into_iter()
+        .filter(|id| !non_resources_refs.contains(id))
+        .collect();
+    let mut xobj_refs = inline_resources_xobj_refs;
+    for (owner, target) in top_level_xobj_refs {
+        if safe_resources_ids.contains(&owner) {
+            xobj_refs.insert(target);
+        }
+    }
+    let safe_xobject_map_ids: HashSet<ObjectId> = xobj_refs
+        .into_iter()
+        .filter(|id| !non_xobj_refs.contains(id))
+        .collect();
+
+    let safe_alt_array_ids: HashSet<ObjectId> = alt_array_refs
+        .into_iter()
+        .filter(|id| !non_alt_array_refs.contains(id))
+        .collect();
+    let mut alt_entry_refs = inline_alt_entry_refs;
+    for (owner, target) in top_level_array_elem_refs {
+        if safe_alt_array_ids.contains(&owner) {
+            alt_entry_refs.insert(target);
+        }
+    }
+    let safe_alt_entry_ids: HashSet<ObjectId> = alt_entry_refs
+        .into_iter()
+        .filter(|id| !non_alt_entry_refs.contains(id))
+        .collect();
+
+    // Pass 2 (flat over doc.objects + trailer): disqualify any image-shaped stream referenced
+    // outside the four safe image-only slots.
+    let mut unsafe_image_ids: Vec<ObjectId> = Vec::new();
+    let mut unsafe_image_set: HashSet<ObjectId> = HashSet::new();
+
+    let mut scan_pass2 = |owner_id: Option<ObjectId>,
+                          root: &Object|
+     -> Result<(), PdfAdapterError> {
+        let root_ctx = if let Some(id) = owner_id {
+            if image_stream_ids.contains(&id) {
+                ImageAuditContext::ImageStreamDict
+            } else if safe_xobject_map_ids.contains(&id) && matches!(root, Object::Dictionary(_)) {
+                ImageAuditContext::XObjectMapDict
+            } else if safe_resources_ids.contains(&id) && matches!(root, Object::Dictionary(_)) {
+                ImageAuditContext::ResourcesDict
+            } else if safe_alt_array_ids.contains(&id) && matches!(root, Object::Array(_)) {
+                ImageAuditContext::AlternatesArray
+            } else if safe_alt_entry_ids.contains(&id) && matches!(root, Object::Dictionary(_)) {
+                ImageAuditContext::AlternatesEntryDict
+            } else if root.as_dict().ok().and_then(|d| d.get_type().ok()) == Some(b"Page") {
+                ImageAuditContext::PageDict
+            } else {
+                ImageAuditContext::Other
+            }
+        } else {
+            ImageAuditContext::Other
+        };
+
+        let mut stack: Vec<(&Object, usize, ImageAuditContext)> = vec![(root, 0, root_ctx)];
+        while let Some((node, depth, ctx)) = stack.pop() {
+            if depth > MAX_PAGE_TREE_DEPTH {
+                return Err(PdfAdapterError::SafetyLimit(format!(
+                    "PDF object nesting depth cap exceeded ({MAX_PAGE_TREE_DEPTH})"
+                )));
+            }
+            bump_ast_audit_nodes(&mut visited_nodes)?;
+            match node {
+                Object::Reference(target)
+                    if image_stream_ids.contains(target)
+                        && ctx != ImageAuditContext::SafeImageRef
+                        && unsafe_image_set.insert(*target) =>
+                {
+                    unsafe_image_ids.push(*target);
+                }
+                Object::Dictionary(dict) | Object::Stream(lopdf::Stream { dict, .. }) => {
+                    for (key, val) in dict.iter() {
+                        let child_ctx = match ctx {
+                            ImageAuditContext::XObjectMapDict => {
+                                if matches!(val, Object::Reference(_)) {
+                                    ImageAuditContext::SafeImageRef
+                                } else {
+                                    ImageAuditContext::Other
+                                }
+                            }
+                            ImageAuditContext::ResourcesDict => {
+                                if key == b"XObject" && matches!(val, Object::Dictionary(_)) {
+                                    ImageAuditContext::XObjectMapDict
+                                } else if key == b"Resources"
+                                    && matches!(val, Object::Dictionary(_))
+                                {
+                                    ImageAuditContext::ResourcesDict
+                                } else {
+                                    ImageAuditContext::Other
+                                }
+                            }
+                            ImageAuditContext::ImageStreamDict => match key.as_slice() {
+                                b"SMask" | b"Mask" if matches!(val, Object::Reference(_)) => {
+                                    ImageAuditContext::SafeImageRef
+                                }
+                                b"Alternates" if matches!(val, Object::Array(_)) => {
+                                    ImageAuditContext::AlternatesArray
+                                }
+                                b"Resources" if matches!(val, Object::Dictionary(_)) => {
+                                    ImageAuditContext::ResourcesDict
+                                }
+                                _ => ImageAuditContext::Other,
+                            },
+                            ImageAuditContext::AlternatesEntryDict => {
+                                if key == b"Image" && matches!(val, Object::Reference(_)) {
+                                    ImageAuditContext::SafeImageRef
+                                } else {
+                                    ImageAuditContext::Other
+                                }
+                            }
+                            ImageAuditContext::PageDict => match key.as_slice() {
+                                b"Thumb" if matches!(val, Object::Reference(_)) => {
+                                    ImageAuditContext::SafeImageRef
+                                }
+                                b"Resources" if matches!(val, Object::Dictionary(_)) => {
+                                    ImageAuditContext::ResourcesDict
+                                }
+                                _ => ImageAuditContext::Other,
+                            },
+                            ImageAuditContext::Other
+                            | ImageAuditContext::AlternatesArray
+                            | ImageAuditContext::SafeImageRef => {
+                                if key == b"Resources" && matches!(val, Object::Dictionary(_)) {
+                                    ImageAuditContext::ResourcesDict
+                                } else {
+                                    ImageAuditContext::Other
+                                }
+                            }
+                        };
+                        stack.push((val, depth + 1, child_ctx));
+                    }
+                }
+                Object::Array(items) => {
+                    for item in items {
+                        let item_ctx = if ctx == ImageAuditContext::AlternatesArray
+                            && matches!(item, Object::Dictionary(_))
+                        {
+                            ImageAuditContext::AlternatesEntryDict
+                        } else {
+                            ImageAuditContext::Other
+                        };
+                        stack.push((item, depth + 1, item_ctx));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    for (&id, obj) in &doc.objects {
+        scan_pass2(Some(id), obj)?;
+    }
+    scan_pass2(None, &trailer_obj)?;
+
+    let mut scratch = [0u8; 16 * 1024];
+    for &id in &unsafe_image_ids {
+        let Some(stream) = doc.objects.get(&id).and_then(|o| o.as_stream().ok()) else {
+            continue;
+        };
+        let remaining = MAX_TOTAL_DECODED_STREAM_BYTES.saturating_sub(*total_decoded_streams);
+        match classify_stream_filter(doc, &stream.dict) {
+            StreamFilterKind::None => {
+                *total_decoded_streams = total_decoded_streams.saturating_add(stream.content.len());
+                if *total_decoded_streams > MAX_TOTAL_DECODED_STREAM_BYTES {
+                    return Err(PdfAdapterError::SafetyLimit(format!(
+                        "PDF decoded stream byte cap exceeded ({MAX_TOTAL_DECODED_STREAM_BYTES} bytes)"
+                    )));
+                }
+            }
+            StreamFilterKind::SingleFlate => {
+                match bounded_zlib_count(&stream.content, remaining, &mut scratch) {
+                    Ok(expanded) => {
+                        *total_decoded_streams = total_decoded_streams.saturating_add(expanded);
+                    }
+                    Err(ZlibBoundError::CapExceeded(_)) => {
+                        return Err(PdfAdapterError::SafetyLimit(format!(
+                            "PDF decoded stream byte cap exceeded ({MAX_TOTAL_DECODED_STREAM_BYTES} bytes)"
+                        )));
+                    }
+                    Err(ZlibBoundError::InvalidStream) => {
+                        return Err(PdfAdapterError::SafetyLimit(
+                            "PDF stream labeled /Subtype /Image in non-image role failed bounded Flate verification"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            StreamFilterKind::UnsupportedOrChained => {
+                return Err(PdfAdapterError::SafetyLimit(
+                    "PDF stream labeled /Subtype /Image in non-image role uses an unverified filter pipeline"
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    for id in unsafe_image_ids {
+        image_stream_ids.remove(&id);
+    }
+    Ok(image_stream_ids)
+}
+
+/// Validates PNG/TIFF `/DecodeParms` predictor dimensions with overflow-safe arithmetic so
+/// downstream `lopdf::Stream::decompressed_content()` cannot overflow or allocate oversized
+/// predictor scratch row buffers on any non-exempt stream.
+fn verify_stream_decode_parms(doc: &Document, dict: &Dictionary) -> Result<(), PdfAdapterError> {
+    let Ok(raw_parms) = dict.get(b"DecodeParms") else {
+        return Ok(());
+    };
+    let resolved = doc
+        .dereference(raw_parms)
+        .map(|(_, obj)| obj)
+        .unwrap_or(raw_parms);
+
+    let check_one = |parm_dict: &Dictionary| -> Result<(), PdfAdapterError> {
+        let predictor = parse_pdf_int(doc, parm_dict, b"Predictor").unwrap_or(1);
+        if predictor <= 1 {
+            return Ok(());
+        }
+        let columns = parse_pdf_int(doc, parm_dict, b"Columns").unwrap_or(1);
+        let colors = parse_pdf_int(doc, parm_dict, b"Colors").unwrap_or(1);
+        let bpc = parse_pdf_int(doc, parm_dict, b"BitsPerComponent").unwrap_or(8);
+        if columns <= 0 || colors <= 0 || !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor specifies invalid dimensions".into(),
+            ));
+        }
+        let Ok(cols_u) = usize::try_from(columns) else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor /Columns overflows platform bounds".into(),
+            ));
+        };
+        let Ok(colors_u) = usize::try_from(colors) else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor /Colors overflows platform bounds".into(),
+            ));
+        };
+        let Ok(bpc_u) = usize::try_from(bpc) else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor /BitsPerComponent overflows platform bounds".into(),
+            ));
+        };
+        let Some(row_bits) = cols_u
+            .checked_mul(colors_u)
+            .and_then(|v| v.checked_mul(bpc_u))
+        else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor row size overflows arithmetic bounds".into(),
+            ));
+        };
+        let Some(packed_row_bytes) = row_bits.checked_add(7).map(|v| v / 8) else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor row byte size overflows arithmetic bounds".into(),
+            ));
+        };
+        let Some(unpacked_row_bytes) = cols_u.checked_mul(colors_u) else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor unpacked row size overflows arithmetic bounds".into(),
+            ));
+        };
+        let row_bytes = packed_row_bytes.max(unpacked_row_bytes);
+        let Some(scratch_rows) = row_bytes.checked_mul(2) else {
+            return Err(PdfAdapterError::SafetyLimit(
+                "PDF /DecodeParms predictor scratch buffer overflows arithmetic bounds".into(),
+            ));
+        };
+        if scratch_rows > MAX_SINGLE_OBJSTM_EXPANDED_BYTES {
+            return Err(PdfAdapterError::SafetyLimit(format!(
+                "PDF /DecodeParms predictor scratch size {scratch_rows} exceeds cap ({MAX_SINGLE_OBJSTM_EXPANDED_BYTES} bytes)"
+            )));
+        }
+        Ok(())
+    };
+
+    match resolved {
+        Object::Null => Ok(()),
+        Object::Dictionary(parm_dict) => check_one(parm_dict),
+        Object::Array(items) => {
+            for item in items {
+                let item_resolved = doc.dereference(item).map(|(_, obj)| obj).unwrap_or(item);
+                if let Object::Dictionary(parm_dict) = item_resolved {
+                    check_one(parm_dict)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Enforces `/DecodeParms` predictor scratch bounds on every non-exempt stream and charges
+/// repeated `/Contents` stream references per occurrence across all `/Page` objects so shared
+/// `/Contents` arrays cannot amplify downstream allocations beyond `MAX_TOTAL_DECODED_STREAM_BYTES`.
+fn verify_non_exempt_decode_parms_and_repeated_contents(
+    doc: &Document,
+    exempt_image_ids: &HashSet<ObjectId>,
+    base_decoded_streams: usize,
+) -> Result<(), PdfAdapterError> {
+    for (&id, obj) in &doc.objects {
+        if !exempt_image_ids.contains(&id)
+            && let Ok(stream) = obj.as_stream()
+        {
+            verify_stream_decode_parms(doc, &stream.dict)?;
+        }
+    }
+
+    // Count how many times each terminal stream `ObjectId` appears in `/Contents` across all
+    // `/Page` dicts, resolving indirect reference chains via `doc.dereference`.
+    let mut content_occurrences: HashMap<ObjectId, usize> = HashMap::new();
+    let mut visited_entries: usize = 0;
+    for obj in doc.objects.values() {
+        let Ok(dict) = obj.as_dict() else {
+            continue;
+        };
+        if dict.get_type().ok() != Some(b"Page") && !dict.has(b"Contents") {
+            continue;
+        }
+        let Ok(contents_obj) = dict.get(b"Contents") else {
+            continue;
+        };
+        let Ok((resolved_id, resolved_obj)) = doc.dereference(contents_obj) else {
+            continue;
+        };
+        match resolved_obj {
+            Object::Stream(_) => {
+                if let Some(stream_id) = resolved_id {
+                    *content_occurrences.entry(stream_id).or_insert(0) += 1;
+                }
+            }
+            Object::Array(items) => {
+                for item in items {
+                    bump_ast_audit_nodes(&mut visited_entries)?;
+                    if let Ok((Some(stream_id), Object::Stream(_))) = doc.dereference(item) {
+                        *content_occurrences.entry(stream_id).or_insert(0) += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Charge occurrence-weighted `/Contents` materialization:
+    // - For Flate streams (whose first copy was already accounted for in `base_decoded_streams`),
+    //   add `(count - 1) * expanded`.
+    // - For unfiltered streams (not counted in Flate preflight), add all `count * content.len()`.
+    let mut extra_materialized: usize = base_decoded_streams;
+    let mut scratch = [0u8; 16 * 1024];
+    for (id, count) in content_occurrences {
+        let Some(stream) = doc.objects.get(&id).and_then(|o| o.as_stream().ok()) else {
+            continue;
+        };
+        let (copies_to_charge, single_decoded) = match classify_stream_filter(doc, &stream.dict) {
+            StreamFilterKind::None => (count, stream.content.len()),
+            StreamFilterKind::SingleFlate => {
+                if count <= 1 {
+                    continue;
+                }
+                let extra_copies = count - 1;
+                let remaining = MAX_TOTAL_DECODED_STREAM_BYTES.saturating_sub(extra_materialized);
+                let per_copy_limit = remaining / extra_copies;
+                match bounded_zlib_count(&stream.content, per_copy_limit, &mut scratch) {
+                    Ok(expanded) => (extra_copies, expanded),
+                    Err(ZlibBoundError::CapExceeded(_)) => {
+                        return Err(PdfAdapterError::SafetyLimit(format!(
+                            "PDF repeated /Contents decoded stream byte cap exceeded ({MAX_TOTAL_DECODED_STREAM_BYTES} bytes)"
+                        )));
+                    }
+                    Err(ZlibBoundError::InvalidStream) => continue,
+                }
+            }
+            StreamFilterKind::UnsupportedOrChained => (count, stream.content.len()),
+        };
+        let Some(added) = single_decoded.checked_mul(copies_to_charge) else {
+            return Err(PdfAdapterError::SafetyLimit(format!(
+                "PDF repeated /Contents decoded stream byte cap exceeded ({MAX_TOTAL_DECODED_STREAM_BYTES} bytes)"
+            )));
+        };
+        extra_materialized = extra_materialized.saturating_add(added);
+        if extra_materialized > MAX_TOTAL_DECODED_STREAM_BYTES {
+            return Err(PdfAdapterError::SafetyLimit(format!(
+                "PDF repeated /Contents decoded stream byte cap exceeded ({MAX_TOTAL_DECODED_STREAM_BYTES} bytes)"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn walk_page_tree(
@@ -3475,5 +4482,379 @@ mod tests {
                 panic!("budget-clipped preview must not fall back to NeedsOcr")
             }
         }
+    }
+
+    #[test]
+    fn dict_is_top_level_image_xobject_matches_images_and_rejects_spoofing() {
+        // Standard RGB Image XObject, soft-mask Image without /Type, and equivalent #XX PDF names.
+        assert!(dict_is_top_level_image_xobject(
+            b"<< /Type /XObject /Subtype /Image /Width 2880 /Height 1620 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length 12345 >>"
+        ));
+        assert!(dict_is_top_level_image_xobject(
+            b"<< /Subtype /Image /Width 2880 /Height 1620 /ColorSpace [/Indexed /DeviceRGB 255 <001122>] /DecodeParms << /Predictor 15 /Columns 2880 >> /Filter /FlateDecode /Length 987 0 R >>"
+        ));
+        assert!(dict_is_top_level_image_xobject(
+            b"<< /Typ#65 /XObj#65ct /Sub#74ype /Im#61ge /Wi#64th 2880 /He#69ght 1620 /Filter /Flate#44ecode /Length 123 >>"
+        ));
+        assert!(dict_mentions_flate(b"<< /Filter /Flate#44ecode >>"));
+        assert!(dict_mentions_flate(b"<< /Filter [/Fl#61teDecode] >>"));
+        assert!(dict_mentions_flate(b"<< /Filter /F#6C >>"));
+
+        // Nested dictionary, value-position, Form, missing dimensions, and ObjStm/XRef spoofs must fail closed.
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Filter /FlateDecode /Length 100 /Meta << /Subtype /Image /Width 10 /Height 10 >> >>"
+        ));
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Filter /FlateDecode /Foo /Subtype /Image /Width 10 /Height 10 >>"
+        ));
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Type /XObject /Subtype /Form /Width 100 /Height 100 /Filter /FlateDecode /Length 50 >>"
+        ));
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Type /XObject /Subtype /Image /Filter /FlateDecode /Length 50 >>"
+        ));
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Type /Obj#53tm /N 1 /First 5 /Subtype /Image /Width 1 /Height 1 /Filter /FlateDecode /Length 50 >>"
+        ));
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Type /XRef /W [1 2 1] /Subtype /Image /Width 1 /Height 1 /Filter /FlateDecode /Length 50 >>"
+        ));
+        assert!(!dict_is_top_level_image_xobject(
+            b"<< /Subtype /Image /Width 1 /Height 1 /First 5 /Filter /FlateDecode /Length 50 >>"
+        ));
+        assert!(dict_has_type_name(
+            b"<< /Type /Obj#53tm /N 1 /First 5 >>",
+            b"ObjStm"
+        ));
+
+        // Malformed delimiter/unterminated/invalid-scalar tokenizer inputs must terminate immediately and fail closed.
+        for malformed in [
+            b"<< /Subtype /Image /Width 10] /Height 10 >>".as_slice(),
+            b"<< /Subtype /Image /Width ] /Height 10 >>",
+            b"<< /Subtype /Image /Width ) /Height 10 >>",
+            b"<< /Subtype /Image /Width > /Height 10 >>",
+            b"<< /Subtype /Image /Width { /Height 10 >>",
+            b"<< /Subtype /Image /Width } /Height 10 >>",
+            b"<< /Subtype /Image /Width 10(extra) /Height 10 >>",
+            b"<< /Subtype /Image /Width 10[1] /Height 10 >>",
+            b"<< /Subtype /Image /Width 1 2 3 4 /Height 10 >>",
+            b"<< /Subtype /Image /Width (unterminated /Height 10 >>",
+            b"<< /Subtype /Image /Width (trailing\\>>",
+            b"<< /Subtype /Image /Width <AABB /Height 10 >>",
+            b"<< /Subtype /Image /Width [1 2 /Height 10 >>",
+            b"<< /Subtype /Image /Width << /A 1 /Height 10 >>",
+            b"<< /Subtype /Image /Width /Height 10 >>",
+            b"<< /Subtype /Image /Width 10 /Height 10 /Extra foo >>",
+            b"<< /Subtype /Image /Width 10 /Height 10 /Extra 12abc >>",
+            b"<< /Subtype /Image /Width 10 /Height 10 /Extra 1 2 >>",
+            b"<< /Subtype /Image /Width 10 /Height 10 /Extra 0 0 R >>",
+            b"<< /Subtype /Image /Width true /Height 10 >>",
+            b"<< /Subtype /Image /Width 0 /Height 10 >>",
+        ] {
+            assert!(
+                !dict_is_top_level_image_xobject(malformed),
+                "malformed dict must not earn image exemption: {:?}",
+                String::from_utf8_lossy(malformed)
+            );
+        }
+
+        // ISO 32000-1 NUL whitespace, comments before `stream`, signed `+` dimensions, and `endobj` / `>>` inside literal strings must match cleanly.
+        assert!(dict_is_top_level_image_xobject(
+            b"<<\x00/Type\x00/XObject\x00/Subtype\x00/Image\x00/Width\x00+2880\x00/Height\x00+1620\x00/Filter\x00/FlateDecode\x00/Length\x00123\x00>>"
+        ));
+        let with_comment_and_string_delims =
+            b"10 0 obj\n<< /Type /XObject /Subtype /Image /Note (endobj a >> b << c) /Width +2880 /Height +1620 /Filter /FlateDecode /Length 12 >> % trailing comment\0\n";
+        let extracted = extract_preceding_dict(with_comment_and_string_delims).unwrap();
+        assert!(dict_is_top_level_image_xobject(extracted));
+    }
+
+    #[test]
+    fn preflight_and_structure_skip_image_xobjects_but_block_disguised_bombs() {
+        // Compress one 16 MiB zero chunk (~16 KiB compressed) so 18 copies expand to 288 MiB (> 256 MiB).
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![0u8; 1 << 20];
+        for _ in 0..16 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let compressed_16mib = encoder.finish().unwrap();
+
+        let finalize_pdf = |objects: Vec<Vec<u8>>| -> Vec<u8> {
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let mut offsets = Vec::with_capacity(objects.len());
+            for (idx, body) in objects.into_iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+                out.extend_from_slice(&body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = out.len();
+            out.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+            );
+            for off in &offsets {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    offsets.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        let make_image_bomb_obj = |payload: &[u8]| -> Vec<u8> {
+            let mut body = format!(
+                "<< /Type /XObject /Subtype /Image /Width 2880 /Height 1620 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                payload.len()
+            )
+            .into_bytes();
+            body.extend_from_slice(payload);
+            body.extend_from_slice(b"\nendstream");
+            body
+        };
+
+        // 1. Obfuscated /Type /Obj#53tm bomb masquerading as /Subtype /Image is rejected in preflight.
+        let mut enc17 = ZlibEncoder::new(Vec::new(), Compression::best());
+        for _ in 0..17 {
+            enc17.write_all(&chunk).unwrap();
+        }
+        let compressed_17mib = enc17.finish().unwrap();
+        let mut objstm_spoof = format!(
+            "%PDF-1.5\n1 0 obj\n<< /Type /Obj#53tm /N 1 /First 5 /Subtype /Image /Width 2880 /Height 1620 /Filter /Flate#44ecode /Length {} >>\nstream\n",
+            compressed_17mib.len()
+        )
+        .into_bytes();
+        objstm_spoof.extend_from_slice(&compressed_17mib);
+        objstm_spoof.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        assert!(matches!(
+            preflight_pdf_bounds(&objstm_spoof),
+            Err(PdfAdapterError::SafetyLimit(_))
+        ));
+
+        // 2. Non-image Flate streams (including escaped /Flate#44ecode) totaling 288 MiB fail in preflight.
+        let mut non_image_bomb = b"%PDF-1.7\n".to_vec();
+        for idx in 1..=18 {
+            non_image_bomb.extend_from_slice(
+                format!(
+                    "{idx} 0 obj\n<< /Filter /Flate#44ecode /Length {} >>\nstream\n",
+                    compressed_16mib.len()
+                )
+                .as_bytes(),
+            );
+            non_image_bomb.extend_from_slice(&compressed_16mib);
+            non_image_bomb.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        non_image_bomb.extend_from_slice(b"%%EOF\n");
+        let err = preflight_pdf_bounds(&non_image_bomb).unwrap_err();
+        assert!(
+            matches!(err, PdfAdapterError::SafetyLimit(ref m) if m.contains("PDF decoded stream byte cap exceeded")),
+            "expected decoded stream cap error, got {err:?}"
+        );
+
+        // 3. Disguised /Contents streams labeled /Subtype /Image totaling 288 MiB are caught post-load.
+        let content_refs: String = (4..=21)
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut contents_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            format!("<< /Type /Page /Parent 2 0 R /Contents [{content_refs}] >>").into_bytes(),
+        ];
+        for _ in 4..=21 {
+            contents_objs.push(make_image_bomb_obj(&compressed_16mib));
+        }
+        let disguised_contents = finalize_pdf(contents_objs);
+        assert_eq!(preflight_pdf_bounds(&disguised_contents).unwrap(), 0);
+        assert!(matches!(
+            analyze_pdf_structure(&disguised_contents),
+            Err(PdfAdapterError::SafetyLimit(ref m)) if m.contains("PDF decoded stream byte cap exceeded")
+        ));
+
+        // 4. Disguised /ToUnicode bombs on a DIVERGENT /Parent node (outside /Catalog -> /Pages -> /Kids)
+        // are caught post-load because whole-document role verification checks every indirect object.
+        let mut parent_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            // Page /Parent points to object 4 instead of 2!
+            b"<< /Type /Page /Parent 4 0 R >>".to_vec(),
+            // Divergent parent carries 18 fonts whose /ToUnicode streams spoof /Subtype /Image.
+            {
+                let font_entries: String = (5..=22)
+                    .map(|fid| {
+                        format!(
+                            "/F{fid} << /Type /Font /Subtype /Type1 /ToUnicode {} 0 R >>",
+                            fid + 18
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("<< /Type /Pages /Resources << /Font << {font_entries} >> >> >>")
+                    .into_bytes()
+            },
+        ];
+        // Filler objects 5..=22 so ToUnicode streams sit at 23..=40.
+        for _ in 5..=22 {
+            parent_objs.push(b"<< >>".to_vec());
+        }
+        for _ in 23..=40 {
+            parent_objs.push(make_image_bomb_obj(&compressed_16mib));
+        }
+        let divergent_parent_pdf = finalize_pdf(parent_objs);
+        assert!(matches!(
+            analyze_pdf_structure(&divergent_parent_pdf),
+            Err(PdfAdapterError::SafetyLimit(ref m)) if m.contains("PDF decoded stream byte cap exceeded")
+        ));
+
+        // 5. Disguised /ToUnicode bombs nested inside a 70-level-deep Form XObject chain (> MAX_PAGE_TREE_DEPTH)
+        // are STILL caught post-load with zero recursion depth cutoff.
+        let mut deep_form_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 4 0 R >> >> >>".to_vec(),
+        ];
+        let form_depth = MAX_PAGE_TREE_DEPTH + 6; // 70 nested Forms
+        let first_bomb_id = 4 + form_depth;
+        for level in 0..form_depth {
+            let obj_id = 4 + level;
+            if level + 1 < form_depth {
+                let next_id = obj_id + 1;
+                deep_form_objs.push(
+                    format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Fm {next_id} 0 R >> >> /Length 0 >>\nstream\n\nendstream"
+                    )
+                    .into_bytes(),
+                );
+            } else {
+                let font_entries: String = (0..18)
+                    .map(|k| {
+                        format!(
+                            "/F{k} << /Type /Font /Subtype /Type1 /ToUnicode {} 0 R >>",
+                            first_bomb_id + k
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                deep_form_objs.push(
+                    format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << {font_entries} >> >> /Length 0 >>\nstream\n\nendstream"
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+        for _ in 0..18 {
+            deep_form_objs.push(make_image_bomb_obj(&compressed_16mib));
+        }
+        let deep_form_pdf = finalize_pdf(deep_form_objs);
+        assert!(matches!(
+            analyze_pdf_structure(&deep_form_pdf),
+            Err(PdfAdapterError::SafetyLimit(ref m)) if m.contains("PDF decoded stream byte cap exceeded")
+        ));
+
+        // 6. Aliased dictionary referenced from BOTH /Resources /XObject AND /Resources /Font disqualifies exemption.
+        let alias_entries: String = (5..=22)
+            .map(|id| format!("/X{id} {id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut aliased_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject 4 0 R /Font 4 0 R >> >>".to_vec(),
+            format!("<< {alias_entries} >>").into_bytes(),
+        ];
+        for _ in 5..=22 {
+            aliased_objs.push(make_image_bomb_obj(&compressed_16mib));
+        }
+        let aliased_pdf = finalize_pdf(aliased_objs);
+        assert!(matches!(
+            analyze_pdf_structure(&aliased_pdf),
+            Err(PdfAdapterError::SafetyLimit(ref m)) if m.contains("PDF decoded stream byte cap exceeded")
+        ));
+
+        // 7. Disguised /Metadata stream with unverified filter (/LZWDecode) fails closed.
+        let meta_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+            b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /Filter /LZWDecode /Length 4 >>\nstream\n1234\nendstream".to_vec(),
+        ];
+        let unverified_filter_pdf = finalize_pdf(meta_objs);
+        assert!(matches!(
+            analyze_pdf_structure(&unverified_filter_pdf),
+            Err(PdfAdapterError::SafetyLimit(_))
+        ));
+
+        // 8. Repeated /Contents references amplifying one 16 MiB stream 18x (288 MiB > 256 MiB) fail safely.
+        let repeated_refs = std::iter::repeat_n("4 0 R", 18)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut repeated_stream = format!(
+            "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed_16mib.len()
+        )
+        .into_bytes();
+        repeated_stream.extend_from_slice(&compressed_16mib);
+        repeated_stream.extend_from_slice(b"\nendstream");
+        let repeated_contents_pdf = finalize_pdf(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            format!("<< /Type /Page /Parent 2 0 R /Contents [{repeated_refs}] >>").into_bytes(),
+            repeated_stream,
+        ]);
+        assert!(matches!(
+            analyze_pdf_structure(&repeated_contents_pdf),
+            Err(PdfAdapterError::SafetyLimit(ref m)) if m.contains("repeated /Contents")
+        ));
+
+        // 9. Oversized PNG /DecodeParms predictor dimensions on a non-exempt stream fail safely before lopdf decode.
+        let mut tiny_flate_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        tiny_flate_enc.write_all(b"BT ET").unwrap();
+        let tiny_flate = tiny_flate_enc.finish().unwrap();
+        let mut predictor_bomb = format!(
+            "<< /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 500000000 /Colors 4 /BitsPerComponent 8 >> /Length {} >>\nstream\n",
+            tiny_flate.len()
+        )
+        .into_bytes();
+        predictor_bomb.extend_from_slice(&tiny_flate);
+        predictor_bomb.extend_from_slice(b"\nendstream");
+        let predictor_bomb_pdf = finalize_pdf(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            predictor_bomb,
+        ]);
+        assert!(matches!(
+            analyze_pdf_structure(&predictor_bomb_pdf),
+            Err(PdfAdapterError::SafetyLimit(ref m)) if m.contains("/DecodeParms")
+        ));
+
+        // 10. Indirect /Alternates array and indirect entry dicts referencing >256 MiB images stay exempt.
+        let alt_array_entries: String = (6..=23)
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut indirect_alt_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 4 0 R >> >> >>".to_vec(),
+            b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Alternates 5 0 R /Length 100 >>\nstream\n0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\nendstream".to_vec(),
+            format!("[{alt_array_entries}]").into_bytes(),
+        ];
+        for idx in 0..18 {
+            indirect_alt_objs.push(
+                format!("<< /Image {} 0 R /DefaultForPrinting true >>", 24 + idx).into_bytes(),
+            );
+        }
+        for _ in 0..18 {
+            indirect_alt_objs.push(make_image_bomb_obj(&compressed_16mib));
+        }
+        let indirect_alt_pdf = finalize_pdf(indirect_alt_objs);
+        assert!(
+            analyze_pdf_structure(&indirect_alt_pdf).is_ok(),
+            "exclusive indirect /Alternates arrays and entry dicts must stay exempt"
+        );
     }
 }

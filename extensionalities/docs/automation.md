@@ -112,6 +112,7 @@ Artifact stems combine a sanitized source basename, a six-digit sequence, and a 
 - `unhashed` when hashing failed, was unavailable, or detected a source change.
 
 Files publish atomically with mode `0600` into a `0700` directory.
+Output directories reject symbolic-link components; on macOS, depth-0 root-owned OS aliases (`/var -> private/var` and `/tmp -> private/tmp`) step atomically through `/private/<name>` with `O_NOFOLLOW`, while all deeper or non-OS symlinks remain rejected.
 Existing files are never overwritten; collisions preserve old bytes and fail that record.
 
 ## Concurrency and backpressure
