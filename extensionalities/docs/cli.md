@@ -48,7 +48,7 @@ Downstream flags do not apply to `parse` or `screenshot`.
 | --- | --- |
 | `PATH` | File or directory to inspect. Required without `--batch`. |
 | `--batch` | Read one `{"id":...,"path":"..."}` JSON request per stdin line. Conflicts with `--pretty`, `--format`, and `--thumbnail`. |
-| `--output-dir DIR` | Save a content-free Markdown summary and a v3 JSON report per file. Never overwrites. |
+| `--output-dir DIR` | Save a content-free Markdown summary and a v3 JSON report per file atomically (`0600`) into a `0700` directory without overwriting. Rejects symbolic-link components; on macOS, depth-0 root-owned OS aliases (`/var -> private/var` and `/tmp -> private/tmp`) step atomically through `/private/<name>` with `O_NOFOLLOW`, while all deeper or non-OS symlinks remain rejected. |
 | `--recursive` | With a directory, recurse into same-mount real subdirectories. Links and other mounts are skipped. |
 | `--jobs N` | Concurrent worker limit from 1 to 32. Default 1. Shared file budget. |
 | `--thumbnail PATH` | Write one bounded thumbnail for eligible raster or embedded previews (no OCR; off by default). Valid PDFs and PDF-only iWork packages return `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched; use `glassbox screenshot`. |
@@ -99,7 +99,7 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `--thumbnail PATH` | Save a bounded thumbnail for eligible raster or embedded previews alongside extraction. Valid PDFs and PDF-only iWork packages return `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched; use `glassbox screenshot`. |
 | `--thumbnail-max-edge N` | Thumbnail edge cap in pixels. Default 320. Range 1–4096. |
 | `--packet` | Deprecated. Schema v3 `content.units` carries the extracted payload. |
-| `--output-dir DIR` | Save Markdown content (byte-for-byte identical to stdout `--format markdown`) and a v3 JSON report atomically (`0600`) without overwriting. Existing directories must have mode `0700` or stricter; missing directories are created with mode `0700`. |
+| `--output-dir DIR` | Save Markdown content (byte-for-byte identical to stdout `--format markdown`) and a v3 JSON report atomically (`0600`) without overwriting. Existing directories must have mode `0700` or stricter; missing directories are created with mode `0700`. Rejects symbolic-link components; on macOS, depth-0 root-owned OS aliases (`/var -> private/var` and `/tmp -> private/tmp`) step atomically through `/private/<name>` with `O_NOFOLLOW`, while all deeper or non-OS symlinks remain rejected. |
 | `--full-hash` | Stream full SHA-256 for embedded metadata even above 128 MiB. |
 | `--verbose` | Include reader and extraction `provenance` in v3 JSON reports. |
 | `--no-markers` | Suppress only generated `bodymatter:v1` comment lines from stdout Markdown and saved `.md` artifacts. Keeps anti-forgery escaping and rich Markdown formatting. |

@@ -158,6 +158,95 @@ fn classify_anchored_dir_open_error(
     }
 }
 
+/// Verifies whether a depth-0 root component and its `readlinkat` target match
+/// one of macOS's canonical Sealed System Volume root symlinks (`/var` ->
+/// `private/var` or `/tmp` -> `private/tmp`).
+///
+/// Accepts the single root-level component bytes and raw symlink target bytes.
+/// Returns `true` only for `var` -> `private/var` (or `/private/var`) and
+/// `tmp` -> `private/tmp` (or `/private/tmp`); all other names or targets
+/// return `false`. Performs no I/O.
+#[cfg(any(target_os = "macos", test))]
+fn is_verified_macos_root_symlink(component: &[u8], link_target: &[u8]) -> bool {
+    matches!(
+        (component, link_target),
+        (b"var", b"private/var" | b"/private/var") | (b"tmp", b"private/tmp" | b"/private/tmp")
+    )
+}
+
+/// Resolves macOS's immutable OS root symlinks (`/var -> private/var` and
+/// `/tmp -> private/tmp`) via anchored `O_NOFOLLOW` descriptor steps from `/`.
+///
+/// Accepts the anchored `/` descriptor, the first normal component bytes, and
+/// its NUL-terminated C string. Verifies via `fstatat(AT_SYMLINK_NOFOLLOW)`
+/// that the entry is a root-owned (`st_uid == 0`) symbolic link and via
+/// `readlinkat` that its target matches [`is_verified_macos_root_symlink`],
+/// then walks `private` and `name` using [`open_dir_at`] (`O_NOFOLLOW`).
+/// Returns `Ok(Some(handle))` on a verified OS root symlink, `Ok(None)` for
+/// any non-matching or non-root symlink (so the caller reports the standard
+/// symlink rejection), or an OS error if opening `/private/<name>` fails.
+#[cfg(target_os = "macos")]
+fn try_open_macos_root_symlink(
+    root_fd: i32,
+    part: &[u8],
+    name: &std::ffi::CStr,
+) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+
+    if !matches!(part, b"var" | b"tmp") {
+        return Ok(None);
+    }
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: root_fd is an open `/` directory descriptor, name is
+    // NUL-terminated, and st is a valid writable libc::stat pointer.
+    let stat_rc = unsafe {
+        libc::fstatat(
+            root_fd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc != 0 {
+        return Ok(None);
+    }
+    // SAFETY: fstatat returned 0, so st is initialized.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK || st.st_uid != 0 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; 64];
+    // SAFETY: root_fd is an open `/` descriptor, name is NUL-terminated,
+    // and buf is a valid writable byte buffer of length 64.
+    let len = unsafe {
+        libc::readlinkat(
+            root_fd,
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if len <= 0 || (len as usize) >= buf.len() {
+        return Ok(None);
+    }
+    if !is_verified_macos_root_symlink(part, &buf[..len as usize]) {
+        return Ok(None);
+    }
+    let private_name =
+        std::ffi::CStr::from_bytes_with_nul(b"private\0").expect("static name has NUL");
+    let private_dir = match open_dir_at(root_fd, private_name) {
+        Ok(handle) => handle,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let target_dir = match open_dir_at(private_dir.as_raw_fd(), name) {
+        Ok(handle) => handle,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(target_dir))
+}
+
 /// Walks an absolute normalized directory path from `/` using anchored descriptors, creating missing components `0700`.
 ///
 /// Accepts an absolute lexically normalized directory path and
@@ -167,7 +256,10 @@ fn classify_anchored_dir_open_error(
 /// remain permitted). Returns the owned anchored `File` descriptor of the
 /// final directory so callers never re-open the directory by path. Rejects
 /// non-absolute or unnormalized paths, NUL bytes, symbolic-link components
-/// (`ELOOP`), and non-directory components (`ENOTDIR`) with `InvalidInput`;
+/// (`ELOOP`), and non-directory components (`ENOTDIR`) with `InvalidInput`
+/// (on macOS, depth-0 root-owned OS symlinks `/var -> private/var` and
+/// `/tmp -> private/tmp` step atomically through `/private/<name>` with
+/// `O_NOFOLLOW`, while all deeper or non-OS symlinks remain strictly rejected);
 /// creates missing components via `mkdirat(..., 0o700)` plus `fchmod(..., 0o700)`
 /// (tolerating concurrent `EEXIST` directory creators while rejecting race-window
 /// symlinks/files); rejects non-private final directories with `PermissionDenied`
@@ -201,6 +293,8 @@ fn open_anchored_directory(
     // SAFETY: this function owns the newly returned unique root descriptor.
     let mut current = unsafe { std::fs::File::from_raw_fd(root_fd) };
     let mut walked = PathBuf::from("/");
+    #[cfg(target_os = "macos")]
+    let mut at_root = true;
 
     for component in path.components() {
         match component {
@@ -261,6 +355,24 @@ fn open_anchored_directory(
                         }
                         handle
                     }
+                    #[cfg(target_os = "macos")]
+                    Err(error) if at_root && error.raw_os_error() == Some(libc::ELOOP) => {
+                        match try_open_macos_root_symlink(
+                            current.as_raw_fd(),
+                            part.as_bytes(),
+                            &name,
+                        )? {
+                            Some(handle) => handle,
+                            None => {
+                                return Err(classify_anchored_dir_open_error(
+                                    current.as_raw_fd(),
+                                    &name,
+                                    &walked,
+                                    error,
+                                ));
+                            }
+                        }
+                    }
                     Err(error) => {
                         return Err(classify_anchored_dir_open_error(
                             current.as_raw_fd(),
@@ -270,6 +382,10 @@ fn open_anchored_directory(
                         ));
                     }
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    at_root = false;
+                }
                 current = next;
             }
         }
@@ -3954,5 +4070,154 @@ mod tests {
         assert_eq!(saved_json["pages_needing_ocr"], serde_json::json!([4]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Resolves a writable `/var`-prefixed staging parent for macOS alias testing, rewriting only
+    /// `/private/var/...` to `/var/...` and falling back to `/var/tmp` for non-`/var` `TMPDIR` values
+    /// such as `/private/tmp`.
+    fn macos_var_alias_parent(raw_temp_dir: &Path) -> PathBuf {
+        if raw_temp_dir.starts_with("/var") {
+            raw_temp_dir.to_path_buf()
+        } else if let Ok(stripped) = raw_temp_dir.strip_prefix("/private/var") {
+            PathBuf::from("/var").join(stripped)
+        } else {
+            PathBuf::from("/var/tmp")
+        }
+    }
+
+    /// Checks that the macOS root-symlink verifier and `/var` staging-parent selector behave cleanly.
+    #[test]
+    fn macos_root_symlink_matcher_accepts_only_canonical_var_and_tmp_targets() {
+        assert!(is_verified_macos_root_symlink(b"var", b"private/var"));
+        assert!(is_verified_macos_root_symlink(b"var", b"/private/var"));
+        assert!(is_verified_macos_root_symlink(b"tmp", b"private/tmp"));
+        assert!(is_verified_macos_root_symlink(b"tmp", b"/private/tmp"));
+
+        for (component, target) in [
+            (b"etc".as_slice(), b"private/etc".as_slice()),
+            (b"var", b"private/tmp"),
+            (b"tmp", b"private/var"),
+            (b"var", b"../private/var"),
+            (b"var", b"private/var/folders"),
+            (b"tmp", b"tmp"),
+            (b"Users", b"private/var"),
+            (b"", b"private/var"),
+            (b"var", b""),
+        ] {
+            assert!(
+                !is_verified_macos_root_symlink(component, target),
+                "unexpectedly accepted {:?} -> {:?}",
+                String::from_utf8_lossy(component),
+                String::from_utf8_lossy(target)
+            );
+        }
+
+        assert_eq!(
+            macos_var_alias_parent(Path::new("/var/folders/xx/T")),
+            PathBuf::from("/var/folders/xx/T")
+        );
+        assert_eq!(
+            macos_var_alias_parent(Path::new("/private/var/folders/xx/T")),
+            PathBuf::from("/var/folders/xx/T")
+        );
+        assert_eq!(
+            macos_var_alias_parent(Path::new("/private/tmp")),
+            PathBuf::from("/var/tmp")
+        );
+        assert_eq!(
+            macos_var_alias_parent(Path::new("/tmp")),
+            PathBuf::from("/var/tmp")
+        );
+        assert_eq!(
+            macos_var_alias_parent(Path::new("/custom/tmpdir")),
+            PathBuf::from("/var/tmp")
+        );
+    }
+
+    /// On macOS, verifies both `/tmp` and `/var` OS root aliases succeed for private staging,
+    /// single-file publication, `StagedWriter`, and full extraction bundle publication while
+    /// deeper user symlinks under each alias remain strictly rejected.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_anchored_directory_walk_allows_os_root_symlinks_and_rejects_deeper_symlinks() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the UNIX epoch")
+            .as_nanos();
+        let pid = std::process::id();
+
+        let tmp_base = PathBuf::from("/tmp").join(format!("glassbox-macos-tmp-{pid}-{stamp}"));
+        let var_parent = macos_var_alias_parent(&std::env::temp_dir());
+        assert!(
+            var_parent.starts_with("/var"),
+            "expected macOS /var alias parent, got {}",
+            var_parent.display()
+        );
+        let var_base = var_parent.join(format!("glassbox-macos-var-{pid}-{stamp}"));
+
+        for (label, base) in [("tmp", tmp_base), ("var", var_base)] {
+            prepare_directory(&base)
+                .unwrap_or_else(|e| panic!("private dir under /{label} should succeed: {e}"));
+
+            let single_out = base.join("report.txt");
+            publish_single_file(&single_out, b"ok").unwrap_or_else(|e| {
+                panic!("publish_single_file under /{label} should succeed: {e}")
+            });
+            assert_eq!(std::fs::read(&single_out).unwrap(), b"ok");
+
+            let mut staged = StagedWriter::create(&base, "staged.txt")
+                .unwrap_or_else(|e| panic!("StagedWriter::create under /{label} failed: {e}"));
+            staged.write_all(b"streamed").unwrap();
+            let staged_path = staged.publish().unwrap();
+            assert_eq!(std::fs::read(&staged_path).unwrap(), b"streamed");
+
+            let bundle_dir = base.join("bundle");
+            let mut report = ExtractReport {
+                status: OperationStatus::Complete,
+                completeness: Completeness::Exact,
+                ..ExtractReport::default()
+            };
+            report.metadata.identity.path = PathBuf::from(format!("/{label}/sample.pdf"));
+            report.metadata.format.bucket = "pdf".to_owned();
+            report.metadata.status = OperationStatus::Complete;
+            let mut output = ExtractionOutput::from_report(report);
+            let rendered = persist_extract_output(&mut output, &bundle_dir, 1, false, true, true);
+            let md_artifact = output
+                .report
+                .metadata
+                .artifacts
+                .iter()
+                .find(|a| a.kind == ArtifactKind::MarkdownContent)
+                .unwrap_or_else(|| panic!("missing markdown artifact under /{label}"));
+            let json_artifact = output
+                .report
+                .metadata
+                .artifacts
+                .iter()
+                .find(|a| a.kind == ArtifactKind::ExtractionJson)
+                .unwrap_or_else(|| panic!("missing json artifact under /{label}"));
+            assert!(md_artifact.path.starts_with(&bundle_dir));
+            assert!(json_artifact.path.starts_with(&bundle_dir));
+            assert_eq!(
+                std::fs::read_to_string(&md_artifact.path).unwrap(),
+                rendered
+            );
+            assert!(json_artifact.path.is_file());
+
+            let real_target = base.join("real");
+            prepare_directory(&real_target).expect("nested private dir created");
+            let user_link = base.join("user-link");
+            std::os::unix::fs::symlink(&real_target, &user_link).expect("user symlink created");
+            let err = prepare_directory(&user_link.join("sub"))
+                .expect_err("user symlink below OS alias must still be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string()
+                    .contains("symbolic-link output component rejected"),
+                "unexpected error under /{label}: {err}"
+            );
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

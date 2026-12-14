@@ -1845,3 +1845,385 @@ fn pdf_page_labels_strict_encoding_rejects_incomplete_utf16be_invalid_utf8_and_u
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Regression test for slide-deck PDFs whose FlateDecode `/Subtype /Image` and attached `/SMask`
+/// XObjects expand past the 256 MiB decoded-stream budget alongside clean digital text.
+///
+/// Covers:
+/// 1. Exact 2880x1620 8-bit `DeviceRGB` images (13,996,800 decoded bytes/slide × 20 = 279,936,000
+///    bytes > 256 MiB) with canonical PDF names.
+/// 2. Equivalent ISO 32000-1 `#XX`-escaped PDF names (`/Typ#65 /XObj#65ct /Sub#74ype /Im#61ge
+///    /Wi#64th /He#69ght`) with the same exact RGB payloads.
+/// 3. Attached `/SMask` soft-mask XObjects (4096x3584 8-bit `DeviceGray` = 14,680,064 decoded
+///    mask bytes/slide × 20 = 293,601,280 mask bytes alone > 256 MiB, alongside exact 4096x3584
+///    `DeviceRGB` images).
+/// 4. Native file and portable byte `inspect`, full `extract`, and range `extract --pages 1-5`
+///    asserting `Complete`, `Exact`, and selected text on every unit.
+/// 5. Disguised `/Contents` decompression bomb labeled `/Subtype /Image` still failing safely.
+#[test]
+fn pdf_high_compression_slide_deck_image_xobjects_exceeding_256mib_extract_cleanly() {
+    let dir = scratch("slide-deck-image-cap");
+
+    let compress_zeros = |exact_bytes: usize| -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![0u8; 1 << 20];
+        let mut remaining = exact_bytes;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            encoder.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+        encoder.finish().unwrap()
+    };
+
+    // Exact sample sizes for 8-bit images with no predictor:
+    // - 2880x1620 DeviceRGB = 13,996,800 bytes (x20 = 279,936,000 > 268,435,456)
+    // - 4096x3584 DeviceGray SMask = 14,680,064 bytes (x20 = 293,601,280 > 268,435,456 independently)
+    // - 4096x3584 DeviceRGB = 44,040,192 bytes (x20 = 880,803,840)
+    let rgb_2880_1620 = compress_zeros(2880 * 1620 * 3);
+    let mask_4096_3584 = compress_zeros(4096 * 3584);
+    let rgb_4096_3584 = compress_zeros(4096 * 3584 * 3);
+
+    let page_count = 20usize;
+    let build_slide_deck = |escaped_names: bool,
+                            with_large_smask: bool,
+                            nul_whitespace: bool|
+     -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets: Vec<usize> = Vec::new();
+        let mut push_obj = |body: &[u8]| -> usize {
+            offsets.push(pdf.len());
+            let id = offsets.len();
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+            id
+        };
+
+        let stride = if with_large_smask { 4 } else { 3 };
+        let font_id = 3usize;
+        let first_page_id = 4usize;
+        let kid_refs: String = (0..page_count)
+            .map(|i| format!("{} 0 R", first_page_id + i * stride))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert_eq!(push_obj(b"<< /Type /Catalog /Pages 2 0 R >>"), 1);
+        assert_eq!(
+            push_obj(
+                format!(
+                    "<< /Type /Pages /Kids [{kid_refs}] /Count {page_count} /MediaBox [0 0 960 540] >>"
+                )
+                .as_bytes(),
+            ),
+            2
+        );
+        assert_eq!(
+            push_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            font_id
+        );
+
+        let (width, height, rgb_payload) = if with_large_smask {
+            (4096usize, 3584usize, &rgb_4096_3584)
+        } else {
+            (2880usize, 1620usize, &rgb_2880_1620)
+        };
+
+        for slide in 1..=page_count {
+            let page_id = first_page_id + (slide - 1) * stride;
+            let content_id = page_id + 1;
+            let image_id = page_id + 2;
+            let mask_id = page_id + 3;
+
+            assert_eq!(
+                push_obj(
+                    format!(
+                        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 {font_id} 0 R >> /XObject << /Im1 {image_id} 0 R >> >> /Contents {content_id} 0 R >>"
+                    )
+                    .as_bytes(),
+                ),
+                page_id
+            );
+
+            let content_stream = format!(
+                "q 960 0 0 540 0 0 cm /Im1 Do Q\n\
+                 BT /F1 24 Tf 72 460 Td (Slide {slide:02} marketing strategy deck text) Tj \
+                 0 -36 Td /F1 14 Tf (Quarterly pipeline growth and customer acquisition milestones) Tj \
+                 0 -24 Td (Target audience channels, conversion metrics, and regional rollout) Tj ET\n"
+            );
+            assert_eq!(
+                push_obj(
+                    format!(
+                        "<< /Length {} >>\nstream\n{}\nendstream",
+                        content_stream.len(),
+                        content_stream
+                    )
+                    .as_bytes(),
+                ),
+                content_id
+            );
+
+            let smask_entry = if with_large_smask {
+                format!(" /SMask {mask_id} 0 R")
+            } else {
+                String::new()
+            };
+            let img_header = if nul_whitespace {
+                format!(
+                    "<<\x00/Type\x00/XObject\x00/Subtype\x00/Image\x00/Width\x00{width}\x00/Height\x00{height}\x00/ColorSpace\x00/DeviceRGB\x00/BitsPerComponent\x008{smask_entry}\x00/Filter\x00/FlateDecode\x00/Length\x00{}\x00>> % raster\nstream\n",
+                    rgb_payload.len()
+                )
+            } else if escaped_names {
+                format!(
+                    "<< /Typ#65 /XObj#65ct /Sub#74ype /Im#61ge /Wi#64th {width} /He#69ght {height} /ColorSpace /DeviceRGB /BitsPerComponent 8{smask_entry} /Filter /Flate#44ecode /Length {} >>\nstream\n",
+                    rgb_payload.len()
+                )
+            } else {
+                format!(
+                    "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8{smask_entry} /Filter /FlateDecode /Length {} >>\nstream\n",
+                    rgb_payload.len()
+                )
+            };
+            let mut img_obj = img_header.into_bytes();
+            img_obj.extend_from_slice(rgb_payload);
+            img_obj.extend_from_slice(b"\nendstream");
+            assert_eq!(push_obj(&img_obj), image_id);
+
+            if with_large_smask {
+                let mut mask_obj = format!(
+                    "<< /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                    mask_4096_3584.len()
+                )
+                .into_bytes();
+                mask_obj.extend_from_slice(&mask_4096_3584);
+                mask_obj.extend_from_slice(b"\nendstream");
+                assert_eq!(push_obj(&mask_obj), mask_id);
+            }
+        }
+
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    };
+
+    for (label, escaped_names, with_large_smask, nul_whitespace) in [
+        ("canonical_2880x1620_rgb", false, false, false),
+        ("escaped_names_2880x1620_rgb", true, false, false),
+        ("nul_whitespace_2880x1620_rgb", false, false, true),
+        ("attached_smask_over_256mib", false, true, false),
+    ] {
+        let pdf = build_slide_deck(escaped_names, with_large_smask, nul_whitespace);
+        let deck_path = dir.join(format!("{label}.pdf"));
+        std::fs::write(&deck_path, &pdf).unwrap();
+
+        // 1. Metadata-only inspect (native + bytes) succeeds with exact 20-page count and no cap error.
+        for (transport, meta_report) in [
+            (
+                "native",
+                inspect(&deck_path, &MetadataInspectOptions::default()),
+            ),
+            (
+                "bytes",
+                inspect_bytes(
+                    &pdf,
+                    &format!("{label}.pdf"),
+                    &ByteInspectOptions::default(),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                meta_report.metadata.status,
+                OperationStatus::Complete,
+                "{label}/{transport} diagnostics: {:?}",
+                meta_report.metadata.diagnostics
+            );
+            assert!(
+                !meta_report
+                    .metadata
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "metadata_cap_exceeded" || d.code == "pdf_safety_limit"),
+                "{label}/{transport} unexpected cap diagnostic: {:?}",
+                meta_report.metadata.diagnostics
+            );
+            assert_eq!(
+                meta_report.metadata.native_page_signals.len(),
+                page_count,
+                "{label}/{transport}"
+            );
+        }
+
+        // 2. Full extract (native + bytes) returns Complete, Exact, 20/20 pages with all slide text.
+        for (transport, ext) in [
+            (
+                "native",
+                extract_output(&deck_path, &ExtractOptions::default()),
+            ),
+            (
+                "bytes",
+                extract_bytes(
+                    &pdf,
+                    &format!("{label}.pdf"),
+                    &ByteExtractOptions::default(),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                ext.report.status,
+                OperationStatus::Complete,
+                "{label}/{transport} diagnostics: {:?}, meta: {:?}",
+                ext.report.diagnostics,
+                ext.report.metadata.diagnostics
+            );
+            assert_eq!(
+                ext.report.completeness,
+                Completeness::Exact,
+                "{label}/{transport}"
+            );
+            assert_eq!(
+                ext.report.content.units.len(),
+                page_count,
+                "{label}/{transport}"
+            );
+            for slide in 1..=page_count {
+                let unit = &ext.report.content.units[slide - 1];
+                assert_eq!(unit.unit_index, slide as u64, "{label}/{transport}");
+                assert!(
+                    unit.text
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(&format!("Slide {slide:02} marketing strategy deck text")),
+                    "{label}/{transport} missing slide {slide} text: {:?}",
+                    unit.text
+                );
+            }
+        }
+
+        // 3. Range-scoped extract (--pages 1-5) across BOTH native and bytes asserts every selected unit.
+        let range_selection = NativeSelection::Ranges {
+            ranges: vec![NativeRange { start: 1, end: 5 }],
+        };
+        let native_ranged = extract(
+            &deck_path,
+            &ExtractOptions {
+                selection: range_selection.clone(),
+                ..ExtractOptions::default()
+            },
+        );
+        let bytes_ranged = extract_bytes(
+            &pdf,
+            &format!("{label}.pdf"),
+            &ByteExtractOptions {
+                selection: range_selection,
+                ..ByteExtractOptions::default()
+            },
+        )
+        .report;
+        for (transport, ranged) in [("native", native_ranged), ("bytes", bytes_ranged)] {
+            assert_eq!(
+                ranged.status,
+                OperationStatus::Complete,
+                "{label}/{transport} ranged diagnostics: {:?}",
+                ranged.diagnostics
+            );
+            assert_eq!(
+                ranged.completeness,
+                Completeness::Partial,
+                "{label}/{transport} ranged completeness reflects omitted pages"
+            );
+            assert_eq!(ranged.content.units.len(), 5, "{label}/{transport}");
+            for slide in 1..=5 {
+                let unit = &ranged.content.units[slide - 1];
+                assert_eq!(unit.unit_index, slide as u64, "{label}/{transport}");
+                assert_eq!(
+                    unit.completeness,
+                    Completeness::Exact,
+                    "{label}/{transport} ranged unit {slide} completeness"
+                );
+                assert!(
+                    unit.text
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains(&format!("Slide {slide:02} marketing strategy deck text")),
+                    "{label}/{transport} missing ranged slide {slide} text: {:?}",
+                    unit.text
+                );
+            }
+        }
+    }
+
+    // 4. Disguised /Contents decompression bomb labeled /Subtype /Image still fails safely.
+    let mut bomb_pdf = b"%PDF-1.7\n".to_vec();
+    let mut bomb_offsets = Vec::new();
+    bomb_offsets.push(bomb_pdf.len());
+    bomb_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    bomb_offsets.push(bomb_pdf.len());
+    bomb_pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>\nendobj\n",
+    );
+    let bomb_refs: String = (4..=23)
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    bomb_offsets.push(bomb_pdf.len());
+    bomb_pdf.extend_from_slice(
+        format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents [{bomb_refs}] >>\nendobj\n")
+            .as_bytes(),
+    );
+    for id in 4..=23 {
+        bomb_offsets.push(bomb_pdf.len());
+        bomb_pdf.extend_from_slice(
+            format!(
+                "{id} 0 obj\n<< /Type /XObject /Subtype /Image /Width 2880 /Height 1620 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                rgb_2880_1620.len()
+            )
+            .as_bytes(),
+        );
+        bomb_pdf.extend_from_slice(&rgb_2880_1620);
+        bomb_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    let bomb_xref = bomb_pdf.len();
+    bomb_pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", bomb_offsets.len() + 1).as_bytes(),
+    );
+    for off in &bomb_offsets {
+        bomb_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    bomb_pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{bomb_xref}\n%%EOF\n",
+            bomb_offsets.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let bomb_extract = extract_bytes(
+        &bomb_pdf,
+        "disguised_contents_bomb.pdf",
+        &ByteExtractOptions::default(),
+    );
+    assert!(bomb_extract.report.content.units.is_empty());
+    assert!(
+        bomb_extract
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "pdf_safety_limit"),
+        "expected pdf_safety_limit for disguised /Contents bomb, got {:?}",
+        bomb_extract.report.diagnostics
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

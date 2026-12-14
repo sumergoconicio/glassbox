@@ -89,7 +89,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 331,
+          "line": 332,
           "path": "extensionalities/docs/automation.md"
         },
         {
@@ -143,7 +143,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 333,
+          "line": 334,
           "path": "extensionalities/docs/automation.md"
         },
         {
@@ -213,7 +213,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 333,
+          "line": 334,
           "path": "extensionalities/docs/automation.md"
         },
         {
@@ -299,7 +299,7 @@
       ],
       "extensionalities/docs/installation.md#build": [
         {
-          "line": 214,
+          "line": 215,
           "path": "extensionalities/docs/automation.md"
         }
       ],
@@ -321,7 +321,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 334,
+          "line": 335,
           "path": "extensionalities/docs/automation.md"
         },
         {
@@ -351,7 +351,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 332,
+          "line": 333,
           "path": "extensionalities/docs/automation.md"
         },
         {
@@ -395,7 +395,7 @@
       ],
       "extensionalities/docs/reports.md#projectionreport-json-schema_version-1": [
         {
-          "line": 158,
+          "line": 159,
           "path": "extensionalities/docs/automation.md"
         }
       ]
@@ -575,7 +575,7 @@
         "anchors": [
           {
             "anchor": "automation-and-directory-inventories",
-            "end_line": 334,
+            "end_line": 335,
             "parent": null,
             "start_line": 11,
             "title": "Automation and directory inventories"
@@ -596,97 +596,97 @@
           },
           {
             "anchor": "save-artifacts",
-            "end_line": 116,
+            "end_line": 117,
             "parent": "automation-and-directory-inventories",
             "start_line": 102,
             "title": "Save artifacts"
           },
           {
             "anchor": "concurrency-and-backpressure",
-            "end_line": 128,
+            "end_line": 129,
             "parent": "automation-and-directory-inventories",
-            "start_line": 117,
+            "start_line": 118,
             "title": "Concurrency and backpressure"
           },
           {
             "anchor": "exit-codes",
-            "end_line": 140,
+            "end_line": 141,
             "parent": "automation-and-directory-inventories",
-            "start_line": 129,
+            "start_line": 130,
             "title": "Exit codes"
           },
           {
             "anchor": "offline-and-ci-model-fit-checks-calc-modelfit",
-            "end_line": 180,
+            "end_line": 181,
             "parent": "automation-and-directory-inventories",
-            "start_line": 141,
+            "start_line": 142,
             "title": "Offline and CI model-fit checks (calc modelfit)"
           },
           {
             "anchor": "origin-restricted-hugging-face-authentication",
-            "end_line": 170,
+            "end_line": 171,
             "parent": "offline-and-ci-model-fit-checks-calc-modelfit",
-            "start_line": 162,
+            "start_line": 163,
             "title": "Origin-restricted Hugging Face authentication"
           },
           {
             "anchor": "scripted-exit-code-handling-calc-modelfit",
-            "end_line": 180,
+            "end_line": 181,
             "parent": "offline-and-ci-model-fit-checks-calc-modelfit",
-            "start_line": 171,
+            "start_line": 172,
             "title": "Scripted exit-code handling (calc modelfit)"
           },
           {
             "anchor": "continuous-integration",
-            "end_line": 211,
+            "end_line": 212,
             "parent": "automation-and-directory-inventories",
-            "start_line": 181,
+            "start_line": 182,
             "title": "Continuous integration"
           },
           {
             "anchor": "local-build-cleanup",
-            "end_line": 226,
+            "end_line": 227,
             "parent": "automation-and-directory-inventories",
-            "start_line": 212,
+            "start_line": 213,
             "title": "Local build cleanup"
           },
           {
             "anchor": "branch-and-merge-policy",
-            "end_line": 240,
+            "end_line": 241,
             "parent": "automation-and-directory-inventories",
-            "start_line": 227,
+            "start_line": 228,
             "title": "Branch and merge policy"
           },
           {
             "anchor": "weekly-upstream-synchronization",
-            "end_line": 261,
+            "end_line": 262,
             "parent": "automation-and-directory-inventories",
-            "start_line": 241,
+            "start_line": 242,
             "title": "Weekly upstream synchronization"
           },
           {
             "anchor": "one-time-activation-checklist",
-            "end_line": 284,
+            "end_line": 285,
             "parent": "automation-and-directory-inventories",
-            "start_line": 262,
+            "start_line": 263,
             "title": "One-time activation checklist"
           },
           {
             "anchor": "drive-glassbox-from-python",
-            "end_line": 328,
+            "end_line": 329,
             "parent": "automation-and-directory-inventories",
-            "start_line": 285,
+            "start_line": 286,
             "title": "Drive Glassbox from Python"
           },
           {
             "anchor": "where-to-go-next",
-            "end_line": 334,
+            "end_line": 335,
             "parent": "automation-and-directory-inventories",
-            "start_line": 329,
+            "start_line": 330,
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "d84de33fd6525260900dd5bef47014b5f13f43e3b9daa7387c056b40d886d94b",
+        "body_sha256": "d417e5da97c0c9d2c50f02522fa2021092fcbc730db4e690892ba33245064438",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -703,18 +703,18 @@
           "dircompanioncache",
           "command",
           "scoped",
-          "directories",
           "optional",
           "duplicated",
-          "carrying"
+          "carrying",
+          "ordinals"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "d5d1d6d9f1d1275d8bffe7aaf9ea1cfcfc5969cffdc75b92bf436fb9f6d321f6",
-        "size": 19859,
+        "sha256": "ccd3d0ea0429b98a3cb535f487bac8dddc6a8ab68f4dc81a836e8cc0116023c5",
+        "size": 20115,
         "snippet": "Glassbox supports three scripted flows: JSONL batch mode, directory inventory, and offline `calc modelfit` checks.",
         "systems": [],
         "tags": [
@@ -826,7 +826,7 @@
             "title": "Migrations"
           }
         ],
-        "body_sha256": "47bca321e28b9421e1fbaff2ac388ce546eaf5cc9b433a16a0a563e17d9f1981",
+        "body_sha256": "b1e07d6279baa519daa423b916ace122d4afb4cafabf8aa007af9cfc251398a4",
         "body_start_line": 8,
         "canonical_tags": [],
         "classification": {},
@@ -853,8 +853,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "88f6cf31e66df33fda81ea876f8ae0a4570a141cc2625c1c9946f2aefd9bf46c",
-        "size": 28453,
+        "sha256": "e14a50b0caeb12bb0aff938d58df56e2152453a4f279cc89dc74dee3a1cfda03",
+        "size": 28975,
         "snippet": "`glassbox` is one executable with six top-level commands.",
         "systems": [],
         "tags": [
@@ -1057,7 +1057,7 @@
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "682155ddaeace5b67b5650cca3c9dbbb2080af57a8715551ddae7b14cc7032a7",
+        "body_sha256": "70dd5457f8b1af2210271e82833c808aa138f1b9a840b22c9bced6efc513703f",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1072,8 +1072,8 @@
           "extraction",
           "anydoc",
           "mit",
-          "synchronized",
           "libreoffice",
+          "synchronized",
           "github",
           "flavored",
           "opendocument",
@@ -1084,8 +1084,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "57eb65f0f23831ace0418d406403fa6e152712ab1033a822b5fd357de069efe3",
-        "size": 26829,
+        "sha256": "ab451e95e92988349617c36335ed9c3eb6ebd1759a3a0b62c3e0c4a2ab39c299",
+        "size": 27351,
         "snippet": "`glassbox extract` returns document content offline in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency.",
         "systems": [],
         "tags": [
@@ -1169,7 +1169,7 @@
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "39bc0ee771208f23c0c24f528077d8c7f48fe3631330abfe9176ed1302538dcf",
+        "body_sha256": "eeaa3734eaf8ab0950044e62253eafba8ff435e4f7824b8642ce63cfb3a5e7f8",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1196,8 +1196,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "569de2bb08e655a6c76ddfc66405347a509354c84e7adde00ce9bfdc55f2c83b",
-        "size": 26846,
+        "sha256": "d1b71a8a9c91d71e0aaaf6f1a4810aa99e67469771b3e65d0e02176d335341c2",
+        "size": 27388,
         "snippet": "Glassbox identifies files from bounded header probes and their filename suffix.",
         "systems": [],
         "tags": [
@@ -1861,37 +1861,37 @@
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 158,
+        "line": 159,
         "to": "extensionalities/docs/reports.md#projectionreport-json-schema_version-1"
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 214,
+        "line": 215,
         "to": "extensionalities/docs/installation.md#build"
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 331,
+        "line": 332,
         "to": "extensionalities/docs/cli.md"
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 332,
+        "line": 333,
         "to": "extensionalities/docs/reports.md"
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 333,
+        "line": 334,
         "to": "extensionalities/docs/inspect.md"
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 333,
+        "line": 334,
         "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/automation.md",
-        "line": 334,
+        "line": 335,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
@@ -2677,25 +2677,25 @@
       {
         "detail": ".github/workflows/glassbox-ci.yml",
         "kind": "outside-scope",
-        "line": 183,
+        "line": 184,
         "path": "extensionalities/docs/automation.md"
       },
       {
         "detail": ".github/workflows/glassbox-macos-ci.yml",
         "kind": "outside-scope",
-        "line": 195,
+        "line": 196,
         "path": "extensionalities/docs/automation.md"
       },
       {
         "detail": "extensionalities/AGENTS.md#local-build-cleanup",
         "kind": "outside-scope",
-        "line": 225,
+        "line": 226,
         "path": "extensionalities/docs/automation.md"
       },
       {
         "detail": ".github/workflows/glassbox-upstream-sync.yml",
         "kind": "outside-scope",
-        "line": 243,
+        "line": 244,
         "path": "extensionalities/docs/automation.md"
       },
       {
@@ -2829,5 +2829,5 @@
     ]
   },
   "navigation_sha256": "250b9eec89ecfe86e863bba1e78b45895af47a0ccb7820893d139974814aaca1",
-  "snapshot": "df6849769c2898a39e4ab331da621bf70671134b9fcc17989274ea1c873e0960"
+  "snapshot": "87381f2101d496a7e82dd0e721bada8c6aab9aee1fb43ef4a9c45043f4c99efd"
 }
