@@ -3950,7 +3950,7 @@ fn walk_embedded_files_tree(
         && let Ok((_, resolved)) = doc.dereference(names_obj)
         && let Ok(arr) = resolved.as_array()
     {
-        for pair in arr.chunks_exact(2) {
+        for pair in arr.as_chunks::<2>().0 {
             if out.len() >= MAX_PDF_EMBEDDED_FILES || !budget.try_step() {
                 return;
             }
