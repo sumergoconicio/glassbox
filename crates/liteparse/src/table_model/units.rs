@@ -14,6 +14,8 @@ const LEADER_MIN: usize = 3;
 const NUM_GAP: f64 = 0.5;
 const ADAPT_X: f64 = 2.5;
 const ADAPT_MIN: f64 = 0.6;
+/// Tight column-gutter threshold (in glyph heights) used when vertical alignment confirms a gutter.
+const TIGHT_GUTTER: f64 = 1.15;
 
 #[derive(Clone, Debug)]
 pub struct Unit {
@@ -352,17 +354,39 @@ fn cut(chars: &[(Ch, [f64; 4])], h: f64) -> Vec<Unit> {
 fn run_units(chars: &[Ch], q: u8, w: f64, h: f64, minor: bool) -> Vec<Unit> {
     let mut runs: Vec<Vec<(Ch, [f64; 4])>> = Vec::new();
     let mut cur: Vec<(Ch, [f64; 4])> = Vec::new();
+    // apostrophes and quotes sit high, commas and periods low, combining marks above or below:
+    // one right after a glyph rides with it, and the glyph after one is placed against the last
+    // other glyph ("Treasurer's" stayed three units, "Treasurer ' s", and the "'s" could land in
+    // another table row; Thai vowel and tone marks split "วันที่" into fake cells)
+    let is_mark = |x: &Ch| {
+        x.c.len() == 1
+            && char::from_u32(x.c[0]).is_some_and(|c| {
+                matches!(c, '\'' | '’' | '‘' | 'ʼ' | '`' | '´' | '"' | '“' | '”' | ',' | '.')
+                    // Thai / Arabic / Indic marks stacked over or under their base
+                    || crate::extract::is_combining_mark(c)
+            })
+    };
     for c in chars {
         let bx = to_frame(c.pb, q, w, h);
-        if !cur.is_empty()
-            && !c.is_space()
-            && let Some((_, bb)) = cur.iter().rev().find(|(x, _)| !x.is_space())
-        {
-            let hh = (bb[3] - bb[1]).max(bx[3] - bx[1]).max(1.0);
-            if ((bx[1] + bx[3]) / 2.0 - (bb[1] + bb[3]) / 2.0).abs() > 0.6 * hh
-                || bx[0] < bb[0] - hh
-            {
-                runs.push(std::mem::take(&mut cur));
+        if !cur.is_empty() && !c.is_space() {
+            let prev = cur.iter().rev().find(|(x, _)| !x.is_space());
+            let anchor = cur
+                .iter()
+                .rev()
+                .find(|(x, _)| !x.is_space() && !is_mark(x))
+                .or(prev);
+            if let (Some((_, pb)), Some((_, bb))) = (prev, anchor) {
+                let hh = (bb[3] - bb[1]).max(bx[3] - bx[1]).max(1.0);
+                let rides = is_mark(c) && bx[0] >= pb[0] && bx[0] - pb[2] < 0.5 * hh;
+                // the anchor only corrects the height a mark sits at; a step back is measured from
+                // the glyph right before (in a right-to-left run "3.000" read "000 3." when the
+                // digits after the point were measured from the "3")
+                if !rides
+                    && (((bx[1] + bx[3]) / 2.0 - (bb[1] + bb[3]) / 2.0).abs() > 0.6 * hh
+                        || bx[0] < pb[0] - hh)
+                {
+                    runs.push(std::mem::take(&mut cur));
+                }
             }
         }
         cur.push((c.clone(), bx));
@@ -474,12 +498,287 @@ fn join_touching(units: Vec<Unit>) -> Vec<Unit> {
     out
 }
 
+/// The unit of `u`'s words `ws` (a run of them, cut at a gutter): their span on `u`'s line.
+fn piece(u: &Unit, ws: Vec<(f64, f64, String)>) -> Unit {
+    let [_, y0, _, y1] = u.bx;
+    let bx = [ws[0].0, y0, ws[ws.len() - 1].1, y1];
+    Unit {
+        bx,
+        pbox: bx,
+        text: ws
+            .iter()
+            .map(|w| w.2.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        h: u.h,
+        size: u.size,
+        bold: u.bold,
+        q: u.q,
+        minor: u.minor,
+        words: ws,
+    }
+}
+
+/// [`split_stacked_gutters`], [`split_aligned`], then [`split_currency_prefix`]: each piece with
+/// the index of the unit it came from.
+fn split_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<(usize, Unit)> {
+    let (from, units): (Vec<usize>, Vec<Unit>) = split_stacked_gutters(units, self_evidence)
+        .into_iter()
+        .unzip();
+    let (from, units): (Vec<usize>, Vec<Unit>) = split_aligned(units)
+        .into_iter()
+        .map(|(k, u)| (from[k], u))
+        .unzip();
+    split_currency_prefix(units)
+        .into_iter()
+        .map(|(k, u)| (from[k], u))
+        .collect()
+}
+
+fn is_currency(t: &str) -> bool {
+    matches!(t, "€" | "$" | "£" | "¥")
+}
+
+/// An accounting-format column puts its currency symbol at the cell's left edge and the amount
+/// flush right, so the symbol sits a thin rule away from the number in the column before, and a
+/// wide amount closes the gap after it: "502.427 € 124.861.427.998,78" is two cells (issue #753).
+/// Cut a number, currency symbol, number run before the symbol when the symbol lines up with a
+/// currency symbol in another row (a symbol column; a column that centres its amounts lines up
+/// only where they are widest). A suffixed amount ("1.200 € 3.400 €") is no such run.
+fn split_currency_prefix(units: Vec<Unit>) -> Vec<(usize, Unit)> {
+    // every currency symbol on the page: (left edge, centre y, direction)
+    let syms: Vec<(f64, f64, u8)> = units
+        .iter()
+        .filter(|u| !u.minor)
+        .flat_map(|u| {
+            let cy = (u.bx[1] + u.bx[3]) / 2.0;
+            u.words
+                .iter()
+                .filter(|w| is_currency(&w.2))
+                .map(move |w| (w.0, cy, u.q))
+                .chain((u.words.is_empty() && is_currency(&u.text)).then_some((u.bx[0], cy, u.q)))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(units.len());
+    for (i, u) in units.iter().enumerate() {
+        let w = &u.words;
+        let h = u.h.max(1.0);
+        let tol = (0.25 * h).max(1.5);
+        let cy = (u.bx[1] + u.bx[3]) / 2.0;
+        let mut cuts = vec![0];
+        if !u.minor {
+            for k in 1..w.len().saturating_sub(1) {
+                let run = is_num(&w[k - 1].2)
+                    && is_currency(&w[k].2)
+                    && is_num(&w[k + 1].2)
+                    && w.get(k + 2).is_none_or(|n| !is_currency(&n.2));
+                if !run {
+                    continue;
+                }
+                let mut rows: Vec<i64> = Vec::new();
+                for &(x, y, q) in &syms {
+                    let key = (y / h).round_ties_even() as i64;
+                    if q == u.q
+                        && (y - cy).abs() > 0.5 * h
+                        && (x - w[k].0).abs() <= tol
+                        && !rows.contains(&key)
+                    {
+                        rows.push(key);
+                    }
+                }
+                if !rows.is_empty() {
+                    cuts.push(k);
+                }
+            }
+        }
+        if cuts.len() == 1 {
+            out.push((i, u.clone()));
+            continue;
+        }
+        cuts.push(w.len());
+        for c in cuts.windows(2) {
+            out.push((i, piece(u, w[c[0]..c[1]].to_vec())));
+        }
+    }
+    out
+}
+
+/// An OCR page's units (one per detector box) cut as a PDF run's are: at word gaps over
+/// `CELL_GAP` glyph heights, then at column gutters. A detector can bridge a table's tight gutter
+/// with one box ("Data trasmissione Soggetto erogante" over two columns, a date and a year in
+/// adjacent cells, issue #757), and no later step separates the two cells. A gutter must show in
+/// boxes the detector did keep apart: OCR word gaps are measured loosely, and a phrase repeated
+/// down a column ("Not Detected" in every row) would confirm its own space as one. Each piece
+/// comes with the index of the unit it came from.
+pub fn split_ocr(units: Vec<Unit>) -> Vec<(usize, Unit)> {
+    let mut wide: Vec<(usize, Unit)> = Vec::with_capacity(units.len());
+    for (i, u) in units.into_iter().enumerate() {
+        let h = u.h.max(1.0);
+        let mut cuts = vec![0];
+        cuts.extend((1..u.words.len()).filter(|&k| u.words[k].0 - u.words[k - 1].1 > CELL_GAP * h));
+        if cuts.len() == 1 {
+            wide.push((i, u));
+            continue;
+        }
+        cuts.push(u.words.len());
+        for w in cuts.windows(2) {
+            wide.push((i, piece(&u, u.words[w[0]..w[1]].to_vec())));
+        }
+    }
+    let (from, units): (Vec<usize>, Vec<Unit>) = wide.into_iter().unzip();
+    split_gutters(units, false)
+        .into_iter()
+        .map(|(k, u)| (from[k], u))
+        .collect()
+}
+
+/// Split fused multi-column runs whose tight (`>= TIGHT_GUTTER * h`, `< CELL_GAP * h`) internal
+/// word gap aligns vertically with at least one nearby tabular row. Requiring a row-mate and
+/// vertical edge alignment keeps isolated form/section labels ("1.1  Full name", "7.7  Hybrid
+/// Securities"), chart labels, and spaced headings intact. Without `self_evidence`, a nearby
+/// run's own matching gap (case A) confirms nothing: only separate units do (case B).
+fn split_stacked_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<(usize, Unit)> {
+    let cy = |v: &Unit| (v.bx[1] + v.bx[3]) / 2.0;
+    let has_row_mate: Vec<bool> = (0..units.len())
+        .map(|i| {
+            let u = &units[i];
+            if u.minor {
+                return false;
+            }
+            let h = u.h.max(1.0);
+            let cu = cy(u);
+            units
+                .iter()
+                .enumerate()
+                .any(|(j, v)| j != i && !v.minor && v.q == u.q && (cy(v) - cu).abs() <= 0.5 * h)
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(units.len());
+    for (i, u) in units.iter().enumerate() {
+        if u.minor || !has_row_mate[i] || !(2..=12).contains(&u.words.len()) {
+            out.push((i, u.clone()));
+            continue;
+        }
+        let h = u.h.max(1.0);
+        let tol = (0.25 * h).max(1.5);
+        let cu = cy(u);
+        let mut cuts = vec![0usize];
+        for k in 1..u.words.len() {
+            let l_edge = u.words[k - 1].1;
+            let r_edge = u.words[k].0;
+            if r_edge - l_edge < TIGHT_GUTTER * h {
+                continue;
+            }
+            // Probe near the right column's left edge (for left-aligned right columns with
+            // variable-width left text) and near the left column's right edge (for right-aligned
+            // left columns). Either probe confirms a clean vertical gutter.
+            let probes = [
+                (r_edge - 0.5 * TIGHT_GUTTER * h, true),
+                (l_edge + 0.5 * TIGHT_GUTTER * h, false),
+            ];
+            let mut confirmed = false;
+            for (probe, align_right) in probes {
+                let mut crossed = false;
+                let mut confirmed_rows: Vec<i64> = Vec::new();
+                let mut row_bounds: Vec<(i64, f64, f64)> = Vec::new();
+                for (j, v) in units.iter().enumerate() {
+                    if j == i || v.minor || v.q != u.q || !has_row_mate[j] {
+                        continue;
+                    }
+                    let dy = (cy(v) - cu).abs();
+                    if dy <= 0.5 * h || dy > 6.0 * h {
+                        continue;
+                    }
+                    if v.bx[2] < u.bx[0] - 2.0 * h || v.bx[0] > u.bx[2] + 2.0 * h {
+                        continue;
+                    }
+                    let rkey = (cy(v) / h).round_ties_even() as i64;
+                    let vw_cross = if v.words.is_empty() {
+                        v.bx[0] < probe && probe < v.bx[2]
+                    } else {
+                        v.words.iter().any(|w| w.0 < probe && probe < w.1)
+                    };
+                    if vw_cross {
+                        crossed = true;
+                        break;
+                    }
+                    // Case A: v itself has a matching tight gap spanning `probe` with an aligned edge.
+                    let vh = v.h.max(1.0);
+                    let internal_match = v.words.windows(2).any(|w| {
+                        w[0].1 < probe
+                            && probe < w[1].0
+                            && w[1].0 - w[0].1 >= TIGHT_GUTTER * vh
+                            && if align_right {
+                                (w[1].0 - r_edge).abs() <= tol
+                            } else {
+                                (w[0].1 - l_edge).abs() <= tol
+                            }
+                    });
+                    if self_evidence && internal_match && !confirmed_rows.contains(&rkey) {
+                        confirmed_rows.push(rkey);
+                    }
+                    // Track separate-unit left/right bounds around `probe` on row `rkey`.
+                    let entry = match row_bounds.iter_mut().find(|(rk, _, _)| *rk == rkey) {
+                        Some(e) => e,
+                        None => {
+                            row_bounds.push((rkey, f64::NEG_INFINITY, f64::INFINITY));
+                            row_bounds.last_mut().unwrap()
+                        }
+                    };
+                    if v.bx[2] <= probe {
+                        entry.1 = entry.1.max(v.bx[2]);
+                    }
+                    if v.bx[0] >= probe {
+                        entry.2 = entry.2.min(v.bx[0]);
+                    }
+                }
+                if crossed {
+                    continue;
+                }
+                // Case B: a nearby row has already-separate units on both sides of `probe` with an aligned edge.
+                for (rkey, left_r, right_l) in row_bounds {
+                    let edge_ok = if align_right {
+                        (right_l - r_edge).abs() <= tol
+                    } else {
+                        (left_r - l_edge).abs() <= tol
+                    };
+                    if left_r.is_finite()
+                        && right_l.is_finite()
+                        && right_l - left_r >= TIGHT_GUTTER * h
+                        && edge_ok
+                        && !confirmed_rows.contains(&rkey)
+                    {
+                        confirmed_rows.push(rkey);
+                    }
+                }
+                if !confirmed_rows.is_empty() {
+                    confirmed = true;
+                    break;
+                }
+            }
+            if confirmed {
+                cuts.push(k);
+            }
+        }
+        if cuts.len() == 1 {
+            out.push((i, u.clone()));
+            continue;
+        }
+        cuts.push(u.words.len());
+        for w in cuts.windows(2) {
+            out.push((i, piece(u, u.words[w[0]..w[1]].to_vec())));
+        }
+    }
+    out
+}
+
 /// A header row PDFium emits as one run ("Saccharometer DI Water Glucose Solution ...") splits
 /// where its words line up with the table body: cut at every gap no nearby table cell crosses (a
 /// gutter), then fold back every piece whose left, centre or right edge matches no column edge
 /// shared by two body cells. Kept only when it leaves 2+ aligned pieces of at most 5 words
 /// (units.py `_split_aligned`).
-fn split_aligned(units: Vec<Unit>) -> Vec<Unit> {
+fn split_aligned(units: Vec<Unit>) -> Vec<(usize, Unit)> {
     let mut out = Vec::with_capacity(units.len());
     for (i, u) in units.iter().enumerate() {
         let pieces = if !u.minor && (2..=16).contains(&u.words.len()) {
@@ -488,8 +787,8 @@ fn split_aligned(units: Vec<Unit>) -> Vec<Unit> {
             None
         };
         match pieces {
-            Some(p) => out.extend(p),
-            None => out.push(u.clone()),
+            Some(p) => out.extend(p.into_iter().map(|v| (i, v))),
+            None => out.push((i, u.clone())),
         }
     }
     out
@@ -562,13 +861,19 @@ fn aligned_pieces(i: usize, units: &[Unit]) -> Option<Vec<Unit>> {
             || rights.iter().any(|&x| (r - x).abs() <= tol)
             || mids.iter().any(|&x| ((l + r) / 2.0 - x).abs() <= tol)
     };
-    // no cell crosses mid, and every body row holding cells on both sides leaves a wide (2+ glyph
-    // heights) gap there, in two rows at least: a gutter runs down the table, while justified
-    // prose cut into pieces has its wide gaps strewn
-    let gutter = |mid: f64| {
+    // no cell crosses mid, and every body row holding cells on both sides leaves a gutter
+    // (2+ glyph heights, or TIGHT_GUTTER+ when the header itself has a visible >=0.8h gap)
+    // in two rows at least: a gutter runs down the table, while justified prose cut into
+    // pieces has its wide gaps strewn
+    let gutter = |mid: f64, word_gap: f64| {
         if cells.iter().any(|v| v.bx[0] < mid && mid < v.bx[2]) {
             return false;
         }
+        let min_body_gap = if word_gap >= 0.8 * h {
+            TIGHT_GUTTER * h
+        } else {
+            2.0 * h
+        };
         let mut spans = 0;
         for r in &tab {
             let left = r
@@ -582,7 +887,7 @@ fn aligned_pieces(i: usize, units: &[Unit]) -> Option<Vec<Unit>> {
                 .map(|v| v.bx[0])
                 .fold(f64::INFINITY, f64::min);
             if left.is_finite() && right.is_finite() {
-                if right - left < 2.0 * h {
+                if right - left < min_body_gap {
                     return false;
                 }
                 spans += 1;
@@ -592,7 +897,8 @@ fn aligned_pieces(i: usize, units: &[Unit]) -> Option<Vec<Unit>> {
     };
     let mut cuts: Vec<usize> = vec![0];
     for k in 1..words.len() {
-        if gutter((words[k - 1].1 + words[k].0) / 2.0) {
+        let gap = words[k].0 - words[k - 1].1;
+        if gutter((words[k - 1].1 + words[k].0) / 2.0, gap) {
             cuts.push(k);
         }
     }
@@ -636,24 +942,7 @@ fn aligned_pieces(i: usize, units: &[Unit]) -> Option<Vec<Unit>> {
     }
     Some(
         (0..n)
-            .map(|p| {
-                let ws = words[cuts[p]..cuts[p + 1]].to_vec();
-                Unit {
-                    bx: [ws[0].0, y0, ws[ws.len() - 1].1, y1],
-                    pbox: [ws[0].0, y0, ws[ws.len() - 1].1, y1],
-                    text: ws
-                        .iter()
-                        .map(|w| w.2.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    h: u.h,
-                    size: u.size,
-                    bold: u.bold,
-                    q: u.q,
-                    minor: u.minor,
-                    words: ws,
-                }
-            })
+            .map(|p| piece(u, words[cuts[p]..cuts[p + 1]].to_vec()))
             .collect(),
     )
 }
@@ -749,28 +1038,46 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
     };
     // Some(char) or None for a generated line break
     let mut chars: Vec<Option<Ch>> = Vec::new();
-    for c in tp.chars() {
-        let u = c.unicode();
+    let char_count = tp.char_count();
+    let mut glyph_order = crate::extract::GlyphOrder::default();
+    let mut actual_text = crate::actual_text::ActualTextOrder::default();
+    // per entry of `chars`, the text object of the right-to-left /ActualText span it comes from
+    let mut span_of: Vec<Option<usize>> = Vec::new();
+    for (i, c) in tp.chars().enumerate() {
+        // RTL ligature glyphs and /ActualText spans in reading order, as the text layer reads them
+        let code = c.char_code();
+        let span_unicode = actual_text.unicode(page, &tp, i as i32, code, c.is_generated());
+        let u = span_unicode
+            .unwrap_or_else(|| glyph_order.unicode(&tp, i as i32, char_count, c.unicode(), code));
         let ch = char::from_u32(u);
         if c.is_generated() && matches!(ch, Some('\r') | Some('\n')) {
             chars.push(None);
+            span_of.push(None);
             continue;
         }
-        if u == 0
-            || matches!(
-                ch,
-                Some('\r') | Some('\n') | Some('\u{2}') | Some('\u{fffe}')
-            )
-        {
+        if u == 0 || matches!(ch, Some('\r') | Some('\n') | Some('\u{fffe}')) {
             continue;
         }
-        let Some(b) = c.char_box() else { continue };
-        let pb = rotate_page(
-            [b.left - cl, ct - b.top, b.right - cl, ct - b.bottom],
-            rot,
-            w0,
-            h0,
-        );
+        // PDFium reports U+0002 both for a hyphen it found at a line end and for a font that
+        // encodes a drawn '-' (often a minus) as code 0x02 with no ToUnicode map. The line-end
+        // hyphen is a wrapped cell's word break, kept as a SOFT HYPHEN so markdown can rejoin the
+        // word (or print the hyphen before a capital); the real code reads as '-', since
+        // dropping it flips the sign of negative table values.
+        let (u, ch) = match u {
+            0x02 if c.is_hyphen() => (0x00AD, Some('\u{00AD}')),
+            0x02 => (u32::from('-'), Some('-')),
+            _ => (u, ch),
+        };
+        // a char of an /ActualText cluster stands in the cluster's box, as in the text layer
+        let Some(b) = actual_text
+            .cluster_box(i as i32)
+            .map(|r| [r.left, r.top, r.right, r.bottom].map(f64::from))
+            .or_else(|| c.char_box().map(|b| [b.left, b.top, b.right, b.bottom]))
+        else {
+            continue;
+        };
+        let [left, top, right, bottom] = b;
+        let pb = rotate_page([left - cl, ct - top, right - cl, ct - bottom], rot, w0, h0);
         let space = ch.is_some_and(|x| x.is_whitespace());
         if pb[2] <= pb[0] && pb[3] <= pb[1] && !space {
             continue;
@@ -781,6 +1088,27 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
             size: c.font_size(),
             bold: char_bold(&c),
         }));
+        span_of.push(span_unicode.and(c.object_id()));
+    }
+    // a right-to-left /ActualText span that PDFium hands over left to right reads right to left
+    let mut k = 0;
+    while k < chars.len() {
+        let Some(object) = span_of[k] else {
+            k += 1;
+            continue;
+        };
+        let end = (k..chars.len())
+            .find(|&j| span_of[j] != Some(object))
+            .unwrap_or(chars.len());
+        let cx: Vec<f64> = chars[k..end]
+            .iter()
+            .flatten()
+            .map(|c| (c.pb[0] + c.pb[2]) / 2.0)
+            .collect();
+        if cx.len() == end - k && cx.len() >= 2 && cx.windows(2).all(|w| w[1] > w[0]) {
+            chars[k..end].reverse();
+        }
+        k = end;
     }
     // raw runs between PDFium's breaks
     let mut raw_runs: Vec<Vec<Ch>> = Vec::new();
@@ -860,11 +1188,181 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
         };
         units.extend(run_units(run, rq, w, h, rq != q));
     }
-    let mut units = join_touching(units);
-    units = split_aligned(units);
+    let units = join_touching(units);
+    let mut units: Vec<Unit> = split_gutters(units, true)
+        .into_iter()
+        .map(|p| p.1)
+        .collect();
     for u in units.iter_mut() {
         u.pbox = from_frame(u.bx, u.q, w, h);
     }
     flag_letter_stacks(&mut units);
     (units, (w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_unit(words: &[(&str, f64, f64)], y0: f64, h: f64) -> Unit {
+        let bx = [words[0].1, y0, words.last().unwrap().2, y0 + h];
+        Unit {
+            bx,
+            pbox: bx,
+            text: words.iter().map(|w| w.0).collect::<Vec<_>>().join(" "),
+            h,
+            size: h,
+            bold: None,
+            q: 0,
+            minor: false,
+            words: words
+                .iter()
+                .map(|&(t, x0, x1)| (x0, x1, t.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn stacked_gutters_splits_aligned_table_rows_but_keeps_isolated_labels() {
+        let h = 10.0;
+        // Two vertically stacked table rows with a 1.3 * h column gutter at x = 55..68
+        // and a row-mate in column 3, plus a header above them.
+        let units = vec![
+            mk_unit(&[("Organ", 0.0, 30.0), ("Status", 68.0, 100.0)], 0.0, h),
+            mk_unit(&[("Count", 150.0, 180.0)], 0.0, h),
+            mk_unit(
+                &[("Respiratory", 0.0, 55.0), ("Absent", 68.0, 100.0)],
+                14.0,
+                h,
+            ),
+            mk_unit(&[("12", 150.0, 162.0)], 14.0, h),
+            mk_unit(&[("Cardiac", 0.0, 40.0), ("Present", 68.0, 105.0)], 28.0, h),
+            mk_unit(&[("5", 150.0, 156.0)], 28.0, h),
+            // Isolated form/section label with a 1.3 * h gap and no row-mate -> must NOT split.
+            mk_unit(
+                &[
+                    ("7.7", 0.0, 18.0),
+                    ("Hybrid", 31.0, 62.0),
+                    ("Securities", 65.0, 115.0),
+                ],
+                120.0,
+                h,
+            ),
+        ];
+
+        let out: Vec<Unit> = split_gutters(units, true)
+            .into_iter()
+            .map(|p| p.1)
+            .collect();
+        let texts: Vec<&str> = out.iter().map(|u| u.text.as_str()).collect();
+        assert!(texts.contains(&"Organ"));
+        assert!(texts.contains(&"Status"));
+        assert!(texts.contains(&"Respiratory"));
+        assert!(texts.contains(&"Absent"));
+        assert!(texts.contains(&"Cardiac"));
+        assert!(texts.contains(&"Present"));
+        assert!(texts.contains(&"7.7 Hybrid Securities"));
+        assert!(!texts.contains(&"7.7"));
+    }
+    #[test]
+    fn currency_prefix_column_splits_from_the_number_before() {
+        // issue #753: an accounting-format column's "€" sits a thin rule after the count in the
+        // column before; a wide amount closes the gap after it
+        let units = vec![
+            mk_unit(
+                &[
+                    ("502.427", 101.4, 119.2),
+                    ("€", 122.5, 125.3),
+                    ("124.861.427.998,78", 127.4, 171.4),
+                ],
+                269.8,
+                3.7,
+            ),
+            mk_unit(&[("15.860", 104.6, 119.2), ("€", 122.5, 125.3)], 276.7, 3.7),
+            mk_unit(&[("4.766.460.274,45", 135.0, 171.4)], 276.7, 3.7),
+        ];
+        let out = split_ocr(units);
+        let got: Vec<&str> = out.iter().map(|(_, u)| u.text.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "502.427",
+                "€ 124.861.427.998,78",
+                "15.860 €",
+                "4.766.460.274,45"
+            ]
+        );
+    }
+
+    #[test]
+    fn ocr_box_bridging_two_cells_splits() {
+        // issue #757: the detector read a header over two columns, and a date and a year in
+        // adjacent cells, as one box each
+        let units = vec![
+            mk_unit(
+                &[
+                    ("Data", 123.5, 139.0),
+                    ("trasmissione", 142.5, 190.0),
+                    ("Soggetto", 203.0, 235.8),
+                    ("erogante", 240.2, 272.1),
+                ],
+                17.0,
+                7.6,
+            ),
+            mk_unit(&[("N°eroganti", 362.1, 405.3)], 17.0, 7.6),
+            mk_unit(
+                &[("21/03/2024", 32.3, 70.4), ("2024", 86.9, 103.3)],
+                44.6,
+                7.6,
+            ),
+            mk_unit(&[("24/06/2025", 124.2, 165.3)], 44.6, 7.6),
+            mk_unit(
+                &[("BUZZETTI", 204.9, 242.1), ("FABRIZIO", 244.7, 278.5)],
+                44.6,
+                7.6,
+            ),
+            mk_unit(&[("21/03/2024", 30.5, 72.6)], 56.3, 7.6),
+            mk_unit(&[("2024", 84.2, 104.2)], 56.3, 7.6),
+            mk_unit(&[("24/06/2025", 125.0, 165.5)], 56.3, 7.6),
+            mk_unit(
+                &[("URSINO", 204.6, 231.8), ("CARMELO", 238.3, 273.2)],
+                56.3,
+                7.6,
+            ),
+        ];
+        let out = split_ocr(units);
+        let got: Vec<(usize, &str)> = out.iter().map(|(i, u)| (*i, u.text.as_str())).collect();
+        assert_eq!(
+            &got[..5],
+            &[
+                (0, "Data trasmissione"),
+                (0, "Soggetto erogante"),
+                (1, "N°eroganti"),
+                (2, "21/03/2024"),
+                (2, "2024"),
+            ]
+        );
+        assert!(got.contains(&(4, "BUZZETTI FABRIZIO")));
+        assert!(got.contains(&(8, "URSINO CARMELO")));
+        assert_eq!(got.len(), 11);
+    }
+    #[test]
+    fn ocr_phrase_repeated_down_a_column_stays_whole() {
+        // "Not Detected" in every row: OCR word gaps of ~1.25 glyph heights line up, but no
+        // separate boxes sit on both sides of them
+        let mut units = Vec::new();
+        for r in 0..4 {
+            let y = 100.0 + 12.0 * r as f64;
+            units.push(mk_unit(&[("AG-108m", 40.0, 75.0)], y, 8.8));
+            units.push(mk_unit(
+                &[("Not", 129.7, 145.9), ("Detected", 157.0, 207.6)],
+                y,
+                8.8,
+            ));
+            units.push(mk_unit(&[("2.98E-002", 330.0, 370.0)], y, 8.8));
+        }
+        let out = split_ocr(units);
+        assert_eq!(out.len(), 12);
+        assert!(out.iter().all(|(_, u)| u.text != "Not"));
+    }
 }

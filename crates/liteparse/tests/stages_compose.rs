@@ -77,6 +77,7 @@ impl OcrEngine for MockOcr {
                     polygon: None,
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 },
                 OcrResult {
                     text: "rotated".into(),
@@ -90,6 +91,7 @@ impl OcrEngine for MockOcr {
                     ]),
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 },
             ])
         })
@@ -181,13 +183,44 @@ fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(value: T, what:
 /// `parse()` written out by hand from the public stages. Mirrors
 /// `LiteParse::parse_resolved` step for step; the point is that nothing in
 /// that function is unreachable from here.
+/// Page `page_number` rendered at 150 dpi as RGB, the way a caller hands its own page image to
+/// [`stages::attach_layout_image`].
+fn page_image(document: &stages::Document, page_number: usize) -> stages::LayoutImage {
+    let page = document.page(page_number as i32 - 1).unwrap();
+    let bmp = page.render(150.0).unwrap();
+    let (w, h, stride) = (
+        bmp.width() as usize,
+        bmp.height() as usize,
+        bmp.stride() as usize,
+    );
+    let bpp = bmp.format().bytes_per_pixel().unwrap();
+    let buf = bmp.buffer();
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for p in buf[y * stride..y * stride + w * bpp].chunks_exact(bpp) {
+            rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+    }
+    stages::LayoutImage {
+        width: w as u32,
+        height: h as u32,
+        rgb,
+        dpi: 150.0,
+    }
+}
+
 async fn compose(parser: &LiteParse, input: PdfInput) -> ParseResult {
-    compose_with(parser, input, true).await
+    compose_with(parser, input, true, false).await
 }
 
 /// [`compose`], optionally leaving out the final deskew rotate-back, so a test
 /// can show what a caller that skips it gets.
-async fn compose_with(parser: &LiteParse, input: PdfInput, rotate_back: bool) -> ParseResult {
+async fn compose_with(
+    parser: &LiteParse,
+    input: PdfInput,
+    rotate_back: bool,
+    layout_image: bool,
+) -> ParseResult {
     let config = parser.config();
     let password = config.password.as_deref();
     let markdown = config.output_format == OutputFormat::Markdown;
@@ -276,6 +309,23 @@ async fn compose_with(parser: &LiteParse, input: PdfInput, rotate_back: bool) ->
     } else {
         Vec::new()
     };
+    // The layout model's inputs need the open page; they stay in this process.
+    let layout_model = parser.layout_model();
+    // With `layout_image`, the page image comes from the caller instead of a render in
+    // `layout_inputs`: here a 150 dpi render of the same page, so the result must not change.
+    let mut layout_inputs = layout_model
+        .map(|model| {
+            let mut inputs =
+                stages::layout_inputs(analysis_document, &extracted.pages, model, !layout_image);
+            if layout_image {
+                for (page_number, input) in inputs.iter_mut() {
+                    let image = page_image(analysis_document, *page_number);
+                    assert!(stages::attach_layout_image(input, &image, model));
+                }
+            }
+            inputs
+        })
+        .unwrap_or_default();
     drop(pristine);
     drop(document);
     drop(lib);
@@ -339,10 +389,22 @@ async fn compose_with(parser: &LiteParse, input: PdfInput, rotate_back: bool) ->
 
     // ── pure: filters, projection, complexity layout half
     stages::apply_content_filters(&mut pages, &parser.content_filters());
-    let parsed = stages::project(pages);
+    stages::mark_ocr_layout_inputs(&pages, &mut layout_inputs);
+    let (parsed, projection_signals) =
+        stages::project_with_signals(pages, markdown || config.extract_blocks);
 
-    // Boundary 2: projected pages cross before the markdown stages.
+    // Boundary 2: projected pages cross before the layout model and the
+    // markdown stages. The model's results are not serialized, so it runs after.
     let mut parsed: Vec<ParsedPage> = round_trip(parsed, "Vec<ParsedPage> after project");
+    if let Some(model) = layout_model {
+        stages::run_layout_model(
+            model,
+            &mut parsed,
+            &layout_inputs,
+            &projection_signals,
+            config.num_workers,
+        );
+    }
 
     let mut complexity = complexity.into_iter().peekable();
     for page in parsed.iter_mut() {
@@ -554,6 +616,100 @@ async fn parse_equals_composed_stages_with_ocr_rounds() {
     assert!(ocr_pages > 0, "no fixture page had mock OCR text merged in");
 }
 
+/// LayoutNet weights for the layout-model tests: `$LITEPARSE_TEST_TABLE_MODEL`,
+/// else the installed OCRia-nano package's. The tests skip without them, or when
+/// this build can't load them.
+fn layout_model_path() -> Option<String> {
+    let path = std::env::var("LITEPARSE_TEST_TABLE_MODEL").ok();
+    #[cfg(feature = "ocria-nano")]
+    let path = path.or_else(|| {
+        liteparse::models::installed_table_model().map(|p| p.to_string_lossy().into_owned())
+    });
+    // a `.onnx` model needs ONNX Runtime, which a build without `ocria-nano` lacks
+    let path = path?;
+    if stages::load_layout_model(std::path::Path::new(&path)).is_none() {
+        eprintln!("skipping: LayoutNet at {path} does not load in this build");
+        return None;
+    }
+    Some(path)
+}
+
+/// LayoutNet with another OCR engine: the Tesseract backend (so nothing loads
+/// the model by default) plus an explicit `table_model`, as a caller keeping
+/// its own OCR server would configure it.
+fn layout_model_config(path: String, ocr_enabled: bool) -> LiteParseConfig {
+    LiteParseConfig {
+        ocr_backend: Some(OcrBackend::Tesseract),
+        table_model: Some(path),
+        ocr_enabled,
+        num_workers: if ocr_enabled { 1 } else { 4 },
+        quiet: true,
+        output_format: OutputFormat::Markdown,
+        extract_blocks: true,
+        include_complexity: true,
+        ..LiteParseConfig::default()
+    }
+}
+
+/// The layout model through the stage split, with and without OCR. With OCR,
+/// `parse()` renders the model's page images inside the OCR loop and the
+/// composition renders them up front, so this also pins those two as equal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn parse_equals_composed_stages_with_layout_model() {
+    let Some(path) = layout_model_path() else {
+        eprintln!("skipping: no LayoutNet weights (set LITEPARSE_TEST_TABLE_MODEL)");
+        return;
+    };
+    let (mut model_pages, mut ocr_model_pages) = (0, 0);
+    for pdf in corpus_pdfs() {
+        for with_ocr in [false, true] {
+            let config = layout_model_config(path.clone(), with_ocr);
+            let result = assert_parse_equals_composition(config, &pdf, with_ocr).await;
+            let pages = result
+                .pages
+                .iter()
+                .filter(|p| !p.model_classes.is_empty())
+                .count();
+            if with_ocr {
+                ocr_model_pages += pages;
+            } else {
+                model_pages += pages;
+            }
+        }
+    }
+    assert!(model_pages > 0, "the layout model ran on no page");
+    assert!(
+        ocr_model_pages > 0,
+        "the layout model ran on no page with OCR on"
+    );
+}
+
+/// The layout model's page image from the caller ([`stages::attach_layout_image`]) in place of
+/// the render in `layout_inputs`: the same page at the same resolution gives the same result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn parse_equals_composed_stages_with_a_caller_page_image() {
+    let Some(path) = layout_model_path() else {
+        eprintln!("skipping: no LayoutNet weights (set LITEPARSE_TEST_TABLE_MODEL)");
+        return;
+    };
+    let mut model_pages = 0;
+    for pdf in corpus_pdfs() {
+        let parser = LiteParse::new(layout_model_config(path.clone(), false));
+        let input = PdfInput::Path(pdf.clone());
+        let via_parse = parser.parse_input(input.clone()).await.unwrap();
+        let via_image = compose_with(&parser, input, true, true).await;
+        assert_eq!(snapshot(&via_parse), snapshot(&via_image), "{pdf}");
+        model_pages += via_parse
+            .pages
+            .iter()
+            .filter(|p| !p.model_classes.is_empty())
+            .count();
+    }
+    assert!(model_pages > 0, "the layout model ran on no page");
+}
+
 /// A converted image input is a scanned page: OCR is its only text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -619,6 +775,7 @@ impl OcrEngine for SkewedMockOcr {
                         polygon: Some(polygon),
                         words: Vec::new(),
                         rotation: None,
+                        faint: false,
                     }
                 })
                 .collect())
@@ -649,8 +806,8 @@ async fn composed_stages_need_deskew_rotate_back() {
     let parser = LiteParse::new(config).with_ocr_engine(Arc::new(SkewedMockOcr));
     let input = PdfInput::Path(fixture("receipt.png"));
     let via_parse = parser.parse_input(input.clone()).await.unwrap();
-    let rotated = compose_with(&parser, input.clone(), true).await;
-    let unrotated = compose_with(&parser, input, false).await;
+    let rotated = compose_with(&parser, input.clone(), true, false).await;
+    let unrotated = compose_with(&parser, input, false, false).await;
 
     assert_eq!(
         snapshot(&via_parse),
@@ -768,8 +925,8 @@ async fn parse_equals_composed_stages_with_form_fields_and_rendered_screenshots(
 #[serial]
 fn ocr_page_request_fields_merge_over_the_base() {
     let lib = Library::init();
-    let document =
-        stages::open(&lib, &PdfInput::Path(fixture("page_labels.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("page_labels.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let probe = LiteParse::new(everything_config());
     let extracted = stages::extract(&document, &probe.extract_request(None, usize::MAX)).unwrap();
     let numbers: Vec<u32> = extracted
@@ -821,7 +978,8 @@ fn ocr_page_request_fields_merge_over_the_base() {
 async fn render_for_ocr_selection_overrides_complexity_gate() {
     let parser = LiteParse::new(everything_config());
     let lib = Library::init();
-    let document = stages::open(&lib, &PdfInput::Path(fixture("sample.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("sample.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .unwrap()
         .pages;
@@ -873,6 +1031,7 @@ fn merge_ocr_rejects_outcome_for_unknown_page() {
             polygon: None,
             rotation: None,
             words: Vec::new(),
+            faint: false,
         }],
         error: None,
     };
@@ -888,7 +1047,8 @@ fn merge_ocr_rejects_outcome_for_unknown_page() {
 async fn extracted_pages_round_trip_keeps_internal_fields() {
     let parser = LiteParse::new(everything_config());
     let lib = Library::init();
-    let document = stages::open(&lib, &PdfInput::Path(fixture("sample.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("sample.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .unwrap()
         .pages;

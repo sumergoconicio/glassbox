@@ -28,6 +28,28 @@ use pdfium::Library;
 #[cfg(target_arch = "wasm32")]
 pub type OcrPageCallback<'a> = dyn Fn(&ParsedPage) -> Result<(), LiteParseError> + 'a;
 
+/// Projection signal collection for a parse with OCR previews, on from `start` until dropped.
+/// Collection is per thread: a parse that fails mid-OCR would otherwise leave it on, and the
+/// next parse would read its stale signals.
+#[cfg(target_arch = "wasm32")]
+struct PreviewSignals;
+
+#[cfg(target_arch = "wasm32")]
+impl PreviewSignals {
+    fn start() -> Self {
+        crate::projection::collect_signals(true);
+        PreviewSignals
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for PreviewSignals {
+    fn drop(&mut self) {
+        crate::projection::collect_signals(false);
+        crate::projection::take_signals();
+    }
+}
+
 /// Result of parsing a document.
 pub struct ParseResult {
     /// Total number of pages in the source document, before `target_pages` or
@@ -91,6 +113,10 @@ pub struct ScreenshotResult {
 /// recovered without any extra wiring. Unset (default) leaves the hook dormant.
 #[cfg(not(target_arch = "wasm32"))]
 const FONT_DB_DIR_ENV: &str = "LITEPARSE_FONT_DB_DIR";
+
+/// About how many bytes of a file's pages one open document reads before
+/// the parse reopens it (see [`LiteParse::page_groups`]).
+const OPEN_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_extracted_images(
@@ -201,37 +227,6 @@ pub struct LiteParse {
     glyph_resolver: Option<std::sync::Arc<dyn crate::GlyphResolver>>,
 }
 
-/// The learned table model's per-page inputs for `pages`, appended in page order. These need the
-/// open page (PDFium isn't thread-safe), so they are built under the PDFium lock and joined with
-/// projection signals later. `render: false` leaves out the page render (ruling lines, image
-/// branch), for [`render_table_inputs`] to add later.
-fn build_table_inputs(
-    document: &pdfium::Document<'_>,
-    pages: &[Page],
-    net: &crate::table_model::net::TableNet,
-    render: bool,
-    out: &mut Vec<(usize, crate::table_model::PageInput)>,
-) {
-    out.extend(pages.iter().filter_map(|p| {
-        let page = document.page(p.page_number as i32 - 1).ok()?;
-        crate::table_model::page_input(&page, render, render && net.has_img())
-            .map(|inp| (p.page_number, inp))
-    }));
-}
-
-/// Add the page render to inputs built by [`build_table_inputs`] with `render: false`.
-fn render_table_inputs(
-    document: &pdfium::Document<'_>,
-    inputs: &mut [(usize, crate::table_model::PageInput)],
-    net: &crate::table_model::net::TableNet,
-) {
-    for (page_number, input) in inputs {
-        if let Ok(page) = document.page(*page_number as i32 - 1) {
-            input.attach_render(&page, true, net.has_img());
-        }
-    }
-}
-
 /// Run block classification once and fan the result out to everything that
 /// needs it: the rendered per-page markdown (when Markdown is the output
 /// format) and each page's `blocks` (when `extract_blocks` is on).
@@ -258,12 +253,10 @@ fn apply_layout(
             // A page with no structural decomposition reports an empty list,
             // not `None` — extraction *was* enabled, there was just nothing to
             // decompose.
-            let heuristic = stages::layout_blocks(page, blocks.as_deref().unwrap_or_default());
-            page.blocks = Some(if page.model_blocks.is_empty() {
-                heuristic
-            } else {
-                crate::layout::with_model_blocks(page, heuristic)
-            });
+            page.blocks = Some(stages::layout_blocks(
+                page,
+                blocks.as_deref().unwrap_or_default(),
+            ));
         }
         if wants_markdown {
             page_md.push(stages::render_page_markdown(page, blocks.as_deref()));
@@ -325,6 +318,42 @@ impl LiteParse {
             .map_err(|e| format!("invalid --target-pages: {}", e).into())
     }
 
+    /// The pages a parse reads, in groups that are each read on a freshly
+    /// opened document.
+    ///
+    /// PDFium copies every stream a page loads (its content, images and fonts)
+    /// into the document and keeps it until the document is closed; closing
+    /// the page does not free it. On one document, an image-heavy file
+    /// therefore costs about its own size again by the last page (#535).
+    /// Groups are sized from the file's average bytes per page, so one group
+    /// holds about [`OPEN_DOCUMENT_BYTES`]. A file with small pages stays in
+    /// one group and is opened once, as before. `single` keeps every page in
+    /// one group.
+    fn page_groups(
+        &self,
+        input: &PdfInput,
+        total_pages: u32,
+        target_pages: Option<&[u32]>,
+        max_pages: usize,
+        single: bool,
+    ) -> Vec<Vec<u32>> {
+        let pages: Vec<u32> = (1..=total_pages)
+            .filter(|page| target_pages.is_none_or(|targets| targets.contains(page)))
+            .take(max_pages)
+            .collect();
+        let input_len = match input {
+            PdfInput::Bytes(bytes) => bytes.len() as u64,
+            PdfInput::Path(path) => std::fs::metadata(path).map_or(0, |meta| meta.len()),
+        };
+        let bytes_per_page = input_len / u64::from(total_pages.max(1));
+        let group_len = if single || bytes_per_page == 0 {
+            usize::MAX
+        } else {
+            (OPEN_DOCUMENT_BYTES / bytes_per_page).max(1) as usize
+        };
+        pages.chunks(group_len).map(<[u32]>::to_vec).collect()
+    }
+
     /// Open `input` and apply the configured per-page orientation
     /// corrections. `/Rotate` rewrites live in the open document only, so
     /// every code path that reopens the input (extraction, OCR rounds, the
@@ -333,7 +362,7 @@ impl LiteParse {
     fn open_document<'lib>(
         &self,
         lib: &'lib Library,
-        input: &PdfInput,
+        input: &'lib PdfInput,
         password: Option<&str>,
     ) -> Result<pdfium::Document<'lib>, LiteParseError> {
         stages::open(
@@ -380,6 +409,7 @@ impl LiteParse {
                 extract_structure_tree: self.config.extract_structure_tree,
                 split_scripts: self.style_runs(),
                 keep_clipped_text: self.config.keep_clipped_text,
+                preserve_punctuation: !self.config.normalize_punctuation,
             },
         }
     }
@@ -449,6 +479,17 @@ impl LiteParse {
             crop_box: self.config.crop_box.as_ref(),
             skip_diagonal_text: self.config.skip_diagonal_text,
         }
+    }
+
+    /// The layout model (LayoutNet) a parse would run: the one given to
+    /// [`Self::with_table_net`], else `config.table_model`, else (with the
+    /// OCRia-nano backend) the installed package's. Loaded and cached per path.
+    pub fn layout_model(&self) -> Option<&'static crate::table_model::net::TableNet> {
+        self.table_net_override.or_else(|| {
+            self.config
+                .effective_table_model()
+                .and_then(|p| stages::load_layout_model(std::path::Path::new(&p)))
+        })
     }
 
     /// The OCR engine a parse would use: the override when set, else the
@@ -541,61 +582,83 @@ impl LiteParse {
 
         let (mut pages, mut page_complexities) = {
             let lib = Library::init();
-            let document = self.open_document(&lib, &validated_input, password)?;
-
-            // Complexity deliberately runs against the flattened document: once
-            // widget text lives in the content stream it is genuinely within
-            // PDFium's reach, so it should count toward the page's text budget
-            // instead of routing the page to OCR to recover text we already
-            // have. `AnnotationText` still fires for the non-widget appearance
-            // text it was introduced for.
-            let pages = stages::extract(
-                &document,
-                &stages::ExtractRequest {
-                    target_pages: target_pages.as_deref(),
-                    max_pages: self.config.max_pages,
-                    extract_links: false, // irrelevant for complexity stats
-                    glyph_resolver: self.glyph_resolver.as_deref(),
-                    output: stages::ExtractionOutputOptions {
-                        continue_on_page_error: self.config.continue_on_page_error,
-                        keep_clipped_text: self.config.keep_clipped_text,
-                        ..Default::default()
-                    },
-                },
-            )?
-            .pages;
-            let t_extract = web_time::Instant::now();
-            log(&format!(
-                "[liteparse] extract: {:.1}ms ({} pages)",
-                t_extract.duration_since(t0).as_secs_f64() * 1000.0,
-                pages.len()
-            ));
-
+            let mut document = self.open_document(&lib, &validated_input, password)?;
+            let total_pages = document.page_count().max(0) as u32;
+            // Pages are read in groups, each on a freshly opened document, as
+            // in `parse` (see `page_groups`).
+            let groups = self.page_groups(
+                &validated_input,
+                total_pages,
+                target_pages.as_deref(),
+                self.config.max_pages,
+                false,
+            );
+            let mut flattened = false;
+            let mut extracted_pages = 0;
+            let mut extract_time = t0.elapsed();
+            let mut complexity_time = std::time::Duration::ZERO;
             // In tolerant mode a page whose stats fail is dropped from both
             // vectors (consumers match stats to pages by `page_number`), so
             // the layout zip below stays aligned.
-            let mut kept_pages = Vec::with_capacity(pages.len());
-            let mut page_complexities = Vec::with_capacity(pages.len());
-            for page in pages {
-                match stages::page_complexity(&document, &page) {
-                    Ok(stats) => {
-                        page_complexities.push(stats);
-                        kept_pages.push(page);
-                    }
-                    Err(error) if self.config.continue_on_page_error => log(&format!(
-                        "[liteparse] complexity failed on page {}: {}",
-                        page.page_number, error
-                    )),
-                    Err(error) => return Err(error),
+            let mut kept_pages = Vec::new();
+            let mut page_complexities = Vec::new();
+            for (index, group) in groups.iter().enumerate() {
+                // A flattened page prunes the document's AcroForm, which later
+                // pages can see, so a document extraction modified is kept.
+                if index > 0 && !flattened {
+                    drop(document);
+                    document = self.open_document(&lib, &validated_input, password)?;
                 }
+                let t_group = web_time::Instant::now();
+                // Complexity deliberately runs against the flattened document: once
+                // widget text lives in the content stream it is genuinely within
+                // PDFium's reach, so it should count toward the page's text budget
+                // instead of routing the page to OCR to recover text we already
+                // have. `AnnotationText` still fires for the non-widget appearance
+                // text it was introduced for.
+                let extracted = stages::extract(
+                    &document,
+                    &stages::ExtractRequest {
+                        target_pages: Some(group),
+                        max_pages: group.len(),
+                        extract_links: false, // irrelevant for complexity stats
+                        glyph_resolver: self.glyph_resolver.as_deref(),
+                        output: stages::ExtractionOutputOptions {
+                            continue_on_page_error: self.config.continue_on_page_error,
+                            keep_clipped_text: self.config.keep_clipped_text,
+                            preserve_punctuation: !self.config.normalize_punctuation,
+                            ..Default::default()
+                        },
+                    },
+                )?;
+                flattened |= extracted.flattened_form_widgets;
+                extracted_pages += extracted.pages.len();
+                let t_complexity = web_time::Instant::now();
+                extract_time += t_complexity.duration_since(t_group);
+                for page in extracted.pages {
+                    match stages::page_complexity(&document, &page) {
+                        Ok(stats) => {
+                            page_complexities.push(stats);
+                            kept_pages.push(page);
+                        }
+                        Err(error) if self.config.continue_on_page_error => log(&format!(
+                            "[liteparse] complexity failed on page {}: {}",
+                            page.page_number, error
+                        )),
+                        Err(error) => return Err(error),
+                    }
+                }
+                complexity_time += t_complexity.elapsed();
             }
+            log(&format!(
+                "[liteparse] extract: {:.1}ms ({} pages)",
+                extract_time.as_secs_f64() * 1000.0,
+                extracted_pages
+            ));
             let pages = kept_pages;
             log(&format!(
                 "[liteparse] complexity: {:.1}ms",
-                web_time::Instant::now()
-                    .duration_since(t_extract)
-                    .as_secs_f64()
-                    * 1000.0
+                complexity_time.as_secs_f64() * 1000.0
             ));
             // `lib` is dropped here, releasing the PDFium lock; the layout
             // pass below is pure CPU over the already-extracted items.
@@ -736,13 +799,7 @@ impl LiteParse {
         let ocr_engine = self.ocr_engine()?;
         let ocr_grayscale = ocr_engine.as_ref().is_some_and(|e| e.prefers_grayscale());
         // The learned table model (weights loaded once per process).
-        let table_net = self.table_net_override.or_else(|| {
-            self.config
-                .effective_table_model()
-                .and_then(|p| crate::table_model::load(std::path::Path::new(&p)))
-        });
-        // a separate block-class model alongside the table model (a two-model setup): none ships
-        let layout_net: Option<&crate::table_model::net::TableNet> = None;
+        let table_net = self.layout_model();
 
         #[allow(unused_mut)] // mutated only by the native image-output writer
         let (
@@ -775,7 +832,7 @@ impl LiteParse {
             let document_input = repaired_input.as_ref().unwrap_or(validated_input);
             #[cfg(target_arch = "wasm32")]
             let document_input = validated_input;
-            let document = self.open_document(&lib, document_input, password)?;
+            let mut document = self.open_document(&lib, document_input, password)?;
             let total_pages = document.page_count().max(0) as u32;
             let form_type = self
                 .config
@@ -805,37 +862,114 @@ impl LiteParse {
                 .extract_xfa_packets
                 .then(|| stages::xfa_packets(&document));
             let outline = outline.unwrap_or_else(|| stages::outline(&document));
-            let extracted =
-                stages::extract(&document, &self.extract_request(target_pages, max_pages))?;
+            let screenshot_options = self.screenshot_options(self.config.continue_on_page_error);
+            // PDFium keeps every stream a page loads until its document is
+            // closed, so the pages are read in groups, each on a freshly
+            // opened document (see `page_groups`). Everything below that
+            // needs the document extraction ran on runs per group.
+            let groups = self.page_groups(
+                document_input,
+                total_pages,
+                target_pages,
+                max_pages,
+                table_net.is_some(),
+            );
+            let mut image_cache = Default::default();
+            let mut extracted = stages::ExtractedPages::default();
+            let mut complexity = Vec::new();
+            let mut screenshots = Vec::new();
+            let mut table_inputs = Vec::new();
+            let mut defer_table_inputs = false;
+            let mut extract_time = t0.elapsed();
+            let mut table_input_time = std::time::Duration::ZERO;
+            for (index, group) in groups.iter().enumerate() {
+                // Flattening a page prunes the document's AcroForm, which
+                // later pages can see, so once extraction has flattened a
+                // page the document is kept for the rest of the parse.
+                if index > 0 && !extracted.flattened_form_widgets {
+                    drop(document);
+                    document = self.open_document(&lib, document_input, password)?;
+                }
+                let t_group = web_time::Instant::now();
+                let first_page = extracted.pages.len();
+                extracted.append(stages::extract_with_cache(
+                    &document,
+                    &self.extract_request(Some(group), group.len()),
+                    &mut image_cache,
+                )?);
+                extract_time += t_group.elapsed();
+                let pages = &extracted.pages[first_page..];
+                // Reopening the input costs a full parse, so it is confined to the
+                // one consumer that genuinely needs live widget annotations: the
+                // opt-in form renderer, which initializes the form environment to
+                // run document actions and paint computed field appearances that
+                // have no appearance stream to flatten.
+                //
+                // Plain rendering (screenshots) does not need it — flattening
+                // promotes the widget appearances into page content, so the
+                // raster is the same either way. Complexity likewise runs on the
+                // flattened document by design (see `is_complex`). OCR rasters
+                // render in bounded rounds after this section, each against a
+                // freshly reopened (hence pristine) document.
+                let needs_pristine_document = self.config.extract_screenshots
+                    && stages::screenshots_need_pristine_document(&extracted, &screenshot_options);
+                let pristine_document = needs_pristine_document
+                    .then(|| self.open_document(&lib, document_input, password))
+                    .transpose()?;
+                let analysis_document = pristine_document.as_ref().unwrap_or(&document);
+                // With OCR on, the table inputs' page renders (nearly all of their cost) are made
+                // inside the OCR loop instead, overlapping recognition, from the document each round
+                // reopens. A reopened document renders the same only when extraction flattened
+                // nothing and turned no page upright (a reopen keeps neither). The units still come
+                // from this document: PDFium reports slightly different character boxes on a page
+                // extraction has run on. The table model keeps the whole parse in one group, so
+                // this sees every page.
+                defer_table_inputs = table_net.is_some()
+                    && ocr_engine.is_some()
+                    && !extracted.flattened_form_widgets
+                    && extracted.pages.iter().all(|p| p.auto_upright_turns == 0);
+                if self.config.include_complexity {
+                    for page in pages {
+                        match stages::page_complexity(analysis_document, page) {
+                            Ok(stats) => complexity.push(stats),
+                            // The page's text is already extracted; a tolerant
+                            // parse keeps it and just leaves `complexity` unset
+                            // (stats attach by page number below).
+                            Err(error) if self.config.continue_on_page_error => log(&format!(
+                                "[liteparse] complexity failed on page {}: {}",
+                                page.page_number, error
+                            )),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                if self.config.extract_screenshots {
+                    let page_numbers = pages
+                        .iter()
+                        .map(|page| page.page_number as u32)
+                        .collect::<Vec<_>>();
+                    screenshots.extend(stages::screenshots(
+                        analysis_document,
+                        Some(&page_numbers),
+                        &screenshot_options,
+                    )?);
+                }
+                // Learned table model: units and ruling lines need the open page (PDFium isn't
+                // thread-safe), so they are built here and joined with projection signals later.
+                let t_tin = web_time::Instant::now();
+                if let Some(net) = table_net {
+                    table_inputs.extend(stages::layout_inputs(
+                        analysis_document,
+                        pages,
+                        net,
+                        !defer_table_inputs,
+                    ));
+                }
+                table_input_time += t_tin.elapsed();
+            }
             // Derived here, before the document is dropped, so the OCR rounds
             // below reproduce exactly what extraction did to it.
             let ocr_render_options = self.ocr_render_options(ocr_grayscale, &extracted);
-            let screenshot_options = self.screenshot_options(self.config.continue_on_page_error);
-            // Reopening the input costs a full parse, so it is confined to the
-            // one consumer that genuinely needs live widget annotations: the
-            // opt-in form renderer, which initializes the form environment to
-            // run document actions and paint computed field appearances that
-            // have no appearance stream to flatten.
-            //
-            // Plain rendering (screenshots) does not need it — flattening
-            // promotes the widget appearances into page content, so the
-            // raster is the same either way. Complexity likewise runs on the
-            // flattened document by design (see `is_complex`). OCR rasters
-            // render in bounded rounds after this section, each against a
-            // freshly reopened (hence pristine) document.
-            let needs_pristine_document = self.config.extract_screenshots
-                && stages::screenshots_need_pristine_document(&extracted, &screenshot_options);
-            let pristine_document = needs_pristine_document
-                .then(|| self.open_document(&lib, document_input, password))
-                .transpose()?;
-            let analysis_document = pristine_document.as_ref().unwrap_or(&document);
-            // With OCR on, the table inputs' page renders (nearly all of their cost) are made
-            // inside the OCR loop instead, overlapping recognition, from the document each round
-            // reopens. A reopened document renders the same only when extraction flattened
-            // nothing. The units still come from this document: PDFium reports slightly
-            // different character boxes on a page extraction has run on.
-            let defer_table_inputs =
-                table_net.is_some() && ocr_engine.is_some() && !extracted.flattened_form_widgets;
             let stages::ExtractedPages {
                 pages,
                 page_errors,
@@ -843,59 +977,19 @@ impl LiteParse {
                 image_error_count,
                 ..
             } = extracted;
-            let t_extract = web_time::Instant::now();
             log(&format!(
                 "[liteparse] extract: {:.1}ms ({} pages)",
-                t_extract.duration_since(t0).as_secs_f64() * 1000.0,
+                extract_time.as_secs_f64() * 1000.0,
                 pages.len()
             ));
-            let complexity = if self.config.include_complexity {
-                let mut complexity = Vec::with_capacity(pages.len());
-                for page in &pages {
-                    match stages::page_complexity(analysis_document, page) {
-                        Ok(stats) => complexity.push(stats),
-                        // The page's text is already extracted; a tolerant
-                        // parse keeps it and just leaves `complexity` unset
-                        // (stats attach by page number below).
-                        Err(error) if self.config.continue_on_page_error => log(&format!(
-                            "[liteparse] complexity failed on page {}: {}",
-                            page.page_number, error
-                        )),
-                        Err(error) => return Err(error),
-                    }
-                }
-                complexity
-            } else {
-                Vec::new()
-            };
-            let screenshots = if self.config.extract_screenshots {
-                let page_numbers = pages
-                    .iter()
-                    .map(|page| page.page_number as u32)
-                    .collect::<Vec<_>>();
-                stages::screenshots(analysis_document, Some(&page_numbers), &screenshot_options)?
-            } else {
-                Vec::new()
-            };
-            // Learned table model: units and ruling lines need the open page (PDFium isn't
-            // thread-safe), so they are built here and joined with projection signals later.
-            let t_tin = web_time::Instant::now();
-            let mut table_inputs = Vec::new();
-            if let Some(net) = table_net {
-                build_table_inputs(
-                    analysis_document,
-                    &pages,
-                    net,
-                    !defer_table_inputs,
-                    &mut table_inputs,
-                );
-            }
             if !table_inputs.is_empty() {
                 log(&format!(
                     "[liteparse] table inputs: {:.1}ms",
-                    t_tin.elapsed().as_secs_f64() * 1000.0
+                    table_input_time.as_secs_f64() * 1000.0
                 ));
             }
+            // Close the document before handing out the input it reads from.
+            drop(document);
             #[cfg(target_arch = "wasm32")]
             let repaired_input: Option<crate::types::PdfInput> = None;
             // `lib` is dropped here, releasing the PDFium lock.
@@ -922,6 +1016,12 @@ impl LiteParse {
         let mut pages = pages;
         #[cfg(target_arch = "wasm32")]
         let mut projected_previews = std::collections::HashMap::new();
+        // OCR previews project their pages during the OCR loop and the final result reuses
+        // those projections, so the layout model's projection signals must be recorded from
+        // here on (collection only records). Without them an OCR page gets no layout model.
+        #[cfg(target_arch = "wasm32")]
+        let _preview_signals =
+            (on_ocr_page.is_some() && !table_inputs.is_empty()).then(PreviewSignals::start);
         let t1 = web_time::Instant::now();
 
         if let Some(engine) = ocr_engine {
@@ -929,7 +1029,8 @@ impl LiteParse {
             let ocr_input = repaired_input.as_ref().unwrap_or(validated_input);
             let mut scan_start = 0usize;
             let mut ocr_tasks =
-                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers);
+                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers)
+                    .with_tiling(self.config.ocr_tiling);
             // Deferred table-input renders: inputs before `table_next` have theirs.
             let deferred_net = table_net.filter(|_| defer_table_inputs);
             let mut table_next = 0usize;
@@ -977,11 +1078,14 @@ impl LiteParse {
                             );
                             let mut preview = vec![raw];
                             stages::apply_content_filters(&mut preview, &self.content_filters());
+                            // the page is moved out of `pages` here, so mark its layout input
+                            // now rather than with the other pages after OCR
+                            stages::mark_ocr_layout_inputs(&preview, &mut table_inputs);
                             let preview = self.project(preview).pop().expect("one projected page");
                             // Final pages are rotated back after layout; give the
                             // callback the same output frame without touching the
                             // stored (still upright) preview.
-                            if preview.ocr_deskew.is_some() {
+                            if preview.ocr_deskew.is_some() || preview.auto_upright_turns != 0 {
                                 let mut shown = [preview.clone()];
                                 stages::rotate_back_ocr_deskew(&mut shown);
                                 callback(&shown[0])?;
@@ -1011,7 +1115,7 @@ impl LiteParse {
                         {
                             let lib = Library::init();
                             let document = self.open_document(&lib, ocr_input, password)?;
-                            render_table_inputs(
+                            stages::attach_layout_renders(
                                 &document,
                                 &mut table_inputs[table_next..upto],
                                 net,
@@ -1074,30 +1178,7 @@ impl LiteParse {
         // crop region, and before projection so filtered items never surface.
         stages::apply_content_filters(&mut pages, &self.content_filters());
 
-        // A page whose text is now mostly OCR (an invisible old OCR layer or a garbled layer
-        // replaced by fresh OCR) is an OCR page for the table model too: built from the PDF's
-        // characters, its units would rebuild tables out of the discarded layer, and the
-        // replacement OCR text would then repeat below them.
-        for (page_number, input) in table_inputs.iter_mut() {
-            if input.ocr {
-                continue;
-            }
-            let Some(page) = pages.iter().find(|p| p.page_number == *page_number) else {
-                continue;
-            };
-            let (mut ocr, mut all) = (0usize, 0usize);
-            for item in &page.text_items {
-                let n = item.text.chars().filter(|c| !c.is_whitespace()).count();
-                all += n;
-                if item.confidence.is_some() {
-                    ocr += n;
-                }
-            }
-            if all > 0 && ocr * 5 >= all * 4 {
-                input.ocr = true;
-                input.units.clear();
-            }
-        }
+        stages::mark_ocr_layout_inputs(&pages, &mut table_inputs);
 
         // Grid projection (keeping per-item projection signals for the table model)
         if !table_inputs.is_empty() {
@@ -1124,60 +1205,14 @@ impl LiteParse {
             crate::projection::collect_signals(false);
             let signals = crate::projection::take_signals();
             let t_tm = web_time::Instant::now();
-            let opt = crate::table_model::decode::DecodeOptions {
-                ..Default::default()
-            };
             if let Some(net) = table_net {
-                // pages are independent here (pure compute on built inputs): run them on up to
-                // num_workers threads, then assign in page order
-                let run = |(page_number, input): &(usize, crate::table_model::PageInput)| {
-                    crate::table_model::run_page(
-                        net,
-                        layout_net,
-                        input,
-                        signals.get(page_number),
-                        &opt,
-                    )
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                let models: Vec<crate::table_model::PageModel> = {
-                    let workers = self
-                        .config
-                        .num_workers
-                        .max(1)
-                        .min(table_inputs.len().max(1));
-                    if workers <= 1 {
-                        table_inputs.iter().map(run).collect()
-                    } else {
-                        let chunk = table_inputs.len().div_ceil(workers);
-                        std::thread::scope(|sc| {
-                            let hs: Vec<_> = table_inputs
-                                .chunks(chunk)
-                                .map(|part| {
-                                    sc.spawn(move || part.iter().map(run).collect::<Vec<_>>())
-                                })
-                                .collect();
-                            hs.into_iter()
-                                .flat_map(|h| h.join().expect("table model thread"))
-                                .collect()
-                        })
-                    }
-                };
-                #[cfg(target_arch = "wasm32")]
-                let models: Vec<crate::table_model::PageModel> =
-                    table_inputs.iter().map(run).collect();
-                for ((page_number, _), pm) in table_inputs.iter().zip(models) {
-                    if let Some(pp) = parsed_pages
-                        .iter_mut()
-                        .find(|p| p.page_number == *page_number)
-                    {
-                        pp.model_tables = pm.tables;
-                        pp.model_classes = pm.classes;
-                        pp.model_blocks = pm.blocks;
-                        // split lines the projection ran across two of the model's blocks (narrow gutters)
-                        crate::resegment::resegment_by_model_blocks(pp);
-                    }
-                }
+                stages::run_layout_model(
+                    net,
+                    &mut parsed_pages,
+                    &table_inputs,
+                    &signals,
+                    self.config.num_workers,
+                );
             }
             log(&format!(
                 "[liteparse] table model: {:.1}ms over {} pages",
@@ -1597,9 +1632,53 @@ mod tests {
     use super::*;
     use crate::types::{Page, TextItem};
 
+    /// The skewed invoice scan of issue #719, replayed from its OCR detections:
+    /// deskewed, the amounts line up with their labels and nothing crosses the
+    /// gap left of them, which must not split them off as a column.
+    #[test]
+    fn skewed_invoice_keeps_amounts_in_their_tables() {
+        use crate::ocr_merge::{PageOcrOutcome, merge_ocr_results};
+
+        let mut page = page_with_text_metadata();
+        page.text_items.clear();
+        (page.page_width, page.page_height) = (595.68, 841.92);
+        let mut pages = vec![page];
+        let outcome = PageOcrOutcome {
+            page_number: 1,
+            dpi: 150.0,
+            has_native_text: false,
+            image_rects: Vec::new(),
+            replace_native: false,
+            results: serde_json::from_str(include_str!(
+                "../tests/fixtures/skewed_invoice_ocr.json"
+            ))
+            .unwrap(),
+            error: None,
+        };
+        merge_ocr_results(&mut pages, vec![outcome], false, true).unwrap();
+        assert!(pages[0].ocr_deskew.is_some());
+        let parser = LiteParse::new(LiteParseConfig {
+            output_format: crate::config::OutputFormat::Markdown,
+            ..Default::default()
+        });
+        let md = parser.parse_from_pages(pages, vec![]).pages[0]
+            .markdown
+            .clone();
+        for row in [
+            "| Pos | Our item code | Description | Qty Unit | Unit price | Amount |",
+            "| 10 | NW-DESK-120 | Office desk 120x80, flat packed | 3 pcs | 100,00 | 300,00 |",
+            "| Net amount | 300,00 EUR |",
+            "| VAT 21% | 63,00 EUR |",
+            "| Total to pay | 363,00 EUR |",
+        ] {
+            assert!(md.contains(row), "missing {row:?} in\n{md}");
+        }
+    }
+
     fn page_with_text_metadata() -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,
@@ -1660,6 +1739,7 @@ mod tests {
             polygon: Some(quad(100.0, y, 0.0, 800.0)),
             rotation: None,
             words,
+            faint: false,
         };
         let measured = vec![
             OcrWord {
@@ -1982,6 +2062,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }];
         let mut full_text = pages[0].markdown.clone();
         let images = vec![
