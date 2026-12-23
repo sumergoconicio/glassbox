@@ -26,6 +26,8 @@ const IDENTITY: Matrix = Matrix {
 /// Char indices of a text page hidden by rectangular clips.
 pub(crate) struct TextClip {
     hidden: HashSet<i32>,
+    object_clips: HashMap<usize, RectF>,
+    known_objects: HashSet<usize>,
 }
 
 impl TextClip {
@@ -33,12 +35,20 @@ impl TextClip {
     pub(crate) fn new(page: &Page, text_page: &TextPage, keep: bool) -> Self {
         let mut hidden = HashSet::new();
         if keep {
-            return Self { hidden };
+            return Self {
+                hidden,
+                object_clips: HashMap::new(),
+                known_objects: HashSet::new(),
+            };
         }
         let clips = ObjectClips::new(page);
         // Most pages clip no text: skip the char pass entirely.
         if clips.objects.is_empty() {
-            return Self { hidden };
+            return Self {
+                hidden,
+                object_clips: clips.objects,
+                known_objects: clips.known_objects,
+            };
         }
         let mut chunks = CharInfoChunks::new(text_page);
         let mut word = Word::default();
@@ -77,7 +87,21 @@ impl TextClip {
             word.glyphs.push((i, c, clips.hides(&cv)));
         }
         word.close(&mut hidden);
-        Self { hidden }
+        Self {
+            hidden,
+            object_clips: clips.objects,
+            known_objects: clips.known_objects,
+        }
+    }
+
+    /// Whether the complete clip stack of this source object was understood.
+    pub(crate) fn object_clip_known(&self, object: usize) -> bool {
+        self.known_objects.contains(&object)
+    }
+
+    /// Complete rectangular clip intersection in page space for one source object.
+    pub(crate) fn object_bounds(&self, object: usize) -> Option<RectF> {
+        self.object_clips.get(&object).copied()
     }
 
     pub(crate) fn hides(&self, index: i32) -> bool {
@@ -143,16 +167,40 @@ fn leader_runs(glyphs: &[(i32, Option<char>, bool)]) -> Vec<bool> {
     marks
 }
 
+/// The rectangles rectangular clips leave visible of the page's top-level image
+/// objects (the ones `Page::image_objects` lists), by object id, in page space.
+/// An image under a clip that is not a rectangle is absent: it counts as unclipped.
+pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
+    let mut clips = ObjectClips {
+        objects: HashMap::new(),
+        known_objects: HashSet::new(),
+        kind: PageObjectKind::Image,
+    };
+    for index in 0..page.object_count() {
+        if let Some(object) = page.object(index)
+            && object.kind() == PageObjectKind::Image
+        {
+            clips.walk(&object, &IDENTITY, None, 0);
+        }
+    }
+    clips.objects
+}
+
 /// Only objects whose complete path stack is understood have an entry.
 /// Bounds are y-up page coordinates; inverted bounds mean an empty intersection.
 struct ObjectClips {
     objects: HashMap<usize, RectF>,
+    known_objects: HashSet<usize>,
+    /// The kind of object whose clips are recorded.
+    kind: PageObjectKind,
 }
 
 impl ObjectClips {
     fn new(page: &Page) -> Self {
         let mut clips = Self {
             objects: HashMap::new(),
+            known_objects: HashSet::new(),
+            kind: PageObjectKind::Text,
         };
         for index in 0..page.object_count() {
             if let Some(object) = page.object(index) {
@@ -191,7 +239,8 @@ impl ObjectClips {
             });
         }
         match object.kind() {
-            PageObjectKind::Text => {
+            kind if kind == self.kind => {
+                self.known_objects.insert(object.id());
                 if let Some(bounds) = bounds {
                     self.objects.insert(object.id(), bounds);
                 }

@@ -3,11 +3,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deflateSync } from "node:zlib";
-import { fileURLToPath } from "node:url";
-import { writeFileSync, mkdtempSync, existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { readFileSync, writeFileSync, mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 
 import { LiteParse, ParseTimeoutError } from "../dist/lib.js";
 
@@ -16,60 +16,102 @@ const SAMPLE_PDF = fileURLToPath(
 );
 const CFG = { quiet: true, ocrEnabled: false, outputFormat: "text" };
 
+const HANG_HOOK = pathToFileURL(
+  fileURLToPath(new URL("./support/hang-worker-replies.mjs", import.meta.url)),
+).href;
+
 /**
- * One page with a dense grid of tiny text objects. Parse time is superlinear
- * in the object count (PDFium's text-page assembly), which makes a small file
- * arbitrarily slow to parse — the same shape as the rogue documents that
- * stall prod pipelines, used here to exercise the timeout path.
+ * Builds a pool whose initial workers never answer a parse (see
+ * support/hang-worker-replies.mjs), so every parse they get runs into the
+ * deadline. The pool forks its workers in the constructor and they inherit
+ * process.env at that moment; NODE_OPTIONS is restored straight after, so
+ * workers spawned later, such as the replacement for a killed worker, are
+ * ordinary.
  */
-function gridPdf(nObjects) {
-  const cols = Math.max(1, Math.floor(Math.sqrt(nObjects)));
-  const parts = [];
-  for (let i = 0; i < nObjects; i++) {
-    const x = (20 + (i % cols) * 2.5).toFixed(1);
-    const y = (770 - Math.floor(i / cols) * 2.5).toFixed(1);
-    parts.push(`BT /F1 2 Tf ${x} ${y} Td (x) Tj ET`);
+function poolWithHangingWorkers(options) {
+  const saved = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `${saved ?? ""} --import=${HANG_HOOK}`.trim();
+  try {
+    return new LiteParse(options);
+  } finally {
+    if (saved === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = saved;
   }
-  const stream = deflateSync(Buffer.from(parts.join("\n")));
-  const width = Math.floor(40 + cols * 2.5);
-  const height = Math.floor(40 + (nObjects / cols) * 2.5);
+}
+
+/** A minimal one-page PDF with a single line of text. */
+function onePagePdf() {
+  const content = "BT /F1 12 Tf 72 720 Td (pool) Tj ET";
   const objects = [
-    Buffer.from("<< /Type /Catalog /Pages 2 0 R >>"),
-    Buffer.from("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-    Buffer.from(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] ` +
-        "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-    ),
-    Buffer.from("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
-    Buffer.concat([
-      Buffer.from(`<< /Length ${stream.length} /Filter /FlateDecode >>\nstream\n`),
-      stream,
-      Buffer.from("\nendstream"),
-    ]),
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " +
+      "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
   ];
-  const chunks = [Buffer.from("%PDF-1.4\n")];
-  const offsets = [];
-  let position = chunks[0].length;
-  objects.forEach((body, index) => {
-    offsets.push(position);
-    const chunk = Buffer.concat([
-      Buffer.from(`${index + 1} 0 obj\n`),
-      body,
-      Buffer.from("\nendobj\n"),
-    ]);
-    chunks.push(chunk);
-    position += chunk.length;
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return offset;
   });
-  const xref = [`xref`, `0 ${objects.length + 1}`, `0000000000 65535 f `]
-    .concat(offsets.map((off) => `${String(off).padStart(10, "0")} 00000 n `))
-    .join("\n");
-  chunks.push(
-    Buffer.from(
-      `${xref}\ntrailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\n` +
-        `startxref\n${position}\n%%EOF\n`,
-    ),
-  );
-  return Buffer.concat(chunks);
+  const xref = offsets.map((off) => `${String(off).padStart(10, "0")} 00000 n \n`).join("");
+  const xrefOffset = pdf.length;
+  pdf +=
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${xref}` +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+for (const { name, args, stdin = false, inline = false } of [
+  { name: "module stdin", args: ["--input-type=module"], stdin: true },
+  { name: "CommonJS stdin", args: ["--input-type=commonjs"], stdin: true },
+  { name: "module eval", args: ["--input-type=module", "--eval"] },
+  { name: "separate input type", args: ["--input-type", "module", "-e"] },
+  { name: "CommonJS print/eval", args: ["--input-type=commonjs", "-pe"] },
+  { name: "inline eval", args: ["--input-type=module"], inline: true },
+  { name: "ordinary eval", args: ["-e"] },
+  { name: "ordinary print", args: ["-p"] },
+]) {
+  test(`pool starts and parses from ${name}`, () => {
+    const code = `
+      if (process.env.LITEPARSE_TEST_EVAL_GUARD === "1") {
+        throw new Error("parent eval source ran in a worker");
+      }
+      process.env.LITEPARSE_TEST_EVAL_GUARD = "1";
+      (async () => {
+        const { LiteParse } = await import(${JSON.stringify(new URL("../dist/lib.js", import.meta.url).href)});
+        const originalArgs = JSON.stringify(process.execArgv);
+        const parser = new LiteParse({ quiet: true, ocrEnabled: false, poolSize: 1 });
+        try {
+          await parser.warmUp();
+          const result = await parser.parse(
+            Buffer.from(${JSON.stringify(onePagePdf().toString("base64"))}, "base64"),
+          );
+          console.log("POOL_RESULT=" + JSON.stringify({
+            pages: result.pages.length,
+            argsUnchanged: originalArgs === JSON.stringify(process.execArgv),
+          }));
+        } finally {
+          parser.close();
+        }
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    const child = spawnSync(
+      process.execPath,
+      [...args, ...(stdin ? [] : [inline ? `--eval=${code}` : code])],
+      {
+        input: stdin ? code : undefined,
+        encoding: "utf8",
+        timeout: 10_000,
+        env: { ...process.env, LITEPARSE_TEST_EVAL_GUARD: "" },
+      },
+    );
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(child.stdout, /POOL_RESULT=\{"pages":1,"argsUnchanged":true\}/);
+  });
 }
 
 test("pool matches in-process results", { skip: !existsSync(SAMPLE_PDF) }, async () => {
@@ -78,7 +120,6 @@ test("pool matches in-process results", { skip: !existsSync(SAMPLE_PDF) }, async
   const pooled = new LiteParse({ ...CFG, poolSize: 2 });
   try {
     const fromPath = await pooled.parse(SAMPLE_PDF);
-    const { readFileSync } = await import("node:fs");
     const fromBytes = await pooled.parse(readFileSync(SAMPLE_PDF));
     assert.equal(fromPath.text, expected.text);
     assert.equal(fromBytes.text, expected.text);
@@ -92,12 +133,39 @@ test("parseTimeoutMs requires poolSize", () => {
   assert.throws(() => new LiteParse({ parseTimeoutMs: 5000 }), /poolSize/);
 });
 
+for (const timeout of [
+  Infinity,
+  2_147_483_648,
+  Number.MAX_SAFE_INTEGER,
+  Number.MAX_VALUE,
+]) {
+  test(`parseTimeoutMs rejects a deadline outside the timer range: ${timeout}`, () => {
+    let parser;
+    try {
+      assert.throws(() => {
+        parser = new LiteParse({ ...CFG, poolSize: 1, parseTimeoutMs: timeout });
+      }, /parseTimeoutMs/);
+    } finally {
+      parser?.close();
+    }
+  });
+}
+
+test("parseTimeoutMs accepts the maximum supported timer delay", { skip: !existsSync(SAMPLE_PDF) }, async () => {
+  const parser = new LiteParse({ ...CFG, poolSize: 1, parseTimeoutMs: 2_147_483_647 });
+  try {
+    const result = await parser.parse(SAMPLE_PDF);
+    assert.ok(result.pages.length > 0);
+  } finally {
+    parser.close();
+  }
+});
+
 test("timeout kills worker and pool recovers", { skip: !existsSync(SAMPLE_PDF) }, async () => {
-  const slowDoc = gridPdf(64000); // parses in seconds, not before the deadline
-  const pooled = new LiteParse({ ...CFG, poolSize: 1, parseTimeoutMs: 500 });
+  const pooled = poolWithHangingWorkers({ ...CFG, poolSize: 1, parseTimeoutMs: 500 });
   try {
     await pooled.warmUp();
-    await assert.rejects(pooled.parse(slowDoc), (e) => {
+    await assert.rejects(pooled.parse(readFileSync(SAMPLE_PDF)), (e) => {
       assert.ok(e instanceof ParseTimeoutError);
       assert.equal(e.timeoutMs, 500);
       assert.match(e.source, /bytes/);
@@ -114,8 +182,8 @@ test("timeout kills worker and pool recovers", { skip: !existsSync(SAMPLE_PDF) }
 test("timeout names the file", async () => {
   const dir = mkdtempSync(join(tmpdir(), "liteparse-pool-"));
   const slowPath = join(dir, "rogue.pdf");
-  writeFileSync(slowPath, gridPdf(64000));
-  const pooled = new LiteParse({ ...CFG, poolSize: 1, parseTimeoutMs: 500 });
+  writeFileSync(slowPath, "%PDF-1.4\n%%EOF\n");
+  const pooled = poolWithHangingWorkers({ ...CFG, poolSize: 1, parseTimeoutMs: 500 });
   try {
     await assert.rejects(pooled.parse(slowPath), (e) => {
       assert.ok(e instanceof ParseTimeoutError);

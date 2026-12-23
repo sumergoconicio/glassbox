@@ -52,6 +52,7 @@ export interface LiteParseNativeConfig {
   keepHeadersFooters?: boolean;
   tableModel?: string;
   keepClippedText?: boolean;
+  normalizePunctuation?: boolean;
   extractAnnotations?: boolean;
   extractFormFields?: boolean;
   extractStructureTree?: boolean;
@@ -95,6 +96,7 @@ export interface NativeWordBox {
   y: number;
   width: number;
   height: number;
+  confidence?: number;
 }
 
 export interface NativeTextItem {
@@ -173,6 +175,8 @@ export interface NativeParsedPage {
 export interface NativeLayoutCell {
   text: string;
   bbox?: NativeRect;
+  colspan?: number;
+  rowspan?: number;
   textItemIndices: number[];
 }
 
@@ -188,6 +192,7 @@ export interface NativeLayoutBlock {
   lang?: string;
   header?: NativeLayoutCell[];
   rows?: NativeLayoutCell[][];
+  headerRows?: number;
   id?: string;
   format?: string;
   bbox?: NativeRect;
@@ -231,6 +236,7 @@ export interface NativeVectorGraphics {
     stroke: boolean; strokeWidth?: number; strokeColor?: string;
     fill: boolean; fillColor?: string;
   }>;
+  figures: Array<{ x: number; y: number; width: number; height: number }>;
 }
 
 export interface NativeAnnotationRect {
@@ -288,6 +294,7 @@ export interface NativeExtractedImage {
 export interface NativeParseResult {
   totalPages: number;
   pages: NativeParsedPage[];
+  outline: Array<{ level: number; title: string; pageIndex: number; yPdf?: number }>;
   pageErrors: Array<{ pageNum: number; message: string }>;
   text: string;
   images: NativeExtractedImage[];

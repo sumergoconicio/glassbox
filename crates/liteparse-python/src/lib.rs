@@ -38,6 +38,8 @@ struct PyWordBox {
     width: f64,
     #[pyo3(get)]
     height: f64,
+    #[pyo3(get)]
+    confidence: Option<f64>,
 }
 
 #[pymethods]
@@ -58,6 +60,7 @@ impl PyWordBox {
             y: word.y as f64,
             width: word.width as f64,
             height: word.height as f64,
+            confidence: word.confidence.map(|v| v as f64),
         }
     }
 }
@@ -288,6 +291,14 @@ struct PyLayoutCell {
     text: String,
     #[pyo3(get)]
     bbox: Option<PyAnnotationRect>,
+    /// Merge spans, present only when > 1. In a `merged_table`, a cell that a
+    /// neighbour's span covers is absent from its row (the HTML model). In a
+    /// `table`, the covered cell stays in its row as an empty cell without a
+    /// box, so each row keeps one cell per column.
+    #[pyo3(get)]
+    colspan: Option<u16>,
+    #[pyo3(get)]
+    rowspan: Option<u16>,
     /// Indices into the page's `text_items` of the items the cell was read
     /// from, in reading order. Empty for padding cells.
     #[pyo3(get)]
@@ -299,6 +310,8 @@ impl PyLayoutCell {
         Self {
             text: cell.text,
             bbox: cell.bbox.map(PyAnnotationRect::from_rust),
+            colspan: cell.colspan,
+            rowspan: cell.rowspan,
             text_item_indices: cell.text_item_indices,
         }
     }
@@ -313,7 +326,7 @@ impl PyLayoutCell {
 #[derive(Clone)]
 struct PyLayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
     #[pyo3(get)]
     kind: String,
     /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
@@ -345,9 +358,14 @@ struct PyLayoutBlock {
     /// `table`: the header row, when one was detected.
     #[pyo3(get)]
     header: Option<Vec<PyLayoutCell>>,
-    /// `table`: the body rows.
+    /// `table`: the body rows. `merged_table`: all rows (header rows lead,
+    /// counted by `header_rows`); rows are ragged — cells covered by a
+    /// neighbour's span are absent.
     #[pyo3(get)]
     rows: Option<Vec<Vec<PyLayoutCell>>>,
+    /// `merged_table`: how many leading rows of `rows` are header rows.
+    #[pyo3(get)]
+    header_rows: Option<usize>,
     /// `figure`: the image's page-scoped id and encoded format, matching the
     /// `img_{id}.{format}` target the markdown renderer emits.
     #[pyo3(get)]
@@ -386,6 +404,7 @@ impl PyLayoutBlock {
                     .map(|row| row.into_iter().map(PyLayoutCell::from_rust).collect())
                     .collect()
             }),
+            header_rows: block.header_rows,
             id: block.id,
             format: block.format,
             bbox: block.bbox.map(PyAnnotationRect::from_rust),
@@ -641,6 +660,8 @@ struct PyVectorGraphics {
     shapes: Vec<PyVectorShape>,
     #[pyo3(get)]
     lines: Vec<PyVectorLine>,
+    #[pyo3(get)]
+    figures: Vec<PyRect>,
 }
 
 impl PyVectorGraphics {
@@ -676,6 +697,16 @@ impl PyVectorGraphics {
                     stroke_color: l.stroke_color,
                     fill: l.fill,
                     fill_color: l.fill_color,
+                })
+                .collect(),
+            figures: v
+                .figures
+                .into_iter()
+                .map(|f| PyRect {
+                    x: f.x as f64,
+                    y: f.y as f64,
+                    width: f.width as f64,
+                    height: f.height as f64,
                 })
                 .collect(),
         }
@@ -751,11 +782,26 @@ impl PyParsedPage {
 
 #[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
+struct PyOutlineTarget {
+    #[pyo3(get)]
+    level: u8,
+    #[pyo3(get)]
+    title: String,
+    #[pyo3(get)]
+    page_index: i32,
+    #[pyo3(get)]
+    y_pdf: Option<f64>,
+}
+
+#[pyclass(frozen, from_py_object)]
+#[derive(Clone)]
 struct PyParseResult {
     #[pyo3(get)]
     total_pages: u32,
     #[pyo3(get)]
     pages: Vec<PyParsedPage>,
+    #[pyo3(get)]
+    outline: Vec<PyOutlineTarget>,
     #[pyo3(get)]
     text: String,
     #[pyo3(get)]
@@ -898,6 +944,16 @@ impl PyParseResult {
                 .pages
                 .into_iter()
                 .map(|page| PyParsedPage::from_rust(page, extract_text_metadata, word_boxes))
+                .collect(),
+            outline: result
+                .outline
+                .into_iter()
+                .map(|entry| PyOutlineTarget {
+                    level: entry.level,
+                    title: entry.title,
+                    page_index: entry.page_index,
+                    y_pdf: entry.y_pdf.map(f64::from),
+                })
                 .collect(),
             text: result.text,
             images: result
@@ -1288,6 +1344,8 @@ struct PyLiteParseConfig {
     table_model: Option<String>,
     keep_clipped_text: bool,
     #[pyo3(get)]
+    normalize_punctuation: bool,
+    #[pyo3(get)]
     extract_annotations: bool,
     #[pyo3(get)]
     extract_form_fields: bool,
@@ -1383,6 +1441,7 @@ impl PyLiteParseConfig {
             keep_headers_footers: cfg.keep_headers_footers,
             table_model: cfg.table_model.clone(),
             keep_clipped_text: cfg.keep_clipped_text,
+            normalize_punctuation: cfg.normalize_punctuation,
             extract_annotations: cfg.extract_annotations,
             extract_form_fields: cfg.extract_form_fields,
             extract_structure_tree: cfg.extract_structure_tree,
@@ -1531,6 +1590,7 @@ impl LiteParse {
         keep_headers_footers = None,
         table_model = None,
         keep_clipped_text = None,
+        normalize_punctuation = None,
         extract_annotations = None,
         extract_form_fields = None,
         extract_structure_tree = None,
@@ -1577,6 +1637,7 @@ impl LiteParse {
         keep_headers_footers: Option<bool>,
         table_model: Option<String>,
         keep_clipped_text: Option<bool>,
+        normalize_punctuation: Option<bool>,
         extract_annotations: Option<bool>,
         extract_form_fields: Option<bool>,
         extract_structure_tree: Option<bool>,
@@ -1676,6 +1737,9 @@ impl LiteParse {
         }
         if let Some(v) = keep_clipped_text {
             cfg.keep_clipped_text = v;
+        }
+        if let Some(v) = normalize_punctuation {
+            cfg.normalize_punctuation = v;
         }
         if let Some(v) = extract_annotations {
             cfg.extract_annotations = v;
@@ -2043,6 +2107,7 @@ fn _liteparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LiteParse>()?;
     m.add_class::<PyLiteParseConfig>()?;
     m.add_class::<PyParseResult>()?;
+    m.add_class::<PyOutlineTarget>()?;
     m.add_class::<PyPageError>()?;
     m.add_class::<PyParseBatch>()?;
     m.add_class::<PyParseSession>()?;
@@ -2111,6 +2176,28 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn word_confidence_reaches_python_type() {
+        let item = liteparse::types::TextItem {
+            text: "a b".into(),
+            words: vec![
+                liteparse::types::WordBox {
+                    text: "a".into(),
+                    confidence: Some(0.5),
+                    ..Default::default()
+                },
+                liteparse::types::WordBox {
+                    text: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let words = PyTextItem::from_rust_for_output(item, false, true).words;
+        assert_eq!(words[0].confidence, Some(0.5));
+        assert_eq!(words[1].confidence, None);
     }
 
     #[test]
@@ -2193,8 +2280,15 @@ mod tests {
                 has_curve: false,
             }],
             lines: vec![],
+            figures: vec![liteparse::types::Rect {
+                x: 5.0,
+                y: 6.0,
+                width: 70.0,
+                height: 80.0,
+            }],
         };
         let py = PyVectorGraphics::from_rust(rust);
+        assert_eq!(py.figures[0].width, 70.0);
         assert_eq!(py.shapes[0].bbox.height, 4.0);
         assert_eq!(py.shapes[0].fill_color.as_deref(), Some("ffffffff"));
     }
