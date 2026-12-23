@@ -9,7 +9,7 @@
 //!   the sub-columns it is centred over instead of the first one only;
 //! - dot / underscore leaders are stripped from cell text.
 
-use super::blocks::{Block, Cell, SpanCell};
+use super::blocks::{Block, Cell, PositionedBlock, SpanCell};
 use crate::types::Rect;
 
 /// A cell on the dense grid: top-left slot, spans, text, box.
@@ -21,6 +21,8 @@ struct DCell {
     cs: usize,
     text: String,
     bbox: Option<Rect>,
+    /// `text_item_indices` of the cell, moved along with its text by the rules below
+    items: Vec<usize>,
 }
 
 struct Dense {
@@ -31,7 +33,15 @@ struct Dense {
 }
 
 /// Apply the clean-up to a table block in place (other blocks are untouched).
+///
+/// This function does not change a table with covered cells (see
+/// `tables::colspan_mask`). Such a table keeps its column grid through
+/// `split_repeated_header_tables`. Then `merge_spanned_tables` changes it into
+/// a merged table and cleans it up.
 pub(super) fn fix_block(block: &mut Block) {
+    if has_covered_cells(block) {
+        return;
+    }
     match block {
         Block::MergedTable { rows, header_rows } => {
             let Some(mut d) = from_span_rows(rows, *header_rows) else {
@@ -58,24 +68,213 @@ pub(super) fn fix_block(block: &mut Block) {
             if out.iter().flatten().any(|c| c.colspan > 1 || c.rowspan > 1) {
                 return;
             }
-            let mut plain: Vec<Vec<Cell>> = out
-                .into_iter()
-                .map(|r| {
-                    r.into_iter()
-                        .map(|c| Cell {
-                            text: c.text,
-                            bbox: c.bbox,
-                            text_item_indices: c.text_item_indices,
-                        })
-                        .collect()
-                })
-                .collect();
-            if h > 0 && !plain.is_empty() {
-                *header = Some(plain.remove(0));
-            } else {
-                *header = None;
+            (*header, *rows) = plain_rows(out, h);
+        }
+        _ => {}
+    }
+}
+
+/// True for a plain table with a covered cell. `fix_block` and
+/// `decorate_table_cells` skip such a table until `merge_spanned_tables`.
+pub(super) fn has_covered_cells(block: &Block) -> bool {
+    matches!(block, Block::Table { header, rows }
+        if header.iter().chain(rows.iter()).flatten().any(|c| c.covered))
+}
+
+/// Mark each cell of a table for `merge_spanned_tables` (`Cell::deferred_fix`).
+pub(super) fn defer_fix(block: &mut Block) {
+    if let Block::Table { header, rows } = block {
+        for cell in header.iter_mut().chain(rows.iter_mut()).flatten() {
+            cell.deferred_fix = true;
+        }
+    }
+}
+
+/// Turn each table with covered cells into a merged table, apply the
+/// clean-up of `fix_block` to it, and then the decorations of
+/// `decorate_table_cells`, in the same order as for other tables. Its covered
+/// cells are the spans of the merged table. When the clean-up leaves no span
+/// and at most one header row, the table goes back to a plain table, and it
+/// renders as a pipe table. A part of a split table without covered cells
+/// (`Cell::deferred_fix`) gets the clean-up and decorations as a plain table.
+pub fn merge_spanned_tables(
+    blocks: Vec<PositionedBlock>,
+    items: &[crate::types::TextItem],
+) -> Vec<PositionedBlock> {
+    blocks
+        .into_iter()
+        .map(|mut pb| {
+            if let Block::Table { header, rows } = &pb.block
+                && let Some((rows, header_rows)) =
+                    super::blocks::table_span_rows(header.as_deref(), rows)
+            {
+                pb.block = Block::MergedTable { rows, header_rows };
+                fix_block(&mut pb.block);
+                unspan_plain_table(&mut pb.block);
+                decorate_table_cells(&mut pb.block, items);
+            } else if let Block::Table { header, rows } = &mut pb.block
+                && header
+                    .iter()
+                    .chain(rows.iter())
+                    .flatten()
+                    .any(|c| c.deferred_fix)
+            {
+                for cell in header.iter_mut().chain(rows.iter_mut()).flatten() {
+                    cell.deferred_fix = false;
+                }
+                fix_block(&mut pb.block);
+                decorate_table_cells(&mut pb.block, items);
             }
-            *rows = plain;
+            pb
+        })
+        .collect()
+}
+
+/// Turn a merged table with no span and at most one header row back into a
+/// plain table.
+fn unspan_plain_table(block: &mut Block) {
+    let Block::MergedTable { rows, header_rows } = block else {
+        return;
+    };
+    let plain = rows
+        .iter()
+        .flatten()
+        .all(|c| c.colspan <= 1 && c.rowspan <= 1);
+    if !plain || *header_rows > 1 {
+        return;
+    }
+    let (header, rows) = plain_rows(std::mem::take(rows), *header_rows);
+    *block = Block::Table { header, rows };
+}
+
+/// Change span rows without spans into the header and the body rows of a
+/// plain table. The first row is the header when `header_rows` is not 0.
+fn plain_rows(
+    span_rows: Vec<Vec<SpanCell>>,
+    header_rows: usize,
+) -> (Option<Vec<Cell>>, Vec<Vec<Cell>>) {
+    let mut plain: Vec<Vec<Cell>> = span_rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|c| Cell {
+                    text: c.text,
+                    bbox: c.bbox,
+                    text_item_indices: c.text_item_indices,
+                    ..Cell::default()
+                })
+                .collect()
+        })
+        .collect();
+    let header = (header_rows > 0 && !plain.is_empty()).then(|| plain.remove(0));
+    (header, plain)
+}
+
+/// Apply underline (`<u>…</u>`) and strikethrough (`~~…~~`) decorations from
+/// `page.text_items` onto cells of a `Block::Table` or `Block::MergedTable`.
+/// Runs after `fix_block` so table-structure rules see plain cell text; zero
+/// work on pages without underlined or struck-through items.
+pub(super) fn decorate_table_cells(block: &mut Block, items: &[crate::types::TextItem]) {
+    if !matches!(block, Block::Table { .. } | Block::MergedTable { .. }) {
+        return;
+    }
+    let pieces: Vec<&crate::types::TextItem> = items
+        .iter()
+        .flat_map(|it| {
+            if it.style_pieces.is_empty() {
+                std::slice::from_ref(it)
+            } else {
+                it.style_pieces.as_slice()
+            }
+        })
+        .filter(|it| !it.text.trim().is_empty())
+        .collect();
+    if !pieces.iter().any(|p| p.underline || p.strike) {
+        return;
+    }
+
+    let wrap = |s: &str, u: bool, st: bool| -> String {
+        let mut out = if u {
+            format!("<u>{s}</u>")
+        } else {
+            s.to_string()
+        };
+        if st {
+            out = format!("~~{out}~~");
+        }
+        out
+    };
+
+    let apply = |text: &mut String, bbox: Option<&Rect>| {
+        let trimmed = text.trim();
+        let Some(cb) = bbox else {
+            return;
+        };
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut inside: Vec<&crate::types::TextItem> = pieces
+            .iter()
+            .copied()
+            .filter(|p| {
+                let cx = p.x + p.width * 0.5;
+                let cy = p.y + p.height * 0.5;
+                cx >= cb.x - 2.0
+                    && cx <= cb.x + cb.width + 2.0
+                    && cy >= cb.y - 2.0
+                    && cy <= cb.y + cb.height + 2.0
+            })
+            .collect();
+        if !inside.iter().any(|p| p.underline || p.strike) {
+            return;
+        }
+        let first = (inside[0].underline, inside[0].strike);
+        if inside.iter().all(|p| (p.underline, p.strike) == first) {
+            *text = wrap(trimmed, first.0, first.1);
+            return;
+        }
+        // Mixed cell: wrap each decorated piece's trimmed text in place (longest first
+        // so shorter substrings don't match inside already-wrapped pieces).
+        inside.sort_by(|a, b| b.text.trim().len().cmp(&a.text.trim().len()));
+        let mut cur = trimmed.to_string();
+        for p in inside {
+            if !p.underline && !p.strike {
+                continue;
+            }
+            let pt = p.text.trim();
+            if pt.is_empty() {
+                continue;
+            }
+            let wrapped = wrap(pt, p.underline, p.strike);
+            if !cur.contains(&wrapped)
+                && let Some(pos) = cur.find(pt)
+            {
+                cur.replace_range(pos..pos + pt.len(), &wrapped);
+            }
+        }
+        cur = cur.replace("</u> <u>", " ").replace("~~ ~~", " ");
+        *text = cur;
+    };
+
+    match block {
+        Block::Table { header, rows } => {
+            if let Some(h) = header.as_mut() {
+                for c in h.iter_mut() {
+                    apply(&mut c.text, c.bbox.as_ref());
+                }
+            }
+            for r in rows.iter_mut() {
+                for c in r.iter_mut() {
+                    apply(&mut c.text, c.bbox.as_ref());
+                }
+            }
+        }
+        Block::MergedTable { rows, .. } => {
+            for r in rows.iter_mut() {
+                for c in r.iter_mut() {
+                    apply(&mut c.text, c.bbox.as_ref());
+                }
+            }
         }
         _ => {}
     }
@@ -133,6 +332,7 @@ fn from_span_rows(rows: &[Vec<SpanCell>], header_rows: usize) -> Option<Dense> {
                 cs,
                 text: sc.text.clone(),
                 bbox: sc.bbox.clone(),
+                items: sc.text_item_indices.clone(),
             });
             c += cs;
         }
@@ -152,6 +352,7 @@ fn from_span_rows(rows: &[Vec<SpanCell>], header_rows: usize) -> Option<Dense> {
                     cs: 1,
                     text: String::new(),
                     bbox: None,
+                    items: Vec::new(),
                 });
             }
         }
@@ -174,7 +375,7 @@ fn to_span_rows(d: &Dense) -> (Vec<Vec<SpanCell>>, usize) {
                 colspan: c.cs as u16,
                 rowspan: c.rs as u16,
                 bbox: c.bbox.clone(),
-                text_item_indices: Vec::new(),
+                text_item_indices: c.items.clone(),
             },
         ));
     }
@@ -214,6 +415,15 @@ fn starts_numeric(t: &str) -> bool {
 
 fn has_digit(t: &str) -> bool {
     t.chars().any(|ch| ch.is_ascii_digit())
+}
+
+/// The dash an accounting format prints for zero, alone or with the next cell's symbol glued on
+/// (`- €`): a value as much as a number is (issue #753).
+fn zero_dash(t: &str) -> bool {
+    let mut w = t.split_whitespace();
+    matches!(w.next(), Some("-" | "–" | "—"))
+        && w.next().is_none_or(|s| CURRENCY.contains(&s))
+        && w.next().is_none()
 }
 
 /// A run of 4+ leader characters (dots / underscores / middle dots), spaces allowed between.
@@ -264,13 +474,15 @@ fn move_currency(d: &mut Dense) -> Vec<usize> {
             let (Some(a), Some(b)) = (single(d, r, c), single(d, r, c + 1)) else {
                 continue;
             };
-            if !starts_numeric(&d.cells[b].text) {
+            if !starts_numeric(&d.cells[b].text) && !zero_dash(&d.cells[b].text) {
                 continue;
             }
             let ta = d.cells[a].text.trim().to_string();
             if CURRENCY.contains(&ta.as_str()) {
                 d.cells[b].text = format!("{ta} {}", d.cells[b].text.trim());
                 d.cells[a].text.clear();
+                let moved = std::mem::take(&mut d.cells[a].items);
+                prepend_items(&mut d.cells[b].items, &moved);
                 if !emptied.contains(&c) {
                     emptied.push(c);
                 }
@@ -279,10 +491,16 @@ fn move_currency(d: &mut Dense) -> Vec<usize> {
             // a value with the next column's symbol glued to its end
             if let Some((head, sym)) = ta.rsplit_once(' ')
                 && CURRENCY.contains(&sym)
-                && has_digit(head)
+                && (has_digit(head)
+                    || zero_dash(
+                        head.trim_start_matches(|ch: char| !matches!(ch, '-' | '–' | '—')),
+                    ))
             {
                 d.cells[a].text = head.trim_end().to_string();
                 d.cells[b].text = format!("{sym} {}", d.cells[b].text.trim());
+                // the symbol came off the end of a's text, so from a's last item
+                let last: Vec<usize> = d.cells[a].items.last().copied().into_iter().collect();
+                prepend_items(&mut d.cells[b].items, &last);
             }
         }
     }
@@ -406,6 +624,8 @@ fn fold_continuation_rows(d: &mut Dense) {
                     if let (Some(x), Some(y)) = (d.cells[j].bbox.clone(), d.cells[k].bbox.clone()) {
                         d.cells[j].bbox = Some(union(x, y));
                     }
+                    let moved = std::mem::take(&mut d.cells[k].items);
+                    append_items(&mut d.cells[j].items, &moved);
                 }
                 remove_row(d, r);
                 continue;
@@ -477,6 +697,8 @@ fn fold_continuation_rows(d: &mut Dense) {
             if let (Some(x), Some(y)) = (d.cells[a].bbox.clone(), d.cells[b].bbox.clone()) {
                 d.cells[a].bbox = Some(union(x, y));
             }
+            let moved = std::mem::take(&mut d.cells[b].items);
+            append_items(&mut d.cells[a].items, &moved);
         }
         remove_row(d, r);
     }
@@ -500,6 +722,22 @@ fn remove_row(d: &mut Dense, r: usize) {
         }
     }
     d.n_rows -= 1;
+}
+
+/// Add `more` after `items`, keeping each index once (the cell's reading order).
+fn append_items(items: &mut Vec<usize>, more: &[usize]) {
+    for &i in more {
+        if !items.contains(&i) {
+            items.push(i);
+        }
+    }
+}
+
+/// Put `more` before `items` (text moved in ahead of the cell's own), keeping each index once.
+fn prepend_items(items: &mut Vec<usize>, more: &[usize]) {
+    let mut out = more.to_vec();
+    append_items(&mut out, items);
+    *items = out;
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -564,6 +802,60 @@ fn span_group_headers(d: &mut Dense) {
             let k = single(d, h, c).unwrap();
             d.cells[k].cs = end - c + 1;
             c = end + 1;
+        }
+        span_group_headers_left(d, h);
+    }
+}
+
+/// The mirror case: a group header placed over its last sub-columns, empty slots before it that
+/// the next header row fills ("A/9 aperti al pubblico" over two of its three columns, issue
+/// #753), reaches back over them when that centres it over the group better.
+fn span_group_headers_left(d: &mut Dense, h: usize) {
+    let centre = |b: &Rect| b.x + b.width / 2.0;
+    for k in 0..d.cells.len() {
+        let (c0, c1) = (d.cells[k].c0, d.cells[k].c0 + d.cells[k].cs - 1);
+        if d.cells[k].r0 != h || d.cells[k].rs != 1 || d.cells[k].text.trim().is_empty() {
+            continue;
+        }
+        let Some(hb) = d.cells[k].bbox.clone() else {
+            continue;
+        };
+        let group = |s: usize| -> Option<Rect> {
+            (s..=c1)
+                .map(|cc| at(d, h + 1, cc).and_then(|j| d.cells[j].bbox.clone()))
+                .collect::<Option<Vec<Rect>>>()
+                .and_then(|v| v.into_iter().reduce(union))
+        };
+        let Some(now) = group(c0) else { continue };
+        let mut best = (c0, (centre(&hb) - centre(&now)).abs());
+        let mut s = c0;
+        while s > 0
+            && single(d, h, s - 1).is_some_and(|j| d.cells[j].text.trim().is_empty())
+            && at(d, h + 1, s - 1).is_some_and(|j| !d.cells[j].text.trim().is_empty())
+        {
+            s -= 1;
+            if let Some(g) = group(s) {
+                let dist = (centre(&hb) - centre(&g)).abs();
+                if dist < best.1 {
+                    best = (s, dist);
+                }
+            }
+        }
+        if best.0 < c0 {
+            let s = best.0;
+            d.cells[k].c0 = s;
+            d.cells[k].cs = c1 - s + 1;
+            // the emptied slots it now covers
+            let cover: Vec<usize> = (0..d.cells.len())
+                .filter(|&j| {
+                    j != k && d.cells[j].r0 == h && d.cells[j].rs == 1 && d.cells[j].cs == 1
+                })
+                .filter(|&j| (s..c0).contains(&d.cells[j].c0))
+                .collect();
+            for j in cover.into_iter().rev() {
+                d.cells.remove(j);
+            }
+            return span_group_headers_left(d, h);
         }
     }
 }
@@ -747,6 +1039,36 @@ pub(super) fn absorb_header_band(
 mod tests {
     use super::*;
 
+    #[test]
+    fn merged_table_without_spans_goes_back_to_a_plain_table() {
+        let mut b = Block::MergedTable {
+            rows: vec![vec![sc("Item"), sc("2024")], vec![sc("Cash"), sc("10")]],
+            header_rows: 1,
+        };
+        unspan_plain_table(&mut b);
+        let Block::Table { header, rows } = &b else {
+            panic!("a plain table: {b:?}");
+        };
+        assert_eq!(header.as_ref().map(|h| h[1].text.as_str()), Some("2024"));
+        assert_eq!(rows.len(), 1);
+        // A table with a span stays merged.
+        let mut wide = sc("Total");
+        wide.colspan = 2;
+        let mut b = Block::MergedTable {
+            rows: vec![vec![sc("Item"), sc("2024")], vec![wide]],
+            header_rows: 1,
+        };
+        unspan_plain_table(&mut b);
+        assert!(matches!(b, Block::MergedTable { .. }));
+        // A table without a header row also goes back to a plain table.
+        let mut b = Block::MergedTable {
+            rows: vec![vec![sc("Cash"), sc("10")]],
+            header_rows: 0,
+        };
+        unspan_plain_table(&mut b);
+        assert!(matches!(b, Block::Table { header: None, .. }));
+    }
+
     fn sc(t: &str) -> SpanCell {
         SpanCell {
             text: t.into(),
@@ -785,6 +1107,131 @@ mod tests {
                 vec!["Bath", "6,485", "4.1"]
             ]
         );
+    }
+
+    #[test]
+    fn currency_moves_onto_accounting_zero_dashes() {
+        // issue #753: "€ -" cells (Excel's accounting zero) read as "€ | - € | -"
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sc("Dato"), sc(""), sc("Totale"), sc("Importi")],
+                vec![
+                    sc("Dato Nazionale"),
+                    sc(""),
+                    sc("€ 1.056.066,97"),
+                    sc("€ 1.056.066,97"),
+                ],
+                vec![sc("Abruzzo"), sc("€"), sc("- €"), sc("-")],
+            ],
+            header_rows: 1,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(
+            texts(&rows),
+            vec![
+                vec!["Dato", "Totale", "Importi"],
+                vec!["Dato Nazionale", "€ 1.056.066,97", "€ 1.056.066,97"],
+                vec!["Abruzzo", "€ -", "€ -"]
+            ]
+        );
+    }
+
+    /// A cell read from the text items `items`.
+    fn sci(t: &str, items: &[usize]) -> SpanCell {
+        SpanCell {
+            text_item_indices: items.to_vec(),
+            ..sc(t)
+        }
+    }
+
+    fn item_ids(rows: &[Vec<SpanCell>]) -> Vec<Vec<Vec<usize>>> {
+        rows.iter()
+            .map(|r| r.iter().map(|c| c.text_item_indices.clone()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn cleanup_keeps_each_cells_text_items() {
+        // a plain table, unchanged by the rules, keeps its cells' items (#787)
+        let mut b = Block::Table {
+            header: Some(vec![
+                Cell::sourced("Item", Rect::default(), vec![0]),
+                Cell::sourced("2024", Rect::default(), vec![1]),
+            ]),
+            rows: vec![vec![
+                Cell::sourced("Cash", Rect::default(), vec![2]),
+                Cell::sourced("10", Rect::default(), vec![3]),
+            ]],
+        };
+        fix_block(&mut b);
+        let Block::Table { header, rows } = &b else {
+            panic!()
+        };
+        assert_eq!(header.as_ref().unwrap()[1].text_item_indices, vec![1]);
+        assert_eq!(rows[0][0].text_item_indices, vec![2]);
+
+        // a currency cell's item moves with its symbol, ahead of the value's
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sci("Item", &[0]), sc(""), sci("2024", &[1])],
+                vec![sci("Appliances", &[2]), sci("$", &[3]), sci("14,046", &[4])],
+                vec![sci("Bath", &[5]), sc(""), sci("6,485", &[6])],
+            ],
+            header_rows: 1,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(texts(&rows)[1], vec!["Appliances", "$ 14,046"]);
+        assert_eq!(item_ids(&rows)[1], vec![vec![2], vec![3, 4]]);
+
+        // a symbol glued to a value: its item feeds both cells
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sci("A", &[0]), sci("8.8 % $", &[1]), sci("13,917", &[2])],
+                vec![sci("B", &[3]), sci("4.3", &[4]), sci("6,630", &[5])],
+            ],
+            header_rows: 0,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(item_ids(&rows)[0], vec![vec![0], vec![1], vec![1, 2]]);
+
+        // a folded continuation row's items join the cell it continues
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sci("Title", &[0]), sci("Page", &[1]), sci("Dated", &[2])],
+                vec![
+                    sci("Independent Distributors", &[3]),
+                    sci("CW-CGL", &[4]),
+                    sci("06/01/18", &[5]),
+                ],
+                vec![sc(""), sci("FOOD.EXCLPRODUCTS", &[6]), sc("")],
+                vec![
+                    sci("Independent Distributors", &[7]),
+                    sci("CW-CGL", &[8]),
+                    sci("06/01/18", &[9]),
+                ],
+                vec![
+                    sci("Other", &[10]),
+                    sci("CW-X", &[11]),
+                    sci("06/01/18", &[12]),
+                ],
+            ],
+            header_rows: 1,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(texts(&rows)[1][1], "CW-CGL FOOD.EXCLPRODUCTS");
+        assert_eq!(item_ids(&rows)[1][1], vec![4, 6]);
     }
 
     #[test]
@@ -888,5 +1335,56 @@ mod tests {
         };
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[0][1].colspan, 2);
+    }
+
+    #[test]
+    fn group_header_reaches_back_over_its_first_column() {
+        // issue #753: "A/9 aperti al pubblico" placed over the last two of its three columns
+        let r = |x: f32, w: f32| {
+            Some(Rect {
+                x,
+                y: 0.0,
+                width: w,
+                height: 10.0,
+            })
+        };
+        let cell = |t: &str, b: Option<Rect>, cs: u16| SpanCell {
+            text: t.into(),
+            colspan: cs,
+            rowspan: 1,
+            bbox: b,
+            text_item_indices: Vec::new(),
+        };
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![
+                    cell("", None, 1),
+                    cell("", None, 1),
+                    cell("A/9 aperti al pubblico", r(738.4, 49.7), 2),
+                ],
+                vec![
+                    cell("Dato", r(0.0, 50.0), 1),
+                    cell("Numero", r(694.9, 31.4), 1),
+                    cell("Totale", r(730.6, 47.8), 1),
+                    cell("Importi", r(783.3, 47.7), 1),
+                ],
+                vec![
+                    cell("Calabria", None, 1),
+                    cell("1", None, 1),
+                    cell("€ 516.784,76", None, 1),
+                    cell("€ 516.784,76", None, 1),
+                ],
+            ],
+            header_rows: 2,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(
+            (rows[0][1].text.as_str(), rows[0][1].colspan),
+            ("A/9 aperti al pubblico", 3)
+        );
     }
 }

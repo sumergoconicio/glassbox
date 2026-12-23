@@ -29,6 +29,7 @@ pub mod glyph_resolver;
 pub mod layout;
 pub mod parser;
 pub mod raw_text;
+mod run_order;
 pub mod search;
 pub mod stages;
 mod tex_math;
@@ -38,11 +39,16 @@ pub mod types;
 // ── Internal modules (available for binding crates, hidden from docs) ──
 #[cfg(not(target_arch = "wasm32"))]
 mod acroform_repair;
+mod actual_text;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod batch_output;
 mod bidi;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod conversion;
 mod document_metadata;
+mod encoding_repair;
 #[doc(hidden)]
 pub mod extract;
 #[doc(hidden)]
@@ -54,6 +60,8 @@ pub mod font_cmap;
 pub mod font_db_resolver;
 #[doc(hidden)]
 pub mod glyph_names;
+#[doc(hidden)]
+pub mod image_pdf;
 #[doc(hidden)]
 pub mod markdown_layout;
 #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]

@@ -219,17 +219,16 @@ fn apply_style(inner: &str, style: SpanStyle) -> String {
 /// A line's spans as the renderer styles them: a merged item that kept its differently-styled
 /// pieces (`TextItem::style_pieces`) contributes those pieces.
 fn styled_spans(line: &ProjectedLine) -> Vec<&TextItem> {
-    line.spans
-        .iter()
-        .flat_map(|s| {
-            if s.style_pieces.is_empty() {
-                std::slice::from_ref(s)
-            } else {
-                s.style_pieces.as_slice()
-            }
-        })
-        .filter(|s| !s.text.trim().is_empty())
-        .collect()
+    line.spans.iter().flat_map(styled_pieces).collect()
+}
+
+fn styled_pieces(item: &TextItem) -> impl Iterator<Item = &TextItem> {
+    let pieces = if item.style_pieces.is_empty() {
+        std::slice::from_ref(item)
+    } else {
+        item.style_pieces.as_slice()
+    };
+    pieces.iter().filter(|s| !s.text.trim().is_empty())
 }
 
 pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
@@ -238,14 +237,20 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
         return collapse_whitespace(&line.text);
     }
 
-    // Sort spans into reading order regardless of extraction order. Stable so
-    // equal-x spans keep their original sequence. A right-to-left line reads
-    // from the highest x down, matching the join `build_one_line` used for
-    // `line.text` — the uniform-style shortcut below falls back on that string,
-    // so the two orderings have to agree.
+    // Spans in reading order regardless of extraction order. Stable so equal-x spans keep
+    // their original sequence. On a line with right-to-left text the items are ordered as
+    // `build_one_line` ordered them for `line.text` (the uniform-style shortcut below falls
+    // back on that string, so the two have to agree), and the pieces of a merged item stay in
+    // the order they were joined in.
     let mut spans = spans;
-    if line.rtl {
-        spans.sort_by(|a, b| b.x.total_cmp(&a.x));
+    if line.rtl || line.text.chars().any(crate::bidi::is_rtl_char) {
+        let mut items: Vec<&TextItem> = line.spans.iter().collect();
+        items.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let pieces: Vec<_> = items.iter().map(|s| crate::bidi::Piece::of(s)).collect();
+        spans = crate::bidi::reading_order(&pieces, line.rtl)
+            .into_iter()
+            .flat_map(|(i, _)| styled_pieces(items[i]))
+            .collect();
     } else {
         spans.sort_by(|a, b| a.x.total_cmp(&b.x));
     }
@@ -292,7 +297,7 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
         // word (`Taha` + raised `1`, `**Note**` + `:`) abuts its neighbour.
         if !out.is_empty()
             && !out.ends_with(' ')
-            && (i == 0 || spans_separated(spans[i - 1], spans[i], &line.text, line.rtl))
+            && (i == 0 || spans_separated(spans[i - 1], spans[i], &line.text))
         {
             out.push(' ');
         }
@@ -307,20 +312,19 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
 /// the two spans' touching words either joined or apart (not at a sub/superscript, which its
 /// join spaces off); otherwise the page geometry does: a
 /// gap over an eighth of the smaller span's height (a word space is a quarter em or more).
-fn spans_separated(a: &TextItem, b: &TextItem, line_text: &str, rtl: bool) -> bool {
+fn spans_separated(a: &TextItem, b: &TextItem, line_text: &str) -> bool {
     let last = a.text.split_whitespace().next_back().unwrap_or("");
     let first = b.text.split_whitespace().next().unwrap_or("");
     // a raised / lowered script hugs its word: projection's join spaces it off, the page doesn't
     let script = a.sup || a.sub || b.sup || b.sub;
     if !script && !last.is_empty() && !first.is_empty() {
-        let (l, r) = if rtl { (first, last) } else { (last, first) };
-        let apart = line_text.contains(&format!("{l} {r}"));
-        let joined = line_text.contains(&format!("{l}{r}"));
+        let apart = line_text.contains(&format!("{last} {first}"));
+        let joined = line_text.contains(&format!("{last}{first}"));
         if apart != joined {
             return apart;
         }
     }
-    let gap = if rtl {
+    let gap = if b.x < a.x {
         a.x - (b.x + b.width)
     } else {
         b.x - (a.x + a.width)
@@ -391,7 +395,36 @@ pub(super) fn append_inline_continuation(
         }
         None => next_inline,
     };
+    // A link wrapped onto the next line ("[the official](u)" then "[camp handbook](u) for")
+    // stays one link: the first label's close and the second's opening bracket are dropped.
+    let next_inline = match continued_link(prev_text, next_inline) {
+        Some(close) => {
+            prev_text.truncate(prev_text.len() - close);
+            &next_inline[1..]
+        }
+        None => next_inline,
+    };
     dehyphenate_join(prev_text, &next_raw, next_inline);
+}
+
+/// Length of the `](url)` that closes a link at the end of `prev` when `next` opens with a link
+/// to the same `url`. Only plain labels qualify (no bracket inside either label), so a bracket in
+/// the text itself is never taken for a link's.
+fn continued_link(prev: &str, next: &str) -> Option<usize> {
+    if !prev.ends_with(')') || !next.starts_with('[') {
+        return None;
+    }
+    let close_at = prev.rfind("](")?;
+    let close = &prev[close_at..];
+    let open_at = prev[..close_at].rfind('[')?;
+    if prev[open_at + 1..close_at].contains(']') {
+        return None;
+    }
+    let label_end = next.find(close)?;
+    if next[1..label_end].contains(['[', ']']) {
+        return None;
+    }
+    Some(close.len())
 }
 
 /// Length of an emphasis marker (`*`, `**`, `***` or `~~`) that closes `prev` and reopens
@@ -420,15 +453,16 @@ fn continued_emphasis(prev: &str, next: &str) -> Option<usize> {
 pub(super) fn line_uniform_style(line: &ProjectedLine) -> Option<SpanStyle> {
     // A line carrying any hyperlink can't use the uniform fast path: the link
     // wraps only its own spans, so such lines must render via the per-group
-    // path in `render_line_inline`.
-    if line
-        .spans
+    // path in `render_line_inline`. A link on part of an item lives on its
+    // pieces, so the pieces are what is checked.
+    let spans = styled_spans(line);
+    if spans
         .iter()
         .any(|s| !s.text.trim().is_empty() && s.link.is_some())
     {
         return None;
     }
-    let mut iter = styled_spans(line).into_iter().map(SpanStyle::from_item);
+    let mut iter = spans.into_iter().map(SpanStyle::from_item);
     let first = iter.next()?;
     for s in iter {
         if s != first {
@@ -455,6 +489,19 @@ pub(super) fn line_all_bold(line: &ProjectedLine) -> bool {
         saw_span = true;
     }
     saw_span
+}
+
+pub(super) fn line_starts_bold(line: &ProjectedLine) -> bool {
+    styled_spans(line)
+        .into_iter()
+        .min_by(|a, b| {
+            if line.rtl {
+                b.x.total_cmp(&a.x)
+            } else {
+                a.x.total_cmp(&b.x)
+            }
+        })
+        .is_some_and(|span| !is_mono_item(span) && is_bold_item(span))
 }
 
 #[cfg(test)]
@@ -707,5 +754,39 @@ mod tests {
         let l = styled_line(&[("a``b", 50.0, Some("Courier"))], 100.0, 10.0);
         let out = render_line_inline(&l);
         assert_eq!(out, "``` a``b ```");
+    }
+
+    #[test]
+    fn a_link_wrapped_onto_the_next_line_stays_one_link() {
+        let mut text = String::from("The packing list is in the [official](https://example.com/h)");
+        append_inline_continuation(
+            &mut text,
+            "camp handbook for this year.",
+            "[camp handbook](https://example.com/h) for this year.",
+        );
+        assert_eq!(
+            text,
+            "The packing list is in the [official camp handbook](https://example.com/h) for this year."
+        );
+    }
+
+    #[test]
+    fn links_to_different_addresses_across_a_line_break_stay_apart() {
+        let mut text = String::from("See [one](https://a.example)");
+        append_inline_continuation(&mut text, "two here", "[two](https://b.example) here");
+        assert_eq!(
+            text,
+            "See [one](https://a.example) [two](https://b.example) here"
+        );
+    }
+
+    #[test]
+    fn a_bracket_in_the_text_is_not_taken_for_a_wrapped_link() {
+        let mut text = String::from("[note] see [docs](https://a.example)");
+        append_inline_continuation(&mut text, "x] y", "[x] y [z](https://a.example)");
+        assert_eq!(
+            text,
+            "[note] see [docs](https://a.example) [x] y [z](https://a.example)"
+        );
     }
 }

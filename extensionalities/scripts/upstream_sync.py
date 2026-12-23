@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Module: Glassbox downstream automation.
 File: upstream_sync.py.
-Responsibility: Plan and automate verified upstream LiteParse syncs while preserving protected overlays.
+Responsibility: Plan and automate verified upstream LiteParse and anydoc syncs while preserving protected overlays.
 
 Plan or automate the Glassbox upstream overlay. Python 3.10+, Git, gh.
 
 plan writes Git objects and an isolated ignored index, never working files or
-refs. automate additionally creates a GitHub branch/PR and conditionally merges
-it. Automation requires GitHub Actions, an explicit token, strict required CI,
-and unchanged base/head SHAs. Network calls time out after 60 seconds; checks
-have a 40-minute deadline. Failures leave published PRs open, without force
-pushes, deletions, credential changes, or downstream lockfile updates.
+refs. automate additionally publishes a GitHub branch/PR, supersedes stale open
+upstream-sync PRs, waits for the required downstream gate (allowing skipped
+non-gate jobs), and merges with [skip ci] so post-merge pushes run zero CI.
+Network calls time out after 60 seconds; checks have a 40-minute deadline.
+Failures leave published PRs open, without force pushes, deletions, credential
+changes, or downstream lockfile updates.
 """
 
 import argparse
+import base64
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -31,6 +35,10 @@ PROTECTED = ("extensionalities", "firecrawl", ".github/workflows")
 PROTECTED_FILES = (".github/README.md", ".cargo/config.toml")
 IGNORE = b"/extensionalities/dev/"
 COAUTHOR = "Co-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>"
+BOT_NAME = "github-actions[bot]"
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+
+_SYNC_ANYDOC = None
 
 
 class SyncError(RuntimeError):
@@ -39,6 +47,26 @@ class SyncError(RuntimeError):
 
 class NotFoundError(SyncError):
     """GitHub API 404 Not Found error raised when a probed resource does not exist."""
+
+
+def _load_sync_anydoc():
+    """Load the sibling sync_anydoc.py module once without mutating sys.path.
+
+    Accepts no parameters.
+    Returns module: loaded sync_anydoc module providing MIT allowlist and receipt helpers.
+    Raises SyncError if the sibling script cannot be located or loaded.
+    """
+    global _SYNC_ANYDOC
+    if _SYNC_ANYDOC is not None:
+        return _SYNC_ANYDOC
+    module_path = Path(__file__).resolve().parent / "sync_anydoc.py"
+    spec = importlib.util.spec_from_file_location("_glassbox_sync_anydoc", module_path)
+    if spec is None or spec.loader is None:
+        raise SyncError(f"Could not load sibling anydoc helper: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _SYNC_ANYDOC = module
+    return module
 
 
 def git(root, *args, data=None, env=None):
@@ -67,6 +95,21 @@ def tree_entries(root, ref):
     return result
 
 
+def direct_tree_entries(root, ref):
+    """List direct (non-recursive) entries of a Git tree ref as {name: metadata}.
+
+    Accepts root (Path) and ref (str): Git tree-ish expression.
+    Returns dict[bytes, bytes]: mapping from entry name to `mode type oid` header.
+    Raises SyncError if Git fails.
+    """
+    result = {}
+    for record in git(root, "ls-tree", "-z", ref).split(b"\0"):
+        if record:
+            metadata, name = record.split(b"\t", 1)
+            result[name] = metadata
+    return result
+
+
 def protected(path):
     """Report whether a Git tree path lies inside a protected directory or file slot.
 
@@ -81,16 +124,55 @@ def protected(path):
     )
 
 
-def plan(root, base, upstream):
+def _stage_anydoc_entries(root, anydoc_mirror, anydoc_commit):
+    """Read allowlisted MIT core blobs from a local anydoc mirror and hash them into root.
+
+    Accepts root (Path): target repository root, anydoc_mirror (Path): local Git clone of
+    firecrawl/anydoc, and anydoc_commit (str): commit-ish inside anydoc_mirror.
+    Returns tuple[str, dict[bytes, bytes], bytes]: resolved 40-char commit SHA, mapping of
+    repository-relative `firecrawl/anydoc/...` entry paths to Git index metadata, and the
+    Git blob OID bytes for the canonical `extensionalities/UPSTREAM.json` receipt.
+    Raises SyncError if the mirror, commit, allowlist, or MIT license verification fails.
+    """
+    sync_anydoc = _load_sync_anydoc()
+    mirror_path = Path(anydoc_mirror)
+    anydoc_sha = oid(mirror_path, f"{anydoc_commit}^{{commit}}")
+    try:
+        mirror_entries = sync_anydoc._read_mirror_blobs(mirror_path, anydoc_sha)
+    except sync_anydoc.AnydocSyncError as error:
+        raise SyncError(f"Anydoc mirror verification failed: {error}") from error
+
+    staged = {}
+    digests = {}
+    for rel_path, mode, mirror_blob_oid in mirror_entries:
+        blob_bytes = git(mirror_path, "cat-file", "blob", mirror_blob_oid)
+        if rel_path == "LICENSE" and b"MIT License" not in blob_bytes:
+            raise SyncError(
+                f"Upstream anydoc LICENSE at {anydoc_sha} does not contain expected MIT License text"
+            )
+        local_blob_oid = git(root, "hash-object", "-w", "--stdin", data=blob_bytes).strip()
+        repo_rel = f"{sync_anydoc.TARGET_ROOT}/{rel_path}"
+        digests[repo_rel] = hashlib.sha256(blob_bytes).hexdigest()
+        staged[repo_rel.encode("utf-8")] = mode.encode("ascii") + b" blob " + local_blob_oid
+
+    receipt_payload = sync_anydoc._build_receipt_payload(anydoc_sha, digests)
+    receipt_bytes = (json.dumps(receipt_payload, indent=2) + "\n").encode("utf-8")
+    receipt_oid = git(root, "hash-object", "-w", "--stdin", data=receipt_bytes).strip()
+    return anydoc_sha, staged, receipt_oid
+
+
+def plan(root, base, upstream, anydoc_mirror=None, anydoc_commit="HEAD"):
     """Build a verified sync tree mirroring upstream while preserving protected overlays.
 
-    Accepts root (Path): repository root, base (str): base commit ref, and
-    upstream (str): upstream commit ref.
+    Accepts root (Path): repository root, base (str): base commit ref, upstream (str):
+    upstream LiteParse commit ref, and optional anydoc_mirror (Path | str | None) and
+    anydoc_commit (str): local firecrawl/anydoc mirror and commit ref.
     Returns dict: resolved commit SHAs, resulting tree SHA, upstream tree SHA,
-    GitHub tree overlay entries, and a boolean changed flag.
+    GitHub tree overlay entries, parent commit list, anydoc metadata, and changed flags.
     Raises SyncError or subprocess.TimeoutExpired if refs are invalid, protected
     paths have wrong Git object types or modes, upstream .cargo, .github or .gitignore
-    shapes are unsafe, .gitignore is not UTF-8, or protected overlays drift.
+    shapes are unsafe, .gitignore is not UTF-8, anydoc mirror verification fails, or
+    protected overlays drift.
     """
     base = oid(root, base + "^{commit}")
     upstream = oid(root, upstream + "^{commit}")
@@ -128,6 +210,32 @@ def plan(root, base, upstream):
     selected = {p: m for p, m in incoming.items() if not protected(p)}
     selected.update({p: m for p, m in base_entries.items() if protected(p)})
     selected[b".gitignore"] = ignore[0] + b" blob " + blob
+
+    base_unprotected = {p: m for p, m in base_entries.items() if not protected(p)}
+    new_unprotected = {p: m for p, m in selected.items() if not protected(p)}
+    liteparse_changed = new_unprotected != base_unprotected
+
+    anydoc_sha = None
+    anydoc_changed = False
+    receipt_oid = None
+    if anydoc_mirror is not None:
+        anydoc_sha, staged_anydoc, receipt_oid = _stage_anydoc_entries(
+            root, anydoc_mirror, anydoc_commit
+        )
+        base_anydoc_slice = {
+            p: m for p, m in base_entries.items()
+            if p == b"extensionalities/UPSTREAM.json" or p.startswith(b"firecrawl/anydoc/")
+        }
+        new_anydoc_slice = dict(staged_anydoc)
+        new_anydoc_slice[b"extensionalities/UPSTREAM.json"] = b"100644 blob " + receipt_oid
+        anydoc_changed = new_anydoc_slice != base_anydoc_slice
+        if anydoc_changed:
+            selected = {
+                p: m for p, m in selected.items()
+                if not p.startswith(b"firecrawl/anydoc/")
+            }
+            selected.update(new_anydoc_slice)
+
     scratch = root / "extensionalities/target"
     scratch.mkdir(parents=True, exist_ok=True)
     records = b"".join(m + b"\t" + p + b"\0" for p, m in sorted(selected.items()))
@@ -136,18 +244,47 @@ def plan(root, base, upstream):
         env = {**os.environ, "GIT_INDEX_FILE": str(index)}
         git(root, "update-index", "-z", "--index-info", data=records, env=env)
         tree = git(root, "write-tree", env=env).decode().strip()
+
     for overlay in overlays:
+        if anydoc_changed and overlay["path"] in ("extensionalities", "firecrawl"):
+            continue
         if oid(root, f"{tree}:{overlay['path']}") != overlay["sha"]:
             raise SyncError("Protected overlay changed during planning")
+
+    if anydoc_changed:
+        base_ext = direct_tree_entries(root, f"{base}:extensionalities")
+        new_ext = direct_tree_entries(root, f"{tree}:extensionalities")
+        if {k: v for k, v in new_ext.items() if k != b"UPSTREAM.json"} != {
+            k: v for k, v in base_ext.items() if k != b"UPSTREAM.json"
+        }:
+            raise SyncError("Non-receipt extensionalities entry changed during anydoc planning")
+        if oid(root, f"{tree}:extensionalities/UPSTREAM.json") != receipt_oid.decode():
+            raise SyncError("Updated extensionalities/UPSTREAM.json blob mismatch")
+
+        base_fc = direct_tree_entries(root, f"{base}:firecrawl")
+        new_fc = direct_tree_entries(root, f"{tree}:firecrawl")
+        if {k: v for k, v in new_fc.items() if k != b"anydoc"} != {
+            k: v for k, v in base_fc.items() if k != b"anydoc"
+        }:
+            raise SyncError("Non-anydoc firecrawl entry changed during anydoc planning")
+
     overlays.append({
         "path": ".gitignore", "mode": ignore[0].decode(),
         "type": "blob", "content": ignore_text,
     })
+    changed = tree != oid(root, base + "^{tree}")
+    parents = [base, upstream] if liteparse_changed else [base]
     return {
-        "base": base, "upstream": upstream, "tree": tree,
+        "base": base,
+        "upstream": upstream,
+        "tree": tree,
         "upstream_tree": oid(root, upstream + "^{tree}"),
         "overlays": overlays,
-        "changed": tree != oid(root, base + "^{tree}"),
+        "parents": parents,
+        "liteparse_changed": liteparse_changed,
+        "anydoc_changed": anydoc_changed,
+        "anydoc_commit": anydoc_sha,
+        "changed": changed,
     }
 
 
@@ -227,9 +364,9 @@ def verify_existing_branch_commit(repository, ref_obj, candidate):
 
     Accepts repository (str): `owner/repo` slug, ref_obj (dict): GitHub ref payload for
     `refs/heads/{branch}`, and candidate (dict): verified planning result from `plan()`.
-    Returns str: verified 40-character commit SHA to reuse when creating the missing PR.
+    Returns str: verified 40-character commit SHA to reuse when creating or resuming the PR.
     Raises SyncError if the ref object is not a valid commit SHA or its commit's tree SHA
-    or ordered parents differ from `candidate["tree"]` and `[candidate["base"], candidate["upstream"]]`.
+    or ordered parents differ from `candidate["tree"]` and `candidate["parents"]`.
     """
     obj = ref_obj.get("object")
     if not isinstance(obj, dict) or obj.get("type") != "commit":
@@ -248,7 +385,7 @@ def verify_existing_branch_commit(repository, ref_obj, candidate):
         if isinstance(parents, list)
         else []
     )
-    expected_parents = [candidate["base"], candidate["upstream"]]
+    expected_parents = candidate.get("parents", [candidate["base"], candidate["upstream"]])
     if tree_sha != candidate["tree"] or parent_shas != expected_parents:
         raise SyncError("Existing upstream-sync branch does not match verified tree/parents")
     return existing_sha
@@ -267,17 +404,25 @@ def require_protection(settings):
 
 
 def all_green(checks):
-    """Missing/pending checks wait; failed, skipped, or neutral checks block."""
+    """Gate must succeed; non-gate checks may succeed or skip; pending waits; failures block."""
     if not checks:
         return False
     pending = {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"}
-    ready = any(c.get("name") == GATE and c.get("workflow") == WORKFLOW for c in checks)
+    ready = any(
+        c.get("name") == GATE and c.get("workflow") == WORKFLOW and c.get("state") == "SUCCESS"
+        for c in checks
+    )
     for check in checks:
         state = check.get("state")
+        is_gate = check.get("name") == GATE and check.get("workflow") == WORKFLOW
         if state in pending:
             ready = False
-        elif state != "SUCCESS":
-            raise SyncError("A PR check failed, was skipped/cancelled, or has an unknown result")
+        elif state == "SUCCESS":
+            continue
+        elif state == "SKIPPED" and not is_gate:
+            continue
+        else:
+            raise SyncError("A PR check failed, was cancelled, or has an unknown result")
     return ready
 
 
@@ -322,7 +467,7 @@ def merge_when_green(repository, number, branch, head, base, wait_seconds=2400):
             if all_green(pr_checks(repository, number)):
                 result = api(repository, f"pulls/{number}/merge", {
                     "sha": head, "merge_method": "merge",
-                    "commit_message": COAUTHOR,
+                    "commit_message": f"[skip ci]\n\n{COAUTHOR}",
                 }, method="PUT")
                 if not result.get("merged"):
                     raise SyncError("GitHub refused the merge; PR remains open")
@@ -331,15 +476,129 @@ def merge_when_green(repository, number, branch, head, base, wait_seconds=2400):
     raise SyncError("Checks did not all pass within 40 minutes; PR remains open")
 
 
-def automate(root, base, upstream):
-    """Publish a verified upstream-sync PR and merge it when all checks and guards pass.
+def _sync_metadata(candidate):
+    """Build deterministic branch name, commit message, PR title, and PR body for candidate.
 
-    Accepts root (Path): repository root, base (str): base commit ref on main, and
-    upstream (str): upstream commit ref to mirror.
-    Returns None after creating (or recovering after partial branch publication) and
-    merging the sync PR, or exiting early when no upstream-owned files changed.
-    Raises SyncError if environment guards, branch protection, open-PR locks, tree/ref
-    verification, PR creation, or check/merge gates fail.
+    Accepts candidate (dict): verified result from `plan()`.
+    Returns tuple[str, str, str, str]: (branch, commit_message, pr_title, pr_body).
+    Raises KeyError if required candidate fields are missing.
+    """
+    lp = candidate["upstream"][:12]
+    base = candidate["base"][:12]
+    ad = (candidate.get("anydoc_commit") or "")[:12]
+    lp_changed = candidate.get("liteparse_changed", True)
+    ad_changed = candidate.get("anydoc_changed", False)
+
+    if lp_changed and ad_changed:
+        branch = f"automation/upstream-sync/{lp}-{ad}-{base}"
+        title = f"Sync upstream LiteParse {lp} + anydoc {ad}"
+        subject = f"chore: sync upstream LiteParse {lp} and anydoc {ad}"
+        sources = (
+            f"Upstreams:\n"
+            f"- `run-llama/liteparse@{candidate['upstream']}`\n"
+            f"- `firecrawl/anydoc@{candidate['anydoc_commit']}`"
+        )
+    elif ad_changed:
+        branch = f"automation/upstream-sync/anydoc-{ad}-{base}"
+        title = f"Sync upstream anydoc {ad}"
+        subject = f"chore: sync upstream anydoc {ad}"
+        sources = f"Upstream: `firecrawl/anydoc@{candidate['anydoc_commit']}`."
+    else:
+        branch = f"automation/upstream-sync/{lp}-{base}"
+        title = f"Sync upstream LiteParse {lp}"
+        subject = f"chore: sync upstream LiteParse {lp}"
+        sources = f"Upstream: `run-llama/liteparse@{candidate['upstream']}`."
+
+    commit_message = f"{subject}\n\n{COAUTHOR}"
+    body = (
+        f"{sources}\n\n"
+        "Upstream-owned paths mirror the latest upstream snapshot. "
+        "Protected downstream code, workflows, and configs retain their exact base trees. "
+        "The downstream ignore rule is preserved. "
+        "Heavy downstream CI jobs are skipped for verified upstream-sync PRs; "
+        "automatic merge requires the downstream gate to succeed and unchanged "
+        "base/head commits."
+    )
+    return branch, commit_message, title, body
+
+
+def _close_stale_sync_pr(repository, pr, reason):
+    """Post a brief superseding note and close a stale open upstream-sync PR.
+
+    Accepts repository (str), pr (dict): GitHub PR object, and reason (str): comment body.
+    Returns None.
+    Raises SyncError if the GitHub API requests fail.
+    """
+    number = pr["number"]
+    api(repository, f"issues/{number}/comments", {"body": reason}, method="POST")
+    api(repository, f"pulls/{number}", {"state": "closed"}, method="PATCH")
+
+
+def _push_local_sync_branch(root, repository, branch, candidate, commit_message):
+    """Create a local verified commit for candidate and push it to GitHub using GH_TOKEN.
+
+    Accepts root (Path), repository (str), branch (str), candidate (dict), and commit_message (str).
+    Returns str: pushed 40-character commit SHA verified on GitHub.
+    Raises SyncError if commit creation, authenticated push, or remote verification fails.
+    """
+    token = os.environ.get("GH_TOKEN", "")
+    if not token:
+        raise SyncError("Set the separately approved UPSTREAM_SYNC_TOKEN repository secret")
+    commit_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": BOT_NAME,
+        "GIT_AUTHOR_EMAIL": BOT_EMAIL,
+        "GIT_COMMITTER_NAME": BOT_NAME,
+        "GIT_COMMITTER_EMAIL": BOT_EMAIL,
+    }
+    commit_args = ["commit-tree", candidate["tree"]]
+    for parent in candidate["parents"]:
+        commit_args.extend(["-p", parent])
+    head_sha = git(
+        root, *commit_args, data=commit_message.encode("utf-8"), env=commit_env
+    ).decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        raise SyncError("Expected a SHA-1 Git commit from commit-tree")
+
+    basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    remote_url = f"https://github.com/{repository}.git"
+    push_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
+            "push",
+            "--no-verify",
+            remote_url,
+            f"{head_sha}:refs/heads/{branch}",
+        ],
+        input=b"",
+        capture_output=True,
+        timeout=60,
+        env=push_env,
+    )
+    if result.returncode:
+        raise SyncError("Git push of verified upstream-sync branch failed")
+
+    pushed_ref = find_existing_ref(repository, branch)
+    if pushed_ref is None:
+        raise SyncError("Pushed upstream-sync branch could not be verified on GitHub")
+    return verify_existing_branch_commit(repository, pushed_ref, candidate)
+
+
+def automate(root, base, upstream, anydoc_mirror=None, anydoc_commit="HEAD"):
+    """Publish a verified upstream-sync PR and merge it when the gate and guards pass.
+
+    Accepts root (Path): repository root, base (str): base commit ref on main,
+    upstream (str): upstream LiteParse commit ref, and optional anydoc_mirror and
+    anydoc_commit for firecrawl/anydoc.
+    Returns None after creating (or recovering/superseding) and merging the sync PR,
+    or exiting early when no upstream-owned files changed.
+    Raises SyncError if environment guards, branch protection, tree/ref verification,
+    PR publication, or check/merge gates fail.
     """
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
         raise SyncError("Live automation is restricted to Glassbox GitHub Actions")
@@ -350,50 +609,82 @@ def automate(root, base, upstream):
     metadata = api(repository)
     if metadata.get("default_branch") != "main" or not metadata.get("allow_merge_commit"):
         raise SyncError("Expected main and merge-commit support")
+
     query = urlencode({"state": "open", "base": "main", "per_page": 100})
     pages = api(repository, f"pulls?{query}", paginate=True)
-    if any(pr["head"]["ref"].startswith("automation/upstream-sync/")
-           for page in pages for pr in page):
-        raise SyncError("An upstream-sync PR is already open; resolve it before another sync")
-    candidate = plan(root, base, upstream)
+    open_sync_prs = [
+        pr for page in pages for pr in page
+        if pr["head"]["ref"].startswith("automation/upstream-sync/")
+    ]
+
+    candidate = plan(
+        root, base, upstream,
+        anydoc_mirror=anydoc_mirror, anydoc_commit=anydoc_commit,
+    )
     if api(repository, "branches/main")["commit"]["sha"] != candidate["base"]:
         raise SyncError("main moved during planning")
     if not candidate["changed"]:
+        for stale in open_sync_prs:
+            _close_stale_sync_pr(
+                repository,
+                stale,
+                "Closing stale upstream-sync PR because `main` already matches upstream.",
+            )
         print("No upstream-owned file changes")
         return
-    # Confirm the fork network can resolve the upstream parent before any write.
-    api(repository, f"git/commits/{candidate['upstream']}")
-    branch = f"automation/upstream-sync/{candidate['upstream'][:12]}-{candidate['base'][:12]}"
-    existing_ref = find_existing_ref(repository, branch)
-    if existing_ref is not None:
+
+    branch, commit_message, pr_title, pr_body = _sync_metadata(candidate)
+    matching_pr = None
+    for open_pr in open_sync_prs:
+        if open_pr["head"]["ref"] == branch and matching_pr is None:
+            matching_pr = open_pr
+        else:
+            _close_stale_sync_pr(
+                repository,
+                open_pr,
+                f"Superseded by upstream sync branch `{branch}`.",
+            )
+
+    if matching_pr is not None:
+        existing_ref = find_existing_ref(repository, branch)
+        if existing_ref is None:
+            raise SyncError("Matching open upstream-sync PR branch is missing")
         head_sha = verify_existing_branch_commit(repository, existing_ref, candidate)
+        pr = matching_pr
+        print(f"Reusing {pr['html_url']}", flush=True)
     else:
-        tree = api(repository, "git/trees", {
-            "base_tree": candidate["upstream_tree"], "tree": candidate["overlays"],
+        existing_ref = find_existing_ref(repository, branch)
+        if existing_ref is not None:
+            head_sha = verify_existing_branch_commit(repository, existing_ref, candidate)
+        elif not candidate["anydoc_changed"]:
+            # Confirm the fork network can resolve the upstream parent before any write.
+            api(repository, f"git/commits/{candidate['upstream']}")
+            tree = api(repository, "git/trees", {
+                "base_tree": candidate["upstream_tree"], "tree": candidate["overlays"],
+            }, method="POST")
+            if tree["sha"] != candidate["tree"]:
+                raise SyncError("GitHub tree differs from the verified local tree")
+            commit = api(repository, "git/commits", {
+                "message": commit_message,
+                "tree": tree["sha"], "parents": candidate["parents"],
+            }, method="POST")
+            api(repository, "git/refs", {
+                "ref": f"refs/heads/{branch}", "sha": commit["sha"],
+            }, method="POST")
+            head_sha = commit["sha"]
+        else:
+            head_sha = _push_local_sync_branch(
+                root, repository, branch, candidate, commit_message
+            )
+
+        pr = api(repository, "pulls", {
+            "title": pr_title,
+            "base": "main",
+            "head": branch,
+            "body": pr_body,
         }, method="POST")
-        if tree["sha"] != candidate["tree"]:
-            raise SyncError("GitHub tree differs from the verified local tree")
-        commit = api(repository, "git/commits", {
-            "message": f"chore: sync upstream LiteParse {candidate['upstream'][:12]}\n\n{COAUTHOR}",
-            "tree": tree["sha"], "parents": [candidate["base"], candidate["upstream"]],
-        }, method="POST")
-        api(repository, "git/refs", {
-            "ref": f"refs/heads/{branch}", "sha": commit["sha"],
-        }, method="POST")
-        head_sha = commit["sha"]
-    pr = api(repository, "pulls", {
-        "title": f"Sync upstream LiteParse {candidate['upstream'][:12]}",
-        "base": "main", "head": branch,
-        "body": (
-            f"Upstream: `run-llama/liteparse@{candidate['upstream']}`.\n\n"
-            "Upstream-owned paths mirror that snapshot. extensionalities, "
-            "firecrawl, and .github/workflows retain their exact base trees. "
-            "The downstream ignore rule is preserved. Automatic merge requires "
-            "every check to succeed, strict required CI, and unchanged "
-            "base/head commits."
-        ),
-    }, method="POST")
-    print(f"Created {pr['html_url']}", flush=True)
+        print(f"Created {pr['html_url']}", flush=True)
+
     merge_when_green(repository, pr["number"], branch, head_sha, candidate["base"])
     print(f"Merged {pr['html_url']}")
 
@@ -403,12 +694,29 @@ def main():
     parser.add_argument("command", choices=("plan", "automate"))
     parser.add_argument("--base", required=True)
     parser.add_argument("--upstream", required=True)
+    parser.add_argument("--anydoc-mirror", type=Path, default=None)
+    parser.add_argument("--anydoc-commit", default="HEAD")
     args = parser.parse_args()
     try:
         if args.command == "plan":
-            print(json.dumps(plan(ROOT, args.base, args.upstream), indent=2))
+            print(json.dumps(
+                plan(
+                    ROOT,
+                    args.base,
+                    args.upstream,
+                    anydoc_mirror=args.anydoc_mirror,
+                    anydoc_commit=args.anydoc_commit,
+                ),
+                indent=2,
+            ))
         else:
-            automate(ROOT, args.base, args.upstream)
+            automate(
+                ROOT,
+                args.base,
+                args.upstream,
+                anydoc_mirror=args.anydoc_mirror,
+                anydoc_commit=args.anydoc_commit,
+            )
     except (SyncError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
         parser.exit(1, f"Upstream sync stopped: {error}\n")
 

@@ -351,6 +351,12 @@ pub(super) struct TableRun {
     /// Source items of a `GridFallback` run (the lines it renders). A
     /// `Table` run's items are on its cells.
     pub(super) item_indices: Vec<usize>,
+    /// For a ruled table with merged cells: the filled-cell count of the build
+    /// without merges. `merge_table_runs` compares runs with this count, so
+    /// that the merges do not change which detector wins. `Some` also tells
+    /// that the build without merges passed the prose test. `None` for every
+    /// other run.
+    pub(super) filled_without_merges: Option<usize>,
 }
 
 /// Union of the boxes of `lines[start..end]` — the region a table run covers
@@ -485,6 +491,44 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
     cells
 }
 
+/// Verified word geometry for the spans that make up `cell`. `None` means the
+/// geometry is missing or unusable, so callers may use the character-position
+/// estimate; `Some` is authoritative and a failed anchor match must propagate.
+fn verified_cell_words<'a>(
+    line: &'a ProjectedLine,
+    cell: &TableCell,
+) -> Option<Vec<&'a crate::types::WordBox>> {
+    if line.rtl {
+        return None;
+    }
+    let mut spans: Vec<&TextItem> = line
+        .spans
+        .iter()
+        .filter(|span| !span.text.trim().is_empty())
+        .filter(|span| {
+            let centre = span.x + span.width.max(0.0) / 2.0;
+            centre >= cell.start_x - TABLE_TRACK_TOLERANCE_PT
+                && centre <= cell.end_x + TABLE_TRACK_TOLERANCE_PT
+        })
+        .collect();
+    spans.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if spans.is_empty() {
+        return None;
+    }
+    let mut words = Vec::new();
+    for span in spans {
+        let rotation = span.rotation.rem_euclid(360.0);
+        if !(rotation <= 5.0 || rotation >= 355.0) {
+            return None;
+        }
+        words.extend(verified_words(span)?);
+    }
+    if words.is_empty() || words.windows(2).any(|pair| pair[0].x > pair[1].x) {
+        return None;
+    }
+    Some(words)
+}
+
 /// When a candidate row has fewer cells than the established column count,
 /// look for cells whose x-range straddles multiple column tracks (likely two
 /// or more adjacent words that PDFium merged into a single text run) and
@@ -493,7 +537,11 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
 ///
 /// Returns the patched cells if every short cell could be cleanly split to
 /// recover `tracks.len()` cells total; otherwise `None`.
-fn recover_merged_cell(mut cells: Vec<TableCell>, tracks: &[f32]) -> Option<Vec<TableCell>> {
+fn recover_merged_cell(
+    mut cells: Vec<TableCell>,
+    tracks: &[f32],
+    line: Option<&ProjectedLine>,
+) -> Option<Vec<TableCell>> {
     let target = tracks.len();
     if cells.len() >= target {
         return None;
@@ -524,12 +572,20 @@ fn recover_merged_cell(mut cells: Vec<TableCell>, tracks: &[f32]) -> Option<Vec<
         let i = best_i?;
         let cell = cells[i].clone();
         // Split the merged cell text at each contained track after the first.
-        let pieces = split_text_at_x_anchors(
-            cell.text.trim(),
-            cell.start_x,
-            cell.end_x - cell.start_x,
-            &best_contained[1..],
-        )?;
+        let pieces = match line.and_then(|line| verified_cell_words(line, &cell)) {
+            Some(words) => split_words_at_x_anchors(
+                &words,
+                &best_contained[1..],
+                TABLE_TRACK_TOLERANCE_PT,
+                true,
+            )?,
+            None => split_text_at_x_anchors(
+                cell.text.trim(),
+                cell.start_x,
+                cell.end_x - cell.start_x,
+                &best_contained[1..],
+            )?,
+        };
         if pieces.iter().any(|p| p.is_empty()) {
             return None;
         }
@@ -887,11 +943,15 @@ fn cells_from_pieces(
             _ => {
                 let anchors: Vec<f32> = covered[1..].iter().map(|&i| tracks[i]).collect();
                 // Real word x's first; the character-index estimate only when
-                // this piece has no verified word geometry to cut on.
-                let pieces =
-                    split_words_at_x_anchors(&span.words, &anchors, tol).or_else(|| {
-                        split_text_at_x_anchors(&span.text, span.x, span.end_x - span.x, &anchors)
-                    })?;
+                // this piece has no verified word geometry to cut on. When the
+                // geometry is present but no word boundary matches, that is
+                // evidence against a column split — falling back to the linear
+                // estimate would manufacture one inside continuous text.
+                let pieces = if span.words.is_empty() {
+                    split_text_at_x_anchors(&span.text, span.x, span.end_x - span.x, &anchors)
+                } else {
+                    split_words_at_x_anchors(&span.words, &anchors, tol, false)
+                }?;
                 let bold = is_bold_item(span.span);
                 for (idx, piece) in covered.iter().zip(pieces.iter()) {
                     if piece.is_empty() {
@@ -920,6 +980,28 @@ fn is_alpha_dominant(text: &str) -> bool {
     letters > digits
 }
 
+/// True when each column of `row` holds its own label: text in at least
+/// `TABLE_ROW_MIN_FILL` of the columns, no merged cell, mostly words, and no
+/// value. This is the test of `flatten_header_band` for the bottom row of a
+/// header band. See the title rows in `build_ruled_table_from`.
+fn is_column_label_row(row: &[Cell]) -> bool {
+    let texts: Vec<&str> = row
+        .iter()
+        .map(|c| c.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let alpha = texts.iter().filter(|t| is_alpha_dominant(t)).count();
+    !texts.is_empty()
+        && texts.len() as f32 >= TABLE_ROW_MIN_FILL * row.len() as f32
+        && !row.iter().any(|c| c.covered)
+        && alpha * 2 >= texts.len()
+        && !texts.iter().any(|t| is_value_like(t))
+}
+
+/// A table run that keeps less than this share of the text of its lines reads
+/// as text. See `run_text_kept`.
+pub(super) const TABLE_MIN_TEXT_KEPT: f32 = 0.7;
+
 /// Share of the non-space characters of the lines a run spans that its cells
 /// and interstitials carry, or `None` for a run that is not a pipe table. The
 /// classifier skips the whole span, so whatever the table leaves out is
@@ -947,15 +1029,21 @@ pub(super) fn run_text_kept(run: &TableRun, lines: &[ProjectedLine]) -> Option<f
     Some(kept as f32 / span as f32)
 }
 
-/// Lines inside a run's span that none of its cells or interstitials took a
-/// word from. The classifier skips the span, so these would be dropped. A
+/// Lines inside a run's span that none of its cells or interstitials took
+/// from. The classifier skips the span, so these would be dropped.
+///
+/// A line that knows its source items is judged by them: it is left out when
+/// no cell holds one of its items. Otherwise it falls back to words, where a
 /// line that shares even one word with the table stays with it, so nothing
-/// the table already shows is repeated.
+/// the table already shows is repeated. Words alone cannot tell a skipped row
+/// from its neighbours when every row repeats the same values ("Active",
+/// "Yes", "-40 to 125").
 pub(super) fn lines_left_out(run: &TableRun, lines: &[ProjectedLine]) -> Vec<usize> {
     let Block::Table { header, rows } = &run.block else {
         return Vec::new();
     };
     let mut words: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut items: HashSet<usize> = HashSet::new();
     for cell in header
         .iter()
         .flatten()
@@ -965,11 +1053,22 @@ pub(super) fn lines_left_out(run: &TableRun, lines: &[ProjectedLine]) -> Vec<usi
         for w in cell.text.split_whitespace() {
             *words.entry(w).or_default() += 1;
         }
+        items.extend(&cell.text_item_indices);
     }
     (run.start..run.end.min(lines.len()))
         .filter(|&i| {
+            let line = &lines[i];
+            if line.text.trim().is_empty() {
+                return false;
+            }
+            if !items.is_empty() && !line.span_item_indices.is_empty() {
+                let kept = line.span_item_indices.iter().any(|it| items.contains(it));
+                if !kept {
+                    return true;
+                }
+            }
             let mut taken = false;
-            for w in lines[i].text.split_whitespace() {
+            for w in line.text.split_whitespace() {
                 if let Some(n) = words.get_mut(w)
                     && *n > 0
                 {
@@ -977,7 +1076,7 @@ pub(super) fn lines_left_out(run: &TableRun, lines: &[ProjectedLine]) -> Vec<usi
                     taken = true;
                 }
             }
-            !taken && !lines[i].text.trim().is_empty()
+            !taken
         })
         .collect()
 }
@@ -1023,12 +1122,15 @@ fn is_value_like(text: &str) -> bool {
 /// Returns `None` when there are too few words to host every anchor, when two
 /// anchors want the same boundary, or when an anchor's nearest boundary is
 /// further away than the track tolerance - a miss that large means no word
-/// actually starts at this column. The caller can then reject the candidate
-/// or use a different representation, depending on its detection context.
+/// actually starts at this column. With `require_gutter`, ordinary word spaces
+/// are rejected too: the boundary must be a visible column gutter. The caller
+/// can then reject the candidate or use a different representation, depending
+/// on its detection context.
 fn split_words_at_x_anchors(
     words: &[&crate::types::WordBox],
     anchors: &[f32],
     tolerance: f32,
+    require_gutter: bool,
 ) -> Option<Vec<String>> {
     if anchors.is_empty() || words.len() < anchors.len() + 1 {
         return None;
@@ -1041,6 +1143,18 @@ fn split_words_at_x_anchors(
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
         if dist > tolerance {
             return None;
+        }
+        if require_gutter {
+            // A column boundary is a visible gutter, not an ordinary word space
+            // that merely happens to start near the track. Scale the floor with
+            // the word boxes (PDFium heights track the font's line box) and keep
+            // the same absolute floor as gutter detection.
+            let gap = words[k].x - (words[k - 1].x + words[k - 1].width.max(0.0));
+            let min_gutter =
+                (words[k].height.min(words[k - 1].height) * 0.5).max(SPAN_GUTTER_MIN_PT);
+            if gap < min_gutter {
+                return None;
+            }
         }
         cuts.push(k);
     }
@@ -1230,6 +1344,7 @@ fn finalize_table_run(
         },
         interstitials,
         item_indices: Vec::new(),
+        filled_without_merges: None,
     })
 }
 
@@ -1552,7 +1667,7 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             // threshold — common in tightly-set numeric tables (e.g. the
             // "MEMORYBANK 5.00 4.77" case on page 6 of the AMEM paper).
             // Recover by splitting straddling cells on internal whitespace.
-            if let Some(patched) = recover_merged_cell(cells.clone(), &tracks) {
+            if let Some(patched) = recover_merged_cell(cells.clone(), &tracks, Some(&lines[j])) {
                 cells = patched;
             }
         }
@@ -1581,6 +1696,22 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
                 .filter_map(|c| match_track_idx(c, &track_ranges))
                 .collect();
             let all_align_track = mapping.len() == cells.len();
+            // A tightly stacked line with a populated label is a fresh row, not a
+            // wrap, when it carries a value or fills every track but one (#718).
+            // A continuation line carries only the columns that wrapped, which are
+            // prose: values and short marks ("X", "1.5%") don't wrap
+            // ("Total operating | 2,345 | Includes" over "expenses | | restructuring").
+            let carries_value = cells[1..].iter().any(|c| {
+                let t = c.text.trim();
+                is_value_like(t)
+                    || (!t.is_empty() && !t.contains(char::is_whitespace) && t.chars().count() <= 3)
+            });
+            let fills_all_but_one = cells.len() >= 3 && cells.len() + 1 >= column_count;
+            let repeats_row_label = all_align_track
+                && (carries_value || fills_all_but_one)
+                && mapping.first() == Some(&0)
+                && !cells[0].text.trim().is_empty()
+                && !rows.last().unwrap().2[0].text.trim().is_empty();
             // Sparse-new-row path runs FIRST. When the line sits a clear
             // inter-row gap below the previous row AND its cells map to
             // distinct tracks, treat it as a new row with empty cells at
@@ -1589,7 +1720,8 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             // header), which a naive wrap path would merge into the header.
             if all_align_track
                 && cells.len() >= 2
-                && bottom_gap >= line_height * TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC
+                && (bottom_gap >= line_height * TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC
+                    || repeats_row_label)
             {
                 let mut distinct = mapping.clone();
                 distinct.sort_unstable();
@@ -1746,8 +1878,8 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
 
     if cv > TABLE_ROW_SPACING_MAX_CV {
         // Suggestive layout but the row cadence is too irregular to trust as a
-        // clean table — surface as a fenced fallback so the structure is at
-        // least preserved.
+        // clean table — surface its plain lines so the content is at least
+        // preserved.
         // Every line the run consumes, not only the rows: lines folded into a
         // row's cells and stepped-over lines are inside `start..end` too.
         let raw: Vec<String> = lines[start_idx..end]
@@ -1766,6 +1898,7 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             block: Block::GridFallback { lines: raw },
             interstitials: Vec::new(),
             item_indices,
+            filled_without_merges: None,
         });
     }
 
@@ -1862,7 +1995,7 @@ fn absorb_header_lines(
         if absorbed.is_empty() && skipped.is_empty() && cells.len() < column_count {
             const HEADER_MAX_CELL_CHARS: usize = 30;
             let tracks: Vec<f32> = track_ranges.iter().map(|r| r.0).collect();
-            if let Some(recovered) = recover_merged_cell(cells.clone(), &tracks)
+            if let Some(recovered) = recover_merged_cell(cells.clone(), &tracks, Some(&lines[cand]))
                 && recovered
                     .iter()
                     .all(|c| c.text.chars().count() <= HEADER_MAX_CELL_CHARS)
@@ -2220,15 +2353,18 @@ fn two_row_second_pass(
         // back into the preceding table run.
         let mut floor = gs;
         while i < ge {
-            match try_detect_table_inferred(lines, pieces, i, floor, true, false) {
+            let run = try_detect_table_inferred(lines, pieces, i, floor, true, false)
+                .filter(|run| run.end <= ge && run.start >= gs)
+                .or_else(|| try_detect_gutter_table(lines, pieces, i, ge));
+            match run {
                 // A run that reaches past the gap is exactly the theft case the
                 // gap restriction exists to prevent.
-                Some(run) if run.end <= ge && run.start >= gs => {
+                Some(run) => {
                     floor = run.end;
                     i = run.end;
                     extra.push(run);
                 }
-                _ => i += 1,
+                None => i += 1,
             }
         }
     }
@@ -2239,6 +2375,148 @@ fn two_row_second_pass(
     all.extend(extra);
     all.sort_by_key(|r| r.start);
     all
+}
+
+/// Fewest columns, and narrowest gutter between them, of a gutter table.
+const GUTTER_TABLE_MIN_COLUMNS: usize = 4;
+const GUTTER_TABLE_MIN_GAP_PT: f32 = 6.0;
+
+/// A header row over short data rows whose columns are found by overlap: a
+/// column is the x-range its cells cover, so a right-aligned column, whose
+/// cells start at different x's but share a right edge, is one column. The
+/// start-x tracks of the other detectors split it in two, which is the line
+/// items of an invoice with one or two items (header, item row, totals).
+///
+/// Rows join while every piece falls in its own column; a row whose piece
+/// bridges two columns or sits in a gutter (a note under the item, the totals
+/// below) ends the table. The header must read as labels and each body row
+/// must carry numbers in at least half its cells. Runs in `two_row_second_pass`
+/// only, so it never competes with a table the other detectors found, and ends
+/// by `end`.
+fn try_detect_gutter_table(
+    lines: &[ProjectedLine],
+    pieces: &[Vec<SpanPiece<'_>>],
+    start_idx: usize,
+    end: usize,
+) -> Option<TableRun> {
+    let multi = |k: usize| pieces[k].len() >= TABLE_MIN_COLUMNS;
+    if !multi(start_idx) {
+        return None;
+    }
+    // A multi-cell line right above is more header: the first row here would
+    // be only the last of a stacked header, so leave the table to the passes
+    // that absorb header layers.
+    if start_idx > 0
+        && pieces[start_idx - 1].len() >= 2
+        && table_rows_adjacent(&lines[start_idx - 1], &lines[start_idx])
+    {
+        return None;
+    }
+    // Column intervals of `rows`, merged where they overlap or nearly touch.
+    let columns = |rows: &[usize]| -> Vec<(f32, f32)> {
+        let mut spans: Vec<(f32, f32)> = rows
+            .iter()
+            .flat_map(|&k| pieces[k].iter().map(|p| (p.x, p.end_x.max(p.x))))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<(f32, f32)> = Vec::new();
+        for (x0, x1) in spans {
+            match out.last_mut() {
+                Some(last) if x0 < last.1 + GUTTER_TABLE_MIN_GAP_PT => last.1 = last.1.max(x1),
+                _ => out.push((x0, x1)),
+            }
+        }
+        out
+    };
+    // Every row holds at most one piece per column.
+    let fits = |rows: &[usize], cols: &[(f32, f32)]| {
+        rows.iter().all(|&k| {
+            let mut used = vec![false; cols.len()];
+            pieces[k].iter().all(|p| {
+                let Some(c) = cols.iter().position(|c| p.x >= c.0 && p.x <= c.1) else {
+                    return false;
+                };
+                !std::mem::replace(&mut used[c], true)
+            })
+        })
+    };
+    let mut rows = vec![start_idx];
+    let mut k = start_idx + 1;
+    while k < end && multi(k) && table_rows_adjacent(&lines[k - 1], &lines[k]) {
+        rows.push(k);
+        if !fits(&rows, &columns(&rows)) {
+            rows.pop();
+            break;
+        }
+        k += 1;
+    }
+    if rows.len() < TABLE_MIN_ROWS {
+        return None;
+    }
+    let cols = columns(&rows);
+    if cols.len() < GUTTER_TABLE_MIN_COLUMNS || !fits(&rows, &cols) {
+        return None;
+    }
+    let header_ok = pieces[start_idx].iter().all(|p| {
+        let t = p.text.trim();
+        t.chars().next().is_some_and(char::is_uppercase)
+            && !t.ends_with([',', ';'])
+            && is_alpha_dominant(t)
+    });
+    // Item rows are mostly codes, quantities and amounts; a stacked header's
+    // lower lines carry the odd "12 pt" among words.
+    let numeric_row = |k: &usize| {
+        let digits = pieces[*k]
+            .iter()
+            .filter(|p| p.text.chars().any(|c| c.is_ascii_digit()))
+            .count();
+        digits * 2 >= pieces[*k].len()
+    };
+    if !header_ok || !rows[1..].iter().all(numeric_row) {
+        return None;
+    }
+    let cells_of = |k: usize| -> Vec<Cell> {
+        let mut cells: Vec<TableCell> = cols
+            .iter()
+            .map(|&(x0, x1)| TableCell {
+                start_x: x0,
+                end_x: x1,
+                text: String::new(),
+                bold: false,
+                text_item_indices: Vec::new(),
+                item_x_ranges: Vec::new(),
+            })
+            .collect();
+        for p in &pieces[k] {
+            let c = &mut cells[cols.iter().position(|c| p.x >= c.0 && p.x <= c.1).unwrap()];
+            (c.start_x, c.end_x) = (p.x, p.end_x);
+            c.text = collapse_whitespace(p.text.trim());
+            c.bold = is_bold_item(p.span);
+            c.text_item_indices.extend(p.item_index);
+        }
+        cells.iter().map(|c| located_cell(c, &lines[k])).collect()
+    };
+    let run_end = rows.last().unwrap() + 1;
+    if *super::flags::DEBUG_TABLE {
+        eprintln!(
+            "[tbl-gutter @{start_idx}..{run_end}] cols={} rows={}",
+            cols.len(),
+            rows.len()
+        );
+    }
+    Some(TableRun {
+        start: start_idx,
+        end: run_end,
+        body_start: start_idx + 1,
+        bbox: lines_bbox(lines, start_idx, run_end),
+        block: Block::Table {
+            header: Some(cells_of(start_idx)),
+            rows: rows[1..].iter().map(|&k| cells_of(k)).collect(),
+        },
+        interstitials: Vec::new(),
+        item_indices: Vec::new(),
+        filled_without_merges: None,
+    })
 }
 
 // ── Description-list 2-column table detector ──────────────────────────────
@@ -2520,6 +2798,7 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
                         text,
                         bbox: None,
                         text_item_indices: items.next().unwrap_or_default(),
+                        ..Cell::default()
                     };
                     let left = half(left);
                     let right = half(right);
@@ -2590,6 +2869,7 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
         },
         interstitials: Vec::new(),
         item_indices: Vec::new(),
+        filled_without_merges: None,
     })
 }
 
@@ -2633,7 +2913,7 @@ fn split_description_cell_at_anchor(
     }
     // A miss with verified geometry is evidence against a column boundary.
     // Propagate it rather than guessing a split that could turn prose into a row.
-    let pieces = split_words_at_x_anchors(&words, &[anchor_x], DESC_LIST_TRACK_TOL_PT)?;
+    let pieces = split_words_at_x_anchors(&words, &[anchor_x], DESC_LIST_TRACK_TOL_PT, false)?;
     Some((pieces[0].clone(), pieces[1].clone()))
 }
 
@@ -3138,6 +3418,7 @@ fn union_header_from_above(
                 text: parts.join(" "),
                 bbox,
                 text_item_indices,
+                ..Cell::default()
             }
         })
         .collect();
@@ -3301,6 +3582,7 @@ fn build_union_table(
         item_indices: Vec::new(),
         bbox: lines_bbox(lines, start, window_end),
         block: Block::Table { header, rows },
+        filled_without_merges: None,
     })
 }
 
@@ -3631,6 +3913,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                 .cloned()
                 .collect(),
             item_indices: Vec::new(),
+            filled_without_merges: None,
         });
     }
 
@@ -3678,6 +3961,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                     text: parts.join(" "),
                     bbox,
                     text_item_indices,
+                    ..Cell::default()
                 }
             })
             .collect();
@@ -3707,6 +3991,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                 .cloned()
                 .collect(),
             item_indices: Vec::new(),
+            filled_without_merges: None,
         });
     }
 
@@ -3753,6 +4038,19 @@ const TABLE_AXIS_TOLERANCE_PT: f32 = 1.0;
 /// from different stroke widths.
 const TABLE_GRID_CLUSTER_PT: f32 = 2.0;
 
+/// A span crosses a column boundary when it extends this far past the
+/// boundary on each side.
+const STRADDLE_MARGIN_PT: f32 = 3.0;
+
+/// A span that crosses a column boundary is the overflow of one cell, not a
+/// spanning cell, when another span on the same line sits in the columns that
+/// it covers after a gap of at least this many font heights.
+const OVERFLOW_GAP_EM: f32 = 1.5;
+
+/// A line may go this far past the grid's left or right edge and still be
+/// table text. A line that goes further is part of the text around the grid.
+const GRID_X_SLACK_PT: f32 = 6.0;
+
 /// Slack added when checking whether a V line "crosses" an H line. Helps
 /// when rules don't quite reach the corner because the PDF drew them as
 /// individual segments with small gaps.
@@ -3794,12 +4092,14 @@ const TABLE_MAX_EMPTY_CELL_FRACTION_WITH_SPINE: f32 = 0.75;
 /// a page border, not a real table.
 const TABLE_MAX_PAGE_COVERAGE: f32 = 0.95;
 
-/// Global-pass only: minimum fraction of the column extent a horizontal rule
-/// must span to count as a row boundary. A full-height left/right border can
-/// union a stray box (logo, sidebar) into a grid component through the shared
+/// Minimum fraction of the column extent a horizontal rule must span to count
+/// as a row boundary. A full-height left/right border can union a stray box
+/// (logo, sidebar, heading accent) into a grid component through the shared
 /// vertical line; that box's short rules would otherwise become phantom top
 /// rows that vacuum surrounding prose into the table. Real row boundaries span
-/// most of the table width.
+/// most of the table width. The global pass drops every rule below this; the
+/// per-region pass only a rule outside the rules that span the table that
+/// covers no whole column and is set apart from the grid by more than a row.
 const RULED_HLINE_MIN_COVERAGE: f32 = 0.5;
 
 /// Minimum fraction of the component's row extent a vertical rule must span to
@@ -3827,25 +4127,95 @@ pub(super) struct RuleSegments {
     raw_vs: Vec<VSeg>,
     /// Vertical segments, clustered by x.
     vs: Vec<VSeg>,
+    /// Top and bottom edges of white fill-only boxes, clustered by y. They draw nothing, so
+    /// they never form a grid; inside a grid the visible rules found, they can split rows
+    /// (see `drop_soft_lines_in_prose`).
+    soft_hs: Vec<HSeg>,
+    /// Visible (non-white, non-transparent) filled rectangles in painting order.
+    shaded: Vec<ShadedRect>,
+}
+
+/// A visible filled rectangle and its normalised ARGB fill, kept so a ruled
+/// table can tell a shaded header row from its body (`shaded_first_row_eligible`).
+pub(super) struct ShadedRect {
+    bbox: Rect,
+    fill: String,
 }
 
 pub(super) fn extract_rule_segments(graphics: &[GraphicPrimitive]) -> RuleSegments {
-    let (hs, raw_vs) = extract_h_v_segments(graphics);
+    let (hs, raw_vs, soft_hs, shaded) = extract_h_v_segments(graphics);
     let hs = cluster_h_segments(hs);
     let vs = cluster_v_segments(raw_vs.clone());
-    RuleSegments { hs, raw_vs, vs }
+    let soft_hs = cluster_h_segments(soft_hs);
+    RuleSegments {
+        hs,
+        raw_vs,
+        vs,
+        soft_hs,
+        shaded,
+    }
 }
 
 /// Extract horizontal and vertical line segments from a page's graphics. Each
 /// `Stroke` becomes one HSeg or VSeg depending on orientation; each stroked
 /// `Rect` contributes its four edges (cell-border rects, table frames).
-fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>) {
+/// An ARGB hex colour (`ffd9d9d9`) that leaves no mark on a white page: fully transparent, or
+/// near-white.
+fn is_invisible_ink(argb: &str) -> bool {
+    let Ok(v) = u32::from_str_radix(argb.trim_start_matches('#'), 16) else {
+        return false;
+    };
+    let (a, r, g, b) = (v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
+    (argb.len() == 8 && a == 0) || (r >= 0xf5 && g >= 0xf5 && b >= 0xf5)
+}
+
+fn extract_h_v_segments(
+    graphics: &[GraphicPrimitive],
+) -> (Vec<HSeg>, Vec<VSeg>, Vec<HSeg>, Vec<ShadedRect>) {
     let mut hs = Vec::new();
     let mut vs = Vec::new();
+    let mut soft_hs = Vec::new();
+    // A white (or fully transparent) rule shows only over a coloured fill (a white separator in
+    // a dark header band). On the white page it is invisible: Word draws a white border per
+    // text line inside a tall cell, which cut one row of a SWOT table into 35.
+    let shaded: Vec<ShadedRect> = graphics
+        .iter()
+        .filter_map(|g| match g {
+            GraphicPrimitive::Rect {
+                bbox,
+                fill: Some(f),
+                ..
+            } if !is_invisible_ink(f) => Some(ShadedRect {
+                bbox: bbox.clone(),
+                fill: f.trim().to_ascii_lowercase(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let tinted: Vec<&Rect> = shaded.iter().map(|s| &s.bbox).collect();
+    let invisible = |color: &Option<String>, mx: f32, my: f32| {
+        color.as_deref().is_some_and(is_invisible_ink)
+            && !tinted.iter().any(|r| {
+                mx >= r.x - 1.0
+                    && mx <= r.x + r.width + 1.0
+                    && my >= r.y - 1.0
+                    && my <= r.y + r.height + 1.0
+            })
+    };
     for g in graphics {
         match g {
-            GraphicPrimitive::Stroke { x1, y1, x2, y2, .. } => {
+            GraphicPrimitive::Stroke {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                ..
+            } => {
                 let (x1, y1, x2, y2) = (*x1, *y1, *x2, *y2);
+                if invisible(color, (x1 + x2) * 0.5, (y1 + y2) * 0.5) {
+                    continue;
+                }
                 let dy = (y1 - y2).abs();
                 let dx = (x1 - x2).abs();
                 if dy <= TABLE_AXIS_TOLERANCE_PT && dx > 1.0 {
@@ -3862,8 +4232,25 @@ fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>)
                     });
                 }
             }
-            GraphicPrimitive::Rect { bbox, stroke, .. } => {
-                if stroke.is_none() {
+            GraphicPrimitive::Rect { bbox, stroke, fill } => {
+                // A box shows its edges through a visible border or a visible fill (shaded
+                // cells, Word's borders drawn as thin filled bars); a white fill-only box (a
+                // per-line cell background in a Word table) shows nothing.
+                let (mx, my) = (bbox.x + bbox.width * 0.5, bbox.y + bbox.height * 0.5);
+                let stroked = stroke.is_some() && !invisible(stroke, mx, my);
+                let filled = fill.as_deref().is_some_and(|f| !is_invisible_ink(f));
+                if !stroked && !filled {
+                    // A white box still marks out a row: a timetable or a zebra-striped table
+                    // draws its unshaded rows this way, with rules only every few rows.
+                    if fill.is_some() && bbox.width > 1.0 && bbox.height > 1.0 {
+                        for y in [bbox.y, bbox.y + bbox.height] {
+                            soft_hs.push(HSeg {
+                                x_min: bbox.x,
+                                x_max: bbox.x + bbox.width,
+                                y,
+                            });
+                        }
+                    }
                     continue;
                 }
                 let top = bbox.y;
@@ -3897,7 +4284,7 @@ fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>)
             }
         }
     }
-    (hs, vs)
+    (hs, vs, soft_hs, shaded)
 }
 
 /// Cluster H segments sharing a y-coordinate (within `TABLE_GRID_CLUSTER_PT`)
@@ -4078,6 +4465,13 @@ struct CellGrid {
     /// Travels with the row/column collapses so the density gate forgives the
     /// empties that are actually here, not ones from a discarded row.
     spanned: Vec<Vec<bool>>,
+    /// Per-cell flag: the cell is in a merged group with drawn rules on both
+    /// sides. See `colspan_mask`. The header fold gives the group's label to
+    /// each column of the group.
+    ruled_group: Vec<Vec<bool>>,
+    /// Per-row x-range of the top line of text, from `colspan_mask`. Each
+    /// value is `None` in the build without merges. See `take_title_rows`.
+    text_extent: Vec<Option<(f32, f32)>>,
     /// Fraction of raw spans that cross an interior column boundary. Recorded
     /// so `build_ruled_table` can tell whether dropping short vertical rules
     /// actually stopped the grid cutting through text.
@@ -4104,6 +4498,7 @@ impl CellGrid {
                             height: ys[r + 1] - ys[r],
                         }),
                         text_item_indices: Vec::new(),
+                        ..Cell::default()
                     })
                     .collect()
             })
@@ -4115,6 +4510,8 @@ impl CellGrid {
             repl: vec![vec![Cell::default(); n_cols]; n_rows],
             row_alpha_spanner: vec![false; n_rows],
             spanned: vec![vec![false; n_cols]; n_rows],
+            ruled_group: vec![vec![false; n_cols]; n_rows],
+            text_extent: vec![None; n_rows],
             straddle_frac: 0.0,
         }
     }
@@ -4149,6 +4546,8 @@ impl CellGrid {
         self.repl = filter_by(std::mem::take(&mut self.repl), keep);
         self.row_alpha_spanner = filter_by(std::mem::take(&mut self.row_alpha_spanner), keep);
         self.spanned = filter_by(std::mem::take(&mut self.spanned), keep);
+        self.ruled_group = filter_by(std::mem::take(&mut self.ruled_group), keep);
+        self.text_extent = filter_by(std::mem::take(&mut self.text_extent), keep);
     }
 
     /// Keep only columns `c` where `keep[c]`; the per-cell layers filter, the
@@ -4174,6 +4573,10 @@ impl CellGrid {
             .into_iter()
             .map(|row| filter_by(row, keep))
             .collect();
+        self.ruled_group = std::mem::take(&mut self.ruled_group)
+            .into_iter()
+            .map(|row| filter_by(row, keep))
+            .collect();
     }
 
     /// Drop "phantom rows" produced by stacked thin border-strip rects (some
@@ -4184,7 +4587,7 @@ impl CellGrid {
     /// non-empty row height — the height gate preserves real fill-in-the-blank
     /// forms whose empty body rows are full height. `ys` are the row boundaries
     /// (length `n_rows + 1`). Returns the kept rows' heights.
-    fn collapse_phantom_rows(&mut self, ys: &[f32]) -> Vec<f32> {
+    fn collapse_phantom_rows(&mut self, ys: &[f32]) -> Vec<(f32, f32)> {
         let n_rows = self.n_rows();
         let row_heights: Vec<f32> = (0..n_rows).map(|r| ys[r + 1] - ys[r]).collect();
         let nonempty_heights: Vec<f32> = (0..n_rows)
@@ -4206,20 +4609,88 @@ impl CellGrid {
                 has_text || row_heights[r] >= median_h * 0.8
             })
             .collect();
-        let kept_row_heights: Vec<f32> = (0..n_rows)
+        let kept_row_bounds: Vec<(f32, f32)> = (0..n_rows)
             .filter(|r| keep[*r])
-            .map(|r| row_heights[r])
+            .map(|r| (ys[r], ys[r + 1]))
             .collect();
         self.retain_rows(&keep);
-        kept_row_heights
+        kept_row_bounds
+    }
+
+    /// Remove the title rows at the top of the grid and return them.
+    ///
+    /// A title row is one cell that spans all columns ("CANTEEN ROSTER FOR WEEK
+    /// COMMENCING ..."). Group labels divide the columns into groups, so a
+    /// cell over all columns is not a group label. Without this step, the
+    /// header fold puts the title into each column label. The title rows are
+    /// the run at the top of the grid before the first other row. Empty rows
+    /// in that run go too. A full-width row lower in the grid is a section
+    /// row, and it stays where it is. The step does nothing when fewer than
+    /// 2 rows stay below the titles. `row_heights` follows the kept rows.
+    ///
+    /// Each title comes back with a flag: `true` for a caption. A caption runs
+    /// along the table: its text covers at least `CAPTION_MIN_WIDTH` of the
+    /// width between `left` and `right`, or it starts at the left edge
+    /// ("Table 14: Logistic regression analysis ..."). A short title in the
+    /// middle is a header label over the table ("Average Annual Premium*").
+    /// When a section row comes lower in the grid, no title is a caption: the
+    /// top row is the first section row ("Section 1 - General"). A full-width
+    /// row with no row of cells below it is a note, so it does not count.
+    fn take_title_rows(
+        &mut self,
+        row_bounds: Vec<(f32, f32)>,
+        left: f32,
+        right: f32,
+    ) -> (Vec<(Vec<Cell>, bool)>, Vec<(f32, f32)>) {
+        let n_rows = self.n_rows();
+        if self.n_cols() < 2 {
+            return (Vec::new(), row_bounds);
+        }
+        let is_empty = |r: usize| !self.has_text[r].iter().any(|t| *t);
+        let is_title =
+            |r: usize| self.has_text[r][0] && self.text[r][1..].iter().all(|cell| cell.covered);
+        let mut end = 0;
+        let mut found = false;
+        while end < n_rows && (is_empty(end) || is_title(end)) {
+            found |= is_title(end);
+            end += 1;
+        }
+        if !found || n_rows - end < 2 {
+            return (Vec::new(), row_bounds);
+        }
+        // A full-width row lower in the grid with a row of cells below it is a
+        // section row. Then the top titles are section rows too, so they stay
+        // in the table. A full-width row at the bottom is a note, not a section.
+        let is_row_of_cells = |q: usize| !is_empty(q) && !is_title(q);
+        let sections_below =
+            (end..n_rows).any(|r| is_title(r) && (r + 1..n_rows).any(is_row_of_cells));
+        let titles: Vec<(Vec<Cell>, bool)> = (0..end)
+            .filter(|&r| is_title(r))
+            .map(|r| {
+                let caption = !sections_below && self.is_caption(r, left, right);
+                (self.text[r].clone(), caption)
+            })
+            .collect();
+        let keep: Vec<bool> = (0..n_rows).map(|r| r >= end).collect();
+        self.retain_rows(&keep);
+        (titles, filter_by(row_bounds, &keep))
+    }
+
+    /// See `take_title_rows`. A title row has merged cells, so `colspan_mask`
+    /// gives it a text range.
+    fn is_caption(&self, r: usize, left: f32, right: f32) -> bool {
+        let width = (right - left).max(1.0);
+        self.text_extent[r].is_some_and(|(x0, x1)| {
+            x1 - x0 >= CAPTION_MIN_WIDTH * width || x0 - left <= CAPTION_LEFT_EDGE * width
+        })
     }
 
     /// Mirror `collapse_phantom_rows` on columns: some ruled tables draw
     /// left/right borders as thin strip rects ~5pt wide, which become
     /// phantom text-less columns. Drop a column iff it is both empty AND
     /// narrower than 30% of the median text-bearing column. `xs` are the column
-    /// boundaries (length `n_cols + 1`).
-    fn collapse_phantom_cols(&mut self, xs: &[f32]) {
+    /// boundaries (length `n_cols + 1`). Returns the kept columns' x-bounds.
+    fn collapse_phantom_cols(&mut self, xs: &[f32]) -> Vec<(f32, f32)> {
         let n_rows = self.n_rows();
         let n_cols = self.n_cols();
         let col_widths: Vec<f32> = (0..n_cols).map(|c| xs[c + 1] - xs[c]).collect();
@@ -4242,7 +4713,12 @@ impl CellGrid {
                 has_text || col_widths[c] >= median_w * 0.3
             })
             .collect();
+        let kept_col_bounds: Vec<(f32, f32)> = (0..n_cols)
+            .filter(|c| keep_col[*c])
+            .map(|c| (xs[c], xs[c + 1]))
+            .collect();
         self.retain_cols(&keep_col);
+        kept_col_bounds
     }
 }
 
@@ -4459,6 +4935,556 @@ fn should_stop_at_running_prose(
     stop
 }
 
+/// A row band counts as ruled at a column boundary when the vertical rules at
+/// that boundary cover at least this fraction of the band. A rule that ends
+/// on the row's top edge covers none of it; a dashed or inset rule covers most.
+const COLSPAN_MIN_RULE_COVERAGE: f32 = 0.2;
+
+/// True when the text of `span` flows across `boundary`: a word box covers the
+/// boundary, or the gap at the boundary is narrower than half the font height
+/// (a word space). A run that PDFium joined from two cells
+/// ("$ (32,766)   $ (16,634)") has a column gap at the boundary, so it does not
+/// flow across. Without word boxes, the words come from the character
+/// positions in the span.
+fn text_flows_across(span: &TextItem, boundary: f32) -> bool {
+    // Without word boxes, the word positions come from the character
+    // positions in the span (see `RowWord::from_span`).
+    let mut ranges: Vec<ProseXRange> = RowWord::from_span(span, 0)
+        .into_iter()
+        .filter(|w| w.x1 > w.x0)
+        .map(|w| (w.x0, w.x1))
+        .collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ranges
+        .iter()
+        .any(|&(x0, x1)| x0 < boundary && boundary < x1)
+    {
+        return true;
+    }
+    let font_height = span
+        .font_height
+        .or(span.font_size)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(span.height.max(1.0));
+    ranges
+        .windows(2)
+        .find(|w| w[0].1 <= boundary && boundary <= w[1].0)
+        .is_some_and(|w| w[1].0 - w[0].1 < font_height * 0.5)
+}
+
+/// For each grid row, find the interior column boundaries that are not a cell
+/// edge in that row. `mask[r][c]` is true when column `c` joins column `c - 1`
+/// in row `r`. Index 0 is always false.
+///
+/// Two signals must agree before a boundary merges:
+///   - **No rule in the row.** No raw vertical segment at `xs[c]` covers the
+///     row band. The function reads raw segments because `cluster_v_segments`
+///     unions the y-ranges of rules at one x, which fills the gap that a
+///     spanning row leaves. The function also tests the row band, not the
+///     junction point: a rule that ends on the row's top edge touches that
+///     junction but does not go into the row.
+///   - **Text crosses the boundary.** A span in the row crosses `xs[c]` by
+///     `STRADDLE_MARGIN_PT` on each side, and its words flow across it (see
+///     `text_flows_across`). Without this signal, a table whose dividers rule
+///     only the header band merges every body row. Also, no line of the row
+///     may have separate text on both sides of `xs[c]`.
+///
+/// A drawn rule always wins. A span that crosses a drawn rule is a merged
+/// PDFium run, and `assign_cells` splits it as before.
+///
+/// A merged group then grows across unruled boundaries into the empty cells
+/// next to it, and stops at the first cell with text. Thus a spanning row
+/// whose text ends before the last column still spans the full width, but
+/// the growth never joins two cells that hold text.
+///
+/// The result also gives the x-range of the top line of text in each row, and
+/// it marks the cells of each merged group that has a drawn
+/// rule (or the grid edge) on its left and on its right, and that does not
+/// span all columns. The rules of such a group show the columns that its
+/// label is for ("Six Liability PMF's" over 4 columns).
+fn colspan_mask(
+    raw_vs: &[VSeg],
+    lines: &[ProjectedLine],
+    xs: &[f32],
+    ys: &[f32],
+    dbg: bool,
+) -> ColspanMask {
+    let n_rows = ys.len() - 1;
+    let n_cols = xs.len() - 1;
+    let mut mask = vec![vec![false; n_cols]; n_rows];
+    let mut ruled_group = vec![vec![false; n_cols]; n_rows];
+    if n_cols < 2 {
+        return ColspanMask {
+            joins: mask,
+            ruled_group,
+            extent: vec![None; n_rows],
+        };
+    }
+    // The words of each row, for the numeric glue guard below.
+    let mut row_words: Vec<Vec<RowWord>> = vec![Vec::new(); n_rows];
+    let mut crosses = vec![vec![false; n_cols]; n_rows];
+    // `splits[r][c]`: one line of row `r` has text on both sides of `xs[c]`,
+    // and none of that text flows across it. That line sees `xs[c]` as a
+    // cell edge, so the boundary does not merge, even if another line of the
+    // row crosses it (two header lines in one ruled row, for example).
+    let mut splits = vec![vec![false; n_cols]; n_rows];
+    let mut occupied = vec![vec![false; n_cols]; n_rows];
+    for (line_idx, line) in lines.iter().enumerate() {
+        // `assign_cells` skips a line that goes past the grid's left or right
+        // edge, so such a line cannot make a merge either.
+        if line.bbox.x < xs[0] - GRID_X_SLACK_PT
+            || line.bbox.x + line.bbox.width > xs[n_cols] + GRID_X_SLACK_PT
+        {
+            continue;
+        }
+        // Per row of this line: the columns it has text in, and the
+        // boundaries its text flows across.
+        let mut line_occ: Vec<(usize, Vec<bool>, Vec<bool>)> = Vec::new();
+        // The row, x-range and font height of each span of the line.
+        let mut line_spans: Vec<(usize, f32, f32, f32)> = Vec::new();
+        for span in line.spans.iter().filter(|s| !s.text.trim().is_empty()) {
+            let cy = span.y + span.height * 0.5;
+            if cy < ys[0] || cy > ys[n_rows] {
+                continue;
+            }
+            let Some(r) = find_bucket(ys, cy) else {
+                continue;
+            };
+            row_words[r].extend(RowWord::from_span(span, line_idx));
+            line_spans.push((r, span.x, span.x + span.width, span.height.max(1.0)));
+            let i = match line_occ.iter().position(|(row, ..)| *row == r) {
+                Some(i) => i,
+                None => {
+                    line_occ.push((r, vec![false; n_cols], vec![false; n_cols]));
+                    line_occ.len() - 1
+                }
+            };
+            let (x0, x1) = (
+                span.x + STRADDLE_MARGIN_PT,
+                span.x + span.width - STRADDLE_MARGIN_PT,
+            );
+            for c in 0..n_cols {
+                if x0 < xs[c + 1] && x1 > xs[c] {
+                    line_occ[i].1[c] = true;
+                }
+                if c > 0 && x0 < xs[c] && x1 > xs[c] && text_flows_across(span, xs[c]) {
+                    line_occ[i].2[c] = true;
+                }
+            }
+        }
+        // A span that crosses a boundary, with another span of the line in its
+        // columns after a wide gap, is one cell's text that runs into the next
+        // cell ("Meiosis" 5pt left of the line, beside "Mitosis"; a long label
+        // beside its value). It is split evidence for each boundary it crosses.
+        let mut overflow: Vec<(usize, usize)> = Vec::new();
+        for &(r, a0, a1, em) in &line_spans {
+            let (Some(c_lo), Some(c_hi)) = (
+                find_bucket(xs, (a0 + STRADDLE_MARGIN_PT).clamp(xs[0], xs[n_cols])),
+                find_bucket(xs, (a1 - STRADDLE_MARGIN_PT).clamp(xs[0], xs[n_cols])),
+            ) else {
+                continue;
+            };
+            if c_lo >= c_hi {
+                continue;
+            }
+            let (lo, hi) = (xs[c_lo], xs[c_hi + 1]);
+            let crowded = line_spans.iter().any(|&(r2, b0, b1, _)| {
+                let cx = (b0 + b1) * 0.5;
+                r2 == r
+                    && cx > lo
+                    && cx < hi
+                    && (b0 - a1 >= OVERFLOW_GAP_EM * em || a0 - b1 >= OVERFLOW_GAP_EM * em)
+            });
+            if crowded {
+                overflow.extend((c_lo + 1..=c_hi).map(|c| (r, c)));
+            }
+        }
+        for (r, occ, flows) in line_occ {
+            for c in 0..n_cols {
+                occupied[r][c] |= occ[c];
+                if c == 0 {
+                    continue;
+                }
+                let overflows = overflow.contains(&(r, c));
+                if flows[c] && !overflows {
+                    crosses[r][c] = true;
+                } else if overflows || (occ[c - 1] && occ[c]) {
+                    splits[r][c] = true;
+                }
+            }
+        }
+    }
+    // The x-range of the top line of text in each row.
+    let extent: Vec<Option<(f32, f32)>> = row_words
+        .iter()
+        .map(|words| {
+            let top = words
+                .iter()
+                .map(|w| w.line)
+                .min_by(|&a, &b| lines[a].bbox.y.total_cmp(&lines[b].bbox.y))?;
+            let on_top = || words.iter().filter(move |w| w.line == top);
+            let x0 = on_top().map(|w| w.x0).reduce(f32::min)?;
+            let x1 = on_top().map(|w| w.x1).reduce(f32::max)?;
+            Some((x0, x1))
+        })
+        .collect();
+    // Most grids have no text that crosses a boundary. Stop before the rule
+    // lookup, because `raw_vs` holds every vertical stroke on the page.
+    if !crosses.iter().flatten().any(|c| *c) {
+        return ColspanMask {
+            joins: mask,
+            ruled_group,
+            extent,
+        };
+    }
+    // Put each vertical segment in the bucket of its nearest interior
+    // boundary, in one pass. The loop skips the segments outside the grid's height.
+    let mut rules_at: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n_cols];
+    for v in raw_vs {
+        if v.y_max < ys[0] || v.y_min > ys[n_rows] {
+            continue;
+        }
+        let i = xs.partition_point(|&x| x < v.x);
+        let nearest = [i.saturating_sub(1), i]
+            .into_iter()
+            .filter(|&c| (1..n_cols).contains(&c))
+            .min_by(|&a, &b| (xs[a] - v.x).abs().total_cmp(&(xs[b] - v.x).abs()));
+        if let Some(c) = nearest
+            && (xs[c] - v.x).abs() <= TABLE_COL_BOUNDARY_CLUSTER_PT
+        {
+            rules_at[c].push((v.y_min, v.y_max));
+        }
+    }
+    // The band of a row loses a margin at the top and the bottom, so that a
+    // rule that runs a little past a junction does not count. On a short row
+    // (under 6pt) a fixed margin leaves no band, so the margin is at most a
+    // quarter of the row height.
+    let ruled = |r: usize, c: usize| {
+        let tol = TABLE_CROSS_TOLERANCE_PT.min((ys[r + 1] - ys[r]) * 0.25);
+        let (lo, hi) = (ys[r] + tol, ys[r + 1] - tol);
+        let band = (hi - lo).max(1.0);
+        let covered: f32 = rules_at[c]
+            .iter()
+            .map(|&(y_min, y_max)| (y_max.min(hi) - y_min.max(lo)).max(0.0))
+            .sum();
+        covered >= band * COLSPAN_MIN_RULE_COVERAGE
+    };
+    for r in 0..n_rows {
+        if !crosses[r].iter().any(|c| *c) {
+            continue;
+        }
+        let unruled: Vec<bool> = (0..n_cols).map(|c| c > 0 && !ruled(r, c)).collect();
+        for c in 1..n_cols {
+            mask[r][c] = unruled[c] && crosses[r][c] && !splits[r][c];
+        }
+        if !mask[r].iter().any(|m| *m) {
+            continue;
+        }
+        // Grow each merged group across unruled boundaries into the empty
+        // cells next to it. Stop at the first cell that holds text, so that
+        // two separate values are never joined through an empty cell. An
+        // empty cell that two groups reach goes to neither group, so that two
+        // labels do not join through the empty cells between them.
+        let seeds = mask[r].clone();
+        let mut from_left = vec![false; n_cols];
+        let mut from_right = vec![false; n_cols];
+        for c in (1..n_cols).filter(|&c| seeds[c]) {
+            let mut k = c + 1;
+            while k < n_cols && unruled[k] && !occupied[r][k] {
+                from_left[k] = true;
+                k += 1;
+            }
+            let mut k = c - 1;
+            while k >= 1 && unruled[k] && !occupied[r][k - 1] {
+                from_right[k - 1] = true;
+                k -= 1;
+            }
+        }
+        for k in 1..n_cols {
+            if (from_left[k] && !from_right[k]) || (from_right[k - 1] && !from_left[k - 1]) {
+                mask[r][k] = true;
+            }
+        }
+        let edge_ruled: Vec<bool> = (0..=n_cols)
+            .map(|k| k == 0 || k == n_cols || ruled(r, k))
+            .collect();
+        unmerge_glued_numbers(&mut mask[r], r, xs, &row_words, &edge_ruled, dbg);
+        let mut head = 0;
+        while head < n_cols {
+            let mut end = head;
+            while end + 1 < n_cols && mask[r][end + 1] {
+                end += 1;
+            }
+            let left = head == 0 || ruled(r, head);
+            let right = end + 1 == n_cols || ruled(r, end + 1);
+            let all_columns = head == 0 && end + 1 == n_cols;
+            if end > head && left && right && !all_columns {
+                ruled_group[r][head..=end].fill(true);
+            }
+            head = end + 1;
+        }
+        if dbg {
+            let joins: Vec<f32> = (1..n_cols).filter(|&c| mask[r][c]).map(|c| xs[c]).collect();
+            eprintln!(
+                "[ruled]   colspan row {r} y={:.0}..{:.0}: merge across x={joins:?}",
+                ys[r],
+                ys[r + 1]
+            );
+        }
+    }
+    ColspanMask {
+        joins: mask,
+        ruled_group,
+        extent,
+    }
+}
+
+/// The result of `colspan_mask`.
+struct ColspanMask {
+    /// `joins[r][c]` is true when column `c` joins column `c - 1` in row `r`.
+    joins: Vec<Vec<bool>>,
+    /// The cells of each merged group with a drawn rule (or the grid edge) on
+    /// both sides, that does not span all columns.
+    ruled_group: Vec<Vec<bool>>,
+    /// The x-range of the top line of text in each row.
+    extent: Vec<Option<(f32, f32)>>,
+}
+
+/// One word of a grid row, for the numeric glue guard.
+#[derive(Clone)]
+struct RowWord {
+    x0: f32,
+    x1: f32,
+    text: String,
+    /// Index of the projected line, so that only neighbours on one line pair.
+    line: usize,
+    /// The height of the word's span, used as the font size.
+    em: f32,
+}
+
+impl RowWord {
+    /// The words of a span: its word boxes, or, without them, its
+    /// whitespace-separated tokens at positions in proportion to the text.
+    fn from_span(span: &TextItem, line: usize) -> Vec<RowWord> {
+        let em = span.height.max(1.0);
+        if let Some(words) = verified_words(span) {
+            return words
+                .into_iter()
+                .map(|w| RowWord {
+                    x0: w.x,
+                    x1: w.x + w.width,
+                    text: w.text.trim().to_string(),
+                    line,
+                    em,
+                })
+                .collect();
+        }
+        let text = span.text.as_str();
+        let n_chars = text.chars().count().max(1) as f32;
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        let chars: Vec<char> = text.chars().collect();
+        for i in 0..=chars.len() {
+            let blank = i == chars.len() || chars[i].is_whitespace();
+            match (start, blank) {
+                (None, false) => start = Some(i),
+                (Some(s), true) => {
+                    out.push(RowWord {
+                        x0: span.x + span.width * s as f32 / n_chars,
+                        x1: span.x + span.width * i as f32 / n_chars,
+                        text: chars[s..i].iter().collect(),
+                        line,
+                        em,
+                    });
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// True for a number token: "1,234", "-0.94", "(5.1)", "$12", "45%", "4*".
+    fn is_number(&self) -> bool {
+        let t = self
+            .text
+            .trim_start_matches(['-', '+', '(', '\u{2212}', '\u{2013}'])
+            .trim_start_matches(['$', '\u{20ac}', '\u{a3}', '\u{a5}'])
+            .trim_end_matches([')', '%', '*']);
+        !t.is_empty()
+            && t.chars().any(|c| c.is_ascii_digit())
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+    }
+}
+
+/// True when `b` continues the number `a` after a digit-group space, as in
+/// "10 000": the gap is at most half the font size, `a` ends in 1 to 3
+/// digits, and `b` is a group of exactly 3 digits (with an optional decimal
+/// part).
+fn is_digit_group_pair(a: &RowWord, b: &RowWord) -> bool {
+    let gap = b.x0 - a.x1;
+    let head = a.text.trim_start_matches([
+        '-', '+', '(', '\u{2212}', '\u{2013}', '$', '\u{20ac}', '\u{a3}', '\u{a5}',
+    ]);
+    let tail_digits = head
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    let group = b.text.trim_end_matches([')', '%']);
+    let (int, frac) = group.split_once(['.', ',']).unwrap_or((group, ""));
+    gap <= 0.5 * a.em.max(b.em)
+        && (1..=3).contains(&tail_digits)
+        && tail_digits == head.chars().count()
+        && int.len() == 3
+        && int.chars().all(|c| c.is_ascii_digit())
+        && frac.chars().all(|c| c.is_ascii_digit())
+}
+
+/// True for a year with an optional footnote mark: "2023", "2024(1)(5)",
+/// "2022*". See `unmerge_glued_numbers`.
+fn is_year_label(text: &str) -> bool {
+    let t = text.trim();
+    let digits: String = t.chars().take(4).collect();
+    let rest = &t[digits.len()..];
+    digits.len() == 4
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && (digits.starts_with("19") || digits.starts_with("20"))
+        && rest.chars().next().is_none_or(|c| {
+            matches!(
+                c,
+                '(' | '*' | '\u{2020}' | '\u{2021}' | '\u{b9}' | '\u{b2}' | '\u{b3}'
+            )
+        })
+}
+
+/// Cancel each merged group of row `r` that would put two separate values
+/// into one cell.
+///
+/// Two neighbouring words on one line are separate values in two cases. The
+/// left or the right edges of a word "align" when they agree within `ALIGN_PT`
+/// with a word in another row of the grid. That is the column structure that
+/// the drawn rules do not show.
+///   - Both words are numbers, not a digit-group pair ("10 000"), and each one
+///     aligns with a number in another row.
+///   - A column boundary of the group falls in the gap between the words. One
+///     word is a number that aligns with a number in another row, and the
+///     other word aligns with a word inside one column in at least 2 other
+///     rows. PDFium can join two cells into one text run ("118 KR603001").
+///     Two plain words do not count: the lines of running text in one cell
+///     start at the same x, so their words align by chance.
+///
+/// A lone currency sign belongs to the number after it. Such a group was a
+/// merge of real columns, so its boundaries stay cell edges.
+///
+/// A group that holds only numbers and currency signs is a value, and a value
+/// stays in one column ("$ (1) $" | "343" is wrong). It merges
+/// only when drawn rules close the group on both sides (`edge_ruled`, one flag
+/// for each boundary `xs[k]`). A year label over its sub-columns ("2023" over
+/// a value and a "%" column, `is_year_label`) is not a value.
+fn unmerge_glued_numbers(
+    row_mask: &mut [bool],
+    r: usize,
+    xs: &[f32],
+    row_words: &[Vec<RowWord>],
+    edge_ruled: &[bool],
+    dbg: bool,
+) {
+    const ALIGN_PT: f32 = 2.5;
+    let n_cols = row_mask.len();
+    let lines_up = |o: &RowWord, w: &RowWord| {
+        (o.x1 - w.x1).abs() <= ALIGN_PT || (o.x0 - w.x0).abs() <= ALIGN_PT
+    };
+    // `w` lines up with a number in another row.
+    let aligned_number = |w: &RowWord| {
+        row_words
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| *row != r)
+            .any(|(_, words)| words.iter().any(|o| o.is_number() && lines_up(o, w)))
+    };
+    // `w` lines up with a column value in at least 2 other rows: a word that
+    // sits inside one column. Words of running text line up by chance in one
+    // row more often.
+    let in_one_column = |o: &RowWord| find_bucket(xs, o.x0 + 0.5) == find_bucket(xs, o.x1 - 0.5);
+    let aligned_value = |w: &RowWord| {
+        row_words
+            .iter()
+            .enumerate()
+            .filter(|(row, words)| {
+                *row != r && words.iter().any(|o| in_one_column(o) && lines_up(o, w))
+            })
+            .take(2)
+            .count()
+            == 2
+    };
+    // A lone currency sign ("$ (32,766)") belongs to the number after it.
+    let currency = |w: &RowWord| matches!(w.text.as_str(), "$" | "\u{20ac}" | "\u{a3}" | "\u{a5}");
+    let mut c = 1;
+    while c < n_cols {
+        if !row_mask[c] {
+            c += 1;
+            continue;
+        }
+        // The group covers columns g0..=g1.
+        let g0 = c - 1;
+        let mut g1 = c;
+        while g1 + 1 < n_cols && row_mask[g1 + 1] {
+            g1 += 1;
+        }
+        let (lo, hi) = (xs[g0], xs[g1 + 1]);
+        let mut all_words: Vec<&RowWord> = row_words[r]
+            .iter()
+            .filter(|w| {
+                let cx = (w.x0 + w.x1) * 0.5;
+                cx >= lo && cx <= hi
+            })
+            .collect();
+        all_words.sort_by(|a, b| a.line.cmp(&b.line).then(a.x0.total_cmp(&b.x0)));
+        let value_only = all_words.iter().any(|w| w.is_number())
+            && all_words.iter().all(|w| w.is_number() || currency(w))
+            && !(all_words.len() == 1 && is_year_label(&all_words[0].text));
+        if value_only && !(edge_ruled[g0] && edge_ruled[g1 + 1]) {
+            if dbg {
+                eprintln!("[ruled]   colspan row {r}: unmerge columns {g0}..={g1}, a value only");
+            }
+            for m in &mut row_mask[g0 + 1..=g1] {
+                *m = false;
+            }
+            c = g1 + 1;
+            continue;
+        }
+        let words: Vec<&RowWord> = all_words.iter().copied().filter(|w| !currency(w)).collect();
+        // A column boundary of the group falls in the gap between `a` and `b`.
+        let gap_on_boundary = |a: &RowWord, b: &RowWord| {
+            (g0 + 1..=g1).any(|k| a.x1 <= xs[k] + 1.0 && b.x0 >= xs[k] - 1.0)
+        };
+        let glued = words.windows(2).find(|p| {
+            let (a, b) = (p[0], p[1]);
+            let numbers = a.is_number() && b.is_number();
+            a.line == b.line
+                && !is_digit_group_pair(a, b)
+                && ((numbers && aligned_number(a) && aligned_number(b))
+                    || (gap_on_boundary(a, b)
+                        && ((a.is_number() && aligned_number(a) && aligned_value(b))
+                            || (b.is_number() && aligned_number(b) && aligned_value(a)))))
+        });
+        if let Some(p) = glued {
+            if dbg {
+                eprintln!(
+                    "[ruled]   colspan row {r}: unmerge columns {g0}..={g1}, separate numbers {:?} {:?}",
+                    p[0].text, p[1].text
+                );
+            }
+            for m in &mut row_mask[g0 + 1..=g1] {
+                *m = false;
+            }
+        }
+        c = g1 + 1;
+    }
+}
+
 /// Bin each line's text into the grid cells defined by column boundaries `xs`
 /// and row boundaries `ys`. A projected line frequently spans several ruled
 /// columns (one baseline = one line), so binning whole lines by centroid would
@@ -4474,19 +5500,28 @@ fn assign_cells(
     lines: &[ProjectedLine],
     xs: &[f32],
     ys: &[f32],
+    merged: &[Vec<bool>],
     stop_at_running_prose: bool,
     dbg: bool,
 ) -> Option<(CellGrid, Vec<usize>)> {
     let n_rows = ys.len() - 1;
     let n_cols = xs.len() - 1;
     let mut grid = CellGrid::new(n_rows, n_cols, xs, ys);
+    // The first column of the merged group that holds column `col` in row
+    // `row`. See `colspan_mask`. An empty `merged` means no merges.
+    let head = |row: usize, col: usize| {
+        let joins_left = |c: usize| merged.get(row).and_then(|m| m.get(c)).copied() == Some(true);
+        let mut c = col;
+        while c > 0 && joins_left(c) {
+            c -= 1;
+        }
+        c
+    };
     let mut consumed_indices: Vec<usize> = Vec::new();
-    const GRID_X_SLACK_PT: f32 = 6.0;
     // Straddle census: spans that cross an interior column boundary by a
     // clear margin on both sides. A real ruled table keeps text inside cells
     // (the occasional PDFium merged run aside); decorative slide/layout boxes
     // over flowing prose slice through most runs.
-    const STRADDLE_MARGIN_PT: f32 = 3.0;
     let mut span_total = 0usize;
     let mut span_straddle = 0usize;
 
@@ -4612,12 +5647,17 @@ fn assign_cells(
             continue;
         }
 
-        let mut text_spans: Vec<(&TextItem, Option<usize>)> = line
+        let mut text_spans: Vec<(TextItem, Option<usize>)> = line
             .spans
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.text.trim().is_empty())
-            .map(|(i, s)| (s, line.span_item_indices.get(i).copied()))
+            .flat_map(|(i, s)| {
+                let item = line.span_item_indices.get(i).copied();
+                split_span_at_rules(s, &xs[1..n_cols])
+                    .into_iter()
+                    .map(move |p| (p, item))
+            })
             .collect();
         text_spans.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
 
@@ -4625,6 +5665,7 @@ fn assign_cells(
             // No raw text spans (synthetic/OCR lines): old whole-line centroid path.
             let cx = line.bbox.x + line.bbox.width * 0.5;
             if let Some(col) = find_bucket(xs, cx.clamp(xs[0], xs[n_cols])) {
+                let col = head(row, col);
                 let items = line_items_in_reading_order(line);
                 grid.push_text(row, col, &line.text, &items);
                 grid.push_repl(row, col, &line.text, &items);
@@ -4654,11 +5695,22 @@ fn assign_cells(
                     span_straddle += 1;
                 }
             }
-            if c_lo == c_hi {
-                grid.push_text(row, c_lo, &span.text, items);
-                grid.push_repl(row, c_lo, &span.text, items);
+            // A span inside one merged group goes whole into the group's first
+            // cell. The rules say that there is no cell edge to split it at.
+            // `repl` and `row_alpha_spanner` still see every column that the
+            // span covers, so `flatten_header_band` folds a spanning header row
+            // the same way as before.
+            if head(row, c_lo) == head(row, c_hi) {
+                let col = head(row, c_lo);
+                grid.push_text(row, col, &span.text, items);
+                for c in c_lo..=c_hi {
+                    grid.push_repl(row, c, &span.text, items);
+                }
+                if c_lo != c_hi && is_alpha_dominant(&span.text) {
+                    grid.row_alpha_spanner[row] = true;
+                }
                 if !line.all_bold {
-                    grid.is_bold[row][c_lo] = false;
+                    grid.is_bold[row][col] = false;
                 }
                 continue;
             }
@@ -4680,24 +5732,26 @@ fn assign_cells(
             // its own centre falls in, which is exact. `split_span_at_anchors`
             // has to guess an x from a character index, so on a proportional
             // font it can cut a word or two off from the true boundary.
-            if let Some(by_word) = bucket_words_into_columns(span, xs) {
+            if let Some(by_word) = bucket_words_into_columns(&span, xs) {
                 for (col, text) in by_word {
+                    let col = head(row, col);
                     grid.push_text(row, col, &text, items);
                     if !line.all_bold {
                         grid.is_bold[row][col] = false;
                     }
                 }
-            } else if let Some(pieces) = split_span_at_anchors(span, &covered, xs) {
+            } else if let Some(pieces) = split_span_at_anchors(&span, &covered, xs) {
                 for (k, piece) in pieces.iter().enumerate() {
-                    grid.push_text(row, c_lo + k, piece, items);
+                    let col = head(row, c_lo + k);
+                    grid.push_text(row, col, piece, items);
                     if !line.all_bold {
-                        grid.is_bold[row][c_lo + k] = false;
+                        grid.is_bold[row][col] = false;
                     }
                 }
             } else {
                 // No whitespace to split on — assign whole span by center.
                 let cx = (span.x + span.width * 0.5).clamp(xs[0], xs[n_cols]);
-                if let Some(col) = find_bucket(xs, cx) {
+                if let Some(col) = find_bucket(xs, cx).map(|c| head(row, c)) {
                     grid.push_text(row, col, &span.text, items);
                     if !line.all_bold {
                         grid.is_bold[row][col] = false;
@@ -4713,6 +5767,20 @@ fn assign_cells(
             eprintln!("[ruled]   REJECT no-lines-consumed");
         }
         return None;
+    }
+    for row in 0..n_rows {
+        for col in 1..n_cols {
+            let first = head(row, col);
+            // A merged group without text (its lines stopped at the running
+            // prose, or went past the grid edge) stays plain cells.
+            if first == col || !grid.has_text[row][first] {
+                continue;
+            }
+            grid.text[row][col].covered = true;
+            if let Some(b) = grid.text[row][col].bbox.clone() {
+                Rect::extend(&mut grid.text[row][first].bbox, &b);
+            }
+        }
     }
 
     let straddle_frac = if span_total > 0 {
@@ -4734,6 +5802,69 @@ fn assign_cells(
     Some((grid, consumed_indices))
 }
 
+/// Per-row facts that the header passes use to find the first dense row.
+/// Covered cells change these facts only. In a table without covered cells,
+/// `fill` is the text-bearing fraction of each row and `group_label` is false.
+struct HeaderLayout {
+    /// Fraction of the row's columns that hold text. A covered cell counts
+    /// when the first cell of its group holds text. A group-label row has 0.
+    fill: Vec<f32>,
+    /// The row's text is only in cells that span columns ("North America"
+    /// over "Revenue | Units", or "FREQUENCY BANDS" over 8 columns). Such a
+    /// row is a header layer, never the dense row that ends the header band.
+    /// A row more than `GROUP_LABEL_MAX_HEIGHT` times the median row height
+    /// holds a paragraph, not a label, so it is not a group-label row.
+    group_label: Vec<bool>,
+}
+
+/// See `HeaderLayout::group_label`.
+const GROUP_LABEL_MAX_HEIGHT: f32 = 3.0;
+
+/// A title is a caption when its text covers at least this part of the table
+/// width. See `CellGrid::take_title_rows`.
+const CAPTION_MIN_WIDTH: f32 = 0.6;
+
+/// A title is a caption when its text starts within this part of the table
+/// width from the left edge.
+const CAPTION_LEFT_EDGE: f32 = 0.05;
+
+impl HeaderLayout {
+    fn new(cells: &[Vec<Cell>], has_text: &[Vec<bool>], row_heights: &[f32]) -> Self {
+        let mut fill = Vec::with_capacity(cells.len());
+        let mut group_label = Vec::with_capacity(cells.len());
+        let mut sorted = row_heights.to_vec();
+        sorted.sort_by(f32::total_cmp);
+        let max_height = sorted
+            .get(sorted.len() / 2)
+            .map_or(f32::INFINITY, |m| m * GROUP_LABEL_MAX_HEIGHT);
+        for (r, (row, has)) in cells.iter().zip(has_text).enumerate() {
+            let n_cols = row.len().max(1);
+            let spans_next = |c: usize| row.get(c + 1).is_some_and(|n| n.covered);
+            let text_cols: Vec<usize> = (0..row.len()).filter(|&c| has[c]).collect();
+            let label = !text_cols.is_empty()
+                && text_cols.iter().all(|&c| spans_next(c))
+                && row_heights.get(r).is_none_or(|h| *h <= max_height);
+            let mut head_has_text = false;
+            let mut filled = 0usize;
+            for (c, cell) in row.iter().enumerate() {
+                if !cell.covered {
+                    head_has_text = has[c];
+                }
+                if has[c] || (cell.covered && head_has_text) {
+                    filled += 1;
+                }
+            }
+            group_label.push(label);
+            fill.push(if label {
+                0.0
+            } else {
+                filled as f32 / n_cols as f32
+            });
+        }
+        HeaderLayout { fill, group_label }
+    }
+}
+
 /// Colspan header-band flattening: a sparse top row whose alpha spanning label
 /// covers several columns ("North America" over its Revenue/Units sub-columns)
 /// followed by a dense label row is a stacked header. Flatten rows `0..=b` from
@@ -4741,19 +5872,20 @@ fn assign_cells(
 /// top-to-bottom join), so each column carries its full layer chain ("North
 /// America Revenue") — that chain is what header-keyed consumers (and readers)
 /// need. Returns `(header_row, body_start)` or `None`.
+#[allow(clippy::too_many_arguments)]
 fn flatten_header_band(
     cells: &[Vec<Cell>],
     cell_has_text: &[Vec<bool>],
     cells_repl: &[Vec<Cell>],
     row_alpha_spanner: &[bool],
+    ruled_group: &[Vec<bool>],
+    layout: &HeaderLayout,
     n_rows: usize,
     n_cols: usize,
     dbg: bool,
 ) -> Option<(Vec<Cell>, usize)> {
-    let row_fill =
-        |r: usize| cell_has_text[r].iter().filter(|t| **t).count() as f32 / n_cols as f32;
     (0..n_rows)
-        .find(|r| row_fill(*r) >= TABLE_ROW_MIN_FILL)
+        .find(|&r| layout.fill[r] >= TABLE_ROW_MIN_FILL)
         .and_then(|b| {
             let nonempty = cell_has_text[b].iter().filter(|t| **t).count();
             let alpha_cells = (0..n_cols)
@@ -4778,13 +5910,37 @@ fn flatten_header_band(
             // Text comes from the colspan-replicated grid, but geometry comes
             // from the real cell grid: the flattened header cell covers every
             // band row 0..=b it was folded from.
+            // - A cell in a ruled group gives the label of its group to each
+            //   column of the group. The rules show the span of the label, and
+            //   the text can cover fewer columns ("Six Liability PMF's").
+            // - Row `b` is the dense bottom layer. When the band has a merged
+            //   cell, the text of row `b` outside the merges comes from the
+            //   split grid, because one text run can hold the labels of
+            //   several columns ("Starter Growth Scale"). A band without merges
+            //   reads the replicated grid.
+            let band_merged = cells.iter().take(b + 1).flatten().any(|c| c.covered);
+            let label = |r: usize, c: usize| -> &Cell {
+                let row = &cells[r];
+                let in_merge = row[c].covered || row.get(c + 1).is_some_and(|n| n.covered);
+                if ruled_group[r][c] {
+                    let mut head = c;
+                    while head > 0 && row[head].covered {
+                        head -= 1;
+                    }
+                    &row[head]
+                } else if r == b && band_merged && !in_merge {
+                    &row[c]
+                } else {
+                    &cells_repl[r][c]
+                }
+            };
             let header: Vec<Cell> = (0..n_cols)
                 .map(|c| {
                     let mut parts: Vec<&str> = Vec::new();
                     let mut text_item_indices = Vec::new();
-                    for row in cells_repl.iter().take(b + 1) {
-                        let s = row[c].as_str();
-                        text_item_indices.extend_from_slice(&row[c].text_item_indices);
+                    for cell in (0..=b).map(|r| label(r, c)) {
+                        let s = cell.as_str();
+                        text_item_indices.extend_from_slice(&cell.text_item_indices);
                         if s.is_empty() || parts.last() == Some(&s) {
                             continue;
                         }
@@ -4800,6 +5956,7 @@ fn flatten_header_band(
                         text: parts.join(" "),
                         bbox,
                         text_item_indices,
+                        ..Cell::default()
                     }
                 })
                 .collect();
@@ -4830,15 +5987,17 @@ fn merge_stacked_header(
     n_rows: usize,
     n_cols: usize,
     kept_row_heights: &[f32],
+    layout: &HeaderLayout,
     flattened: bool,
     dbg: bool,
 ) -> (Vec<Vec<Cell>>, Vec<Vec<bool>>, Vec<Vec<bool>>, usize, bool) {
-    let row_fill =
-        |r: usize, has: &[Vec<bool>]| has[r].iter().filter(|t| **t).count() as f32 / n_cols as f32;
     // Anchor on the first fully-dense row (the first real data row).
     let k = (0..n_rows)
-        .find(|r| row_fill(*r, &cell_has_text) >= TABLE_ROW_MIN_FILL)
+        .find(|&r| layout.fill[r] >= TABLE_ROW_MIN_FILL)
         .unwrap_or(0);
+    // A data row has a value in each column. A row with a merged cell is a
+    // note or section row, so it does not show where the data starts.
+    let anchor_merged = k < n_rows && cells[k].iter().any(|cell| cell.covered);
     let union_cols = (0..n_cols)
         .filter(|c| (0..k).any(|r| cell_has_text[r][*c]))
         .count();
@@ -4850,13 +6009,22 @@ fn merge_stacked_header(
         let mut below: Vec<f32> = kept_row_heights[k..].to_vec();
         below.sort_by(|a, b| a.total_cmp(b));
         let median_below = below[below.len() / 2];
+        // A group-label row is often taller than the per-baseline rows below
+        // it ("FREQUENCY BANDS" above "Med" / "ZIP BI PD" / "Pay").
         kept_row_heights[..k]
             .iter()
-            .all(|h| *h <= 0.75 * median_below)
+            .enumerate()
+            .filter(|(r, _)| !layout.group_label[*r])
+            .all(|(_, h)| *h <= 0.75 * median_below)
     } else {
         false
     };
-    if flattened || k < 2 || k >= n_rows || !band_tight || (union_cols as f32) < 0.7 * n_cols as f32
+    if flattened
+        || k < 2
+        || k >= n_rows
+        || anchor_merged
+        || !band_tight
+        || (union_cols as f32) < 0.7 * n_cols as f32
     {
         return (cells, cell_has_text, cell_is_bold, n_rows, false);
     }
@@ -5228,7 +6396,10 @@ fn extend_to_perpendicular_extent(
 /// and a rejected component flips into an accepted junk table.
 fn build_ruled_table(
     hs: &[HSeg],
+    soft_hs: &[HSeg],
     vs: &[VSeg],
+    shaded: &[ShadedRect],
+    raw_vs: &[VSeg],
     h_indices: &[usize],
     v_indices: &[usize],
     lines: &[ProjectedLine],
@@ -5238,7 +6409,10 @@ fn build_ruled_table(
 ) -> Option<(TableRun, Vec<usize>)> {
     let base = build_ruled_table_from(
         hs,
+        soft_hs,
         vs,
+        shaded,
+        raw_vs,
         h_indices,
         v_indices,
         lines,
@@ -5254,7 +6428,10 @@ fn build_ruled_table(
     let dbg = *super::flags::DEBUG_RULED;
     let retry = build_ruled_table_from(
         hs,
+        soft_hs,
         vs,
+        shaded,
+        raw_vs,
         h_indices,
         &v_kept,
         lines,
@@ -5289,10 +6466,84 @@ fn build_ruled_table(
 /// magnitude; a stub on a real column edge leaves it flat.
 const STRADDLE_IMPROVEMENT: f32 = 0.05;
 
+/// Return the topmost visible background fill covering `(x0..x1, y0..y1)`.
+///
+/// Iterates `shaded` in reverse painting order so a header row fill painted on
+/// top of a full-table background wins over the underlying fill. Thin border
+/// bars or small inline badges that cover less than half the cell are ignored.
+fn cell_shade(x0: f32, x1: f32, y0: f32, y1: f32, shaded: &[ShadedRect]) -> Option<&str> {
+    let cw = (x1 - x0).max(0.0);
+    let ch = (y1 - y0).max(0.0);
+    if cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    shaded.iter().rev().find_map(|s| {
+        let sx1 = s.bbox.x + s.bbox.width;
+        let sy1 = s.bbox.y + s.bbox.height;
+        if cx < s.bbox.x - 1.0 || cx > sx1 + 1.0 || cy < s.bbox.y - 1.0 || cy > sy1 + 1.0 {
+            return None;
+        }
+        let ov_w = (x1.min(sx1) - x0.max(s.bbox.x)).max(0.0);
+        let ov_h = (y1.min(sy1) - y0.max(s.bbox.y)).max(0.0);
+        (ov_w >= cw * 0.5 && ov_h >= ch * 0.5).then_some(s.fill.as_str())
+    })
+}
+
+/// True when row 0 carries a uniform non-white background fill that no body row
+/// shares (distinct header shading, e.g. ReportLab's `#e6e6e6` header band,
+/// without misclassifying zebra striping or key-column shading as a header).
+fn shaded_first_row_eligible(
+    cell_has_text: &[Vec<bool>],
+    row_bounds: &[(f32, f32)],
+    col_bounds: &[(f32, f32)],
+    shaded: &[ShadedRect],
+) -> bool {
+    let n_rows = cell_has_text.len();
+    let n_cols = col_bounds.len();
+    if n_rows < 2 || n_cols == 0 || row_bounds.len() != n_rows || shaded.is_empty() {
+        return false;
+    }
+    let row_uniform_shade = |r: usize| -> Option<&str> {
+        let (y0, y1) = row_bounds[r];
+        let mut fill: Option<&str> = None;
+        let mut shaded_cols = 0usize;
+        let mut text_cols = 0usize;
+        for (c, &(x0, x1)) in col_bounds.iter().enumerate() {
+            let cs = cell_shade(x0, x1, y0, y1, shaded);
+            if cs.is_some() {
+                shaded_cols += 1;
+            }
+            if !cell_has_text[r][c] {
+                continue;
+            }
+            text_cols += 1;
+            let s = cs?;
+            match fill {
+                None => fill = Some(s),
+                Some(prev) if prev == s => {}
+                Some(_) => return None,
+            }
+        }
+        // Reject single-cell corner accents unless the whole row shares the fill.
+        (text_cols > 0 && (text_cols > 1 || shaded_cols == n_cols))
+            .then_some(fill)
+            .flatten()
+    };
+    let Some(header_fill) = row_uniform_shade(0) else {
+        return false;
+    };
+    !(1..n_rows).any(|r| row_uniform_shade(r) == Some(header_fill))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ruled_table_from(
     hs: &[HSeg],
+    soft_hs: &[HSeg],
     vs: &[VSeg],
+    shaded: &[ShadedRect],
+    raw_vs: &[VSeg],
     h_indices: &[usize],
     v_kept: &[usize],
     lines: &[ProjectedLine],
@@ -5323,25 +6574,97 @@ fn build_ruled_table_from(
     collapse_gutter_columns(&mut xs, lines, dbg);
 
     // Distinct row y-coords (cluster again — multiple H lines may share a y).
-    // In the global pass, first drop horizontal rules that span only a small
-    // fraction of the column extent (see `RULED_HLINE_MIN_COVERAGE`).
+    // First drop horizontal rules that span only a small fraction of the column
+    // extent (see `RULED_HLINE_MIN_COVERAGE`). The global pass drops every such
+    // rule; the per-region pass only those above or below the rules that do span
+    // the table, so a partial rule inside the grid (a column-group underline)
+    // still splits rows there. Outside the grid it also keeps a partial border
+    // over whole columns and stubs that stack rows right on the grid.
     let raw_ys = |idxs: &[usize]| {
         let mut v: Vec<f32> = idxs.iter().map(|&i| hs[i].y).collect();
         v.sort_by(|a, b| a.total_cmp(b));
         dedup_close(&mut v, TABLE_GRID_CLUSTER_PT);
         v
     };
-    let ys: Vec<f32> = if pass == RuledPass::Global && xs.len() >= 2 {
+    let ys: Vec<f32> = if xs.len() >= 2 {
         let col_lo = xs[0];
         let col_hi = xs[xs.len() - 1];
         let extent = (col_hi - col_lo).max(1.0);
+        let spans_table = |i: usize| {
+            let h = &hs[i];
+            let ov = (h.x_max.min(col_hi) - h.x_min.max(col_lo)).max(0.0);
+            ov / extent >= RULED_HLINE_MIN_COVERAGE
+        };
+        let full_ys = || {
+            h_indices
+                .iter()
+                .filter(|&&i| spans_table(i))
+                .map(|&i| hs[i].y)
+        };
+        let full_lo = full_ys().fold(f32::INFINITY, f32::min) - TABLE_GRID_CLUSTER_PT;
+        let full_hi = full_ys().fold(f32::NEG_INFINITY, f32::max) + TABLE_GRID_CLUSTER_PT;
+        // A partial outer border still runs from one column boundary to the
+        // next; a stray box edge (a heading accent) covers no whole column.
+        let covers_a_column = |i: usize| {
+            let h = &hs[i];
+            xs.windows(2).any(|w| {
+                h.x_min <= w[0] + TABLE_GRID_CLUSTER_PT && h.x_max >= w[1] - TABLE_GRID_CLUSTER_PT
+            })
+        };
+        // Outside the band, a short rule that covers no column still bounds a
+        // row when it continues the table's row rhythm: title or header rows
+        // stacked right on the grid. Walk outward from each edge of the band
+        // and keep such rules while each is at most one typical row height
+        // from the last kept boundary; a stray box set apart from the table
+        // by prose breaks the chain.
+        let mut outside_kept: Vec<usize> = Vec::new();
+        if pass == RuledPass::PerRegion && full_lo.is_finite() && full_hi.is_finite() {
+            let mut band: Vec<f32> = full_ys().collect();
+            band.sort_by(|a, b| a.total_cmp(b));
+            dedup_close(&mut band, TABLE_GRID_CLUSTER_PT);
+            let mut gaps: Vec<f32> = band.windows(2).map(|w| w[1] - w[0]).collect();
+            gaps.sort_by(|a, b| a.total_cmp(b));
+            if let Some(&row_h) = gaps.get(gaps.len() / 2) {
+                let reach = row_h + TABLE_GRID_CLUSTER_PT;
+                let mut above: Vec<usize> = h_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| hs[i].y < full_lo && !covers_a_column(i))
+                    .collect();
+                above.sort_by(|&a, &b| hs[b].y.total_cmp(&hs[a].y));
+                let mut edge = band[0];
+                for i in above {
+                    if edge - hs[i].y > reach {
+                        break;
+                    }
+                    edge = hs[i].y;
+                    outside_kept.push(i);
+                }
+                let mut below: Vec<usize> = h_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| hs[i].y > full_hi && !covers_a_column(i))
+                    .collect();
+                below.sort_by(|&a, &b| hs[a].y.total_cmp(&hs[b].y));
+                let mut edge = band[band.len() - 1];
+                for i in below {
+                    if hs[i].y - edge > reach {
+                        break;
+                    }
+                    edge = hs[i].y;
+                    outside_kept.push(i);
+                }
+            }
+        }
         let kept: Vec<usize> = h_indices
             .iter()
             .copied()
             .filter(|&i| {
-                let h = &hs[i];
-                let ov = (h.x_max.min(col_hi) - h.x_min.max(col_lo)).max(0.0);
-                ov / extent >= RULED_HLINE_MIN_COVERAGE
+                spans_table(i)
+                    || (pass == RuledPass::PerRegion
+                        && ((hs[i].y >= full_lo && hs[i].y <= full_hi)
+                            || covers_a_column(i)
+                            || outside_kept.contains(&i)))
             })
             .collect();
         let filtered = raw_ys(&kept);
@@ -5368,6 +6691,7 @@ fn build_ruled_table_from(
         },
     );
     dedup_close(&mut ys, TABLE_GRID_CLUSTER_PT);
+    add_soft_row_lines(&mut ys, soft_hs, &xs, lines);
     let ys = ys;
     if dbg {
         eprintln!(
@@ -5417,132 +6741,244 @@ fn build_ruled_table_from(
     // Assign text to cells, then reject if no lines landed inside the grid or
     // too many spans straddle interior column boundaries (decorative box, not
     // a table).
-    let (mut grid, consumed_indices) =
-        assign_cells(lines, &xs, &ys, pass == RuledPass::Global, dbg)?;
-    let straddle_frac = grid.straddle_frac;
-    grid.spanned = rowspan_mask(hs, h_indices, vs, v_kept, &xs, &ys);
-
-    // Collapse phantom rows (text-less thin border-strip rects) then phantom
-    // columns (text-less narrow border strips). A real table with one phantom
-    // border-strip column drops exactly one; a chart whose vertical grid-lines
-    // merged with text data collapses to 1 col and is rejected below, letting
-    // the borderless detector handle it.
-    let kept_row_heights = grid.collapse_phantom_rows(&ys);
-    let n_rows = grid.n_rows();
-    if n_rows < 2 {
-        if dbg {
-            eprintln!("[ruled]   REJECT rows-after-collapse {n_rows}");
+    let ColspanMask {
+        joins: merged,
+        ruled_group,
+        extent: text_extent,
+    } = colspan_mask(raw_vs, lines, &xs, &ys, dbg);
+    // The merges must not change which grids become tables. The build
+    // without merges decides that, the same as before `colspan_mask`
+    // existed. The merges only change how an accepted table reads, so the
+    // merged build skips the density gate: its covered cells are empty by
+    // construction.
+    let finish = |merged: &[Vec<bool>],
+                  check_density: bool|
+     -> Option<(TableRun, Vec<usize>, f32)> {
+        let (mut grid, consumed_indices) =
+            assign_cells(lines, &xs, &ys, merged, pass == RuledPass::Global, dbg)?;
+        if !merged.is_empty() {
+            grid.ruled_group = ruled_group.clone();
+            grid.text_extent = text_extent.clone();
         }
-        return None;
-    }
-    grid.collapse_phantom_cols(&xs);
-    let n_cols = grid.n_cols();
-    if n_cols == 0 {
-        return None;
-    }
-    // Single-column tables are ambiguous (could be a captioned card) — require
-    // ≥3 rows of geometric + textual evidence.
-    if n_cols == 1 && n_rows < 3 {
-        return None;
-    }
+        let straddle_frac = grid.straddle_frac;
+        grid.spanned = rowspan_mask(hs, h_indices, vs, v_kept, &xs, &ys);
 
-    // Hand the collapsed grids back to plain locals for the header-detection
-    // stages below.
-    let CellGrid {
-        text: cells,
-        is_bold: cell_is_bold,
-        has_text: cell_has_text,
-        repl: cells_repl,
-        row_alpha_spanner,
-        spanned,
-        straddle_frac: _,
-    } = grid;
+        // Collapse phantom rows (text-less thin border-strip rects) then phantom
+        // columns (text-less narrow border strips). A real table with one phantom
+        // border-strip column drops exactly one; a chart whose vertical grid-lines
+        // merged with text data collapses to 1 col and is rejected below, letting
+        // the borderless detector handle it.
+        let kept_row_bounds = grid.collapse_phantom_rows(&ys);
+        let n_rows = grid.n_rows();
+        if n_rows < 2 {
+            if dbg {
+                eprintln!("[ruled]   REJECT rows-after-collapse {n_rows}");
+            }
+            return None;
+        }
+        let kept_col_bounds = grid.collapse_phantom_cols(&xs);
+        let n_cols = grid.n_cols();
+        if n_cols == 0 {
+            return None;
+        }
+        // Single-column tables are ambiguous (could be a captioned card) — require
+        // ≥3 rows of geometric + textual evidence.
+        if n_cols == 1 && n_rows < 3 {
+            return None;
+        }
+        // Title rows at the top stay out of the header passes, so that the
+        // fold does not copy a title into each column label. A caption prints
+        // as a paragraph above the table. A header label comes back as the
+        // first row of the table below. Only merged rows can be titles, so the
+        // build without merges keeps all its rows.
+        let (titles, kept_row_bounds) =
+            grid.take_title_rows(kept_row_bounds, xs[0], xs[xs.len() - 1]);
+        let kept_row_heights: Vec<f32> = kept_row_bounds.iter().map(|&(y0, y1)| y1 - y0).collect();
+        let n_rows = grid.n_rows();
+        if dbg && !titles.is_empty() {
+            let texts: Vec<(&str, bool)> =
+                titles.iter().map(|(t, c)| (t[0].as_str(), *c)).collect();
+            eprintln!("[ruled]   title rows (text, caption): {texts:?}");
+        }
+        let (captions, titles): (Vec<_>, Vec<_>) = titles.into_iter().partition(|(_, c)| *c);
+        let captions: Vec<Cell> = captions
+            .into_iter()
+            .map(|(row, _)| row[0].clone())
+            .collect();
+        let titles: Vec<Vec<Cell>> = titles.into_iter().map(|(row, _)| row).collect();
 
-    let flattened_header = flatten_header_band(
-        &cells,
-        &cell_has_text,
-        &cells_repl,
-        &row_alpha_spanner,
-        n_rows,
-        n_cols,
-        dbg,
-    );
+        // Hand the collapsed grids back to plain locals for the header-detection
+        // stages below.
+        let CellGrid {
+            text: cells,
+            is_bold: cell_is_bold,
+            has_text: cell_has_text,
+            repl: cells_repl,
+            row_alpha_spanner,
+            spanned,
+            ruled_group,
+            text_extent: _,
+            straddle_frac: _,
+        } = grid;
 
-    let (cells, cell_has_text, cell_is_bold, n_rows, merged_stacked_header) = merge_stacked_header(
-        cells,
-        cell_has_text,
-        cell_is_bold,
-        n_rows,
-        n_cols,
-        &kept_row_heights,
-        flattened_header.is_some(),
-        dbg,
-    );
+        let layout = HeaderLayout::new(&cells, &cell_has_text, &kept_row_heights);
+        let flattened_header = flatten_header_band(
+            &cells,
+            &cell_has_text,
+            &cells_repl,
+            &row_alpha_spanner,
+            &ruled_group,
+            &layout,
+            n_rows,
+            n_cols,
+            dbg,
+        );
 
-    // `merge_stacked_header` folds the top `k` rows into one, so realign the
-    // rowspan mask: the new first row is the merged header (never a rowspan
-    // continuation), and every later row keeps its own mask.
-    let spanned = if spanned.len() > n_rows {
-        let dropped = spanned.len() - n_rows;
-        let mut m = vec![vec![false; n_cols]; 1];
-        m.extend(spanned[dropped + 1..].iter().cloned());
-        m
-    } else {
-        spanned
-    };
+        let (cells, cell_has_text, cell_is_bold, n_rows, merged_stacked_header) =
+            merge_stacked_header(
+                cells,
+                cell_has_text,
+                cell_is_bold,
+                n_rows,
+                n_cols,
+                &kept_row_heights,
+                &layout,
+                flattened_header.is_some(),
+                dbg,
+            );
 
-    if !passes_density_gate(
-        &cells,
-        &cell_has_text,
-        &cell_is_bold,
-        n_rows,
-        n_cols,
-        flattened_header.is_some(),
-        &spanned,
-        dbg,
-    ) {
-        return None;
-    }
+        // `merge_stacked_header` folds the top `k` rows into one, so realign the
+        // rowspan mask: the new first row is the merged header (never a rowspan
+        // continuation), and every later row keeps its own mask.
+        let spanned = if spanned.len() > n_rows {
+            let dropped = spanned.len() - n_rows;
+            let mut m = vec![vec![false; n_cols]; 1];
+            m.extend(spanned[dropped + 1..].iter().cloned());
+            m
+        } else {
+            spanned
+        };
 
-    // Header preference order: flattened colspan band (carries the full
-    // per-column layer chain) > merged stacked-header band > bold first row.
-    let header_qualifies = merged_stacked_header
-        || (cell_has_text[0]
-            .iter()
-            .zip(cell_is_bold[0].iter())
-            .all(|(has, bold)| !has || *bold)
-            && cell_has_text[0].iter().any(|has| *has));
-    let (header, body_start) = match flattened_header {
-        Some((h, bs)) => (Some(h), bs),
-        None if header_qualifies => (Some(cells[0].clone()), 1),
-        None => (None, 0),
-    };
-    let body_rows: Vec<Vec<Cell>> = cells[body_start..].to_vec();
-    if body_rows.is_empty() {
-        return None;
-    }
+        if check_density
+            && !passes_density_gate(
+                &cells,
+                &cell_has_text,
+                &cell_is_bold,
+                n_rows,
+                n_cols,
+                flattened_header.is_some(),
+                &spanned,
+                dbg,
+            )
+        {
+            return None;
+        }
 
-    // Line index span this table covers.
-    let start = *consumed_indices.iter().min().unwrap();
-    let end = *consumed_indices.iter().max().unwrap() + 1;
+        // Header preference order: flattened colspan band (carries the full
+        // per-column layer chain) > merged stacked-header band > distinct shaded
+        // first row > bold first row.
+        let shaded_first_row = !merged_stacked_header
+            && shaded_first_row_eligible(
+                &cell_has_text,
+                &kept_row_bounds,
+                &kept_col_bounds,
+                shaded,
+            );
+        let header_qualifies = merged_stacked_header
+            || shaded_first_row
+            || (cell_has_text[0]
+                .iter()
+                .zip(cell_is_bold[0].iter())
+                .all(|(has, bold)| !has || *bold)
+                && cell_has_text[0].iter().any(|has| *has));
+        let (header, body_start) = match flattened_header {
+            Some((h, bs)) => (Some(h), bs),
+            None if header_qualifies => (Some(cells[0].clone()), 1),
+            None => (None, 0),
+        };
+        let body_rows: Vec<Vec<Cell>> = cells[body_start..].to_vec();
+        if body_rows.is_empty() {
+            return None;
+        }
+        // The first title row becomes the header row. The other title rows
+        // follow it as header rows, marked `Cell::header`. The column header
+        // follows them, and it stays a header row only when it is a row of
+        // column labels (`is_column_label_row`). Without its title, a
+        // column-label row that is not bold finds no header, so the first
+        // row can also be the column header. A form row under a title
+        // ("Completed by: ... Kelly Gunning") stays a body row.
+        let mut body_rows = body_rows;
+        let header = match header {
+            None if !titles.is_empty()
+                && body_rows.len() >= 2
+                && is_column_label_row(&body_rows[0]) =>
+            {
+                Some(body_rows.remove(0))
+            }
+            header => header,
+        };
+        let (header, body_rows) = match titles.split_first() {
+            Some((first, rest)) => {
+                let mut rows: Vec<Vec<Cell>> = rest.to_vec();
+                if let Some(mut labels) = header {
+                    if is_column_label_row(&labels) {
+                        rows.push(std::mem::take(&mut labels));
+                    } else {
+                        body_rows.insert(0, labels);
+                    }
+                }
+                for cell in rows.iter_mut().flatten() {
+                    cell.header = true;
+                }
+                rows.extend(body_rows);
+                (Some(first.clone()), rows)
+            }
+            None => (header, body_rows),
+        };
 
-    Some((
-        TableRun {
-            start,
-            end,
-            body_start: start,
-            interstitials: Vec::new(),
-            item_indices: Vec::new(),
-            // A ruled table's region is the grid the generator actually drew.
-            bbox: Some(bbox),
-            block: Block::Table {
-                header,
-                rows: body_rows,
+        // Line index span this table covers.
+        let start = *consumed_indices.iter().min().unwrap();
+        let end = *consumed_indices.iter().max().unwrap() + 1;
+
+        Some((
+            TableRun {
+                start,
+                end,
+                body_start: start,
+                interstitials: captions,
+                item_indices: Vec::new(),
+                // A ruled table's region is the grid the generator actually drew.
+                bbox: Some(bbox.clone()),
+                block: Block::Table {
+                    header,
+                    rows: body_rows,
+                },
+                filled_without_merges: None,
             },
-        },
-        consumed_indices,
-        straddle_frac,
-    ))
+            consumed_indices,
+            straddle_frac,
+        ))
+    };
+    if !merged.iter().flatten().any(|m| *m) {
+        return finish(&[], true);
+    }
+    let unmerged = finish(&[], true)?;
+    // The classifier drops a ruled table whose cells read as running prose
+    // (`table_block_is_prose`), or that keeps less than `TABLE_MIN_TEXT_KEPT`
+    // of the text of its lines (`run_text_kept`). Both tests read the cells
+    // without merges. A merged cell keeps the whole text of a row, so it can
+    // hide prose, or it can make a real table look like prose. Thus the
+    // merges cannot change which grids read as text.
+    let dropped = super::classify::table_block_is_prose(&unmerged.0.block)
+        || run_text_kept(&unmerged.0, lines).is_some_and(|kept| kept < TABLE_MIN_TEXT_KEPT);
+    if dropped {
+        return Some(unmerged);
+    }
+    let filled = run_filled_cells(&unmerged.0);
+    Some(finish(&merged, false).map_or(unmerged, |mut run| {
+        run.0.filled_without_merges = Some(filled);
+        run
+    }))
 }
 
 /// Single-link cluster a sorted Vec of boundary coordinates, replacing each
@@ -5625,6 +7061,151 @@ fn bucket_words_into_columns(span: &TextItem, xs: &[f32]) -> Option<Vec<(usize, 
     Some(out)
 }
 
+/// Split a span at the spaces a ruled column boundary passes through. PDFium can hand a whole
+/// ruled row ("214015-E 234459-E 394897-E ...", one cell per word) over as one item when the
+/// cells sit a single space apart; the straddle census then read every row as text crossing the
+/// rules and rejected the grid. Character positions are estimated evenly over the span's width,
+/// so a cut is taken only when a space lies within a character of the boundary.
+fn split_span_at_rules(span: &TextItem, inner_xs: &[f32]) -> Vec<TextItem> {
+    let chars: Vec<char> = span.text.chars().collect();
+    let n = chars.len();
+    // Only horizontal text runs left to right across its width; a rotated span's characters
+    // run down or up its box (a column header turned 90 degrees).
+    let horizontal =
+        span.rotation.rem_euclid(180.0) < 1.0 || span.rotation.rem_euclid(180.0) > 179.0;
+    if n < 3 || span.width <= 0.0 || !horizontal {
+        return vec![span.clone()];
+    }
+    let cw = span.width / n as f32;
+    let mut cuts: Vec<usize> = Vec::new(); // char index of the space each piece ends at
+    for &bx in inner_xs {
+        if bx <= span.x + cw || bx >= span.x + span.width - cw {
+            continue;
+        }
+        let best = (1..n - 1)
+            .filter(|&i| chars[i] == ' ')
+            .map(|i| (i, (span.x + (i as f32 + 0.5) * cw - bx).abs()))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, d)) = best
+            && d <= cw
+            && !cuts.contains(&i)
+        {
+            cuts.push(i);
+        }
+    }
+    if cuts.is_empty() {
+        return vec![span.clone()];
+    }
+    cuts.sort_unstable();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for end in cuts.into_iter().chain(std::iter::once(n)) {
+        let text: String = chars[start..end].iter().collect::<String>();
+        if !text.trim().is_empty() {
+            let mut piece = span.clone();
+            piece.text = text.trim().to_string();
+            piece.x = span.x + start as f32 * cw;
+            piece.width = (end - start) as f32 * cw;
+            out.push(piece);
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// Add the soft row lines (white-box edges, `RuleSegments::soft_hs`) that fall strictly inside
+/// the grid and span most of one of its columns, then drop those that cut wrapped prose.
+fn add_soft_row_lines(ys: &mut Vec<f32>, soft_hs: &[HSeg], xs: &[f32], lines: &[ProjectedLine]) {
+    // Soft lines only refine a grid the visible rules already make a table (two rows, two
+    // columns), so they can't lift a ruled box over the row gates on their own.
+    if ys.len() < 3 || xs.len() < 3 || soft_hs.is_empty() {
+        return;
+    }
+    let (y_lo, y_hi) = (ys[0], ys[ys.len() - 1]);
+    let soft: Vec<f32> = soft_hs
+        .iter()
+        .filter(|h| h.y > y_lo + TABLE_GRID_CLUSTER_PT && h.y < y_hi - TABLE_GRID_CLUSTER_PT)
+        .filter(|h| {
+            xs.windows(2).any(|w| {
+                let overlap = h.x_max.min(w[1]) - h.x_min.max(w[0]);
+                overlap >= 0.8 * (w[1] - w[0])
+            })
+        })
+        .map(|h| h.y)
+        .filter(|&y| !ys.iter().any(|&r| (r - y).abs() <= TABLE_GRID_CLUSTER_PT))
+        .collect();
+    if soft.is_empty() {
+        return;
+    }
+    let mut soft = soft;
+    soft.sort_by(|a, b| a.total_cmp(b));
+    dedup_close(&mut soft, TABLE_GRID_CLUSTER_PT);
+    // (y, soft): the grid's own lines are hard
+    let mut all: Vec<(f32, bool)> = ys.iter().map(|&y| (y, false)).collect();
+    all.extend(soft.into_iter().map(|y| (y, true)));
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    *ys = drop_soft_lines_in_prose(&all, xs, lines);
+}
+
+/// Row lines in order, without the soft ones that cut prose. A white box per text line (Word's
+/// per-line cell backgrounds) puts a soft line between every two lines of a paragraph; records
+/// in a timetable get one too. A soft line goes when every cell the line below it fills is
+/// mostly letters and has text above it, and when either side of it has no text. Times, codes
+/// and figures fail the letters test, so record rows keep their lines; prose cells read as they
+/// do without the white boxes.
+fn drop_soft_lines_in_prose(all: &[(f32, bool)], xs: &[f32], lines: &[ProjectedLine]) -> Vec<f32> {
+    // Text of the line nearest to `y` inside (lo, hi), by column: the last line above or the
+    // first below.
+    let cells_near = |lo: f32, hi: f32, last: bool| -> Option<Vec<String>> {
+        let inside = lines.iter().filter(|l| {
+            let c = l.bbox.y + l.bbox.height * 0.5;
+            c > lo && c < hi
+        });
+        let line = if last {
+            inside.max_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y))
+        } else {
+            inside.min_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y))
+        }?;
+        let mut cols = vec![String::new(); xs.len() - 1];
+        for span in line.spans.iter().filter(|s| !s.text.trim().is_empty()) {
+            if let Some(c) = find_bucket(xs, span.x + span.width * 0.5) {
+                if !cols[c].is_empty() {
+                    cols[c].push(' ');
+                }
+                cols[c].push_str(span.text.trim());
+            }
+        }
+        Some(cols)
+    };
+    let prose = |t: &str| {
+        let visible = t.chars().filter(|c| !c.is_whitespace()).count();
+        let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+        letters >= 2 && letters * 10 >= visible * 7
+    };
+    let mut out: Vec<f32> = Vec::with_capacity(all.len());
+    for (i, &(y, soft)) in all.iter().enumerate() {
+        if soft && let (Some(&prev), Some(&(next, _))) = (out.last(), all.get(i + 1)) {
+            // a soft line with no text on one side would only add an empty row
+            let wraps = match (cells_near(prev, y, true), cells_near(y, next, false)) {
+                (None, _) | (_, None) => true,
+                (Some(above), Some(below)) => {
+                    let filled: Vec<usize> =
+                        (0..below.len()).filter(|&c| !below[c].is_empty()).collect();
+                    !filled.is_empty()
+                        && filled
+                            .iter()
+                            .all(|&c| prose(&below[c]) && !above[c].is_empty())
+                }
+            };
+            if wraps {
+                continue;
+            }
+        }
+        out.push(y);
+    }
+    out
+}
+
 fn find_bucket(boundaries: &[f32], val: f32) -> Option<usize> {
     if boundaries.len() < 2 || val < boundaries[0] || val > *boundaries.last().unwrap() {
         return None;
@@ -5635,6 +7216,16 @@ fn find_bucket(boundaries: &[f32], val: f32) -> Option<usize> {
         }
     }
     None
+}
+
+/// A ruled grid component found in page graphics: its bbox and the positions of its rules.
+#[derive(Debug, Clone)]
+pub(crate) struct TableGrid {
+    pub(crate) rect: Rect,
+    /// x of each vertical rule, ascending.
+    pub(crate) xs: Vec<f32>,
+    /// y of each horizontal rule, ascending.
+    pub(crate) ys: Vec<f32>,
 }
 
 /// Detect candidate ruled-table bounding rectangles from page graphics alone.
@@ -5652,7 +7243,20 @@ pub fn detect_table_rects(
     page_width: f32,
     page_height: f32,
 ) -> Vec<Rect> {
-    let (hs, vs) = extract_h_v_segments(graphics);
+    detect_table_grids(graphics, page_width, page_height)
+        .into_iter()
+        .map(|g| g.rect)
+        .collect()
+}
+
+/// [`detect_table_rects`] with each grid's rule positions, so a caller can look at what
+/// sits in its cells.
+pub(crate) fn detect_table_grids(
+    graphics: &[GraphicPrimitive],
+    page_width: f32,
+    page_height: f32,
+) -> Vec<TableGrid> {
+    let (hs, vs, _, _) = extract_h_v_segments(graphics);
     let hs = cluster_h_segments(hs);
     let vs = cluster_v_segments(vs);
     if hs.len() < 2 || vs.len() < 2 {
@@ -5661,8 +7265,8 @@ pub fn detect_table_rects(
     let components = find_grid_components(&hs, &vs);
     let mut out = Vec::new();
     for (h_idx, v_idx) in components {
-        let ys: Vec<f32> = h_idx.iter().map(|&i| hs[i].y).collect();
-        let xs: Vec<f32> = v_idx.iter().map(|&i| vs[i].x).collect();
+        let mut ys: Vec<f32> = h_idx.iter().map(|&i| hs[i].y).collect();
+        let mut xs: Vec<f32> = v_idx.iter().map(|&i| vs[i].x).collect();
         let y_min = ys.iter().copied().fold(f32::INFINITY, f32::min);
         let y_max = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let x_min = xs.iter().copied().fold(f32::INFINITY, f32::min);
@@ -5681,11 +7285,17 @@ pub fn detect_table_rects(
         {
             continue;
         }
-        out.push(Rect {
-            x: x_min,
-            y: y_min,
-            width: w,
-            height: h,
+        ys.sort_by(f32::total_cmp);
+        xs.sort_by(f32::total_cmp);
+        out.push(TableGrid {
+            rect: Rect {
+                x: x_min,
+                y: y_min,
+                width: w,
+                height: h,
+            },
+            xs,
+            ys,
         });
     }
     out
@@ -5815,7 +7425,13 @@ fn detect_ruled_tables_impl(
     page_height: f32,
     pass: RuledPass,
 ) -> Vec<(TableRun, Vec<usize>)> {
-    let RuleSegments { hs, raw_vs, vs } = segs;
+    let RuleSegments {
+        hs,
+        raw_vs,
+        vs,
+        soft_hs,
+        shaded,
+    } = segs;
     if hs.len() < 2 || vs.len() < 2 {
         return Vec::new();
     }
@@ -5825,7 +7441,10 @@ fn detect_ruled_tables_impl(
         for band in split_component_at_grid_gaps(hs, vs, raw_vs, &h_idx, &v_idx) {
             if let Some(run) = build_ruled_table(
                 hs,
+                soft_hs,
                 &band.vs,
+                shaded,
+                raw_vs,
                 &band.h_idx,
                 &band.v_idx,
                 lines,
@@ -5874,15 +7493,9 @@ pub(super) fn detect_ruled_tables_global(
 fn run_filled_cells(run: &TableRun) -> usize {
     match &run.block {
         Block::Table { header, rows } => {
-            let header_filled = header
-                .as_ref()
-                .map(|h| h.iter().filter(|c| !c.text.trim().is_empty()).count())
-                .unwrap_or(0);
-            let body_filled: usize = rows
-                .iter()
-                .flat_map(|r| r.iter())
-                .filter(|c| !c.text.trim().is_empty())
-                .count();
+            let filled = |row: &[Cell]| row.iter().filter(|c| !c.text.trim().is_empty()).count();
+            let header_filled = header.as_deref().map(filled).unwrap_or(0);
+            let body_filled: usize = rows.iter().map(|r| filled(r)).sum();
             header_filled + body_filled
         }
         _ => 0,
@@ -5921,7 +7534,9 @@ pub(super) fn merge_table_runs(
         // substantially more filled cells, the ruled run is most likely
         // a decorative grid (page chrome, title banner) wrapping the real
         // table the borderless detector already found.
-        let ruled_density = run_filled_cells(&r);
+        let ruled_density = r
+            .filled_without_merges
+            .unwrap_or_else(|| run_filled_cells(&r));
         let beaten_by_density = borderless.iter().any(|b| {
             let overlaps = !(b.end <= r.start || b.start >= r.end);
             if !overlaps {
@@ -6088,6 +7703,235 @@ mod tests {
     use super::super::test_helpers::{line, line_with_spans, page, rect_borders, stroke};
     use super::*;
 
+    /// Invoice line items: a header and one item row whose last two columns
+    /// are right-aligned, then a note and the totals tight below.
+    fn invoice_lines(note_x: f32) -> Vec<ProjectedLine> {
+        // Right-aligned at `right`: x of a `text` cell at size 10.
+        let ra = |text: &str, right: f32| right - text.chars().count() as f32 * 5.0;
+        vec![
+            line_with_spans(
+                &[
+                    ("Pos", 40.0),
+                    ("Item code", 70.0),
+                    ("Description", 160.0),
+                    ("Qty", 400.0),
+                    ("Unit price", ra("Unit price", 520.0)),
+                    ("Amount", ra("Amount", 580.0)),
+                ],
+                100.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[
+                    ("10", 40.0),
+                    ("NW-1", 70.0),
+                    ("Office desk", 160.0),
+                    ("3 pcs", 400.0),
+                    ("100,00", ra("100,00", 520.0)),
+                    ("300,00", ra("300,00", 580.0)),
+                ],
+                114.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("Order line 10, delivery note DN-5512", note_x)],
+                128.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[
+                    ("Net amount", 330.0),
+                    ("300,00 EUR", ra("300,00 EUR", 550.0)),
+                ],
+                142.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("VAT 21%", 330.0), ("63,00 EUR", ra("63,00 EUR", 550.0))],
+                156.0,
+                10.0,
+            ),
+        ]
+    }
+
+    #[test]
+    fn gutter_table_reads_right_aligned_columns_and_stops_at_the_note() {
+        let lines = invoice_lines(70.0);
+        let pieces = compute_line_pieces(&lines);
+        let run = try_detect_gutter_table(&lines, &pieces, 0, lines.len()).unwrap();
+        assert_eq!((run.start, run.end), (0, 2));
+        let Block::Table {
+            header: Some(header),
+            rows,
+        } = &run.block
+        else {
+            panic!("{:?}", run.block);
+        };
+        let texts = |cells: &[Cell]| cells.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            texts(header),
+            [
+                "Pos",
+                "Item code",
+                "Description",
+                "Qty",
+                "Unit price",
+                "Amount"
+            ]
+        );
+        assert_eq!(
+            texts(&rows[0]),
+            ["10", "NW-1", "Office desk", "3 pcs", "100,00", "300,00"]
+        );
+    }
+
+    #[test]
+    fn gutter_table_stops_at_rows_that_bridge_its_columns() {
+        // Without the note, the totals come next: their amounts bridge the
+        // gutter between the two price columns, so they stay out of the table.
+        let mut lines = invoice_lines(70.0);
+        lines.remove(2);
+        let pieces = compute_line_pieces(&lines);
+        let run = try_detect_gutter_table(&lines, &pieces, 0, lines.len()).unwrap();
+        assert_eq!(run.end, 2);
+    }
+
+    #[test]
+    fn gutter_table_needs_label_header_and_numeric_body() {
+        let words = |y: f32| {
+            line_with_spans(
+                &[
+                    ("Alpha", 40.0),
+                    ("Beta", 120.0),
+                    ("Gamma", 200.0),
+                    ("Delta", 280.0),
+                ],
+                y,
+                10.0,
+            )
+        };
+        let lines = vec![words(100.0), words(114.0)];
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 0, lines.len()).is_none());
+        let mut lines = invoice_lines(70.0);
+        lines.swap(0, 1);
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 0, lines.len()).is_none());
+    }
+
+    #[test]
+    fn gutter_table_leaves_stacked_headers_alone() {
+        // "Unit" over "price" in the header: starting at the lower header line
+        // would strand the upper one.
+        let mut lines = invoice_lines(70.0);
+        for l in &mut lines {
+            l.bbox.y += 14.0;
+        }
+        lines.insert(
+            0,
+            line_with_spans(&[("Item", 70.0), ("Unit", 490.0)], 100.0, 10.0),
+        );
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 1, lines.len()).is_none());
+    }
+
+    fn word(text: &str, x0: f32, x1: f32) -> RowWord {
+        RowWord {
+            x0,
+            x1,
+            text: text.to_string(),
+            line: 0,
+            em: 10.0,
+        }
+    }
+
+    #[test]
+    fn digit_group_pair_is_one_number() {
+        assert!(is_digit_group_pair(
+            &word("10", 0.0, 10.0),
+            &word("000", 13.0, 28.0)
+        ));
+        assert!(is_digit_group_pair(
+            &word("$1", 0.0, 10.0),
+            &word("250.50", 13.0, 40.0)
+        ));
+        assert!(is_digit_group_pair(
+            &word("\u{a5}10", 0.0, 15.0),
+            &word("000", 18.0, 33.0)
+        ));
+        assert!(is_digit_group_pair(
+            &word("\u{2013}12", 0.0, 15.0),
+            &word("500", 18.0, 33.0)
+        ));
+        // A gap wider than half the font size separates two numbers.
+        assert!(!is_digit_group_pair(
+            &word("10", 0.0, 10.0),
+            &word("000", 16.0, 31.0)
+        ));
+        // The right part must be a group of exactly 3 digits.
+        assert!(!is_digit_group_pair(
+            &word("10", 0.0, 10.0),
+            &word("00", 13.0, 23.0)
+        ));
+        // The left part must be 1 to 3 digits.
+        assert!(!is_digit_group_pair(
+            &word("1000", 0.0, 20.0),
+            &word("000", 23.0, 38.0)
+        ));
+    }
+
+    #[test]
+    fn year_label_accepts_footnote_marks_only() {
+        for t in [
+            "2023",
+            "1999",
+            "2024(1)(5)",
+            "2022*",
+            "2021\u{2020}",
+            "2020\u{b9}",
+        ] {
+            assert!(is_year_label(t), "{t}");
+        }
+        for t in ["1850", "202", "20234", "2023%", "2023.5", "FY2023"] {
+            assert!(!is_year_label(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn row_word_number_forms() {
+        for t in ["1,234", "-0.94", "(5.1)", "$12", "45%", "4*", "\u{2212}3"] {
+            assert!(word(t, 0.0, 1.0).is_number(), "{t}");
+        }
+        for t in ["$", "-", "Total", "12a", "N/A"] {
+            assert!(!word(t, 0.0, 1.0).is_number(), "{t}");
+        }
+    }
+
+    /// A ruled row PDFium hands over as one item: cut at the spaces the rules pass through, and
+    /// leave a span with no space near a rule (a real straddle) whole.
+    #[test]
+    fn ruled_row_item_splits_at_rules() {
+        let span = TextItem {
+            text: "214015-E 234459-E 394897-E".into(),
+            x: 82.6,
+            width: 26.0 * 6.67,
+            height: 8.0,
+            ..Default::default()
+        };
+        let parts = split_span_at_rules(&span, &[139.3, 200.0]);
+        let texts: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["214015-E", "234459-E", "394897-E"]);
+        assert!(parts[1].x > 139.3 && parts[0].x + parts[0].width < 142.0);
+        let prose = TextItem {
+            text: "Continuous prose crossing".into(),
+            x: 82.6,
+            width: 25.0 * 6.0,
+            height: 8.0,
+            ..Default::default()
+        };
+        assert_eq!(split_span_at_rules(&prose, &[120.0]).len(), 1);
+    }
+
     #[test]
     fn deskewed_measured_words_keep_three_table_columns() {
         use crate::ocr::{OcrResult, OcrWord};
@@ -6146,6 +7990,7 @@ mod tests {
                         confidence: 0.99,
                         rotation: Some(0.0),
                         words,
+                        faint: false,
                     }
                 })
                 .collect();
@@ -6154,6 +7999,7 @@ mod tests {
                 page_width: 612.0,
                 page_height: 792.0,
                 ocr_deskew: None,
+                auto_upright_turns: 0,
                 page_label: None,
                 content_bounds: None,
                 text_items: Vec::new(),
@@ -6329,6 +8175,7 @@ mod tests {
                     y: 0.0,
                     width: *width,
                     height: font_size,
+                    confidence: None,
                 })
                 .collect(),
             ..Default::default()
@@ -6395,7 +8242,7 @@ mod tests {
         let ys = [0.0, 20.0];
 
         assert!(running_prose_sentence_shape(&line));
-        let (_, consumed) = assign_cells(&[line], &xs, &ys, true, false).unwrap();
+        let (_, consumed) = assign_cells(&[line], &xs, &ys, &[], true, false).unwrap();
         assert_eq!(
             consumed,
             [0],
@@ -6451,7 +8298,7 @@ mod tests {
         let ys = [0.0, 20.0, 40.0, 60.0, 80.0];
 
         assert!(should_stop_at_running_prose(&lines[1], &xs, 1, 1, false));
-        let (_, consumed) = assign_cells(&lines, &xs, &ys, true, false).unwrap();
+        let (_, consumed) = assign_cells(&lines, &xs, &ys, &[], true, false).unwrap();
         assert_eq!(consumed, [0, 1, 2, 3]);
     }
 
@@ -6467,7 +8314,7 @@ mod tests {
         let xs = [0.0, 100.0, 200.0, 330.0];
         let ys = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
 
-        let (_, consumed) = assign_cells(&lines, &xs, &ys, true, false).unwrap();
+        let (_, consumed) = assign_cells(&lines, &xs, &ys, &[], true, false).unwrap();
         assert_eq!(consumed, [0]);
     }
 
@@ -6482,7 +8329,7 @@ mod tests {
         let xs = [0.0, 100.0, 200.0, 330.0];
         let ys = [0.0, 20.0, 40.0, 60.0, 80.0];
 
-        let (_, consumed) = assign_cells(&lines, &xs, &ys, true, false).unwrap();
+        let (_, consumed) = assign_cells(&lines, &xs, &ys, &[], true, false).unwrap();
         assert_eq!(consumed, [0, 1]);
     }
 
@@ -6545,6 +8392,7 @@ mod tests {
                     y: 0.0,
                     width: *ww,
                     height: 10.0,
+                    confidence: None,
                 })
                 .collect(),
             ..Default::default()
@@ -7088,7 +8936,7 @@ mod tests {
             },
         ];
         let tracks = vec![50.0, 150.0, 250.0];
-        let out = recover_merged_cell(row, &tracks).expect("recovery should succeed");
+        let out = recover_merged_cell(row, &tracks, None).expect("recovery should succeed");
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].text, "MEMORYBANK");
         assert_eq!(out[1].text, "5.00");
@@ -7122,17 +8970,18 @@ mod tests {
         let out = recover_merged_cell(
             row(vec![7, 8], vec![(50.0, 110.0), (152.0, 160.0)]),
             &tracks,
+            None,
         )
         .unwrap();
         assert_eq!(out[0].text_item_indices, vec![7]);
         assert_eq!(out[1].text_item_indices, vec![8]);
         assert_eq!(out[2].text_item_indices, vec![9]);
         // One merged run across the track feeds both parts.
-        let out = recover_merged_cell(row(vec![7], vec![(50.0, 160.0)]), &tracks).unwrap();
+        let out = recover_merged_cell(row(vec![7], vec![(50.0, 160.0)]), &tracks, None).unwrap();
         assert_eq!(out[0].text_item_indices, vec![7]);
         assert_eq!(out[1].text_item_indices, vec![7]);
         // Without ranges, both parts keep every item.
-        let out = recover_merged_cell(row(vec![7, 8], Vec::new()), &tracks).unwrap();
+        let out = recover_merged_cell(row(vec![7, 8], Vec::new()), &tracks, None).unwrap();
         assert_eq!(out[0].text_item_indices, vec![7, 8]);
         assert_eq!(out[1].text_item_indices, vec![7, 8]);
     }
@@ -7196,7 +9045,7 @@ mod tests {
             },
         ];
         let tracks = vec![50.0, 150.0, 250.0, 350.0];
-        let out = recover_merged_cell(row, &tracks).expect("recovery should succeed");
+        let out = recover_merged_cell(row, &tracks, None).expect("recovery should succeed");
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].text, "MEMORYBANK");
         assert_eq!(out[1].text, "13.18");
@@ -7217,7 +9066,7 @@ mod tests {
             item_x_ranges: Vec::new(),
         }];
         let tracks = vec![50.0, 150.0];
-        assert!(recover_merged_cell(row, &tracks).is_none());
+        assert!(recover_merged_cell(row, &tracks, None).is_none());
     }
 
     #[test]
@@ -7386,6 +9235,152 @@ mod tests {
         assert_eq!(escape_table_cell("a|b"), "a\\|b");
     }
 
+    /// A white fill-only cell background: no border, no visible fill.
+    fn white_box(x: f32, y: f32, w: f32, h: f32) -> GraphicPrimitive {
+        GraphicPrimitive::Rect {
+            bbox: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            fill: Some("ffffffff".into()),
+            stroke: None,
+        }
+    }
+
+    /// Ruled columns at `xs` from `top` to `bottom`, rules only at `rules`, and a white box
+    /// per cell per text row (rows `pitch` apart from `top`).
+    fn white_box_grid(
+        xs: &[f32],
+        top: f32,
+        bottom: f32,
+        rules: &[f32],
+        pitch: f32,
+    ) -> Vec<GraphicPrimitive> {
+        let mut g: Vec<GraphicPrimitive> = rules
+            .iter()
+            .map(|&y| stroke(xs[0], y, xs[xs.len() - 1], y, 0.5))
+            .collect();
+        g.extend(xs.iter().map(|&x| stroke(x, top, x, bottom, 0.5)));
+        let mut y = top;
+        while y + pitch <= bottom + 0.1 {
+            g.extend(
+                xs.windows(2)
+                    .map(|w| white_box(w[0], y, w[1] - w[0], pitch)),
+            );
+            y += pitch;
+        }
+        g
+    }
+
+    fn table_rows(runs: &[TableRun]) -> Vec<Vec<String>> {
+        assert_eq!(runs.len(), 1, "expected 1 ruled table, got {runs:?}");
+        match &runs[0].block {
+            Block::Table { header, rows } => header
+                .iter()
+                .chain(rows.iter())
+                .map(|r| r.iter().map(|c| c.text.clone()).collect())
+                .collect(),
+            other => panic!("expected Block::Table, got {other:?}"),
+        }
+    }
+
+    /// A timetable rules every few rows and draws each row as white cell boxes: the boxes'
+    /// edges are its row lines, so each run of times stays its own row.
+    #[test]
+    fn white_cell_boxes_split_record_rows_between_rules() {
+        let xs = [50.0, 150.0, 250.0, 350.0];
+        let mut graphics = white_box_grid(&xs, 100.0, 220.0, &[70.0, 100.0, 220.0], 30.0);
+        graphics.extend(xs.iter().map(|&x| stroke(x, 70.0, x, 100.0, 0.5)));
+        let header = ["South Ferry", "Chambers St", "Times Sq"];
+        let times = [
+            ["8:37", "8:42", "8:55"],
+            ["8:41", "8:46", "8:59"],
+            ["8:45", "8:50", "9:03"],
+            ["8:48", "8:53", "9:06"],
+        ];
+        let mut lines = vec![line_with_spans(
+            &[(header[0], 60.0), (header[1], 160.0), (header[2], 260.0)],
+            80.0,
+            10.0,
+        )];
+        lines.extend(times.iter().enumerate().map(|(i, row)| {
+            line_with_spans(
+                &[(row[0], 90.0), (row[1], 190.0), (row[2], 290.0)],
+                110.0 + 30.0 * i as f32,
+                10.0,
+            )
+        }));
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            612.0,
+            792.0,
+        ));
+        let mut expected = vec![header.map(String::from).to_vec()];
+        expected.extend(times.map(|r| r.map(String::from).to_vec()));
+        assert_eq!(rows, expected);
+    }
+
+    /// Word draws a white box behind every text line of a tall cell. Their edges fall between
+    /// the lines of one paragraph, so the cell stays one row.
+    #[test]
+    fn white_line_boxes_inside_a_wrapped_cell_stay_one_row() {
+        let xs = [50.0, 250.0, 450.0];
+        let mut graphics = white_box_grid(&xs, 130.0, 250.0, &[100.0, 130.0, 250.0], 30.0);
+        graphics.extend(xs.iter().map(|&x| stroke(x, 100.0, x, 130.0, 0.5)));
+        let left = [
+            "Strong brand recognition and",
+            "a loyal customer base across",
+            "every region where we sell",
+            "our flagship product line",
+        ];
+        let right = [
+            "Long supplier lead times and",
+            "a narrow product range that",
+            "leaves us exposed when one",
+            "category slows down",
+        ];
+        let mut lines = vec![line_with_spans(
+            &[("Strengths", 60.0), ("Weaknesses", 260.0)],
+            110.0,
+            10.0,
+        )];
+        lines.extend((0..4).map(|i| {
+            line_with_spans(
+                &[(left[i], 60.0), (right[i], 260.0)],
+                140.0 + 30.0 * i as f32,
+                10.0,
+            )
+        }));
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            612.0,
+            792.0,
+        ));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1], vec![left.join(" "), right.join(" ")]);
+    }
+
+    /// A column header turned 90 degrees can straddle a column rule in the projected frame:
+    /// its characters run down its box, not across it, so it is not cut there.
+    #[test]
+    fn rotated_span_is_not_split_at_rules() {
+        let span = TextItem {
+            text: "66 St Lincoln".into(),
+            x: 119.0,
+            width: 25.0,
+            height: 40.0,
+            rotation: 270.0,
+            ..Default::default()
+        };
+        let parts = split_span_at_rules(&span, &[132.6]);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "66 St Lincoln");
+    }
+
     #[test]
     fn ruled_table_2x2_detected() {
         // 2 rows × 2 cols grid: 3 H lines (y=100,140,180), 3 V lines (x=50,150,250)
@@ -7417,6 +9412,138 @@ mod tests {
             }
             other => panic!("expected Block::Table, got {other:?}"),
         }
+    }
+
+    /// #674: a 2pt-wide filled accent beside a heading shares the table's left
+    /// rule x. Clustering joins the two verticals, so the accent's top and
+    /// bottom edges became two extra rows above the grid and pulled the heading
+    /// and the prose under it into the table.
+    #[test]
+    fn heading_accent_on_the_left_rule_does_not_join_the_table() {
+        let xs = [35.0_f32, 131.0, 227.0, 323.0, 419.0, 515.0];
+        let mut graphics = vec![GraphicPrimitive::Rect {
+            bbox: Rect {
+                x: 35.0,
+                y: 44.0,
+                width: 2.0,
+                height: 11.0,
+            },
+            stroke: None,
+            fill: Some("ff666666".into()),
+        }];
+        for y in [98.0_f32, 125.0, 152.0, 179.0] {
+            graphics.push(stroke(xs[0], y, xs[5], y, 0.5));
+        }
+        graphics.extend(xs.iter().map(|&x| stroke(x, 98.0, x, 179.0, 0.5)));
+
+        let mut lines = vec![
+            line_with_spans(&[("Overview", 43.0)], 45.0, 12.0),
+            line_with_spans(
+                &[(
+                    "The gardeners planted red tulips beside the path while the morning was cool.",
+                    35.0,
+                )],
+                63.0,
+                10.0,
+            ),
+            line_with_spans(&[("Blue flowers opened after noon.", 35.0)], 75.0, 10.0),
+        ];
+        let cells: Vec<Vec<String>> = (0..3)
+            .map(|r| (1..=5).map(|c| (r * 5 + c).to_string()).collect())
+            .collect();
+        for (r, row) in cells.iter().enumerate() {
+            let spans: Vec<(&str, f32)> = row
+                .iter()
+                .zip(xs.iter())
+                .map(|(t, &x)| (t.as_str(), x + 2.0))
+                .collect();
+            lines.push(line_with_spans(&spans, 102.0 + 27.0 * r as f32, 9.0));
+        }
+
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            550.0,
+            300.0,
+        ));
+        assert_eq!(rows, cells);
+    }
+
+    /// Title rows stacked right on a grid, bounded only by short stubs on the
+    /// left rule (dense_table_070 in ParseBench-2), stay in the table: each stub
+    /// is within a row height of the next boundary, unlike #674's accent.
+    #[test]
+    fn title_rows_stacked_on_the_grid_stay_in_the_table() {
+        let xs = [35.0_f32, 131.0, 227.0, 323.0];
+        let mut graphics = vec![GraphicPrimitive::Rect {
+            bbox: Rect {
+                x: 35.0,
+                y: 70.0,
+                width: 1.5,
+                height: 15.0,
+            },
+            stroke: None,
+            fill: Some("ff666666".into()),
+        }];
+        for y in [100.0_f32, 115.0, 130.0, 145.0] {
+            graphics.push(stroke(xs[0], y, xs[3], y, 0.5));
+        }
+        graphics.push(stroke(xs[0], 70.0, xs[0], 145.0, 0.5));
+        graphics.extend(xs[1..].iter().map(|&x| stroke(x, 100.0, x, 145.0, 0.5)));
+
+        let mut lines = vec![
+            line_with_spans(&[("Schedule", 38.0)], 73.0, 9.0),
+            line_with_spans(&[("Section", 38.0)], 88.0, 9.0),
+        ];
+        for r in 0..3 {
+            let spans: Vec<(String, f32)> = (0..3)
+                .map(|c| (format!("{}", r * 3 + c + 1), xs[c] + 2.0))
+                .collect();
+            let spans: Vec<(&str, f32)> = spans.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+            lines.push(line_with_spans(&spans, 103.0 + 15.0 * r as f32, 9.0));
+        }
+
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            550.0,
+            300.0,
+        ));
+        assert_eq!(rows[0][0], "Schedule", "rows: {rows:?}");
+        assert_eq!(rows[1][0], "Section", "rows: {rows:?}");
+        assert_eq!(rows.len(), 5, "rows: {rows:?}");
+    }
+
+    /// A partial top border that covers whole columns (a column-group cap)
+    /// stays a row boundary even though it spans under half the table.
+    #[test]
+    fn partial_outer_border_over_whole_columns_bounds_a_row() {
+        let xs = [35.0_f32, 131.0, 227.0, 323.0, 419.0];
+        let mut graphics = vec![stroke(xs[0], 60.0, xs[1], 60.0, 0.5)];
+        for y in [90.0_f32, 115.0, 140.0, 165.0] {
+            graphics.push(stroke(xs[0], y, xs[4], y, 0.5));
+        }
+        graphics.push(stroke(xs[0], 60.0, xs[0], 165.0, 0.5));
+        graphics.push(stroke(xs[1], 60.0, xs[1], 165.0, 0.5));
+        graphics.extend(xs[2..].iter().map(|&x| stroke(x, 90.0, x, 165.0, 0.5)));
+
+        let mut lines = vec![line_with_spans(&[("Group", 38.0)], 70.0, 9.0)];
+        for r in 0..3 {
+            let spans: Vec<(String, f32)> = (0..4)
+                .map(|c| (format!("{}", r * 4 + c + 1), xs[c] + 2.0))
+                .collect();
+            let spans: Vec<(&str, f32)> = spans.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+            lines.push(line_with_spans(&spans, 95.0 + 25.0 * r as f32, 9.0));
+        }
+
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            550.0,
+            300.0,
+        ));
+        assert_eq!(rows[0][0], "Group", "rows: {rows:?}");
+        assert_eq!(rows.len(), 4, "rows: {rows:?}");
     }
 
     #[test]
@@ -7598,6 +9725,7 @@ mod tests {
                 header: None,
                 rows: vec![vec!["ruled".into()]],
             },
+            filled_without_merges: None,
         }];
         let borderless = vec![TableRun {
             interstitials: Vec::new(),
@@ -7609,6 +9737,7 @@ mod tests {
             block: Block::GridFallback {
                 lines: vec!["bl".into()],
             },
+            filled_without_merges: None,
         }];
         let merged = merge_table_runs(ruled, borderless);
         assert_eq!(merged.len(), 1);
@@ -7664,6 +9793,7 @@ mod tests {
                 header: Some(vec!["A".into(), "B".into(), "C".into()]),
                 rows: vec![vec!["1".into(), "2".into(), "3".into()]],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7680,6 +9810,7 @@ mod tests {
                     vec!["m".into(), "n".into(), "o".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 1, "expected single merged run");
@@ -7721,6 +9852,7 @@ mod tests {
                     vec!["(pct)".into(), "(pct)".into(), "(pct)".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7737,6 +9869,7 @@ mod tests {
                     vec!["YR".into(), "12".into(), "22".into(), "32".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 1);
@@ -7776,6 +9909,7 @@ mod tests {
                 header: Some(vec!["A".into(), "B".into(), "C".into()]),
                 rows: vec![vec!["1".into(), "2".into(), "3".into()]],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7791,6 +9925,7 @@ mod tests {
                     vec!["p".into(), "q".into(), "r".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 2, "distant runs should not merge");
@@ -7817,6 +9952,7 @@ mod tests {
                     .map(|_| vec!["a".into(), "b".into(), "c".into()])
                     .collect(),
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7831,6 +9967,7 @@ mod tests {
                     .map(|_| vec!["1".into(), "2".into(), "3".into(), "4".into()])
                     .collect(),
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 2, "large prior run should not be absorbed");
@@ -7880,6 +10017,7 @@ mod tests {
                     vec!["x".into(), "y".into(), "z".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7895,6 +10033,7 @@ mod tests {
                     vec!["1".into(), "2".into(), "3".into(), "4".into(), "5".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 2, "2-col difference should not merge");
@@ -7921,6 +10060,7 @@ mod tests {
                     vec!["a".into(), "b".into(), "c".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7932,6 +10072,7 @@ mod tests {
             block: Block::GridFallback {
                 lines: vec!["fallback".into()],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 2, "grid fallback should not be merged");
@@ -7968,6 +10109,7 @@ mod tests {
                 header: Some(vec!["A".into(), "B".into(), "C".into()]),
                 rows: vec![vec!["1".into(), "2".into(), "3".into()]],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -7983,6 +10125,7 @@ mod tests {
                     vec!["p".into(), "q".into(), "r".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 2, "multi-cell interstitial should not merge");
@@ -8015,6 +10158,7 @@ mod tests {
                     vec!["(pct)".into(), "(pct)".into(), "(pct)".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let b = TableRun {
             interstitials: Vec::new(),
@@ -8031,6 +10175,7 @@ mod tests {
                     vec!["YR".into(), "12".into(), "22".into(), "32".into()],
                 ],
             },
+            filled_without_merges: None,
         };
         let merged = merge_consecutive_table_runs(vec![a, b], &lines);
         assert_eq!(merged.len(), 1);
@@ -8371,6 +10516,7 @@ mod tests {
             bbox: None,
             item_indices: Vec::new(),
             block: Block::Table { header: None, rows },
+            filled_without_merges: None,
         };
         let whole = run(vec![
             vec!["Model".into(), "Capacity".into()],
@@ -8402,8 +10548,47 @@ mod tests {
                 header: Some(vec!["Model".into(), "Order No.".into()]),
                 rows: vec![vec!["50D".into(), "659249".into()]],
             },
+            filled_without_merges: None,
         };
         assert_eq!(lines_left_out(&run, &lines), vec![2]);
+    }
+
+    #[test]
+    fn lines_left_out_tells_a_skipped_row_from_its_lookalikes() {
+        use super::super::test_helpers::line;
+        // Three rows repeating the same values; the grid skipped the middle
+        // one. Every word of it is also in the table, so only its items show
+        // that no cell took it.
+        let mut lines = vec![
+            line("Active Yes", 10.0, 10.0, 12.0, 10.0),
+            line("Active Yes", 4.0, 25.0, 12.0, 10.0),
+            line("Active Yes", 10.0, 40.0, 12.0, 10.0),
+        ];
+        for (i, l) in lines.iter_mut().enumerate() {
+            l.span_item_indices = vec![i * 2, i * 2 + 1];
+        }
+        let cell = |text: &str, item: usize| Cell {
+            text_item_indices: vec![item],
+            ..text.into()
+        };
+        let run = TableRun {
+            interstitials: Vec::new(),
+            start: 0,
+            end: 3,
+            body_start: 0,
+            bbox: None,
+            item_indices: Vec::new(),
+            filled_without_merges: None,
+            block: Block::Table {
+                header: None,
+                rows: vec![
+                    vec![cell("Active", 0), cell("Yes", 1)],
+                    vec!["".into(), "".into()],
+                    vec![cell("Active", 4), cell("Yes", 5)],
+                ],
+            },
+        };
+        assert_eq!(lines_left_out(&run, &lines), vec![1]);
     }
 
     fn grid_2x2() -> Vec<GraphicPrimitive> {
@@ -8660,5 +10845,161 @@ mod tests {
         merge_continuation_rows(&mut r);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0][1].text_item_indices, vec![1, 2]);
+    }
+
+    fn ruled_grid_lines(xs: &[f32], ys: &[f32]) -> Vec<GraphicPrimitive> {
+        let mut g = Vec::new();
+        let (x0, x1) = (*xs.first().unwrap(), *xs.last().unwrap());
+        let (y0, y1) = (*ys.first().unwrap(), *ys.last().unwrap());
+        for &y in ys {
+            g.push(stroke(x0, y, x1, y, 0.5));
+        }
+        for &x in xs {
+            g.push(stroke(x, y0, x, y1, 0.5));
+        }
+        g
+    }
+
+    fn shaded_rect(x: f32, y: f32, width: f32, height: f32, fill: &str) -> GraphicPrimitive {
+        GraphicPrimitive::Rect {
+            bbox: crate::types::Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            stroke: None,
+            fill: Some(fill.to_string()),
+        }
+    }
+
+    fn ruled_texts(rows_data: &[&[&str]], xs: &[f32], ys: &[f32]) -> Vec<ProjectedLine> {
+        rows_data
+            .iter()
+            .enumerate()
+            .map(|(r, cells)| {
+                let items: Vec<(&str, f32)> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(c, txt)| (*txt, xs[c] + 5.0))
+                    .collect();
+                line_with_spans(&items, ys[r] + 5.0, 10.0)
+            })
+            .collect()
+    }
+
+    fn first_ruled_table(
+        lines: &[ProjectedLine],
+        graphics: &[GraphicPrimitive],
+    ) -> (Option<Vec<String>>, Vec<Vec<String>>) {
+        let runs = detect_ruled_tables(lines, &extract_rule_segments(graphics), 612.0, 792.0);
+        assert_eq!(runs.len(), 1);
+        let Block::Table { header, rows } = &runs[0].block else {
+            panic!("expected Block::Table");
+        };
+        (
+            header
+                .as_ref()
+                .map(|h| h.iter().map(|c| c.text.clone()).collect()),
+            rows.iter()
+                .map(|r| r.iter().map(|c| c.text.clone()).collect())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn shaded_non_bold_first_row_promoted_to_header() {
+        let xs = [50.0, 150.0, 250.0, 350.0];
+        let ys = [100.0, 120.0, 140.0, 160.0];
+        let mut graphics = ruled_grid_lines(&xs, &ys);
+        graphics.push(shaded_rect(50.0, 100.0, 300.0, 20.0, "#ffe6e6e6"));
+        let lines = ruled_texts(
+            &[
+                &["Line", "Item", "Qty"],
+                &["10", "Bolt", "4"],
+                &["20", "Nut", "8"],
+            ],
+            &xs,
+            &ys,
+        );
+        let (header, rows) = first_ruled_table(&lines, &graphics);
+        assert_eq!(
+            header,
+            Some(vec!["Line".into(), "Item".into(), "Qty".into()])
+        );
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn shaded_header_with_different_zebra_body_promoted() {
+        let xs = [50.0, 200.0, 350.0];
+        let ys = [100.0, 120.0, 140.0, 160.0, 180.0];
+        let mut graphics = ruled_grid_lines(&xs, &ys);
+        graphics.push(shaded_rect(50.0, 100.0, 300.0, 20.0, "#ff1f4e79"));
+        graphics.push(shaded_rect(50.0, 140.0, 300.0, 20.0, "#ffd9e1f2"));
+        let lines = ruled_texts(
+            &[
+                &["Column A", "Column B"],
+                &["Row 1", "10"],
+                &["Row 2", "20"],
+                &["Row 3", "30"],
+            ],
+            &xs,
+            &ys,
+        );
+        let (header, rows) = first_ruled_table(&lines, &graphics);
+        assert_eq!(header, Some(vec!["Column A".into(), "Column B".into()]));
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn same_color_zebra_rows_not_promoted_to_header() {
+        let xs = [50.0, 200.0, 350.0];
+        let ys = [100.0, 120.0, 140.0, 160.0, 180.0];
+        let mut graphics = ruled_grid_lines(&xs, &ys);
+        graphics.push(shaded_rect(50.0, 100.0, 300.0, 20.0, "#ffe6e6e6"));
+        graphics.push(shaded_rect(50.0, 140.0, 300.0, 20.0, "#ffe6e6e6"));
+        let lines = ruled_texts(
+            &[
+                &["Alice", "10"],
+                &["Bob", "20"],
+                &["Carol", "30"],
+                &["Dave", "40"],
+            ],
+            &xs,
+            &ys,
+        );
+        let (header, rows) = first_ruled_table(&lines, &graphics);
+        assert!(header.is_none());
+        assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn uniform_full_table_fill_not_promoted_to_header() {
+        let xs = [50.0, 200.0, 350.0];
+        let ys = [100.0, 120.0, 140.0, 160.0];
+        let mut graphics = ruled_grid_lines(&xs, &ys);
+        graphics.push(shaded_rect(50.0, 100.0, 300.0, 60.0, "#ffe6e6e6"));
+        let lines = ruled_texts(
+            &[&["Key A", "10"], &["Key B", "20"], &["Key C", "30"]],
+            &xs,
+            &ys,
+        );
+        let (header, rows) = first_ruled_table(&lines, &graphics);
+        assert!(header.is_none());
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn overlapping_table_fill_and_darker_header_fill_promoted() {
+        let xs = [50.0, 200.0, 350.0];
+        let ys = [100.0, 120.0, 140.0, 160.0];
+        let mut graphics = ruled_grid_lines(&xs, &ys);
+        graphics.push(shaded_rect(50.0, 100.0, 300.0, 60.0, "#fff0f0f0"));
+        graphics.push(shaded_rect(50.0, 100.0, 300.0, 20.0, "#ffd0d0d0"));
+        let lines = ruled_texts(&[&["Item", "Qty"], &["Bolt", "4"], &["Nut", "8"]], &xs, &ys);
+        let (header, rows) = first_ruled_table(&lines, &graphics);
+        assert_eq!(header, Some(vec!["Item".into(), "Qty".into()]));
+        assert_eq!(rows.len(), 2);
     }
 }
