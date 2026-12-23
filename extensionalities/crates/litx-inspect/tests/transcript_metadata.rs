@@ -288,7 +288,7 @@ fn glassbox_v1_frontmatter_emits_required_and_sparse_fields_and_omits_forbidden_
         })
     );
 
-    // Forbidden / AskClaire-owned / non-frontmatter keys must never appear.
+    // Forbidden / downstream-owned / non-frontmatter keys must never appear.
     for forbidden in [
         "content_type",
         "sha256",

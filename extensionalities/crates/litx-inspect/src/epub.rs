@@ -178,25 +178,8 @@ fn inner<R: Read + Seek>(
                 let item = items
                     .get(reference.attr("idref").ok_or("spine item has no idref")?)
                     .ok_or("spine references missing manifest item")?;
-                let href = item.attr("href").ok_or("missing spine href")?;
-                href_for_diag = Some(href.to_string());
-                if !matches!(
-                    item.attr("media-type"),
-                    Some("application/xhtml+xml" | "text/html")
-                ) {
-                    return Err(
-                        "unsupported EPUB spine media type; only XHTML text is extracted".into(),
-                    );
-                }
-                let part = resolve(&path, href)?;
-                let content = xml::parse_xhtml(
-                    &archive
-                        .read(&part)?
-                        .ok_or_else(|| format!("missing EPUB spine part {part}"))?,
-                )?;
-                if !(content.is(XHTML, "html") || content.name == "html") {
-                    return Err("invalid EPUB XHTML root".into());
-                }
+                href_for_diag = item.attr("href").map(str::to_string);
+                let (href, part, content) = load_spine_item_xhtml(archive, &path, item)?;
                 let mut text = String::new();
                 visible(&content, &mut text);
                 if text.trim().is_empty() {
@@ -210,7 +193,7 @@ fn inner<R: Read + Seek>(
                     crate::reports::ContentOrigin::Native,
                 );
                 unit.marker_index = Some(number);
-                unit.label = (!href.is_empty()).then(|| href.to_string());
+                unit.label = (!href.is_empty()).then_some(href);
                 report.native_units.push(unit);
                 Ok(())
             })();
@@ -229,20 +212,7 @@ fn inner<R: Read + Seek>(
                 let item = items
                     .get(reference.attr("idref").ok_or("spine item has no idref")?)
                     .ok_or("spine references missing manifest item")?;
-                if item.attr("media-type") != Some("application/xhtml+xml") {
-                    return Err(
-                        "unsupported EPUB spine media type; only XHTML text is extracted".into(),
-                    );
-                }
-                let part = resolve(&path, item.attr("href").ok_or("missing spine href")?)?;
-                let content = xml::parse_xhtml(
-                    &archive
-                        .read(&part)?
-                        .ok_or_else(|| format!("missing EPUB spine part {part}"))?,
-                )?;
-                if !content.is("http://www.w3.org/1999/xhtml", "html") {
-                    return Err("invalid EPUB XHTML root".into());
-                }
+                let (_, _, content) = load_spine_item_xhtml(archive, &path, item)?;
                 let mut text = String::new();
                 visible(&content, &mut text);
                 crate::markdown::xhtml(&content, report, options);
@@ -277,6 +247,56 @@ fn inner<R: Read + Seek>(
         }
     }
     Ok(())
+}
+
+/// Reports whether an EPUB manifest `media-type` attribute is a supported XHTML/HTML spine type.
+///
+/// Accepts an optional `media-type` attribute slice. Returns `true` for
+/// `"application/xhtml+xml"` and `"text/html"`, and `false` otherwise. Cannot fail.
+fn is_supported_spine_media_type(media_type: Option<&str>) -> bool {
+    matches!(media_type, Some("application/xhtml+xml" | "text/html"))
+}
+
+/// Reports whether a parsed EPUB spine root element is a valid XHTML or un-namespaced HTML root.
+///
+/// Accepts the parsed root [`Node`] and its manifest `media-type`. Accepts the XHTML namespace
+/// `<html>` root for any supported spine media type, and accepts an un-namespaced `<html>` root
+/// (matching ASCII case-insensitively) for supported `application/xhtml+xml` and `text/html`
+/// spine items. Cannot fail.
+fn is_valid_spine_root(content: &Node, media_type: Option<&str>) -> bool {
+    if content.is(XHTML, "html") {
+        return true;
+    }
+    content.ns.is_empty()
+        && content.name.eq_ignore_ascii_case("html")
+        && is_supported_spine_media_type(media_type)
+}
+
+/// Loads, parses, and validates one EPUB spine item using the shared media-type and root checks.
+///
+/// Accepts a mutable [`Archive<R>`], resolved OPF package path, and manifest `<item>` [`Node`].
+/// Returns `(raw_href, resolved_part, parsed_root_node)` or an error if the href is missing,
+/// the media type is unsupported, the archive part is absent/unreadable, or the root element
+/// is not a valid XHTML/HTML `<html>` node.
+fn load_spine_item_xhtml<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    opf_path: &str,
+    item: &Node,
+) -> xml::Result<(String, String, Node)> {
+    let href = item.attr("href").ok_or("missing spine href")?;
+    let media_type = item.attr("media-type");
+    if !is_supported_spine_media_type(media_type) {
+        return Err("unsupported EPUB spine media type; only XHTML text is extracted".into());
+    }
+    let part = resolve(opf_path, href)?;
+    let bytes = archive
+        .read(&part)?
+        .ok_or_else(|| format!("missing EPUB spine part {part}"))?;
+    let content = xml::parse_xhtml(&bytes)?;
+    if !is_valid_spine_root(&content, media_type) {
+        return Err("invalid EPUB XHTML root".into());
+    }
+    Ok((href.to_string(), part, content))
 }
 
 /// Resolves an EPUB relative href against `base` after stripping fragments and percent-decoding.
@@ -462,7 +482,7 @@ pub(crate) fn recover_epub_from_archive<R: Read + Seek>(
             resolve(&opf_path, raw_href).ok()
         };
         let media_type = item.attr("media-type").unwrap_or("");
-        if !matches!(media_type, "application/xhtml+xml" | "text/html") {
+        if !is_supported_spine_media_type(Some(media_type)) {
             omissions.push(PlanOmission {
                 unit_index,
                 source_part: resolved_part,
@@ -515,7 +535,7 @@ pub(crate) fn recover_epub_from_archive<R: Read + Seek>(
                 continue;
             }
         };
-        if !(content.is(XHTML, "html") || content.name == "html") {
+        if !is_valid_spine_root(&content, Some(media_type)) {
             omissions.push(PlanOmission {
                 unit_index,
                 source_part: Some(part.clone()),

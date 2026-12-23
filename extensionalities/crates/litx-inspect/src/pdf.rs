@@ -1086,6 +1086,7 @@ struct StructuralPage {
     rotation_quarter_turns: Option<i32>,
     verified_blank: bool,
     label: Option<String>,
+    annot_subtypes: Vec<String>,
 }
 
 /// Result of the bounded `lopdf` structural pass over admitted PDF bytes.
@@ -1096,6 +1097,8 @@ struct StructuralAnalysis {
     pdf_signals: PdfDocumentSignals,
     info_fields: Vec<(EmbeddedMetadataField, String, Completeness)>,
     info_clipped: bool,
+    catalog_cap_exceeded: bool,
+    embedded_files: Vec<String>,
     pages: Vec<StructuralPage>,
     page_labels_malformed: bool,
     locked: bool,
@@ -1125,6 +1128,8 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
                 pdf_signals: PdfDocumentSignals::default(),
                 info_fields: Vec::new(),
                 info_clipped: false,
+                catalog_cap_exceeded: false,
+                embedded_files: Vec::new(),
                 pages: Vec::new(),
                 page_labels_malformed: false,
                 locked: true,
@@ -1157,9 +1162,12 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
                 version: verified_version,
                 security_handler_revision: revision,
                 permissions,
+                ..PdfDocumentSignals::default()
             },
             info_fields: Vec::new(),
             info_clipped: false,
+            catalog_cap_exceeded: false,
+            embedded_files: Vec::new(),
             pages: Vec::new(),
             page_labels_malformed: false,
             locked: true,
@@ -1173,6 +1181,7 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
                 version: None,
                 security_handler_revision: i32::try_from(state.revision()).ok(),
                 permissions: Some(state.permissions().bits()),
+                ..PdfDocumentSignals::default()
             },
         )
     } else {
@@ -1212,10 +1221,19 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
     let catalog = resolve_catalog(&doc)?;
     let version = effective_pdf_version(&doc, catalog);
     pdf_signals.version = version.clone();
-    let (info_fields, info_clipped) = extract_allowlisted_info(&doc);
+    let (mut info_fields, info_clipped) = extract_allowlisted_info(&doc);
+    let mut embedded_files = Vec::new();
+    let catalog_cap_exceeded = populate_pdf_catalog_signals(
+        &doc,
+        catalog,
+        &mut pdf_signals,
+        &mut embedded_files,
+        &mut info_fields,
+    );
 
     let mut visited_nodes: usize = 0;
     let mut pages = walk_page_tree(&doc, catalog, &mut visited_nodes)?;
+    collect_pdf_annotation_counts(&pages, &mut pdf_signals);
 
     let (labels_map, page_labels_malformed) =
         extract_page_labels(&doc, catalog, pages.len(), &mut visited_nodes);
@@ -1231,6 +1249,8 @@ fn analyze_pdf_structure(bytes: &[u8]) -> Result<StructuralAnalysis, PdfAdapterE
         pdf_signals,
         info_fields,
         info_clipped,
+        catalog_cap_exceeded,
+        embedded_files,
         pages,
         page_labels_malformed,
         locked: false,
@@ -1987,6 +2007,14 @@ fn verify_non_exempt_decode_parms_and_repeated_contents(
     Ok(())
 }
 
+/// Mutable traversal state threaded through recursive `/Pages` tree walks.
+struct PageWalkState<'a> {
+    ancestors: HashSet<ObjectId>,
+    visited_nodes: &'a mut usize,
+    annot_budget: usize,
+    pages: Vec<StructuralPage>,
+}
+
 fn walk_page_tree(
     doc: &Document,
     catalog: &Dictionary,
@@ -2007,17 +2035,14 @@ fn walk_page_tree(
     if let Some(id) = root_id {
         ancestors.insert(id);
     }
-    let mut pages = Vec::new();
-    walk_pages_node(
-        doc,
-        root_dict,
-        InheritedPageProps::default(),
-        0,
-        &mut ancestors,
+    let mut state = PageWalkState {
+        ancestors,
         visited_nodes,
-        &mut pages,
-    )?;
-    Ok(pages)
+        annot_budget: 0,
+        pages: Vec::new(),
+    };
+    walk_pages_node(doc, root_dict, InheritedPageProps::default(), 0, &mut state)?;
+    Ok(state.pages)
 }
 
 fn walk_pages_node(
@@ -2025,17 +2050,15 @@ fn walk_pages_node(
     dict: &Dictionary,
     inherited: InheritedPageProps,
     depth: usize,
-    ancestors: &mut HashSet<ObjectId>,
-    visited_nodes: &mut usize,
-    pages: &mut Vec<StructuralPage>,
+    state: &mut PageWalkState<'_>,
 ) -> Result<(), PdfAdapterError> {
     if depth > MAX_PAGE_TREE_DEPTH {
         return Err(PdfAdapterError::SafetyLimit(format!(
             "PDF /Pages tree depth exceeded cap exceeded ({MAX_PAGE_TREE_DEPTH})"
         )));
     }
-    *visited_nodes = visited_nodes.saturating_add(1);
-    if *visited_nodes > MAX_STRUCTURAL_VISITED_NODES {
+    *state.visited_nodes = state.visited_nodes.saturating_add(1);
+    if *state.visited_nodes > MAX_STRUCTURAL_VISITED_NODES {
         return Err(PdfAdapterError::SafetyLimit(format!(
             "PDF structural visited node cap exceeded ({MAX_STRUCTURAL_VISITED_NODES})"
         )));
@@ -2063,7 +2086,7 @@ fn walk_pages_node(
         for kid in kids {
             let kid_id = kid.as_reference().ok();
             if let Some(id) = kid_id
-                && !ancestors.insert(id)
+                && !state.ancestors.insert(id)
             {
                 return Err(PdfAdapterError::Parse(format!(
                     "cycle detected in PDF /Pages tree at object {} {}",
@@ -2076,17 +2099,9 @@ fn walk_pages_node(
             let kid_dict = kid_resolved
                 .as_dict()
                 .map_err(|_| PdfAdapterError::Parse("PDF /Pages kid is not a dictionary".into()))?;
-            walk_pages_node(
-                doc,
-                kid_dict,
-                props,
-                depth + 1,
-                ancestors,
-                visited_nodes,
-                pages,
-            )?;
+            walk_pages_node(doc, kid_dict, props, depth + 1, state)?;
             if let Some(id) = kid_id {
-                ancestors.remove(&id);
+                state.ancestors.remove(&id);
             }
         }
         return Ok(());
@@ -2098,7 +2113,7 @@ fn walk_pages_node(
         ));
     }
 
-    if pages.len() >= MAX_PAGES {
+    if state.pages.len() >= MAX_PAGES {
         return Err(PdfAdapterError::SafetyLimit(format!(
             "PDF physical page count exceeds cap exceeded ({MAX_PAGES} pages)"
         )));
@@ -2126,14 +2141,16 @@ fn walk_pages_node(
     };
 
     let verified_blank = is_verified_blank_page(doc, dict);
-    let page_number = (pages.len() + 1) as u32;
-    pages.push(StructuralPage {
+    let annot_subtypes = collect_page_annot_subtypes(doc, dict, &mut state.annot_budget);
+    let page_number = (state.pages.len() + 1) as u32;
+    state.pages.push(StructuralPage {
         page_number,
         width_points,
         height_points,
         rotation_quarter_turns: rot_quarters.or(Some(0)),
         verified_blank,
         label: None,
+        annot_subtypes,
     });
     Ok(())
 }
@@ -2777,6 +2794,14 @@ fn metadata_from_admitted_bytes(
     for (field, value, completeness) in analysis.info_fields {
         crate::metadata::add_property(metadata, field, value, completeness);
     }
+    for name in analysis.embedded_files {
+        crate::metadata::add_schema(
+            metadata,
+            crate::reports::SchemaKind::Embedded,
+            name,
+            FactSource::NativeStructure,
+        );
+    }
     if analysis.info_clipped {
         crate::metadata::add_diagnostic(
             metadata,
@@ -2784,6 +2809,19 @@ fn metadata_from_admitted_bytes(
             DiagnosticSeverity::Warning,
             "metadata_cap_exceeded",
             format!("PDF /Info value character cap of {MAX_INFO_VALUE_CHARS} exceeded"),
+            None,
+        );
+        crate::metadata::mark_partial(metadata);
+    }
+    if analysis.catalog_cap_exceeded {
+        crate::metadata::add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Warning,
+            "metadata_cap_exceeded",
+            format!(
+                "PDF catalog metadata inspection cap exceeded (node budget {MAX_CATALOG_VISITED_NODES}, XMP cap {MAX_PDF_XMP_BYTES} bytes); retaining partial catalog signals"
+            ),
             None,
         );
         crate::metadata::mark_partial(metadata);
@@ -3298,6 +3336,11 @@ fn inspect_admitted_bytes_with_limits(
         }
     }
 
+    let ocr_reasons_by_page: HashMap<u32, &[String]> = extracted
+        .ocr_reasons_by_page
+        .iter()
+        .map(|entry| (entry.page, entry.reasons.as_slice()))
+        .collect();
     let mut companion = RichCompanion::new();
     let mut total_md_bytes: usize = 0;
     let mut document_retention = crate::pdf_gfm::PdfRetentionOutcome::default();
@@ -3344,13 +3387,43 @@ fn inspect_admitted_bytes_with_limits(
             continue;
         }
 
+        // Detect broken /ToUnicode CMaps or unmapped CID glyphs (U+FFFD, U+FFFE, Private Use Area)
+        // that look like a present text layer but carry corrupted prose.
+        // Severe (>= 60%) escalates to `ocr_needed` (`text: null`), whereas moderate (5%..<60%
+        // or >= 5 unmapped glyphs below 60%) retains readable digital text with `Partial` status
+        // and a `pdf_unmapped_glyphs` warning instead of being short-circuited solely by
+        // `pdf-inspector`'s `suspected_garbled_text` heuristic.
+        let (unmapped_count, non_ws_count) = count_unmapped_pdf_glyphs(&page_md.markdown);
+        let severe_unmapped = non_ws_count >= 8
+            && unmapped_count.saturating_mul(100) >= non_ws_count.saturating_mul(60);
+        let moderate_unmapped = !severe_unmapped
+            && non_ws_count >= 8
+            && (unmapped_count >= 5
+                || unmapped_count.saturating_mul(100) >= non_ws_count.saturating_mul(5));
+        let only_suspected_garbled = page_md.ocr_reason.as_deref()
+            == Some(pdf_inspector::OCR_REASON_SUSPECTED_GARBLED_TEXT)
+            && ocr_reasons_by_page.get(&p1).is_none_or(|reasons| {
+                reasons
+                    .iter()
+                    .all(|r| r == pdf_inspector::OCR_REASON_SUSPECTED_GARBLED_TEXT)
+            });
+        let suppress_engine_ocr_for_moderate_pua =
+            engine_needs_ocr && !md_trimmed_empty && moderate_unmapped && only_suspected_garbled;
+
         // Selected OCR-needed or undecodable page when blankness is NOT verified.
-        if engine_needs_ocr || md_trimmed_empty {
+        if (engine_needs_ocr && !suppress_engine_ocr_for_moderate_pua)
+            || md_trimmed_empty
+            || severe_unmapped
+        {
             any_ocr_needed = true;
-            let reason = page_md
-                .ocr_reason
-                .as_deref()
-                .unwrap_or("scanned_or_no_extractable_text");
+            let reason = if severe_unmapped {
+                "unmapped_glyphs_broken_tounicode"
+            } else {
+                page_md
+                    .ocr_reason
+                    .as_deref()
+                    .unwrap_or("scanned_or_no_extractable_text")
+            };
             report.native_units.push(ContentUnit {
                 unit_index: p1_u64,
                 unit: NativeUnit::PhysicalPage,
@@ -3383,6 +3456,17 @@ fn inspect_admitted_bytes_with_limits(
             });
             continue;
         }
+        if moderate_unmapped {
+            report.structured_diagnostics.push(Diagnostic {
+                stage: DiagnosticStage::Extraction,
+                severity: DiagnosticSeverity::Warning,
+                code: "pdf_unmapped_glyphs".into(),
+                message: format!(
+                    "PDF page {p1} contains {unmapped_count}/{non_ws_count} unmapped or private-use glyphs; verify or OCR this page"
+                ),
+                unit_index: Some(p1_u64),
+            });
+        }
 
         // Enforce unified PDF Markdown retention limits (cumulative bytes, per-page GFM events,
         // and container nesting depth) in one bounded pass that closes all open markup cleanly.
@@ -3398,7 +3482,7 @@ fn inspect_admitted_bytes_with_limits(
         );
         total_md_bytes = total_md_bytes.saturating_add(page_retention.admitted_bytes);
         document_retention.merge(page_retention);
-        let unit_partial = page_retention.is_truncated();
+        let unit_partial = page_retention.is_truncated() || moderate_unmapped;
 
         // Derive plain text for legacy `report.text` (canonical extraction re-budgets from
         // `rich_companion` via `selection::apply_content_limits_with_companion` so plain text
@@ -3500,6 +3584,599 @@ fn inspect_admitted_bytes_with_limits(
         geometry,
         text_complete: !retention_truncated && !any_ocr_needed,
     });
+}
+
+const MAX_CATALOG_VISITED_NODES: usize = 16_384;
+const MAX_PDF_OUTLINE_ITEMS: u64 = 4_096;
+const MAX_PDF_FORM_FIELDS: u64 = 4_096;
+const MAX_PDF_EMBEDDED_FILES: usize = 256;
+const MAX_PDF_ANNOTS_PER_PAGE: usize = 1_024;
+const MAX_PDF_TOTAL_ANNOTS: u64 = 16_384;
+const MAX_PDF_ANNOT_SUBTYPE_BYTES: usize = 64;
+const MAX_PDF_XMP_BYTES: usize = 256 * 1024;
+
+/// Isolated traversal budget for best-effort PDF catalog signal walkers.
+///
+/// Keeps `/AcroForm`, `/EmbeddedFiles`, and `/Outlines` traversal strictly separate from
+/// `walk_page_tree`'s `MAX_STRUCTURAL_VISITED_NODES` budget so catalog truncation never
+/// causes a valid `/Pages` tree to fail with `PdfAdapterError::SafetyLimit`.
+struct CatalogWalkBudget {
+    visited_nodes: usize,
+    cap_exceeded: bool,
+}
+
+impl CatalogWalkBudget {
+    /// Creates a fresh zero-utilization catalog walk budget.
+    fn new() -> Self {
+        Self {
+            visited_nodes: 0,
+            cap_exceeded: false,
+        }
+    }
+
+    /// Consumes one catalog traversal step; returns `false` and records `cap_exceeded`
+    /// once [`MAX_CATALOG_VISITED_NODES`] is reached.
+    fn try_step(&mut self) -> bool {
+        if self.visited_nodes >= MAX_CATALOG_VISITED_NODES {
+            self.cap_exceeded = true;
+            return false;
+        }
+        self.visited_nodes = self.visited_nodes.saturating_add(1);
+        true
+    }
+}
+
+/// Outcome of bounded single-pass PDF stream decompression.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedStreamOutcome<'a> {
+    /// Decoded stream payload within the caller's byte cap (borrowed when unfiltered).
+    Decoded(std::borrow::Cow<'a, [u8]>),
+    /// Decoded or raw stream length exceeded `max_bytes`; decoding stopped without materializing more.
+    CapExceeded,
+    /// Unsupported filter chain, non-trivial predictor, or malformed compressed data.
+    UnsupportedOrInvalid,
+}
+
+/// Returns `true` when `/DecodeParms` specifies a PNG/TIFF `/Predictor > 1`.
+fn stream_has_nontrivial_predictor(dict: &Dictionary) -> bool {
+    let Ok(dp) = dict.get(b"DecodeParms") else {
+        return false;
+    };
+    let check_dict = |d: &Dictionary| {
+        d.get(b"Predictor")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .is_some_and(|p| p > 1)
+    };
+    match dp {
+        Object::Dictionary(d) => check_dict(d),
+        Object::Array(arr) => arr
+            .iter()
+            .any(|item| item.as_dict().ok().is_some_and(check_dict)),
+        _ => false,
+    }
+}
+
+/// Decompresses an unfiltered or single-pass `/FlateDecode` PDF stream up to `max_bytes`.
+///
+/// Accepts a `lopdf::Stream` and strict decoded byte ceiling `max_bytes`. Never calls
+/// `lopdf::Stream::decompressed_content()` and never clones `stream.content` above `max_bytes`.
+/// Returns [`BoundedStreamOutcome::CapExceeded`] as soon as output would exceed `max_bytes`,
+/// or [`BoundedStreamOutcome::UnsupportedOrInvalid`] for multi-stage/non-Flate filters or invalid zlib data.
+fn decompress_pdf_stream_bounded(
+    stream: &lopdf::Stream,
+    max_bytes: usize,
+) -> BoundedStreamOutcome<'_> {
+    let filter_kind = match stream.dict.get(b"Filter") {
+        Err(_) => None,
+        Ok(Object::Name(name)) => Some(name.as_slice()),
+        Ok(Object::Array(arr)) if arr.is_empty() => None,
+        Ok(Object::Array(arr)) if arr.len() == 1 => match arr[0].as_name() {
+            Ok(name) => Some(name),
+            Err(_) => return BoundedStreamOutcome::UnsupportedOrInvalid,
+        },
+        Ok(_) => return BoundedStreamOutcome::UnsupportedOrInvalid,
+    };
+
+    let Some(filter_name) = filter_kind else {
+        if stream.content.len() > max_bytes {
+            return BoundedStreamOutcome::CapExceeded;
+        }
+        return BoundedStreamOutcome::Decoded(std::borrow::Cow::Borrowed(
+            stream.content.as_slice(),
+        ));
+    };
+
+    if (filter_name != b"FlateDecode" && filter_name != b"Fl")
+        || stream_has_nontrivial_predictor(&stream.dict)
+    {
+        return BoundedStreamOutcome::UnsupportedOrInvalid;
+    }
+
+    let mut decoder = ZlibDecoder::new(stream.content.as_slice());
+    let mut out = Vec::with_capacity(stream.content.len().min(max_bytes).min(8192));
+    let mut buf = [0u8; 8192];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => return BoundedStreamOutcome::Decoded(std::borrow::Cow::Owned(out)),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return BoundedStreamOutcome::CapExceeded;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => return BoundedStreamOutcome::UnsupportedOrInvalid,
+        }
+    }
+}
+
+/// Inspects content-free catalog signals (tagged PDF, AcroForm/XFA/signatures, outlines,
+/// embedded attachment names, active-content JS/OpenAction flags, and XMP fallback).
+///
+/// Uses an isolated [`CatalogWalkBudget`] (`MAX_CATALOG_VISITED_NODES`) and bounded XMP
+/// decompression (`MAX_PDF_XMP_BYTES`). Returns `true` when any catalog traversal or XMP
+/// byte cap was exceeded so the caller can emit `metadata_cap_exceeded` without failing
+/// `/Pages` traversal.
+fn populate_pdf_catalog_signals(
+    doc: &Document,
+    catalog: &Dictionary,
+    pdf_signals: &mut PdfDocumentSignals,
+    embedded_files: &mut Vec<String>,
+    info_fields: &mut Vec<(EmbeddedMetadataField, String, Completeness)>,
+) -> bool {
+    let mut budget = CatalogWalkBudget::new();
+
+    // 1. Tagged PDF (/StructTreeRoot or /MarkInfo /Marked == true).
+    let has_struct_tree = catalog.get(b"StructTreeRoot").is_ok();
+    let marked = catalog
+        .get(b"MarkInfo")
+        .ok()
+        .and_then(|o| doc.dereference(o).ok())
+        .and_then(|(_, o)| o.as_dict().ok())
+        .and_then(|d| d.get(b"Marked").ok())
+        .and_then(|o| o.as_bool().ok())
+        .unwrap_or(false);
+    if has_struct_tree || marked {
+        pdf_signals.tagged = Some(true);
+    }
+
+    // 2. AcroForm / XFA / Digital Signatures (zero field values read).
+    if let Ok(af_obj) = catalog.get(b"AcroForm")
+        && let Ok((_, resolved)) = doc.dereference(af_obj)
+        && let Ok(af_dict) = resolved.as_dict()
+    {
+        pdf_signals.has_forms = Some(true);
+        if af_dict.get(b"XFA").is_ok() {
+            pdf_signals.has_xfa = Some(true);
+        }
+        if let Ok(sig_flags) = af_dict
+            .get(b"SigFlags")
+            .and_then(|o| doc.dereference(o))
+            .and_then(|(_, o)| o.as_i64())
+            && (sig_flags & 1) != 0
+        {
+            pdf_signals.has_signatures = Some(true);
+        }
+        if let Ok(fields_obj) = af_dict.get(b"Fields")
+            && let Ok((_, resolved_fields)) = doc.dereference(fields_obj)
+            && let Ok(fields_arr) = resolved_fields.as_array()
+        {
+            let mut field_count = 0u64;
+            let mut has_sig_field = false;
+            let mut seen_fields = HashSet::new();
+            walk_pdf_form_fields(
+                doc,
+                fields_arr,
+                0,
+                &mut seen_fields,
+                &mut budget,
+                &mut field_count,
+                &mut has_sig_field,
+            );
+            if field_count > 0 {
+                pdf_signals.form_fields = Some(field_count);
+            }
+            if has_sig_field {
+                pdf_signals.has_signatures = Some(true);
+            }
+        }
+    }
+
+    // 3. Active-content security signals (/OpenAction, /AA, /Names /JavaScript).
+    if let Ok(oa_obj) = catalog.get(b"OpenAction") {
+        pdf_signals.has_open_action = Some(true);
+        if action_contains_javascript(doc, oa_obj) {
+            pdf_signals.has_javascript = Some(true);
+        }
+    }
+    if let Ok(aa_obj) = catalog.get(b"AA")
+        && let Ok((_, resolved)) = doc.dereference(aa_obj)
+        && let Ok(aa_dict) = resolved.as_dict()
+    {
+        for (_, val) in aa_dict.iter() {
+            if !budget.try_step() {
+                break;
+            }
+            if action_contains_javascript(doc, val) {
+                pdf_signals.has_javascript = Some(true);
+                break;
+            }
+        }
+    }
+
+    // 4. /Names dictionary: /JavaScript presence and /EmbeddedFiles attachment names.
+    if let Ok(names_obj) = catalog.get(b"Names")
+        && let Ok((_, resolved)) = doc.dereference(names_obj)
+        && let Ok(names_dict) = resolved.as_dict()
+    {
+        if names_dict.get(b"JavaScript").is_ok() {
+            pdf_signals.has_javascript = Some(true);
+        }
+        if let Ok(ef_obj) = names_dict.get(b"EmbeddedFiles")
+            && let Ok((ef_id, resolved_ef)) = doc.dereference(ef_obj)
+            && let Ok(ef_dict) = resolved_ef.as_dict()
+        {
+            let mut seen = HashSet::new();
+            if let Some(id) = ef_id {
+                seen.insert(id);
+            }
+            walk_embedded_files_tree(doc, ef_dict, 0, &mut seen, &mut budget, embedded_files);
+        }
+    }
+
+    // 5. /Outlines (bookmarks) item count (zero bookmark text read).
+    if let Ok(outlines_obj) = catalog.get(b"Outlines")
+        && let Ok((oid, resolved)) = doc.dereference(outlines_obj)
+        && let Ok(outlines_dict) = resolved.as_dict()
+    {
+        let mut seen = HashSet::new();
+        if let Some(id) = oid {
+            seen.insert(id);
+        }
+        let mut count = 0u64;
+        if let Ok(first_obj) = outlines_dict.get(b"First") {
+            walk_pdf_outline_chain(doc, first_obj, 0, &mut seen, &mut budget, &mut count);
+        }
+        if count > 0 {
+            pdf_signals.outlines = Some(count);
+        }
+    }
+
+    // 6. XMP /Metadata stream fallback for missing /Info description properties (PDF 2.0).
+    if let Ok(meta_obj) = catalog.get(b"Metadata")
+        && let Ok((_, resolved)) = doc.dereference(meta_obj)
+        && let Ok(stream) = resolved.as_stream()
+    {
+        match decompress_pdf_stream_bounded(stream, MAX_PDF_XMP_BYTES) {
+            BoundedStreamOutcome::Decoded(decoded) => {
+                if let Ok(xmp_text) = std::str::from_utf8(&decoded) {
+                    merge_pdf_xmp_fallback(xmp_text, info_fields);
+                }
+            }
+            BoundedStreamOutcome::CapExceeded => {
+                budget.cap_exceeded = true;
+            }
+            BoundedStreamOutcome::UnsupportedOrInvalid => {}
+        }
+    }
+
+    budget.cap_exceeded
+}
+
+fn action_contains_javascript(doc: &Document, obj: &Object) -> bool {
+    let Ok((_, resolved)) = doc.dereference(obj) else {
+        return false;
+    };
+    let Ok(dict) = resolved.as_dict() else {
+        return false;
+    };
+    if dict.get(b"JS").is_ok() {
+        return true;
+    }
+    dict.get(b"S")
+        .ok()
+        .and_then(|s| doc.dereference(s).ok())
+        .and_then(|(_, o)| o.as_name().ok())
+        .is_some_and(|name| name == b"JavaScript")
+}
+
+/// Walks `/AcroForm /Fields` entries under the isolated [`CatalogWalkBudget`] without reading values.
+fn walk_pdf_form_fields(
+    doc: &Document,
+    fields: &[Object],
+    depth: usize,
+    seen: &mut HashSet<ObjectId>,
+    budget: &mut CatalogWalkBudget,
+    count: &mut u64,
+    has_sig: &mut bool,
+) {
+    if depth > 32 || *count >= MAX_PDF_FORM_FIELDS {
+        return;
+    }
+    for item in fields {
+        if *count >= MAX_PDF_FORM_FIELDS || !budget.try_step() {
+            break;
+        }
+        let Ok((oid, resolved)) = doc.dereference(item) else {
+            continue;
+        };
+        if let Some(id) = oid
+            && !seen.insert(id)
+        {
+            continue;
+        }
+        let Ok(dict) = resolved.as_dict() else {
+            continue;
+        };
+        if dict
+            .get(b"FT")
+            .ok()
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_name().ok())
+            .is_some_and(|ft| ft == b"Sig")
+        {
+            *has_sig = true;
+        }
+        if let Ok(kids_obj) = dict.get(b"Kids")
+            && let Ok((_, resolved_kids)) = doc.dereference(kids_obj)
+            && let Ok(kids) = resolved_kids.as_array()
+            && !kids.is_empty()
+        {
+            let before = *count;
+            walk_pdf_form_fields(doc, kids, depth + 1, seen, budget, count, has_sig);
+            // If Kids were only widget annotations without child /T names, count this field once.
+            if *count == before {
+                *count += 1;
+            }
+        } else {
+            *count += 1;
+        }
+    }
+}
+
+/// Walks `/Names /EmbeddedFiles` name-tree nodes and `/Names` pairs under [`CatalogWalkBudget`].
+fn walk_embedded_files_tree(
+    doc: &Document,
+    dict: &Dictionary,
+    depth: usize,
+    seen: &mut HashSet<ObjectId>,
+    budget: &mut CatalogWalkBudget,
+    out: &mut Vec<String>,
+) {
+    if depth > 32 || out.len() >= MAX_PDF_EMBEDDED_FILES || !budget.try_step() {
+        return;
+    }
+    if let Ok(names_obj) = dict.get(b"Names")
+        && let Ok((_, resolved)) = doc.dereference(names_obj)
+        && let Ok(arr) = resolved.as_array()
+    {
+        for pair in arr.as_chunks::<2>().0 {
+            if out.len() >= MAX_PDF_EMBEDDED_FILES || !budget.try_step() {
+                return;
+            }
+            let spec_name = doc
+                .dereference(&pair[1])
+                .ok()
+                .and_then(|(_, o)| o.as_dict().ok())
+                .and_then(|d| {
+                    d.get(b"UF")
+                        .ok()
+                        .or_else(|| d.get(b"F").ok())
+                        .and_then(|v| doc.dereference(v).ok())
+                        .and_then(|(_, v)| lopdf::decode_text_string(v).ok())
+                });
+            let key_name = doc
+                .dereference(&pair[0])
+                .ok()
+                .and_then(|(_, v)| lopdf::decode_text_string(v).ok());
+            if let Some(raw) = spec_name.or(key_name) {
+                let cleaned = raw.trim();
+                if !cleaned.is_empty() {
+                    out.push(crate::opml::truncate_chars(cleaned, 256));
+                }
+            }
+        }
+    }
+    if let Ok(kids_obj) = dict.get(b"Kids")
+        && let Ok((_, resolved)) = doc.dereference(kids_obj)
+        && let Ok(kids) = resolved.as_array()
+    {
+        for kid in kids {
+            if out.len() >= MAX_PDF_EMBEDDED_FILES || !budget.try_step() {
+                break;
+            }
+            let Ok((oid, kid_obj)) = doc.dereference(kid) else {
+                continue;
+            };
+            if let Some(id) = oid
+                && !seen.insert(id)
+            {
+                continue;
+            }
+            if let Ok(kid_dict) = kid_obj.as_dict() {
+                walk_embedded_files_tree(doc, kid_dict, depth + 1, seen, budget, out);
+            }
+        }
+    }
+}
+
+/// Counts `/Outlines` bookmark items under [`CatalogWalkBudget`] without reading bookmark text.
+fn walk_pdf_outline_chain(
+    doc: &Document,
+    first: &Object,
+    depth: usize,
+    seen: &mut HashSet<ObjectId>,
+    budget: &mut CatalogWalkBudget,
+    count: &mut u64,
+) {
+    if depth > 32 || *count >= MAX_PDF_OUTLINE_ITEMS {
+        return;
+    }
+    let mut current: Option<Object> = Some(first.clone());
+    while let Some(obj) = current {
+        if *count >= MAX_PDF_OUTLINE_ITEMS || !budget.try_step() {
+            break;
+        }
+        let Ok((oid, resolved)) = doc.dereference(&obj) else {
+            break;
+        };
+        if let Some(id) = oid
+            && !seen.insert(id)
+        {
+            break;
+        }
+        let Ok(dict) = resolved.as_dict() else {
+            break;
+        };
+        *count += 1;
+        if let Ok(child) = dict.get(b"First") {
+            walk_pdf_outline_chain(doc, child, depth + 1, seen, budget, count);
+        }
+        current = dict.get(b"Next").ok().cloned();
+    }
+}
+
+/// Collects bounded annotation `/Subtype` names for one page without exceeding the
+/// document-wide [`MAX_PDF_TOTAL_ANNOTS`] dereference budget or [`MAX_PDF_ANNOT_SUBTYPE_BYTES`].
+fn collect_page_annot_subtypes(
+    doc: &Document,
+    page_dict: &Dictionary,
+    annot_budget: &mut usize,
+) -> Vec<String> {
+    if *annot_budget >= MAX_PDF_TOTAL_ANNOTS as usize {
+        return Vec::new();
+    }
+    let Ok(annots_obj) = page_dict.get(b"Annots") else {
+        return Vec::new();
+    };
+    let Ok((_, resolved)) = doc.dereference(annots_obj) else {
+        return Vec::new();
+    };
+    let Ok(arr) = resolved.as_array() else {
+        return Vec::new();
+    };
+    let mut subtypes = Vec::new();
+    for item in arr.iter().take(MAX_PDF_ANNOTS_PER_PAGE) {
+        if *annot_budget >= MAX_PDF_TOTAL_ANNOTS as usize {
+            break;
+        }
+        *annot_budget = annot_budget.saturating_add(1);
+        let subtype = doc
+            .dereference(item)
+            .ok()
+            .and_then(|(_, o)| o.as_dict().ok())
+            .and_then(|d| d.get(b"Subtype").ok())
+            .and_then(|s| doc.dereference(s).ok())
+            .and_then(|(_, s)| s.as_name().ok())
+            .filter(|n| !n.is_empty() && n.len() <= MAX_PDF_ANNOT_SUBTYPE_BYTES)
+            .and_then(|n| std::str::from_utf8(n).ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Unknown".to_owned());
+        subtypes.push(subtype);
+    }
+    subtypes
+}
+
+fn collect_pdf_annotation_counts(pages: &[StructuralPage], pdf_signals: &mut PdfDocumentSignals) {
+    let mut total = 0u64;
+    for page in pages {
+        for subtype in &page.annot_subtypes {
+            if total >= MAX_PDF_TOTAL_ANNOTS {
+                return;
+            }
+            *pdf_signals.annotations.entry(subtype.clone()).or_insert(0) += 1;
+            total += 1;
+        }
+    }
+}
+
+/// Extracts fallback allowlisted metadata from an embedded XMP XML stream for fields
+/// not already present in the PDF `/Info` dictionary.
+fn merge_pdf_xmp_fallback(
+    xmp: &str,
+    info_fields: &mut Vec<(EmbeddedMetadataField, String, Completeness)>,
+) {
+    let has_field = |target: EmbeddedMetadataField,
+                     fields: &[(EmbeddedMetadataField, String, Completeness)]| {
+        fields.iter().any(|(f, _, _)| *f == target)
+    };
+    let mapping: &[(&str, EmbeddedMetadataField)] = &[
+        ("dc:title", EmbeddedMetadataField::Title),
+        ("dc:creator", EmbeddedMetadataField::Author),
+        ("dc:description", EmbeddedMetadataField::Subject),
+        ("pdf:Keywords", EmbeddedMetadataField::Keywords),
+        ("dc:subject", EmbeddedMetadataField::Keywords),
+        ("dc:language", EmbeddedMetadataField::Language),
+        ("xmp:CreatorTool", EmbeddedMetadataField::Creator),
+        ("pdf:Producer", EmbeddedMetadataField::Producer),
+        ("xmp:CreateDate", EmbeddedMetadataField::CreatedAt),
+        ("xmp:ModifyDate", EmbeddedMetadataField::ModifiedAt),
+    ];
+    for &(tag, field) in mapping {
+        if has_field(field, info_fields) {
+            continue;
+        }
+        if let Some(val) = extract_xmp_xml_value(xmp, tag) {
+            let clipped = crate::opml::truncate_chars(&val, MAX_INFO_VALUE_CHARS);
+            if !clipped.is_empty() {
+                info_fields.push((field, clipped, Completeness::Exact));
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_xmp_xml_value(xml: &str, tag: &str) -> Option<String> {
+    let open_needle = format!("<{tag}");
+    let close_needle = format!("</{tag}>");
+    if let Some(open_start) = xml.find(&open_needle)
+        && let Some(rel_end) = xml[open_start..].find('>')
+    {
+        let content_start = open_start + rel_end + 1;
+        if let Some(rel_close) = xml[content_start..].find(&close_needle) {
+            let inner = &xml[content_start..content_start + rel_close];
+            let raw = if let Some(li_start) = inner.find("<rdf:li") {
+                let after = &inner[li_start..];
+                let open_end = after.find('>')? + 1;
+                let close_start = after[open_end..].find("</rdf:li>")? + open_end;
+                &after[open_end..close_start]
+            } else {
+                inner
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    // Fallback for XMP attribute form (e.g. `xmp:CreatorTool="Adobe InDesign"`).
+    let attr_needle = format!("{tag}=\"");
+    if let Some(start) = xml.find(&attr_needle) {
+        let val_start = start + attr_needle.len();
+        if let Some(end) = xml[val_start..].find('"') {
+            let trimmed = xml[val_start..val_start + end].trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Counts replacement (`U+FFFD`, `U+FFFE`) and Private Use Area (`U+E000..=U+F8FF`) characters
+/// relative to total non-whitespace characters on an extracted PDF page.
+fn count_unmapped_pdf_glyphs(text: &str) -> (usize, usize) {
+    let mut unmapped = 0usize;
+    let mut non_ws = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        if ch == '\u{FFFD}' || ch == '\u{FFFE}' || ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+            unmapped += 1;
+        }
+    }
+    (unmapped, non_ws)
 }
 
 #[cfg(test)]
@@ -4855,6 +5532,228 @@ mod tests {
         assert!(
             analyze_pdf_structure(&indirect_alt_pdf).is_ok(),
             "exclusive indirect /Alternates arrays and entry dicts must stay exempt"
+        );
+    }
+
+    #[test]
+    fn decompress_pdf_stream_bounded_enforces_cap_and_filter_allowlist() {
+        // Unfiltered within cap returns Borrowed without allocation.
+        let ok_raw = lopdf::Stream::new(Dictionary::new(), b"<x:xmpmeta/>".to_vec());
+        assert_eq!(
+            decompress_pdf_stream_bounded(&ok_raw, 32),
+            BoundedStreamOutcome::Decoded(std::borrow::Cow::Borrowed(b"<x:xmpmeta/>"))
+        );
+
+        // Unfiltered above cap stops with CapExceeded.
+        let big_raw = lopdf::Stream::new(Dictionary::new(), vec![b'a'; 65]);
+        assert_eq!(
+            decompress_pdf_stream_bounded(&big_raw, 64),
+            BoundedStreamOutcome::CapExceeded
+        );
+
+        // Single FlateDecode within cap decodes cleanly.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"<dc:title>Bounded</dc:title>").unwrap();
+        let flate_bytes = enc.finish().unwrap();
+        let mut flate_dict = Dictionary::new();
+        flate_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let ok_flate = lopdf::Stream::new(flate_dict.clone(), flate_bytes);
+        assert_eq!(
+            decompress_pdf_stream_bounded(&ok_flate, 64),
+            BoundedStreamOutcome::Decoded(std::borrow::Cow::Owned(
+                b"<dc:title>Bounded</dc:title>".to_vec()
+            ))
+        );
+
+        // Single FlateDecode expanding past cap stops with CapExceeded.
+        let mut bomb_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        bomb_enc.write_all(&vec![b'X'; 4096]).unwrap();
+        let bomb_bytes = bomb_enc.finish().unwrap();
+        let bomb_flate = lopdf::Stream::new(flate_dict, bomb_bytes);
+        assert_eq!(
+            decompress_pdf_stream_bounded(&bomb_flate, 128),
+            BoundedStreamOutcome::CapExceeded
+        );
+
+        // Multi-stage or non-Flate filters are rejected without calling decompressed_content().
+        let mut multi_dict = Dictionary::new();
+        multi_dict.set(
+            "Filter",
+            Object::Array(vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"FlateDecode".to_vec()),
+            ]),
+        );
+        let multi_stream = lopdf::Stream::new(multi_dict, vec![1, 2, 3]);
+        assert_eq!(
+            decompress_pdf_stream_bounded(&multi_stream, 1024),
+            BoundedStreamOutcome::UnsupportedOrInvalid
+        );
+    }
+
+    #[test]
+    fn catalog_budget_and_oversized_xmp_warn_without_failing_page_tree() {
+        // Build a minimal 1-page PDF whose Flate-compressed /Metadata XMP stream exceeds MAX_PDF_XMP_BYTES.
+        let mut xmp_enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        xmp_enc
+            .write_all(&vec![b' '; MAX_PDF_XMP_BYTES + 1024])
+            .unwrap();
+        let xmp_compressed = xmp_enc.finish().unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let mut offsets = Vec::new();
+        let mut push_obj = |id: usize, body: &[u8]| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(1, b"<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>");
+        push_obj(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+        );
+        push_obj(3, b"<< /Type /Page /Parent 2 0 R >>");
+        let mut meta_obj = format!(
+            "<< /Type /Metadata /Subtype /XML /Filter /FlateDecode /Length {} >>\nstream\n",
+            xmp_compressed.len()
+        )
+        .into_bytes();
+        meta_obj.extend_from_slice(&xmp_compressed);
+        meta_obj.extend_from_slice(b"\nendstream");
+        push_obj(4, &meta_obj);
+
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let analysis = analyze_pdf_structure(&pdf).expect("page tree must succeed");
+        assert_eq!(analysis.pages.len(), 1);
+        assert!(analysis.catalog_cap_exceeded);
+
+        let mut metadata = DocumentMetadata::default();
+        metadata_from_admitted_bytes(&pdf, &mut metadata, None).expect("metadata must succeed");
+        assert_eq!(metadata.status, crate::reports::OperationStatus::Partial);
+        assert!(
+            metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "metadata_cap_exceeded")
+        );
+    }
+
+    #[test]
+    fn collect_page_annot_subtypes_caps_subtype_length_and_budget() {
+        let doc = Document::with_version("1.7");
+        let long_name = vec![b'A'; MAX_PDF_ANNOT_SUBTYPE_BYTES + 16];
+        let mut annot_long = Dictionary::new();
+        annot_long.set("Subtype", Object::Name(long_name));
+        let mut annot_ok = Dictionary::new();
+        annot_ok.set("Subtype", Object::Name(b"Link".to_vec()));
+        let mut page = Dictionary::new();
+        page.set(
+            "Annots",
+            Object::Array(vec![
+                Object::Dictionary(annot_long),
+                Object::Dictionary(annot_ok),
+            ]),
+        );
+
+        let mut budget = 0usize;
+        let subtypes = collect_page_annot_subtypes(&doc, &page, &mut budget);
+        assert_eq!(subtypes, vec!["Unknown".to_owned(), "Link".to_owned()]);
+        assert_eq!(budget, 2);
+
+        // Exhausted document-wide annotation budget returns empty immediately.
+        let mut full_budget = MAX_PDF_TOTAL_ANNOTS as usize;
+        let empty = collect_page_annot_subtypes(&doc, &page, &mut full_budget);
+        assert!(empty.is_empty());
+        assert_eq!(full_budget, MAX_PDF_TOTAL_ANNOTS as usize);
+    }
+
+    #[test]
+    fn embedded_files_kids_cap_emits_warning_while_preserving_page_tree() {
+        // Build a 2-page PDF whose /Names /EmbeddedFiles /Kids array contains
+        // MAX_CATALOG_VISITED_NODES + 64 duplicate references to object 6 0 R.
+        // Every /Kids element must be charged before dereference/dedup so the
+        // CatalogWalkBudget cap triggers metadata_cap_exceeded while walk_page_tree
+        // still returns all 2 pages intact.
+        let kids_count = MAX_CATALOG_VISITED_NODES + 64;
+        let mut kids_body = String::with_capacity(kids_count * 6 + 32);
+        kids_body.push_str("<< /Kids [");
+        for _ in 0..kids_count {
+            kids_body.push_str("6 0 R ");
+        }
+        kids_body.push_str("] >>");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let mut offsets = Vec::new();
+        let mut push_obj = |id: usize, body: &[u8]| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 5 0 R >> >>",
+        );
+        push_obj(
+            2,
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >>",
+        );
+        push_obj(3, b"<< /Type /Page /Parent 2 0 R >>");
+        push_obj(4, b"<< /Type /Page /Parent 2 0 R >>");
+        push_obj(5, kids_body.as_bytes());
+        push_obj(6, b"<< /Names [] >>");
+
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let analysis =
+            analyze_pdf_structure(&pdf).expect("walk_page_tree must succeed despite catalog cap");
+        assert_eq!(analysis.pages.len(), 2, "all 2 pages must remain intact");
+        assert!(
+            analysis.catalog_cap_exceeded,
+            "/EmbeddedFiles /Kids exceeding MAX_CATALOG_VISITED_NODES must trip catalog_cap_exceeded"
+        );
+
+        let mut metadata = DocumentMetadata::default();
+        metadata_from_admitted_bytes(&pdf, &mut metadata, None)
+            .expect("metadata inspection must succeed");
+        assert_eq!(metadata.status, crate::reports::OperationStatus::Partial);
+        assert!(
+            metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "metadata_cap_exceeded"),
+            "expected metadata_cap_exceeded warning, got: {:?}",
+            metadata.diagnostics
         );
     }
 }

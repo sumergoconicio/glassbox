@@ -19,7 +19,7 @@ export type InitSource =
   | WebAssembly.Module;
 
 /** Supported extraction output formats. */
-export type ExtractFormat = "markdown" | "text" | "json";
+export type ExtractFormat = "markdown" | "text" | "json" | "csv";
 
 /** Options for metadata-only `inspect` calls. */
 export interface InspectOptions {
@@ -157,7 +157,7 @@ export interface StructureNamesV3 {
   embedded?: string[];
 }
 
-/** Optional PDF structural version, geometry, and security signals in schema v3. */
+/** Optional PDF structural version, geometry, catalog, and security signals in schema v3. */
 export interface PdfStructureV3 {
   /** Verified effective PDF version (`major.minor`, accounting for catalog `/Version` override); omitted when unestablished. */
   version?: string;
@@ -167,6 +167,59 @@ export interface PdfStructureV3 {
   uniform_page_size?: boolean;
   security_handler_revision?: number;
   permissions?: number;
+  tagged?: boolean;
+  has_forms?: boolean;
+  has_xfa?: boolean;
+  has_signatures?: boolean;
+  has_javascript?: boolean;
+  has_open_action?: boolean;
+  outlines?: number;
+  form_fields?: number;
+  annotations?: Record<string, number>;
+}
+
+/** Content-free OOXML/ODF active-content and structural triage signals in schema v3. */
+export interface OfficeStructureV3 {
+  has_macros?: boolean;
+  has_comments?: boolean;
+  has_revisions?: boolean;
+  has_external_links?: boolean;
+  embedded_objects?: number;
+  charts?: number;
+  pivot_tables?: number;
+  hidden_slides?: number;
+  custom_property_keys?: string[];
+}
+
+/** Content-free geospatial CRS, bounding-box, and GeoTIFF metadata signals in schema v3. */
+export interface GeoStructureV3 {
+  crs_type?: string;
+  crs_name?: string;
+  epsg?: number;
+  projected_epsg?: number;
+  geographic_epsg?: number;
+  vertical_epsg?: number;
+  raster_type?: string;
+  shape_type?: string;
+  bbox?: [number, number, number, number];
+  pixel_scale?: [number, number, number];
+  tiepoint_count?: number;
+}
+
+/** Pure-Rust audio header stream properties in schema v3. */
+export interface AudioStructureV3 {
+  container?: string;
+  duration_ms?: number;
+  sample_rate_hz?: number;
+  channels?: number;
+  bitrate_kbps?: number;
+}
+
+/** Bounded archive sizing and unsafe-path security signals in schema v3. */
+export interface ArchiveStructureV3 {
+  format?: string;
+  uncompressed_bytes?: number;
+  unsafe_paths?: number;
 }
 
 /** Decoded raster pixel geometry for image-only documents. */
@@ -183,6 +236,11 @@ export interface StructureBlockV3 {
   image?: RasterDimensionsV3;
   shape?: Record<string, unknown>;
   model?: Record<string, unknown>;
+  office?: OfficeStructureV3;
+  exif?: Record<string, string>;
+  geospatial?: GeoStructureV3;
+  audio?: AudioStructureV3;
+  archive?: ArchiveStructureV3;
 }
 
 /** Extraction readiness summary in schema v3. */
@@ -354,11 +412,31 @@ export interface JsonExtractValue {
   readonly report: ExtractReportV3;
 }
 
+/** Per-sheet RFC 4180 CSV payload returned by `format: "csv"`. */
+export interface CsvSheetV3 {
+  readonly index: number;
+  readonly name: string;
+  readonly rows: number;
+  readonly cols: number;
+  readonly csv: string;
+}
+
+/** Full spreadsheet RFC 4180 CSV export payload (`.numbers`, `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, `.tsv`). */
+export interface CsvExtractValue {
+  readonly format: "csv";
+  readonly output: string;
+  readonly sheets: CsvSheetV3[];
+  readonly total_sheets: number;
+  readonly truncated: boolean;
+  readonly warnings: string[];
+}
+
 /** Discriminated extract payload union per ADR-004. */
 export type ExtractValue =
   | MarkdownExtractValue
   | TextExtractValue
-  | JsonExtractValue;
+  | JsonExtractValue
+  | CsvExtractValue;
 
 /** Initialized handle returned by `initGlassbox` / `init`. */
 export interface GlassboxWasm {

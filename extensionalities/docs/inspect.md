@@ -23,7 +23,7 @@ It contains `status` (`complete`, `partial`, `unsupported`, or `failed`) and fiv
 - **`file`**: `path`, `name`, `bytes`, optional `sha256`, optional `fingerprint`, and optional `file_id`.
 - **`format`**: `type`, optional `mime`, optional `extension`, and optional `extension_mismatch: true`.
 - **`description`**: embedded properties (`title`, `authors`, `subject`, `keywords`, `language`, `created_at`, `modified_at`, and `software`). Serializes as `{}` when empty.
-- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` structural facts (version, geometry, security), optional `image` geometry, optional `shape` profile, and optional `model` metadata.
+- **`structure`**: keyed `counts`, optional grouped `names`, optional `pdf` structural/catalog/security facts (version, geometry, encryption, forms/XFA, signatures, outlines, tagged status, annotations, JavaScript/OpenAction), optional `image` geometry, optional `exif` allowlisted EXIF/XMP tags, optional `office` active-content/triage signals (macros, comments, revisions, external links, embedded objects, charts, pivot tables, hidden slides, custom property keys), optional `geospatial` CRS/EPSG/bbox/GeoTIFF signals, optional `audio` header properties (container, duration, sample rate, channels, bitrate), optional `archive` sizing and unsafe-path signals, optional `shape` profile, and optional `model` metadata.
 - **`readiness`**: single-hop routing flags (`extractable`, `encrypted`, `text_layer`, and `ocr`).
 
 Glassbox omits `diagnostics` and `artifacts` when empty.
@@ -32,7 +32,7 @@ No `next_step` or `advice` block appears in v3 reports.
 
 ## Format classification
 
-`format.type` classifies every file into one of 24 lowercase identifiers.
+`format.type` classifies every file into one of 25 lowercase identifiers.
 Conclusive byte detection overrides the filename suffix.
 Tier A magic probes match these signatures without reading weight or batch payloads:
 
@@ -62,12 +62,12 @@ Unsupported raster formats such as PSD classify as `images` and return `unsuppor
 | `format.type` | Extensions (longest suffix first) |
 | --- | --- |
 | `pdf` | `pdf` |
-| `office_docs` | `doc`, `docx`, `docm`, `dotx`, `dotm`, `odt`, `ott`, `rtf`, `pages` |
+| `office_docs` | `doc`, `dot`, `docx`, `docm`, `dotx`, `dotm`, `odt`, `ott`, `rtf`, `pages`, `wpd`, `wp`, `wp5`, `wp6` |
 | `presentations` | `ppt`, `pptx`, `pptm`, `ppsx`, `ppsm`, `pps`, `pot`, `potx`, `potm`, `odp`, `otp`, `key` |
-| `spreadsheets` | `xls`, `xlsx`, `xlsm`, `xlsb`, `ods`, `numbers` |
-| `text` | `txt`, `md`, `rst`, `tex` |
+| `spreadsheets` | `xls`, `xlt`, `xla`, `xlsx`, `xlsm`, `xlsb`, `xltx`, `xltm`, `xlam`, `ods`, `ots`, `numbers`, `dbf` |
+| `text` | `txt`, `md`, `markdown`, `commonmark`, `rst`, `tex`, `org`, `adoc`, `asciidoc`, `dj`, `djot`, `mdx`, `qmd`, `rmd`, `doctags` |
 | `tabular_data` | `csv`, `tsv`, `parquet`, `arrow`, `feather`, `arrows`, `ipc` |
-| `structured_data` | `json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml` |
+| `structured_data` | `json`, `jsonl`, `ndjson`, `xml`, `opml`, `yaml`, `yml`, `toml` |
 | `images` | `jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `tif`, `tiff`, `bmp` |
 | `vector_graphics` | `svg`, `eps` |
 | `ebooks` | `epub`, `mobi`, `azw`, `azw3`, `prc`, `djvu`, `djv` |
@@ -76,14 +76,15 @@ Unsupported raster formats such as PSD classify as `images` and return `unsuppor
 | `video` | `mp4`, `mkv`, `mov`, `avi`, `webm`, `m4v`, `mpeg` |
 | `archives` | `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, `zip`, `rar`, `7z`, `tar`, `gz`, `bz2`, `xz`, `zst` |
 | `source_code` | `py`, `go`, `js`, `ts`, `jsx`, `tsx`, `java`, `c`, `cpp`, `rs`, `sh`, `sql` |
-| `web` | `html`, `htm`, `css`, `mhtml` |
+| `web` | `html`, `htm`, `xhtml`, `xht`, `css`, `mhtml` |
 | `databases` | `sqlite`, `sqlite3`, `db`, `mdb`, `accdb` |
 | `personal_info` | `eml`, `msg`, `mbox`, `ics`, `vcf` |
 | `subtitles` | `srt`, `vtt`, `ass` |
 | `fonts` | `ttf`, `otf`, `woff`, `woff2` |
-| `3d_cad` | `stl`, `obj`, `gltf`, `glb`, `step`, `stp`, `dwg`, `dxf` |
+| `3d_cad` | `stl`, `obj`, `gltf`, `glb`, `step`, `stp`, `dwg`, `dxf`, `ifc`, `igs`, `iges` |
 | `applications` | `exe`, `msi`, `apk`, `deb`, `rpm`, `appimage` |
 | `ai_models` | `safetensors`, `gguf`, `onnx` |
+| `geospatial` | `shp`, `shz`, `geojson`, `kml`, `kmz`, `gpx`, `gml`, `gpkg`, `gpkx` |
 | `other` | unmapped or missing suffix |
 
 ## Description and date normalization
@@ -119,7 +120,26 @@ Inspection does not emit per-page label strings (`structure.pdf` contains docume
 Glassbox sets `uniform_page_size` to `true` only after scanning every page and finding matching sizes.
 It sets `false` when observed sizes differ, and omits the field when scanning stops early or the PDF is locked.
 Because metadata-only inspection never reads PDF page prose, it leaves unsubstantiated `readiness.text_layer` and `readiness.ocr` as `"unknown"` and distinguishes parse failures from confirmed lock state (`readiness.encrypted: "locked"`).
-For raster images, `structure.image` reports `width_pixels` and `height_pixels` from header-first pure-Rust codecs without inferring DPI.
+For raster images, `structure.image` reports `width_pixels` and `height_pixels` from header-first pure-Rust codecs without inferring DPI, and `structure.exif` emits allowlisted bounded EXIF/XMP metadata tags when present.
+
+### Format-specific structure blocks (`pdf`, `office`, `geospatial`, `audio`, `archive`)
+
+Inspection populates optional format-specific blocks under `structure` only when native structural signals are established (omitted otherwise):
+
+- **`structure.pdf`**:
+  - Core version and geometry: `version` (`string`, verified effective `major.minor`), `pages` (`u64`), `width_points` (`f32`), `height_points` (`f32`), `uniform_page_size` (`bool`).
+  - Security: `security_handler_revision` (`i32`), `permissions` (`u64`).
+  - Catalog and active-content triage: `tagged` (`bool`), `has_forms` (`bool`), `has_xfa` (`bool`), `has_signatures` (`bool`), `has_javascript` (`bool`), `has_open_action` (`bool`), `outlines` (`u64`), `form_fields` (`u64`), `annotations` (`map<string, u64>` mapping annotation subtype names to counts).
+- **`structure.office`** (OOXML and ODF packages, content-free):
+  - Active-content flags: `has_macros` (`bool`), `has_comments` (`bool`), `has_revisions` (`bool`), `has_external_links` (`bool`).
+  - Structural counts and custom keys: `embedded_objects` (`u64`), `charts` (`u64`), `pivot_tables` (`u64`), `hidden_slides` (`u64`), `custom_property_keys` (`string[]`, property names only, never values).
+- **`structure.geospatial`** (Shapefile, GeoJSON, KML/KMZ, GPX, GML, GeoPackage, GeoTIFF, `.prj`):
+  - CRS and EPSG: `crs_type` (`string`), `crs_name` (`string`), `epsg` (`u32`), `projected_epsg` (`u32`), `geographic_epsg` (`u32`), `vertical_epsg` (`u32`).
+  - Geometry and raster georeferencing: `raster_type` (`string`), `shape_type` (`string`), `bbox` (`[f64; 4]` as `[min_x, min_y, max_x, max_y]`), `pixel_scale` (`[f64; 3]`), `tiepoint_count` (`u64`).
+- **`structure.audio`** (pure-Rust header inspection without spawning FFmpeg):
+  - Stream properties: `container` (`string`), `duration_ms` (`u64`), `sample_rate_hz` (`u32`), `channels` (`u16`), `bitrate_kbps` (`u32`).
+- **`structure.archive`** (bounded TAR, GZIP, GZIP+TAR, 7z, and ZIP directory inspection):
+  - Container sizing and safety: `format` (`string`, e.g. `"TAR"`, `"GZIP"`, `"GZIP+TAR"`, `"7Z"`, `"ZIP"`), `uncompressed_bytes` (`u64`), `unsafe_paths` (`u64`, omitted when zero; emits `stage: "metadata"` warning `archive_unsafe_entry_paths` when `> 0`).
 
 ### Structural shape (`structure.shape`)
 
@@ -224,7 +244,7 @@ Pass `--verbose` to include `structure.model.sources` when tracked provenance ex
 | `text_layer` | `present`, `mixed`, `absent`, `not_applicable`, `unknown` |
 | `ocr` | `not_needed`, `recommended`, `required`, `unknown` |
 
-Non-textual containers (`audio`, `video`, `archives`, `databases`, `fonts`, `3d_cad`, `applications`) report `text_layer: "not_applicable"` and `ocr: "not_needed"`.
+Non-textual containers (`audio`, `video`, `archives`, `databases`, `fonts`, `3d_cad`, `geospatial`, `applications`) report `text_layer: "not_applicable"` and `ocr: "not_needed"`.
 Clean AI models (`ai_models`) and Arrow/Feather files report `extractable: "identification_only"` and `encrypted: "none"`.
 They also report `text_layer: "unknown"` and `ocr: "not_needed"`.
 

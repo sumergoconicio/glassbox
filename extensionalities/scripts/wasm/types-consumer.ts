@@ -19,6 +19,8 @@ import initDefault, {
   isInitialized,
   type ContentUnitStatusV3,
   type ContentUnitV3,
+  type CsvExtractValue,
+  type CsvSheetV3,
   type DiagnosticV3,
   type ExtractFormat,
   type ExtractOptions,
@@ -114,7 +116,7 @@ function verifyExtractNarrowing(
   gb: GlassboxWasm,
   bytes: Uint8Array
 ): string | ExtractReportV3 {
-  const formats: readonly ExtractFormat[] = ["markdown", "text", "json"];
+  const formats: readonly ExtractFormat[] = ["markdown", "text", "json", "csv"];
   for (const format of formats) {
     const opts: ExtractOptions = {
       verbose: false,
@@ -128,10 +130,36 @@ function verifyExtractNarrowing(
     };
     const res: Result<ExtractValue> = gb.extract(bytes, "mixed.pdf", opts);
     if (!res.ok) {
-      return `${res.error.code}:${res.error.field ?? ""}:${res.error.message}`;
+      const errCode: GlassboxErrorCode = res.error.code;
+      switch (errCode) {
+        case "invalid_input":
+        case "invalid_options":
+        case "input_too_large":
+        case "internal_error":
+          return `${errCode}:${res.error.field ?? ""}:${res.error.message}`;
+      }
     }
 
     const val: ExtractValue = res.value;
+    if (val.format === "csv") {
+      const csvVal: CsvExtractValue = val;
+      const sheets: CsvSheetV3[] = csvVal.sheets;
+      const sheetCount: number = sheets.length;
+      const firstSheetName: string | undefined = sheets[0]?.name;
+      const totalSheets: number = csvVal.total_sheets;
+      const truncated: boolean = csvVal.truncated;
+      const warnings: string[] = csvVal.warnings;
+      const firstWarning: string | undefined = warnings[0];
+      // @ts-expect-error CSV extract value does not expose a v3 report object.
+      const forbiddenReport = csvVal.report;
+      void sheetCount;
+      void firstSheetName;
+      void totalSheets;
+      void truncated;
+      void firstWarning;
+      void forbiddenReport;
+      return csvVal.output;
+    }
     const report: ExtractReportV3 = val.report;
     const totalPages: number | undefined = report.page_count;
     const ocrPages: number[] | undefined = report.pages_needing_ocr;

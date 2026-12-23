@@ -51,8 +51,8 @@ Glassbox handles four tasks:
 | Task | Command | Output |
 | --- | --- | --- |
 | Parse and OCR like upstream LiteParse | `glassbox parse FILE [ARGS]` | Full upstream behavior, built-in Tesseract OCR, and `glassbox screenshot` for PDFium page rendering. |
-| Triage a file without reading content | `glassbox inspect PATH` | Pure-Rust schema v3 identity, SHA-256 or sampled fingerprint, format type, metadata, structure, and readiness (zero PDFium or OCR). Inspects documents, datasets, Apache Arrow/Feather, and AI models (`GGUF`, `Safetensors`, `ONNX`) with zero body, row, weight, or OCR output. |
-| Extract document content | `glassbox extract PATH [--pages ...]` | Pure-Rust offline extraction (zero PDFium, Tesseract, or LibreOffice) as rich GFM `bodymatter:v1` Markdown, plain text, or v3 JSON. Reports exact PDF `pages_needing_ocr` slots and routes OCR recovery to `glassbox parse` or external OCR. |
+| Triage a file without reading content | `glassbox inspect PATH` | Pure-Rust schema v3 identity, SHA-256 or sampled fingerprint, 25 format types, metadata, structure blocks (`pdf`, `office`, `geospatial`, `audio`, `archive`, `exif`, `shape`, `model`), and readiness (zero PDFium, FFmpeg, or OCR). |
+| Extract document content | `glassbox extract PATH [--pages ...]` | Pure-Rust offline extraction (zero PDFium, Tesseract, or LibreOffice) as rich GFM `bodymatter:v1` Markdown, plain text, v3 JSON, or full RFC 4180 CSV (`--format csv`). Reports exact PDF `pages_needing_ocr` slots and routes OCR recovery to `glassbox parse` or external OCR. |
 | Estimate local LLM fit | `glassbox calc modelfit TARGET` | 6-column memory fit, chat length, and speed table (or schema v1 JSON) for Hugging Face or local models. Requires no local inference runtime. |
 
 Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
@@ -96,15 +96,15 @@ These older README sections live in the user guides:
 
 ## Format support and limits
 
-Read [Formats and limits](docs/formats.md) for the 24 canonical format types, support matrix, and fixed caps.
+Read [Formats and limits](docs/formats.md) for the 25 canonical format types (including `geospatial`), support matrix, and fixed caps.
 Format identification never implies extraction support.
 
-- **Pure-Rust PDF, Office, ODF, RTF, and EPUB extraction**: `glassbox inspect` and `glassbox extract` run in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency. They cover PDF, `.docx`, `.docm`, `.dotx`, `.dotm`, `.odt`, `.ott`, `.doc`, `.rtf`, `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.odp`, `.otp`, `.ppt`, `.pps`, `.pot`, and `.epub`.
+- **Pure-Rust document, iWork, email, web, markup, and subtitle extraction**: `glassbox inspect` and `glassbox extract` run in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, pinned MIT `anydoc 0.2.5`, and pure-Rust parsers) with zero PDFium, Tesseract, FFmpeg, or LibreOffice dependency. They cover PDF, Office/ODF/RTF (`.docx`, `.docm`, `.dotx`, `.dotm`, `.odt`, `.ott`, `.doc`, `.dot`, `.rtf`, `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.odp`, `.otp`, `.ppt`, `.pps`, `.pot`), Apple iWork (`.pages`, `.numbers`, `.key`), `.epub`, email (`.eml`, `.msg`), web and markup (`.html`, `.htm`, `.xhtml`, `.mhtml`, `.org`, `.adoc`, `.djot`, `.rst`, `.opml`), and subtitles (`.vtt`, `.srt`).
 - **Explicit OCR and PDF rendering recovery**: Scanned PDF pages remain indexed in `content.units` as `status: "ocr_needed"`, listed in `pages_needing_ocr`, and marked with column-zero `bodymatter:v1` slots so callers route OCR to native `glassbox parse` or an external OCR service. PDF page rendering uses native `glassbox screenshot`.
-- **Portable Rust byte API and browser WebAssembly**: `glassbox-inspect` exposes `inspect_bytes` and `extract_bytes`, and [`glassbox-wasm`](crates/litx-wasm/README.md) packages the same pure-Rust readers as a bundler-free ESM + TypeScript Web Worker artifact (`glassbox-wasm-package` in CI).
-- **Rich Markdown and plain text**: `--format markdown` emits rich GFM Markdown with `bodymatter:v1` source markers for Office, EPUB, and PDF. `--format text` emits coverage headers and plain-text units.
-- **Bounded workbook previews**: All five spreadsheet formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`) emit bounded previews capped at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet. Spreadsheet templates (`.xltx`, `.xltm`, `.ots`) remain unsupported.
-- **Metadata-only formats**: AI models (`ai_models`) and Apache Arrow or Feather files (`tabular_data`) remain metadata-only (`identification_only`).
+- **Portable Rust byte API and browser WebAssembly**: `glassbox-inspect` exposes `inspect_bytes` and `extract_bytes`, and [`glassbox-wasm`](crates/litx-wasm/README.md) packages the same pure-Rust readers (including `format: "csv"`) as a bundler-free ESM + TypeScript Web Worker artifact (`glassbox-wasm-package` in CI).
+- **Rich Markdown, plain text, and full CSV export**: `--format markdown` emits rich GFM Markdown with `bodymatter:v1` source markers. `--format text` emits coverage headers and plain-text units. `--format csv` (and WASM `format: "csv"`) exports complete RFC 4180 CSV tables for `.numbers`, `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, and `.tsv` without the 6-row preview ceiling.
+- **Bounded workbook previews**: Under Markdown, text, and JSON output, all six workbook formats (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`, `.numbers`) cap previews at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet. Spreadsheet templates and add-ins (`.xltx`, `.xltm`, `.xlam`, `.ots`) remain unsupported for extraction.
+- **Metadata-only formats**: Geospatial files (`geospatial`), CAD files, WordPerfect (`.wpd`/`.wp*`), AI models (`ai_models`), and Apache Arrow or Feather files (`tabular_data`) remain metadata-only (`identification_only`).
 - **Safety boundary**: Glassbox is not a malware scanner or a security sandbox.
 
 ### Pinned upstream custody and platform coverage

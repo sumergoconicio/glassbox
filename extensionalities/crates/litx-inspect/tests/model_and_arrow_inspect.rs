@@ -1497,13 +1497,14 @@ fn non_model_v3_parity_and_extract_unsupported_across_all_new_formats() {
         "applications",
         "other",
     ];
-    assert_eq!(ALL_FORMAT_TYPES.len(), 24);
+    assert_eq!(ALL_FORMAT_TYPES.len(), 25);
     assert!(ALL_FORMAT_TYPES.contains(&"ai_models"));
+    assert!(ALL_FORMAT_TYPES.contains(&"geospatial"));
     let all_set: BTreeSet<&str> = ALL_FORMAT_TYPES.iter().copied().collect();
     let expected_set: BTreeSet<&str> = LEGACY_23_TYPES
         .iter()
         .copied()
-        .chain(std::iter::once("ai_models"))
+        .chain(["ai_models", "geospatial"])
         .collect();
     assert_eq!(all_set, expected_set);
 

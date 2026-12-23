@@ -37,12 +37,21 @@ const EXTRACT_OPTION_KEYS = new Set([
   "maxChars",
   "maxTokens",
 ]);
-const ALLOWED_FORMATS = new Set(["markdown", "text", "json"]);
+const ALLOWED_FORMATS = new Set(["markdown", "text", "json", "csv"]);
 const CONTROL_CHAR_RE = /[\p{Cc}\u2028\u2029]/u;
 const ASCII_DIGITS_RE = /^[0-9]+$/;
 
 const textEncoder = new TextEncoder();
 
+let activeGlue = {
+  wasmInit,
+  extract_json,
+  inspect_json,
+  wasm_memory_bytes,
+  wasm_received_bytes,
+};
+let needsFreshGlue = false;
+let glueGeneration = 0;
 let initialized = false;
 let initPromise = null;
 let wasmExports = null;
@@ -330,7 +339,7 @@ function validateOptions(options, isExtract) {
         return {
           error: boundaryError(
             "invalid_options",
-            `unsupported format \`${String(options.format)}\`; expected \`markdown\`, \`text\`, or \`json\``,
+            `unsupported format \`${String(options.format)}\`; expected \`markdown\`, \`text\`, \`json\`, or \`csv\``,
             "format"
           ),
         };
@@ -457,10 +466,19 @@ function invokeBoundary(isExtract, bytes, filename, options) {
     lastCopiedBytes = bytes.byteLength;
     totalCopiedBytes += bytes.byteLength;
     const raw = isExtract
-      ? extract_json(bytes, filename, optionsJson)
-      : inspect_json(bytes, filename, optionsJson);
+      ? activeGlue.extract_json(bytes, filename, optionsJson)
+      : activeGlue.inspect_json(bytes, filename, optionsJson);
     return JSON.parse(raw);
   } catch (err) {
+    if (
+      err instanceof WebAssembly.RuntimeError ||
+      (err && typeof err === "object" && err.name === "RuntimeError")
+    ) {
+      initialized = false;
+      initPromise = null;
+      wasmExports = null;
+      needsFreshGlue = true;
+    }
     const message = err && typeof err.message === "string" ? err.message : String(err);
     return boundaryError("internal_error", `WASM boundary execution failed: ${message}`);
   }
@@ -479,7 +497,7 @@ export function inspect(bytes, filename, options) {
 }
 
 /**
- * Extract selected native units from raw document bytes into Markdown, text, or JSON.
+ * Extract selected native units from raw document bytes into Markdown, text, JSON, or CSV.
  *
  * @param {Uint8Array} bytes
  * @param {string} filename
@@ -509,7 +527,7 @@ export function getWasmMemoryBytes() {
     return 0;
   }
   try {
-    return Number(wasm_memory_bytes());
+    return Number(activeGlue.wasm_memory_bytes());
   } catch {
     const buf = wasmExports?.memory?.buffer;
     return buf ? Number(buf.byteLength) : 0;
@@ -546,7 +564,7 @@ export function getWasmReceivedBytes() {
     return 0;
   }
   try {
-    return Number(wasm_received_bytes());
+    return Number(activeGlue.wasm_received_bytes());
   } catch {
     return 0;
   }
@@ -588,18 +606,35 @@ export async function initGlassbox(source) {
     return Promise.reject(err);
   }
 
-  initPromise = wasmInit({ module_or_path: resolvedSource })
-    .then((exportsObj) => {
-      wasmExports = exportsObj || null;
-      initialized = true;
-      return glassboxHandle;
-    })
-    .catch((err) => {
-      wasmExports = null;
-      initialized = false;
-      initPromise = null;
-      throw err;
-    });
+  initPromise = (async () => {
+    let glue = activeGlue;
+    if (needsFreshGlue) {
+      const freshUrl = new URL(
+        `./glassbox_wasm.js?recovery=${++glueGeneration}`,
+        import.meta.url
+      ).href;
+      const fresh = await import(freshUrl);
+      glue = {
+        wasmInit: fresh.default,
+        extract_json: fresh.extract_json,
+        inspect_json: fresh.inspect_json,
+        wasm_memory_bytes: fresh.wasm_memory_bytes,
+        wasm_received_bytes: fresh.wasm_received_bytes,
+      };
+    }
+
+    const exportsObj = await glue.wasmInit({ module_or_path: resolvedSource });
+    activeGlue = glue;
+    needsFreshGlue = false;
+    wasmExports = exportsObj || null;
+    initialized = true;
+    return glassboxHandle;
+  })().catch((err) => {
+    wasmExports = null;
+    initialized = false;
+    initPromise = null;
+    throw err;
+  });
 
   return initPromise;
 }

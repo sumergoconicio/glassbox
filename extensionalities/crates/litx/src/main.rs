@@ -302,11 +302,21 @@ impl From<OnnxDeviceArg> for models::OnnxDevice {
     }
 }
 
+/// Output format selector for `glassbox inspect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Format {
+enum InspectFormat {
     Json,
     Text,
     Markdown,
+}
+
+/// Output format selector for `glassbox extract`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ExtractFormat {
+    Json,
+    Text,
+    Markdown,
+    Csv,
 }
 
 /// CLI scheduling mode selector for `--imagegrid`.
@@ -391,8 +401,8 @@ struct MetadataArgs {
     thumbnail: Option<PathBuf>,
     #[arg(long, default_value_t = 320, value_parser = clap::value_parser!(u32).range(1..=4096))]
     thumbnail_max_edge: u32,
-    #[arg(long, value_enum, default_value_t = Format::Json)]
-    format: Format,
+    #[arg(long, value_enum, default_value_t = InspectFormat::Json)]
+    format: InspectFormat,
     #[arg(long)]
     pretty: bool,
     /// Stream a full SHA-256 digest even for files above the default sampled-fingerprint threshold.
@@ -451,8 +461,8 @@ struct ExtractArgs {
     thumbnail_max_edge: u32,
     #[arg(long)]
     packet: bool,
-    #[arg(long, value_enum, default_value_t = Format::Json)]
-    format: Format,
+    #[arg(long, value_enum, default_value_t = ExtractFormat::Json)]
+    format: ExtractFormat,
     /// Deprecated compatibility flag; use `glassbox parse` for native OCR.
     #[arg(long)]
     probe_ocr: bool,
@@ -682,7 +692,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         std::process::exit(64);
                     }
-                    if args.format != Format::Json {
+                    if args.format != InspectFormat::Json {
                         eprintln!(
                             "error: directory inspection emits ordered JSONL only; use a single-file path for other formats"
                         );
@@ -736,6 +746,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Extract(args) => {
             validate_jobs(args.jobs);
+            if let Err(error) = validate_csv_flag_compatibility(&args) {
+                eprintln!("error: {error}");
+                std::process::exit(64);
+            }
             let contact_sheet = match contact_sheet_config(&args) {
                 Ok(config) => config,
                 Err(error) => {
@@ -832,7 +846,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         include_frontmatter,
                         rendered_markdown.as_deref(),
                     )?;
-                    if args.format != Format::Json
+                    if args.format != ExtractFormat::Json
                         && matches!(
                             report.extraction_status(),
                             OperationStatus::Failed | OperationStatus::Partial
@@ -862,6 +876,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     include_frontmatter,
                 )?;
                 finish_batch(outcome)?;
+            } else if args.format == ExtractFormat::Csv {
+                let path = args.path.as_ref().unwrap();
+                match glassbox_inspect::csv_export::extract_csv(path, &options.selection) {
+                    Ok(exported) => {
+                        for warning in &exported.warnings {
+                            eprintln!("warning: {warning}");
+                        }
+                        if let Some(directory) = args.output_dir.as_deref() {
+                            let dir = initialize_output_directory(directory);
+                            let stem = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(glassbox_inspect::csv_export::safe_sheet_slug)
+                                .unwrap_or_else(|| "workbook".to_owned());
+                            for sheet in &exported.sheets {
+                                let filename = if exported.sheets.len() == 1 {
+                                    format!("{stem}.csv")
+                                } else {
+                                    let slug =
+                                        glassbox_inspect::csv_export::safe_sheet_slug(&sheet.name);
+                                    format!("{stem}_sheet_{}_{slug}.csv", sheet.index)
+                                };
+                                let published =
+                                    write_private_csv_artifact(&dir, &filename, &sheet.csv)?;
+                                println!("{}", published.display());
+                            }
+                        } else {
+                            print!("{}", exported.render_stdout());
+                        }
+                        finish_inspect(exported.status())?;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {}", err.message);
+                        finish_inspect(err.status)?;
+                    }
+                }
             } else {
                 let mut extracted = extract_output_with_policy(
                     args.path.as_ref().unwrap(),
@@ -894,12 +944,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .artifacts
                     .iter()
                     .any(|artifact| artifact.kind == ArtifactKind::MarkdownContent);
-                if (args.format != Format::Json || saved_markdown)
+                if (args.format != ExtractFormat::Json || saved_markdown)
                     && let Some(summary) = pdf_ocr_summary
                 {
                     eprintln!("{summary}");
                 }
-                if args.format != Format::Json
+                if args.format != ExtractFormat::Json
                     && extracted.report.extraction_status() == OperationStatus::Failed
                 {
                     for diagnostic in extracted
@@ -977,6 +1027,92 @@ fn deprecated_ocr_request_warning(
         )
     } else {
         None
+    }
+}
+
+/// Validates that `--format csv` is not combined with incompatible media flags before opening
+/// any input file or initializing `--output-dir`.
+///
+/// Accepts parsed [`ExtractArgs`]. Returns `Ok(())` when the format is not `Csv` or no media
+/// flags are set, and `Err(&'static str)` suitable for exit `64` when `--format csv` is paired
+/// with `--imagegrid`, `--asr`, `--extract-audio`, or their companion media options. Performs
+/// no filesystem I/O and cannot panic.
+fn validate_csv_flag_compatibility(args: &ExtractArgs) -> Result<(), &'static str> {
+    if args.format != ExtractFormat::Csv {
+        return Ok(());
+    }
+    if args.imagegrid.is_some()
+        || args.every_seconds.is_some()
+        || args.quality
+        || args.performance
+        || args.imagegrid_format.is_some()
+        || args.output.is_some()
+    {
+        return Err("`--format csv` cannot be combined with `--imagegrid` media options");
+    }
+    if args.asr.is_some()
+        || args.extract_audio.is_some()
+        || args.asr_backend.is_some()
+        || args.asr_url.is_some()
+        || args.asr_model.is_some()
+        || args.asr_api_key_env.is_some()
+        || args.asr_protocol.is_some()
+        || args.asr_model_dir.is_some()
+        || args.asr_device.is_some()
+        || args.asr_language.is_some()
+    {
+        return Err(
+            "`--format csv` cannot be combined with `--asr` or `--extract-audio` media options",
+        );
+    }
+    Ok(())
+}
+
+/// Publishes one exported CSV sheet into a validated private `--output-dir` with mode `0600`
+/// and atomic no-overwrite semantics.
+///
+/// Accepts the validated output directory, a single-component `.csv` filename, and RFC 4180
+/// CSV text. Returns the final destination path on success. Uses [`output::StagedWriter`] on
+/// Linux and macOS (anchored `O_NOFOLLOW` + `0600` staged inode + atomic no-overwrite link)
+/// and `OpenOptions::create_new(true)` (with `0600` mode on Unix) on other platforms.
+fn write_private_csv_artifact(
+    dir: &Path,
+    filename: &str,
+    csv: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut writer = output::StagedWriter::create(dir, filename).map_err(|e| {
+            format!(
+                "failed to create CSV `{}`: {e}",
+                dir.join(filename).display()
+            )
+        })?;
+        writer.write_all(csv.as_bytes())?;
+        let published = writer.publish().map_err(|e| {
+            format!(
+                "failed to publish CSV `{}`: {e}",
+                dir.join(filename).display()
+            )
+        })?;
+        Ok(published)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let dest = dir.join(filename);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&dest)
+            .map_err(|e| format!("failed to create CSV `{}`: {e}", dest.display()))?;
+        file.write_all(csv.as_bytes())?;
+        file.sync_all()?;
+        Ok(dest)
     }
 }
 
@@ -1095,7 +1231,7 @@ fn hash_policy(full_hash: bool) -> HashPolicy {
 /// without leaking private rich companion state. Serialization and stdout failures are returned.
 fn print_extract_output(
     output: &ExtractionOutput,
-    format: Format,
+    format: ExtractFormat,
     pretty: bool,
     verbose: bool,
     include_markers: bool,
@@ -1103,19 +1239,24 @@ fn print_extract_output(
     pre_rendered_markdown: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rendered: std::borrow::Cow<'_, str> = match format {
-        Format::Markdown => match pre_rendered_markdown {
+        ExtractFormat::Markdown => match pre_rendered_markdown {
             Some(markdown) => std::borrow::Cow::Borrowed(markdown),
             None => std::borrow::Cow::Owned(
                 output.render_markdown_full(include_markers, include_frontmatter),
             ),
         },
-        Format::Text => {
+        ExtractFormat::Text => {
             std::borrow::Cow::Owned(glassbox_inspect::selection::render_text(&output.report))
         }
-        Format::Json if pretty => {
+        ExtractFormat::Json if pretty => {
             std::borrow::Cow::Owned(serde_json::to_string_pretty(&output.to_v3(verbose))?)
         }
-        Format::Json => std::borrow::Cow::Owned(serde_json::to_string(&output.to_v3(verbose))?),
+        ExtractFormat::Json => {
+            std::borrow::Cow::Owned(serde_json::to_string(&output.to_v3(verbose))?)
+        }
+        ExtractFormat::Csv => {
+            return Err("`--format csv` is supported only for spreadsheet extraction".into());
+        }
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(rendered.as_bytes())?;
@@ -1139,7 +1280,7 @@ fn print_extract_output(
 /// only selected content, never metadata fabrication.
 fn print_extract(
     report: &ExtractReport,
-    format: Format,
+    format: ExtractFormat,
     pretty: bool,
     verbose: bool,
     include_markers: bool,
@@ -1147,7 +1288,7 @@ fn print_extract(
     pre_rendered_markdown: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rendered: std::borrow::Cow<'_, str> = match format {
-        Format::Markdown => match pre_rendered_markdown {
+        ExtractFormat::Markdown => match pre_rendered_markdown {
             Some(markdown) => std::borrow::Cow::Borrowed(markdown),
             None => std::borrow::Cow::Owned(glassbox_inspect::selection::render_markdown_full(
                 report,
@@ -1155,11 +1296,18 @@ fn print_extract(
                 include_frontmatter,
             )),
         },
-        Format::Text => std::borrow::Cow::Owned(glassbox_inspect::selection::render_text(report)),
-        Format::Json if pretty => {
+        ExtractFormat::Text => {
+            std::borrow::Cow::Owned(glassbox_inspect::selection::render_text(report))
+        }
+        ExtractFormat::Json if pretty => {
             std::borrow::Cow::Owned(serde_json::to_string_pretty(&report.to_v3(verbose))?)
         }
-        Format::Json => std::borrow::Cow::Owned(serde_json::to_string(&report.to_v3(verbose))?),
+        ExtractFormat::Json => {
+            std::borrow::Cow::Owned(serde_json::to_string(&report.to_v3(verbose))?)
+        }
+        ExtractFormat::Csv => {
+            return Err("`--format csv` is not supported for media extraction".into());
+        }
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(rendered.as_bytes())?;
@@ -1177,15 +1325,15 @@ fn print_extract(
 /// `summary_markdown`, both content-free.
 fn print_metadata(
     report: &MetadataReport,
-    format: Format,
+    format: InspectFormat,
     pretty: bool,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rendered = match format {
-        Format::Markdown => glassbox_inspect::metadata::summary_markdown(report, verbose),
-        Format::Text => glassbox_inspect::metadata::summary_text(report, verbose),
-        Format::Json if pretty => serde_json::to_string_pretty(&report.to_v3(verbose))?,
-        Format::Json => serde_json::to_string(&report.to_v3(verbose))?,
+        InspectFormat::Markdown => glassbox_inspect::metadata::summary_markdown(report, verbose),
+        InspectFormat::Text => glassbox_inspect::metadata::summary_text(report, verbose),
+        InspectFormat::Json if pretty => serde_json::to_string_pretty(&report.to_v3(verbose))?,
+        InspectFormat::Json => serde_json::to_string(&report.to_v3(verbose))?,
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(rendered.as_bytes())?;
@@ -2528,7 +2676,47 @@ mod tests {
         assert!(args.full_hash);
         assert!(args.verbose);
         assert!(args.no_markers);
-        assert_eq!(args.format, Format::Json);
+        assert_eq!(args.format, ExtractFormat::Json);
+    }
+
+    /// Checks that `inspect --format csv` is rejected at Clap parse time and `--format csv`
+    /// rejects incompatible media flags pre-open.
+    #[test]
+    fn csv_format_is_rejected_on_inspect_and_with_media_flags() {
+        let inspect_csv =
+            parse_cli_with_provenance(["glassbox", "inspect", "sheet.xlsx", "--format", "csv"]);
+        assert!(
+            inspect_csv.is_err(),
+            "`inspect --format csv` must be rejected by Clap before opening files"
+        );
+
+        let (plain_csv, _) =
+            parse_cli_with_provenance(["glassbox", "extract", "sheet.xlsx", "--format", "csv"])
+                .expect("extract --format csv must parse");
+        let Commands::Extract(args) = plain_csv.command else {
+            panic!("extract route expected");
+        };
+        assert_eq!(args.format, ExtractFormat::Csv);
+        assert!(validate_csv_flag_compatibility(&args).is_ok());
+
+        for media_flag in ["--imagegrid", "--asr", "--extract-audio"] {
+            let (parsed, _) = parse_cli_with_provenance([
+                "glassbox",
+                "extract",
+                "sheet.xlsx",
+                "--format",
+                "csv",
+                media_flag,
+            ])
+            .expect("extract with media flag parses before compatibility check");
+            let Commands::Extract(media_args) = parsed.command else {
+                panic!("extract route expected");
+            };
+            assert!(
+                validate_csv_flag_compatibility(&media_args).is_err(),
+                "`--format csv` combined with `{media_flag}` must fail pre-open"
+            );
+        }
     }
 
     /// Checks that inspect's flag precheck stops at `--` while still rejecting prior content flags.

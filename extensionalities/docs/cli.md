@@ -120,7 +120,7 @@ Saved `--output-dir` artifacts must sit outside the scanned directory.
 | `--asr-model-dir PATH` | Local Whisper ONNX model directory override. |
 | `--asr-device DEV` | Local Whisper ONNX device override: `cpu` (default) or `cuda`. |
 | `--asr-language LANG` | Optional BCP-47 or ISO language hint sent to the ASR backend. |
-| `--format FORMAT` | `json` (default, schema v3 extract report with PDF-only `page_count` and `pages_needing_ocr`), `text` (coverage line plus plain `[unit N ...]` blocks, including empty headers for OCR-needed PDF pages), or `markdown` (offline rich GFM Markdown with `bodymatter:v1` markers unless `--no-markers` is set). |
+| `--format FORMAT` | `json` (default, schema v3 extract report with PDF-only `page_count` and `pages_needing_ocr`), `text` (coverage line plus plain `[unit N ...]` blocks, including empty headers for OCR-needed PDF pages), `markdown` (offline rich GFM Markdown with `bodymatter:v1` markers unless `--no-markers` is set), or `csv` (full RFC 4180 spreadsheet export for `.numbers`, `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, and `.tsv`; prints pure CSV on stdout for single-sheet workbooks, `# Sheet N: <name>` sections for multi-sheet stdout, or one create-new `.csv` file per sheet under `--output-dir`). |
 | `--batch`, `--jobs N`, `--pretty` | Same flags as `inspect`. `--batch` preserves pinned admission, rich Markdown rendering, `--output-dir` parity, and severity-ordered exit codes. |
 
 Selection, format, and limit rules:
@@ -133,7 +133,7 @@ Selection, format, and limit rules:
 - **PDF and iWork thumbnails**: Valid PDF `--thumbnail` returns `pdf_thumbnail_unsupported` (`status: "partial"`, exit 2) without opening or modifying the target path, directing callers to `glassbox screenshot`. For Apple iWork packages, Glassbox prefers eligible embedded raster thumbnails (`QuickLook/Thumbnail.jpg`, `preview.jpg`, etc.); when `QuickLook/Preview.pdf` is the sole thumbnail source, it returns `pdf_thumbnail_unsupported` (`partial`, exit 2) with destination untouched while still extracting usable pure-Rust PDF preview text within preview bounds.
 - **Deprecated `extract` OCR flags**: Default `extract` and explicit `--no-ocr` stay quiet. Explicit `--probe-ocr`, `--identify`, or command-line `--ocr-language` emits one deprecation warning per invocation directing callers to `glassbox parse`.
 - **Binary presentation decks (`.ppt`, `.pps`, `.pot`)**: extract as one `document` unit without `<slide>` markers. A bare first-N count (`--pages 3`) saturates at 1 and exits 0; an explicit range reaching beyond unit 1 (`--pages 2-3`) fails with exit 1 (`unsupported_binary_deck_selection`).
-- **Workbook previews (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`)**: bounded to at most 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns per sheet with `derived_preview` provenance. Truncated rows or columns or omitted sheets return `status: "partial"` and exit 2.
+- **Workbook previews vs full CSV export (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`, `.numbers`)**: Markdown, text, and JSON outputs cap each worksheet preview at 6 non-empty rows (1 header plus up to 5 data rows) and 256 columns with `derived_preview` provenance (returning `status: "partial"` and exit 2 when truncated). Pass `--format csv` to export full RFC 4180 CSV tables across all rows (honoring `--pages` sheet selection, failing closed on confirmed encryption, and writing per-sheet `.csv` files under `--output-dir`).
 - **Unsupported templates and inspect-only formats**: Out-of-scope spreadsheet templates (`.xltx`, `.xltm`, `.ots`), AI models, and Arrow/Feather files return `status: "unsupported"` (exit 2) with empty content units.
 - **Terminal locks and caps**: Confirmed encryption (`readiness.encrypted: "locked"`), duplicate ZIP entries, and admission rejections fail immediately with `status: "failed"` (exit 1). Safety-limit truncation (including unified PDF GFM retention bounds of depth `32`, `100,000` events, and `64 MiB` bytes) and unit or resource caps return `status: "partial"` (exit 2) with verified units and no looser retry.
 - `--extract-audio` requires `--output-dir`. It runs standalone or with `--asr full` only, and exits 64 with `--asr short` or `--asr adaptive`.
@@ -152,8 +152,10 @@ mkdir -m 0700 -p ./out
 "$GLASSBOX" extract /path/to/deck.pptx --pages 2-3 --format markdown
 "$GLASSBOX" extract /path/to/legacy.ppt --pages 3 --format markdown
 
-# Bounded 6x256 workbook preview across modern and binary workbooks (exit 2 when truncated)
+# Bounded 6x256 workbook preview vs full RFC 4180 CSV export
 "$GLASSBOX" extract /path/to/budget.xlsb --format markdown
+"$GLASSBOX" extract /path/to/budget.numbers --format csv --output-dir ./out
+"$GLASSBOX" extract /path/to/budget.xlsx --pages 1 --format csv
 
 # Pure-Rust PDF extraction (digital Markdown/text, OCR-needed slots) vs native OCR and rendering
 "$GLASSBOX" extract /path/to/paper.pdf --format markdown

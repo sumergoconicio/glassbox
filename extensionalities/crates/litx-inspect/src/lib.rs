@@ -19,20 +19,28 @@ pub mod anydoc_render;
 mod archive;
 mod binary;
 pub mod bodymatter;
+mod cad;
 mod comics;
+pub mod csv_export;
+mod dbf;
 pub mod detect;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod djvu;
+mod email;
 mod epub;
+mod geospatial;
 pub mod hashing;
 mod images;
 mod iwork;
+mod iwork_native;
 mod json_profile;
 #[doc(hidden)]
 pub mod legacy_office;
 #[doc(hidden)]
 pub mod legacy_sheet;
 mod markdown;
+mod markup;
+mod media_and_archives;
 pub mod metadata;
 #[cfg(not(target_arch = "wasm32"))]
 mod mobi;
@@ -44,6 +52,7 @@ mod office;
 pub mod office_admission;
 #[doc(hidden)]
 pub mod office_plan;
+mod opml;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod parquet;
 mod pdf;
@@ -59,11 +68,14 @@ pub mod selection;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod shape;
 mod spreadsheet;
+mod subtitles;
 mod tables;
 mod tabular;
 mod text;
 mod thumbnail;
 pub mod transcript_markdown;
+mod web;
+mod wordperfect;
 mod xml;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod xml_profile;
@@ -1179,6 +1191,49 @@ fn extract_from_bytes_inner(
         || (report.format.basis == "extension" && extension == "json")
     {
         json_profile::inspect_bytes(bytes, &mut report, options);
+    } else if report.format.detected_mime.as_deref() == Some("application/vnd.ms-outlook")
+        || (report.format.basis == "extension" && extension == "msg")
+    {
+        email::extract_msg_bytes(bytes, &mut report, options);
+    } else if report.format.detected_mime.as_deref() == Some("message/rfc822")
+        || (report.format.basis == "extension" && extension == "eml")
+    {
+        email::extract_eml_bytes(bytes, &mut report, options);
+    } else if matches!(
+        report.format.detected_mime.as_deref(),
+        Some("text/html" | "application/xhtml+xml")
+    ) || ((report.format.basis == "extension"
+        || matches!(
+            report.format.detected_mime.as_deref(),
+            Some("application/xml" | "text/xml")
+        ))
+        && matches!(extension.as_str(), "html" | "htm" | "xhtml" | "xht"))
+    {
+        web::extract_html_bytes(bytes, &mut report, options);
+    } else if report.format.detected_mime.as_deref() == Some("multipart/related")
+        || (report.format.basis == "extension" && matches!(extension.as_str(), "mhtml" | "mht"))
+    {
+        web::extract_mhtml_bytes(bytes, &mut report, options);
+    } else if report.format.detected_mime.as_deref() == Some("text/x-opml")
+        || ((report.format.basis == "extension"
+            || matches!(
+                report.format.detected_mime.as_deref(),
+                Some("application/xml" | "text/xml")
+            ))
+            && extension == "opml")
+    {
+        opml::extract_opml_bytes(bytes, &mut report, options);
+    } else if matches!(
+        report.format.detected_mime.as_deref(),
+        Some("text/vtt" | "application/x-subrip")
+    ) || (report.format.basis == "extension"
+        && matches!(extension.as_str(), "vtt" | "srt"))
+    {
+        subtitles::extract_subtitle_bytes(bytes, &extension, &mut report, options);
+    } else if report.format.basis == "extension"
+        && let Some(dialect) = markup::MarkupDialect::from_extension(&extension)
+    {
+        markup::extract_markup_bytes(bytes, dialect, &mut report, options);
     } else if report.format.basis == "extension"
         && matches!(report.format.bucket.as_str(), "Text" | "Source Code")
     {
@@ -2258,6 +2313,35 @@ fn maybe_recover_empty_modern_units(
 ///    existing native/pinned readers.
 ///
 /// Returns [`InspectReport`]; filesystem, parser, admission, and OCR failures stay in diagnostics.
+/// Reads at most `max_bytes + 1` bytes from an already-admitted pinned descriptor (or validated path)
+/// so native extraction shares byte-transport readers without reopening pathnames.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_source_bytes(
+    path: &Path,
+    pinned: Option<&hashing::PinnedFile>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    if let Some(pinned) = pinned {
+        if pinned.len() > binary::MAX_PHYSICAL_BYTES {
+            return Err("container physical byte cap exceeded".into());
+        }
+        let file = pinned
+            .try_clone_rewound()
+            .map_err(|e| format!("failed to clone pinned descriptor: {e}"))?;
+        file.take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read pinned source: {e}"))?;
+    } else {
+        let mut source = binary::Source::open(path).map_err(|e| e.to_string())?;
+        let to_read = (source.len as usize).min(max_bytes.saturating_add(1));
+        buf = source.range(0, to_read).map_err(|e| e.to_string())?;
+    }
+    Ok(buf)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn inspect_with_verified_pinned_session(
     path: &Path,
@@ -2572,10 +2656,95 @@ fn inspect_with_verified_pinned_session(
             json_profile::inspect(path, &mut report, options);
         } else if matches!(
             report.format.detected_mime.as_deref(),
+            Some("text/html" | "application/xhtml+xml")
+        ) || ((report.format.basis == "extension"
+            || matches!(
+                report.format.detected_mime.as_deref(),
+                Some("application/xml" | "text/xml")
+            ))
+            && matches!(extension.as_str(), "html" | "htm" | "xhtml" | "xht"))
+        {
+            match read_bounded_source_bytes(path, pinned, 16 << 20) {
+                Ok(bytes) => web::extract_html_bytes(&bytes, &mut report, options),
+                Err(error) => report.error("web", error),
+            }
+        } else if report.format.detected_mime.as_deref() == Some("multipart/related")
+            || (report.format.basis == "extension" && matches!(extension.as_str(), "mhtml" | "mht"))
+        {
+            match read_bounded_source_bytes(path, pinned, 16 << 20) {
+                Ok(bytes) => web::extract_mhtml_bytes(&bytes, &mut report, options),
+                Err(error) => report.error("web", error),
+            }
+        } else if report.format.detected_mime.as_deref() == Some("text/x-opml")
+            || ((report.format.basis == "extension"
+                || matches!(
+                    report.format.detected_mime.as_deref(),
+                    Some("application/xml" | "text/xml")
+                ))
+                && extension == "opml")
+        {
+            match read_bounded_source_bytes(path, pinned, 16 << 20) {
+                Ok(bytes) => opml::extract_opml_bytes(&bytes, &mut report, options),
+                Err(error) => report.error("opml", error),
+            }
+        } else if matches!(
+            report.format.detected_mime.as_deref(),
             Some("application/xml" | "text/xml")
         ) || (report.format.basis == "extension" && extension == "xml")
         {
             xml_profile::inspect(path, &mut report, options);
+        } else if report.format.detected_mime.as_deref() == Some("application/vnd.ms-outlook")
+            || ((report.format.basis == "extension"
+                || report.format.detected_mime.as_deref() == Some("application/x-cfb"))
+                && extension == "msg")
+        {
+            if let Some(pinned) = pinned {
+                match pinned.try_clone_rewound() {
+                    Ok(mut file) => {
+                        email::extract_msg_reader(&mut file, pinned.len(), &mut report, options)
+                    }
+                    Err(error) => report.error(
+                        "email",
+                        format!("failed to clone pinned descriptor: {error}"),
+                    ),
+                }
+            } else {
+                match hashing::open_no_follow(path).and_then(|f| {
+                    let meta = f.metadata()?;
+                    Ok((f, meta.len()))
+                }) {
+                    Ok((mut file, file_len)) => {
+                        email::extract_msg_reader(&mut file, file_len, &mut report, options)
+                    }
+                    Err(error) => report.error("email", error),
+                }
+            }
+        } else if report.format.detected_mime.as_deref() == Some("message/rfc822")
+            || (report.format.basis == "extension" && extension == "eml")
+        {
+            match read_bounded_source_bytes(path, pinned, 16 << 20) {
+                Ok(bytes) => email::extract_eml_bytes(&bytes, &mut report, options),
+                Err(error) => report.error("email", error),
+            }
+        } else if matches!(
+            report.format.detected_mime.as_deref(),
+            Some("text/vtt" | "application/x-subrip")
+        ) || (report.format.basis == "extension"
+            && matches!(extension.as_str(), "vtt" | "srt"))
+        {
+            match read_bounded_source_bytes(path, pinned, 16 << 20) {
+                Ok(bytes) => {
+                    subtitles::extract_subtitle_bytes(&bytes, &extension, &mut report, options)
+                }
+                Err(error) => report.error("subtitles", error),
+            }
+        } else if report.format.basis == "extension"
+            && let Some(dialect) = markup::MarkupDialect::from_extension(&extension)
+        {
+            match read_bounded_source_bytes(path, pinned, 16 << 20) {
+                Ok(bytes) => markup::extract_markup_bytes(&bytes, dialect, &mut report, options),
+                Err(error) => report.error("markup", error),
+            }
         } else if report.format.basis == "extension"
             && matches!(report.format.bucket.as_str(), "Text" | "Source Code")
         {

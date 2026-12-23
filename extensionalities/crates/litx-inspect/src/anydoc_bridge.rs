@@ -156,7 +156,7 @@ impl AssignedAnydocFormat {
             "odt" | "ott" => Some(Self::Odt),
             "odp" | "otp" => Some(Self::Odp),
             "epub" => Some(Self::Epub),
-            "doc" => Some(Self::Doc),
+            "doc" | "dot" => Some(Self::Doc),
             "rtf" => Some(Self::Rtf),
             "ppt" | "pps" | "pot" => Some(Self::Ppt),
             "xls" => Some(Self::Xls),
@@ -240,6 +240,8 @@ fn is_explicitly_excluded_mime(mime: &str) -> bool {
                 | "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"
                 | "application/vnd.ms-excel.template.macroenabled.12"
                 | "application/vnd.ms-excel.template.macroenabled.main+xml"
+                | "application/vnd.ms-excel.addin.macroenabled.12"
+                | "application/vnd.ms-excel.addin.macroenabled.main+xml"
                 | "application/vnd.oasis.opendocument.spreadsheet-template"
         )
 }
@@ -259,6 +261,9 @@ fn is_explicitly_excluded_name(name: &str) -> bool {
             | "opendocument spreadsheet"
             | "excel template"
             | "excel macro-enabled template"
+            | "excel macro-enabled add-in"
+            | "microsoft excel template"
+            | "microsoft excel add-in"
             | "opendocument spreadsheet template"
     )
 }

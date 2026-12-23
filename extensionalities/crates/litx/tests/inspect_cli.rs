@@ -1034,9 +1034,10 @@ fn inspect_misnamed_file_preserves_literal_extension_and_flags_mismatch() {
     )
     .unwrap();
     let output = run(&["inspect", misnamed.to_str().unwrap()]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(0));
     let report = json(&output);
     assert_eq!(report["schema_version"], 3);
+    assert_eq!(report["status"], "complete");
     assert_eq!(report["format"]["type"], "web");
     assert_eq!(report["format"]["extension"], "pdf");
     assert_eq!(report["format"]["extension_mismatch"], true);
@@ -1493,6 +1494,107 @@ fn inspect_allows_flag_like_filename_after_option_terminator() {
         "{stderr}"
     );
     assert!(rejected.stdout.is_empty());
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Verifies `extract --format csv --output-dir` writes `.csv` artifacts with mode `0600`.
+///
+/// Accepts no parameters. Runs `extract ../../fixtures/grid.xlsx --format csv --output-dir`
+/// and verifies every generated `.csv` file has permissions `0o600` on Unix. Missing CSV
+/// output, non-zero exit status, or permissive file modes panic.
+#[test]
+fn extract_csv_output_dir_writes_0600_csv_files() {
+    let directory = workdir("extract-csv-perms");
+    let out_dir = directory.join("csv-out");
+    let output = run(&[
+        "extract",
+        "../../fixtures/grid.xlsx",
+        "--format",
+        "csv",
+        "--output-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let csv_files: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("csv"))
+        .collect();
+    assert!(!csv_files.is_empty(), "expected at least one .csv artifact");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in &csv_files {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "expected 0600 mode on {}, got {:o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Verifies invalid CLI flag combinations with `--format csv` exit `64` without creating `--output-dir`.
+///
+/// Accepts no parameters. Checks both `inspect --format csv --output-dir <missing>` and
+/// `extract --format csv --imagegrid --output-dir <missing>`. Wrong exit codes or
+/// eagerly created output directories panic.
+#[test]
+fn csv_invalid_flag_combinations_exit_64_without_creating_output_dir() {
+    let directory = workdir("csv-invalid-flags");
+
+    let inspect_missing = directory.join("should-not-exist-inspect");
+    let inspect_out = run(&[
+        "inspect",
+        "../../fixtures/grid.xlsx",
+        "--format",
+        "csv",
+        "--output-dir",
+        inspect_missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        inspect_out.status.code(),
+        Some(64),
+        "stderr={}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    assert!(
+        !inspect_missing.exists(),
+        "inspect --format csv must not create {}",
+        inspect_missing.display()
+    );
+
+    let extract_missing = directory.join("should-not-exist-extract");
+    let extract_out = run(&[
+        "extract",
+        "../../fixtures/grid.xlsx",
+        "--format",
+        "csv",
+        "--imagegrid",
+        "--output-dir",
+        extract_missing.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        extract_out.status.code(),
+        Some(64),
+        "stderr={}",
+        String::from_utf8_lossy(&extract_out.stderr)
+    );
+    assert!(
+        !extract_missing.exists(),
+        "extract --format csv --imagegrid must not create {}",
+        extract_missing.display()
+    );
 
     let _ = std::fs::remove_dir_all(&directory);
 }

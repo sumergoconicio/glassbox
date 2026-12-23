@@ -637,8 +637,10 @@ fn is_ole_header_from_file(file: &mut std::fs::File, file_len: u64) -> bool {
 /// generic ZIP, EPUB, OOXML (including macro-enabled and binary `.xlsb` `.12`
 /// media types), ODF, and iWork package media types. Performs no I/O and cannot fail.
 fn is_zip_package_mime(mime: &str) -> bool {
-    matches!(mime, "application/zip" | "application/epub+zip")
-        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+    matches!(
+        mime,
+        "application/zip" | "application/epub+zip" | "application/vnd.google-earth.kmz"
+    ) || mime.starts_with("application/vnd.openxmlformats-officedocument.")
         || mime.starts_with("application/vnd.oasis.opendocument.")
         || mime.starts_with("application/vnd.apple.")
         || mime.eq_ignore_ascii_case("application/vnd.ms-word.document.macroEnabled.12")
@@ -649,6 +651,28 @@ fn is_zip_package_mime(mime: &str) -> bool {
         || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.macroEnabled.12")
         || mime.eq_ignore_ascii_case("application/vnd.ms-excel.sheet.binary.macroEnabled.12")
         || mime.eq_ignore_ascii_case("application/vnd.ms-excel.template.macroEnabled.12")
+        || mime.eq_ignore_ascii_case("application/vnd.ms-excel.addin.macroEnabled.12")
+}
+
+/// Checks whether any seekable reader begins with Classic TIFF (`42`) or BigTIFF (`43`) magic.
+///
+/// Accepts a mutable seekable `reader` and its verified `file_len`. Rewinds to byte `0`, reads
+/// up to 16 bytes, rewinds back to byte `0`, and delegates to
+/// [`crate::geospatial::is_tiff_or_bigtiff_magic`]. Returns `false` on short streams or I/O errors.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_tiff_header_from_reader<R: Read + Seek>(reader: &mut R, file_len: u64) -> bool {
+    if file_len < 8 {
+        return false;
+    }
+    if reader.seek(std::io::SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let to_read = file_len.min(16) as usize;
+    let mut header = [0u8; 16];
+    let matched = reader.read_exact(&mut header[..to_read]).is_ok()
+        && crate::geospatial::is_tiff_or_bigtiff_magic(&header[..to_read]);
+    let _ = reader.seek(std::io::SeekFrom::Start(0));
+    matched
 }
 
 /// Checks whether any seekable reader begins with the 16-byte SQLite3 magic header.
@@ -656,7 +680,6 @@ fn is_zip_package_mime(mime: &str) -> bool {
 /// Accepts a mutable seekable `reader` and its verified `file_len`. Rewinds to byte `0`, reads
 /// 16 bytes, rewinds back to byte `0`, and returns `true` iff they equal `b"SQLite format 3\0"`.
 /// Returns `false` on short streams or seek/read errors.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_sqlite_header_from_reader<R: Read + Seek>(reader: &mut R, file_len: u64) -> bool {
     const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
     if file_len < SQLITE_MAGIC.len() as u64 {
@@ -704,6 +727,7 @@ fn dispatch(
             | "application/msword"
             | "application/vnd.ms-powerpoint"
             | "application/vnd.ms-excel"
+            | "application/vnd.ms-outlook"
     );
     let zip_ext = metadata.format.basis == "extension"
         && matches!(
@@ -720,6 +744,7 @@ fn dispatch(
                 | "xlsb"
                 | "xltx"
                 | "xltm"
+                | "xlam"
                 | "pptx"
                 | "pptm"
                 | "ppsx"
@@ -735,9 +760,14 @@ fn dispatch(
                 | "pages"
                 | "numbers"
                 | "key"
+                | "kmz"
+                | "shz"
         );
     let ole_ext = metadata.format.basis == "extension"
-        && matches!(extension.as_str(), "doc" | "ppt" | "pps" | "pot" | "xls");
+        && matches!(
+            extension.as_str(),
+            "doc" | "dot" | "ppt" | "pps" | "pot" | "xls" | "xlt" | "xla" | "msg"
+        );
     if metadata.format.bucket == "AI Models" {
         inspect_model(path, Some(pinned_file), Some(file_len), options, metadata);
         Ok(())
@@ -757,6 +787,32 @@ fn dispatch(
         || (metadata.format.basis == "extension" && extension == "rtf")
     {
         inspect_rtf(pinned_file, file_len, metadata)
+    } else if mime == "application/vnd.wordperfect"
+        || crate::wordperfect::is_wpc_header_from_reader(pinned_file, file_len)
+        || (metadata.format.basis == "extension"
+            && matches!(extension.as_str(), "wpd" | "wp" | "wp5" | "wp6"))
+    {
+        crate::wordperfect::inspect_wordperfect_reader(pinned_file, file_len, metadata)
+    } else if mime == "text/x-opml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "opml")
+    {
+        crate::opml::inspect_opml_reader(pinned_file, file_len, metadata)
+    } else if matches!(mime, "text/html" | "application/xhtml+xml")
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && matches!(extension.as_str(), "html" | "htm" | "xhtml" | "xht"))
+    {
+        crate::web::inspect_html_reader(pinned_file, file_len, metadata)
+    } else if mime == "multipart/related"
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "mhtml" | "mht"))
+    {
+        crate::web::inspect_mhtml_reader(pinned_file, file_len, metadata)
+    } else if mime == "message/rfc822"
+        || (metadata.format.basis == "extension" && extension == "eml")
+    {
+        crate::email::inspect_eml_reader(pinned_file, file_len, metadata)
     } else if mime.contains("mobipocket")
         || mime == "application/vnd.amazon.ebook"
         || (metadata.format.basis == "extension"
@@ -792,8 +848,14 @@ fn dispatch(
         || (metadata.format.basis == "extension" && extension == "pdf")
     {
         crate::pdf::metadata_from_file(pinned_file, file_len, metadata, options.thumbnail.as_ref())
-    } else if metadata.format.bucket == "Images" {
-        if is_supported_raster_format(mime, &extension, &metadata.format.basis) {
+    } else if metadata.format.bucket == "Images"
+        || matches!(extension.as_str(), "tif" | "tiff" | "geotiff")
+        || is_tiff_header_from_reader(pinned_file, file_len)
+    {
+        if is_supported_raster_format(mime, &extension, &metadata.format.basis)
+            || matches!(extension.as_str(), "tif" | "tiff" | "geotiff")
+            || is_tiff_header_from_reader(pinned_file, file_len)
+        {
             inspect_image(pinned_file, file_len, options, metadata)
         } else {
             metadata.extraction_support = SupportStatus::Unsupported;
@@ -845,7 +907,59 @@ fn dispatch(
         || (matches!(extension.as_str(), "sqlite" | "sqlite3" | "db")
             && is_sqlite_header_from_file(pinned_file, file_len))
     {
-        inspect_sqlite(pinned_file, file_len, metadata)
+        if matches!(extension.as_str(), "gpkg" | "gpkx") {
+            crate::geospatial::inspect_geopackage_reader(pinned_file, file_len, metadata)
+        } else {
+            inspect_sqlite(pinned_file, file_len, metadata)
+        }
+    } else if matches!(extension.as_str(), "gpkg" | "gpkx")
+        && is_sqlite_header_from_file(pinned_file, file_len)
+    {
+        crate::geospatial::inspect_geopackage_reader(pinned_file, file_len, metadata)
+    } else if mime == "application/x-esri-shape"
+        || (metadata.format.basis == "extension" && extension == "shp")
+    {
+        crate::geospatial::inspect_shapefile_reader(pinned_file, file_len, metadata)
+    } else if mime == "application/geo+json"
+        || ((metadata.format.basis == "extension" || mime == "application/json")
+            && extension == "geojson")
+    {
+        crate::geospatial::inspect_geojson_reader(pinned_file, file_len, metadata)
+    } else if mime == "application/vnd.google-earth.kml+xml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "kml")
+    {
+        crate::geospatial::inspect_geo_xml_reader(pinned_file, file_len, "kml", metadata)
+    } else if mime == "application/gpx+xml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "gpx")
+    {
+        crate::geospatial::inspect_geo_xml_reader(pinned_file, file_len, "gpx", metadata)
+    } else if mime == "application/gml+xml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "gml")
+    {
+        crate::geospatial::inspect_geo_xml_reader(pinned_file, file_len, "gml", metadata)
+    } else if matches!(mime, "model/step" | "application/x-step")
+        || (metadata.format.basis == "extension"
+            && matches!(extension.as_str(), "ifc" | "stp" | "step"))
+    {
+        crate::cad::inspect_step_or_ifc_reader(pinned_file, file_len, metadata)
+    } else if mime == "model/iges"
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "igs" | "iges"))
+    {
+        crate::cad::inspect_iges_reader(pinned_file, file_len, metadata)
+    } else if mime == "image/vnd.dxf"
+        || (metadata.format.basis == "extension" && extension == "dxf")
+    {
+        crate::cad::inspect_dxf_reader(pinned_file, file_len, metadata)
+    } else if mime == "application/x-dbf"
+        || (metadata.format.basis == "extension" && extension == "dbf")
+    {
+        crate::dbf::inspect_dbf_reader(pinned_file, file_len, metadata)
     } else if (metadata.format.basis == "extension" && matches!(extension.as_str(), "csv" | "tsv"))
         || matches!(mime, "text/csv" | "text/tab-separated-values")
     {
@@ -876,6 +990,30 @@ fn dispatch(
         || (metadata.format.basis == "extension" && extension == "toml")
     {
         inspect_toml(pinned_file, metadata)
+    } else if matches!(mime, "text/vtt" | "application/x-subrip")
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "vtt" | "srt"))
+    {
+        crate::subtitles::inspect_subtitle_reader(pinned_file, &extension, metadata)
+    } else if mime == "application/x-tar"
+        || (metadata.format.basis == "extension" && extension == "tar")
+    {
+        crate::media_and_archives::inspect_tar_reader(pinned_file, file_len, metadata)
+    } else if matches!(mime, "application/gzip" | "application/x-gzip")
+        || (metadata.format.basis == "extension"
+            && matches!(extension.as_str(), "gz" | "tgz" | "tar.gz"))
+    {
+        crate::media_and_archives::inspect_gzip_reader(pinned_file, metadata)
+    } else if mime == "application/x-7z-compressed"
+        || (metadata.format.basis == "extension" && extension == "7z")
+    {
+        crate::media_and_archives::inspect_7z_reader(pinned_file, file_len, metadata)
+    } else if metadata.format.bucket == "Audio" {
+        metadata.extraction_support = SupportStatus::IdentificationOnly;
+        crate::media_and_archives::inspect_audio_reader(pinned_file, file_len, metadata)
+    } else if metadata.format.basis == "extension"
+        && let Some(dialect) = crate::markup::MarkupDialect::from_extension(&extension)
+    {
+        crate::markup::inspect_markup_reader(pinned_file, file_len, dialect, metadata)
     } else if metadata.format.basis == "extension"
         && matches!(metadata.format.bucket.as_str(), "Text" | "Source Code")
     {
@@ -1042,17 +1180,67 @@ where
             FactSource::ContainerIndex,
         );
     }
-    if inspect_office_package(open_shape_reader, archive, options, metadata)? {
+    let has_encrypted_entries = archive.has_encrypted_entries();
+    if has_encrypted_entries {
+        metadata.encryption = EncryptionStatus::EncryptedInaccessible;
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Info,
+            "encrypted_document",
+            "ZIP archive contains encrypted entries",
+            None,
+        );
+    }
+    let unsafe_paths = archive
+        .names
+        .iter()
+        .filter(|n| crate::media_and_archives::is_unsafe_archive_path(n))
+        .count() as u64;
+    if unsafe_paths > 0 {
+        metadata.archive = Some(crate::reports::ArchiveMetadataSignals {
+            format: Some("ZIP".to_owned()),
+            uncompressed_bytes: None,
+            unsafe_paths: Some(unsafe_paths),
+        });
+        add_diagnostic(
+            metadata,
+            DiagnosticStage::Metadata,
+            DiagnosticSeverity::Warning,
+            "archive_unsafe_entry_paths",
+            format!(
+                "ZIP archive contains {unsafe_paths} entry path(s) with path traversal or absolute roots"
+            ),
+            None,
+        );
+    }
+
+    match inspect_office_package(open_shape_reader, archive, options, metadata) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(_) if has_encrypted_entries => {}
+        Err(err) => return Err(err),
+    }
+    match inspect_epub(archive, options, metadata) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(_) if has_encrypted_entries => {}
+        Err(err) => return Err(err),
+    }
+    match inspect_iwork(archive, options, metadata) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(_) if has_encrypted_entries => {}
+        Err(err) => return Err(err),
+    }
+    if crate::geospatial::inspect_geo_zip(archive, metadata) {
         return Ok(());
     }
-    if inspect_epub(archive, options, metadata)? {
-        return Ok(());
-    }
-    if inspect_iwork(archive, options, metadata)? {
-        return Ok(());
-    }
-    if inspect_cbz(archive, options, metadata)? {
-        return Ok(());
+    match inspect_cbz(archive, options, metadata) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(_) if has_encrypted_entries => {}
+        Err(err) => return Err(err),
     }
     // Every specialized ZIP package reader (Office/ODF, EPUB, iWork, CBZ)
     // declined this archive, so byte inspection confirms it is a generic ZIP
@@ -1065,6 +1253,9 @@ where
         "Archives",
         "zip-directory",
     );
+    if !has_encrypted_entries && metadata.encryption == EncryptionStatus::Unknown {
+        metadata.encryption = EncryptionStatus::NotEncrypted;
+    }
     // COND-07: a generic ZIP listing identifies entries but the reader produces
     // no native content units, so the support fact must agree with actual
     // extraction: identification only, exactly like the documented "no content
@@ -1110,7 +1301,7 @@ where
 /// Accepts namespace and local property name. Returns the permitted field or
 /// `None` for body, row, statistic, and unrecognised properties. No values are
 /// read and no failure states occur.
-fn property_field(namespace: &str, name: &str) -> Option<EmbeddedMetadataField> {
+fn property_field(namespace: &str, name: &str, is_odf_meta: bool) -> Option<EmbeddedMetadataField> {
     const DC: &str = "http://purl.org/dc/elements/1.1/";
     const DCT: &str = "http://purl.org/dc/terms/";
     const META: &str = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0";
@@ -1118,10 +1309,13 @@ fn property_field(namespace: &str, name: &str) -> Option<EmbeddedMetadataField> 
     match (namespace, name) {
         (DC, "title") => Some(EmbeddedMetadataField::Title),
         (DC, "subject") => Some(EmbeddedMetadataField::Subject),
-        (DC, "creator") | (META, "initial-creator") => Some(EmbeddedMetadataField::Author),
+        (META, "initial-creator") => Some(EmbeddedMetadataField::Author),
+        (DC, "creator") if !is_odf_meta => Some(EmbeddedMetadataField::Author),
         (DC, "language") => Some(EmbeddedMetadataField::Language),
         (DCT, "created") | (META, "creation-date") => Some(EmbeddedMetadataField::CreatedAt),
         (DCT, "modified") => Some(EmbeddedMetadataField::ModifiedAt),
+        (DC, "date") if is_odf_meta => Some(EmbeddedMetadataField::ModifiedAt),
+        (META, "generator") => Some(EmbeddedMetadataField::Creator),
         (_, "keywords") => Some(EmbeddedMetadataField::Keywords),
         (_, "creator") => Some(EmbeddedMetadataField::Creator),
         (_, "producer") => Some(EmbeddedMetadataField::Producer),
@@ -1130,7 +1324,9 @@ fn property_field(namespace: &str, name: &str) -> Option<EmbeddedMetadataField> 
     }
 }
 
-/// Reads only allowlisted Office, ODF, or EPUB embedded properties.
+/// Reads only allowlisted Office, ODF, or EPUB embedded properties plus content-free
+/// central-directory triage signals (`vbaProject.bin`, comments, revisions, external links,
+/// embedded objects, charts, pivot tables, and `docProps/custom.xml` property key names).
 ///
 /// Accepts an open archive over any seekable reader and destination metadata. Returns unit after
 /// adding sourced properties. Missing property parts are optional; malformed present XML and
@@ -1139,24 +1335,168 @@ fn office_properties<R: Read + Seek>(
     archive: &mut crate::archive::Archive<R>,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
+    const DC: &str = "http://purl.org/dc/elements/1.1/";
     for name in ["docProps/core.xml", "docProps/app.xml", "meta.xml"] {
         if !archive.names.iter().any(|entry| entry == name) {
             continue;
         }
+        let is_odf_meta = name == "meta.xml";
         let root = crate::office::read_xml(archive, name)?;
+        let mut odf_dc_creator: Option<String> = None;
+        let mut odf_has_initial_creator = false;
         root.visit(&mut |node| {
             if node.children().next().is_some() {
                 return;
             }
-            if let Some(field) = property_field(&node.ns, &node.name) {
-                let value = node.text();
-                if !value.trim().is_empty() {
-                    add_property(metadata, field, value, Completeness::Exact);
+            let value = node.text();
+            if value.trim().is_empty() {
+                return;
+            }
+            if is_odf_meta && node.ns == DC && node.name == "creator" {
+                odf_dc_creator = Some(value);
+                return;
+            }
+            if let Some(field) = property_field(&node.ns, &node.name, is_odf_meta) {
+                if is_odf_meta && field == EmbeddedMetadataField::Author {
+                    odf_has_initial_creator = true;
+                }
+                add_property(metadata, field, value, Completeness::Exact);
+            }
+        });
+        // ODF stores original author in `meta:initial-creator` and last modifier in `dc:creator`.
+        // Fall back to `dc:creator` as Author only when `meta:initial-creator` is absent.
+        if is_odf_meta
+            && !odf_has_initial_creator
+            && let Some(fallback_author) = odf_dc_creator
+        {
+            add_property(
+                metadata,
+                EmbeddedMetadataField::Author,
+                fallback_author,
+                Completeness::Exact,
+            );
+        }
+    }
+
+    populate_office_package_signals(archive, metadata);
+    Ok(())
+}
+
+/// Inspects content-free active-content and structural triage signals from an already-opened
+/// OOXML/ODF ZIP central directory plus `docProps/custom.xml` property key names (zero values).
+fn populate_office_package_signals<R: Read + Seek>(
+    archive: &mut crate::archive::Archive<R>,
+    metadata: &mut DocumentMetadata,
+) {
+    let mut signals = metadata.office.take().unwrap_or_default();
+    let mut embedded_objects = 0u64;
+    let mut charts = 0u64;
+    let mut pivot_tables = 0u64;
+
+    for raw in &archive.names {
+        let lower = raw.to_ascii_lowercase();
+        if lower.ends_with("vbaproject.bin")
+            || lower.starts_with("basic/")
+            || lower.starts_with("scripts/")
+        {
+            signals.has_macros = Some(true);
+        }
+        if lower == "word/comments.xml"
+            || lower == "word/commentsextended.xml"
+            || (lower.starts_with("ppt/comments/comment") && lower.ends_with(".xml"))
+            || (lower.starts_with("xl/comments") && lower.ends_with(".xml"))
+            || (lower.starts_with("xl/threadedcomments/") && lower.ends_with(".xml"))
+        {
+            signals.has_comments = Some(true);
+        }
+        if lower.starts_with("xl/revisions/") {
+            signals.has_revisions = Some(true);
+        }
+        if lower.starts_with("xl/externallinks/") {
+            signals.has_external_links = Some(true);
+        }
+        if (lower.starts_with("word/embeddings/")
+            || lower.starts_with("ppt/embeddings/")
+            || lower.starts_with("xl/embeddings/"))
+            && !lower.ends_with('/')
+        {
+            embedded_objects += 1;
+        }
+        if lower.contains("/charts/chart") && lower.ends_with(".xml") {
+            charts += 1;
+        }
+        if lower.starts_with("xl/pivottables/pivottable") && lower.ends_with(".xml") {
+            pivot_tables += 1;
+        }
+    }
+
+    if embedded_objects > 0 {
+        signals.embedded_objects = Some(embedded_objects);
+    }
+    if charts > 0 {
+        signals.charts = Some(charts);
+    }
+    if pivot_tables > 0 {
+        signals.pivot_tables = Some(pivot_tables);
+    }
+
+    // Read only property key names (never values) from docProps/custom.xml.
+    if archive.names.iter().any(|n| n == "docProps/custom.xml")
+        && let Ok(root) = crate::office::read_xml(archive, "docProps/custom.xml")
+    {
+        let mut keys = Vec::new();
+        root.visit(&mut |node| {
+            if keys.len() >= 256 {
+                return;
+            }
+            if node.name == "property"
+                && let Some(prop_name) = node.attr("name")
+            {
+                let trimmed = prop_name.trim();
+                if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                    keys.push(crate::opml::truncate_chars(trimmed, 128));
                 }
             }
         });
+        if !keys.is_empty() {
+            signals.custom_property_keys = keys;
+        }
     }
-    Ok(())
+
+    if !signals.is_empty() {
+        metadata.office = Some(signals);
+    }
+}
+
+/// Counts PPTX hidden slides (`show="0"` on the `<p:sld>` root tag) via a bounded prefix scan
+/// without parsing slide body text.
+fn count_hidden_pptx_slides<R: Read + Seek>(archive: &mut crate::archive::Archive<R>) -> u64 {
+    let slide_parts: Vec<String> = archive
+        .names
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.starts_with("ppt/slides/slide") && l.ends_with(".xml")
+        })
+        .take(512)
+        .cloned()
+        .collect();
+    let mut hidden = 0u64;
+    for part in slide_parts {
+        if let Ok(Some(prefix)) = archive.read_prefix(&part, 4096) {
+            let s = String::from_utf8_lossy(&prefix);
+            if let Some(sld_pos) = s.find(":sld").or_else(|| s.find("<sld")) {
+                let tail = &s[sld_pos..];
+                if let Some(end) = tail.find('>') {
+                    let open_tag = &tail[..end];
+                    if open_tag.contains("show=\"0\"") || open_tag.contains("show='0'") {
+                        hidden += 1;
+                    }
+                }
+            }
+        }
+    }
+    hidden
 }
 
 /// Classified OOXML main document part resolved from `[Content_Types].xml`.
@@ -1315,7 +1655,11 @@ where
             .ok_or("ODF body does not match mimetype")?;
         identify(metadata, extension, mime, name, bucket, "package-mimetype");
         office_properties(archive, metadata)?;
-        metadata.encryption = EncryptionStatus::NotEncrypted;
+        if !archive.has_encrypted_entries()
+            && metadata.encryption != EncryptionStatus::EncryptedInaccessible
+        {
+            metadata.encryption = EncryptionStatus::NotEncrypted;
+        }
         if !supported {
             metadata.extraction_support = SupportStatus::Unsupported;
             add_diagnostic(
@@ -1397,6 +1741,20 @@ where
                 );
             }
             _ => unreachable!(),
+        }
+        // Detect ODF tracked changes and annotations on the already-parsed content.xml (zero prose).
+        let odf_has_revisions = !root
+            .descendants(crate::odf::T, "tracked-changes")
+            .is_empty();
+        let odf_has_comments = !root.descendants(crate::odf::O, "annotation").is_empty();
+        if odf_has_revisions || odf_has_comments {
+            let signals = metadata.office.get_or_insert_with(Default::default);
+            if odf_has_revisions {
+                signals.has_revisions = Some(true);
+            }
+            if odf_has_comments {
+                signals.has_comments = Some(true);
+            }
         }
         metadata.extraction_support = SupportStatus::Supported;
         add_provenance(
@@ -1578,6 +1936,15 @@ where
                 bucket: "Spreadsheets",
                 supported: false,
             }),
+            "application/vnd.ms-excel.addin.macroenabled.main+xml" => Some(OoxmlMainKind::Xml {
+                extension: "xlam",
+                namespace: crate::office::S,
+                root_name: "workbook",
+                mime: "application/vnd.ms-excel.addin.macroEnabled.12",
+                name: "Excel macro-enabled add-in",
+                bucket: "Spreadsheets",
+                supported: false,
+            }),
             _ => None,
         };
         if let Some(kind) = kind {
@@ -1624,7 +1991,14 @@ where
                 "package-content-types",
             );
             office_properties(archive, metadata)?;
-            metadata.encryption = map_legacy_encryption(&directory.encrypted);
+            let directory_encryption = map_legacy_encryption(&directory.encrypted);
+            if directory_encryption == EncryptionStatus::EncryptedInaccessible {
+                metadata.encryption = EncryptionStatus::EncryptedInaccessible;
+            } else if !archive.has_encrypted_entries()
+                && metadata.encryption != EncryptionStatus::EncryptedInaccessible
+            {
+                metadata.encryption = directory_encryption;
+            }
             add_count(
                 metadata,
                 NativeUnit::Worksheet,
@@ -1697,15 +2071,39 @@ where
                 "package-content-types",
             );
             office_properties(archive, metadata)?;
-            metadata.encryption = EncryptionStatus::NotEncrypted;
+            if !archive.has_encrypted_entries()
+                && metadata.encryption != EncryptionStatus::EncryptedInaccessible
+            {
+                metadata.encryption = EncryptionStatus::NotEncrypted;
+            }
             if !supported {
+                if matches!(extension, "xltx" | "xltm" | "xlam") {
+                    let sheets = root.descendants(crate::office::S, "sheet");
+                    add_count(
+                        metadata,
+                        NativeUnit::Worksheet,
+                        Some(sheets.len() as u64),
+                        FactSource::NativeStructure,
+                        Completeness::Exact,
+                    );
+                    for sheet in sheets {
+                        if let Some(sheet_name) = sheet.attr("name") {
+                            add_schema(
+                                metadata,
+                                SchemaKind::Worksheet,
+                                sheet_name,
+                                FactSource::NativeStructure,
+                            );
+                        }
+                    }
+                }
                 metadata.extraction_support = SupportStatus::Unsupported;
                 add_diagnostic(
                     metadata,
                     DiagnosticStage::Metadata,
                     DiagnosticSeverity::Info,
                     "unsupported_spreadsheet_template",
-                    "spreadsheet template extraction is outside supported scope",
+                    "spreadsheet template or add-in extraction is outside supported scope",
                     None,
                 );
                 add_provenance(
@@ -1732,6 +2130,14 @@ where
                         FactSource::NativeStructure,
                         Completeness::Exact,
                     );
+                    if !root.descendants(crate::office::W, "ins").is_empty()
+                        || !root.descendants(crate::office::W, "del").is_empty()
+                    {
+                        metadata
+                            .office
+                            .get_or_insert_with(Default::default)
+                            .has_revisions = Some(true);
+                    }
                 }
                 "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => {
                     add_count(
@@ -1748,6 +2154,13 @@ where
                         FactSource::NativeStructure,
                         Completeness::Exact,
                     );
+                    let hidden = count_hidden_pptx_slides(archive);
+                    if hidden > 0 {
+                        metadata
+                            .office
+                            .get_or_insert_with(Default::default)
+                            .hidden_slides = Some(hidden);
+                    }
                 }
                 "xlsx" | "xlsm" => {
                     let sheets = root.descendants(crate::office::S, "sheet");
@@ -1829,17 +2242,32 @@ fn inspect_ole_reader<R: Read + Seek>(
 ) -> ReaderResult<()> {
     use crate::legacy_office::{EncryptionState, OleDocumentKind};
 
-    let inspection = crate::legacy_office::inspect_ole_from_reader(reader, file_len)?;
-    metadata.encryption = map_legacy_encryption(&inspection.encrypted);
     let literal_ext = metadata.format.extension.clone();
+    let is_msg_hint = literal_ext == "msg"
+        || metadata.format.detected_mime.as_deref() == Some("application/vnd.ms-outlook");
+    let inspection = match crate::legacy_office::inspect_ole_from_reader(reader, file_len) {
+        Ok(inspection) => inspection,
+        Err(ole_err) => {
+            if is_msg_hint && crate::email::inspect_msg_reader(reader, file_len, metadata).is_ok() {
+                return Ok(());
+            }
+            return Err(ole_err.into());
+        }
+    };
+    metadata.encryption = map_legacy_encryption(&inspection.encrypted);
 
     match inspection.kind {
         OleDocumentKind::WordDoc => {
+            let (canonical_ext, display_name) = if literal_ext == "dot" {
+                ("dot", "Microsoft Word template")
+            } else {
+                ("doc", "Microsoft Word document")
+            };
             identify(
                 metadata,
-                "doc",
+                canonical_ext,
                 "application/msword",
-                "Microsoft Word document",
+                display_name,
                 "Office Docs",
                 "ole-directory",
             );
@@ -1919,15 +2347,28 @@ fn inspect_ole_reader<R: Read + Seek>(
             );
         }
         OleDocumentKind::ExcelXls => {
+            let (canonical_ext, display_name, extractable) = match literal_ext.as_str() {
+                "xlt" => (
+                    "xlt",
+                    "Microsoft Excel template",
+                    SupportStatus::IdentificationOnly,
+                ),
+                "xla" => (
+                    "xla",
+                    "Microsoft Excel add-in",
+                    SupportStatus::IdentificationOnly,
+                ),
+                _ => ("xls", "Microsoft Excel workbook", SupportStatus::Supported),
+            };
             identify(
                 metadata,
-                "xls",
+                canonical_ext,
                 "application/vnd.ms-excel",
-                "Microsoft Excel workbook",
+                display_name,
                 "Spreadsheets",
                 "ole-directory",
             );
-            metadata.extraction_support = SupportStatus::Supported;
+            metadata.extraction_support = extractable;
             if let Some(directory) = &inspection.sheet_directory
                 && !matches!(inspection.encrypted, EncryptionState::Locked(_))
             {
@@ -2034,7 +2475,7 @@ fn inspect_ole_reader<R: Read + Seek>(
                     );
                     metadata.extraction_support = SupportStatus::Supported;
                 }
-                "xltx" | "xltm" => {
+                "xltx" | "xltm" | "xlam" => {
                     identify(
                         metadata,
                         &literal_ext,
@@ -2074,6 +2515,12 @@ fn inspect_ole_reader<R: Read + Seek>(
             );
         }
         OleDocumentKind::OtherOle => {
+            if crate::email::is_outlook_msg_streams(&inspection.stream_names) {
+                return crate::email::inspect_msg_reader(reader, file_len, metadata);
+            }
+            if crate::wordperfect::is_ole_wordperfect_streams(&inspection.stream_names) {
+                return crate::wordperfect::inspect_wordperfect_reader(reader, file_len, metadata);
+            }
             metadata.format.detected_mime = Some("application/x-cfb".to_owned());
             metadata.format.detected_name = Some("Compound File Binary".to_owned());
             metadata.format.detector = "ole-directory".to_owned();
@@ -2262,7 +2709,7 @@ fn inspect_epub<R: Read + Seek>(
     if let Some(properties) = root.children().find(|node| node.is(OPF, "metadata")) {
         for node in properties.children() {
             if node.ns == DC
-                && let Some(field) = property_field(&node.ns, &node.name)
+                && let Some(field) = property_field(&node.ns, &node.name, false)
             {
                 let value = node.text();
                 if !value.trim().is_empty() {
@@ -2310,6 +2757,8 @@ fn inspect_epub<R: Read + Seek>(
         .names
         .iter()
         .any(|name| name == "META-INF/encryption.xml")
+        && !archive.has_encrypted_entries()
+        && metadata.encryption != EncryptionStatus::EncryptedInaccessible
     {
         metadata.encryption = EncryptionStatus::NotEncrypted;
     }
@@ -2378,6 +2827,40 @@ fn inspect_iwork<R: Read + Seek>(
         bucket,
         "iwork-package",
     );
+    let iwork_encrypted = metadata.encryption == EncryptionStatus::EncryptedInaccessible
+        || archive.has_encrypted_entries()
+        || archive.names.iter().any(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.ends_with("encryptionkey")
+                || lower.ends_with("encryptionkey.plist")
+                || lower == "index/encryption.iwa"
+                || lower == "data/encryptionkey"
+        });
+    metadata.encryption = if iwork_encrypted {
+        if !archive.has_encrypted_entries() {
+            add_diagnostic(
+                metadata,
+                DiagnosticStage::Metadata,
+                DiagnosticSeverity::Info,
+                "encrypted_document",
+                "Apple iWork package is encrypted",
+                None,
+            );
+        }
+        EncryptionStatus::EncryptedInaccessible
+    } else {
+        EncryptionStatus::NotEncrypted
+    };
+    let has_native_iwa = crate::iwork_native::has_native_iwa_entries(&archive.names);
+    if has_native_iwa {
+        metadata.extraction_support = SupportStatus::Supported;
+        add_schema(
+            metadata,
+            SchemaKind::Document,
+            "iwork:iwa-native",
+            FactSource::ContainerIndex,
+        );
+    }
     let preview = [
         "QuickLook/Preview.pdf",
         "QuickLook/Preview.txt",
@@ -2390,13 +2873,15 @@ fn inspect_iwork<R: Read + Seek>(
     .into_iter()
     .find(|name| archive.names.iter().any(|entry| entry == name));
     if let Some(name) = preview {
-        add_count(
-            metadata,
-            NativeUnit::DerivedPreviewUnit,
-            Some(1),
-            FactSource::DerivedPreview,
-            Completeness::Partial,
-        );
+        if !has_native_iwa {
+            add_count(
+                metadata,
+                NativeUnit::DerivedPreviewUnit,
+                Some(1),
+                FactSource::DerivedPreview,
+                Completeness::Partial,
+            );
+        }
         add_schema(
             metadata,
             SchemaKind::Embedded,
@@ -2435,7 +2920,7 @@ fn inspect_iwork<R: Read + Seek>(
                 crate::pdf::record_pdf_thumbnail_unsupported(metadata);
             }
         }
-    } else {
+    } else if !has_native_iwa {
         metadata.extraction_support = SupportStatus::Unsupported;
         add_diagnostic(
             metadata,
@@ -2449,7 +2934,11 @@ fn inspect_iwork<R: Read + Seek>(
     add_provenance(
         metadata,
         "iwork-archive",
-        "derived-preview-index",
+        if has_native_iwa {
+            "iwa-native-index"
+        } else {
+            "derived-preview-index"
+        },
         FactSource::ContainerIndex,
     );
     Ok(true)
@@ -2779,27 +3268,63 @@ fn inspect_image(
     options: &InspectOptions,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
+    let is_tiff = is_tiff_header_from_reader(pinned_file, file_len);
+    if is_tiff && file_len > 16 << 20 {
+        return crate::geospatial::inspect_geotiff_reader(pinned_file, file_len, metadata);
+    }
     let mut source = Source::from_file(pinned_file.try_clone()?, file_len)?;
     let bytes = source.range(0, source.len as usize)?;
+    if is_tiff {
+        if let Err(err) = inspect_image_bytes(&bytes, options.thumbnail.as_ref(), metadata) {
+            if crate::geospatial::inspect_geotiff_reader(pinned_file, file_len, metadata).is_ok() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        return Ok(());
+    }
     inspect_image_bytes(&bytes, options.thumbnail.as_ref(), metadata)
 }
 
 /// Reads raster header dimensions from borrowed bytes without decoding pixels or running OCR.
 ///
 /// Enforces the exact same physical (256 MiB) and single-range (16 MiB) encoded byte caps as
-/// native [`inspect_image`] alongside the 16,384 px dimension cap.
+/// native [`inspect_image`] alongside the 16,384 px dimension cap, routing BigTIFF and
+/// `>16 MiB` / `>16,384 px` TIFF/GeoTIFF payloads directly to [`crate::geospatial::inspect_geotiff_reader`].
 fn inspect_image_bytes(
     bytes: &[u8],
     thumbnail: Option<&ThumbnailOptions>,
     metadata: &mut DocumentMetadata,
 ) -> ReaderResult<()> {
-    crate::binary::check_admitted_range_len(bytes.len())?;
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()?
-        .into_dimensions()?;
-    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
-        return Err("image dimension cap exceeded".into());
+    let is_tiff = crate::geospatial::is_tiff_or_bigtiff_magic(bytes);
+    let is_bigtiff =
+        is_tiff && bytes.len() >= 4 && (&bytes[..4] == b"II+\0" || &bytes[..4] == b"MM\0+");
+    if is_tiff && (is_bigtiff || bytes.len() > 16 << 20) {
+        let mut cursor = std::io::Cursor::new(bytes);
+        return crate::geospatial::inspect_geotiff_reader(
+            &mut cursor,
+            bytes.len() as u64,
+            metadata,
+        );
     }
+    crate::binary::check_admitted_range_len(bytes.len())?;
+    let dims: ReaderResult<(u32, u32)> = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(Into::into)
+        .and_then(|r| r.into_dimensions().map_err(Into::into));
+    let (width, height) = match dims {
+        Ok((w, h)) if w > 0 && h > 0 && w <= 16_384 && h <= 16_384 => (w, h),
+        _ if is_tiff => {
+            let mut cursor = std::io::Cursor::new(bytes);
+            return crate::geospatial::inspect_geotiff_reader(
+                &mut cursor,
+                bytes.len() as u64,
+                metadata,
+            );
+        }
+        Ok(_) => return Err("image dimension cap exceeded".into()),
+        Err(err) => return Err(err),
+    };
     add_count(
         metadata,
         NativeUnit::Image,
@@ -2824,6 +3349,7 @@ fn inspect_image_bytes(
         "encoded-dimensions",
         FactSource::DecoderMetadata,
     );
+    crate::media_and_archives::inspect_image_exif_and_geotiff(bytes, metadata);
     if let Some(thumbnail) = thumbnail {
         thumbnail_result(
             metadata,
@@ -3929,6 +4455,7 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
             | "application/msword"
             | "application/vnd.ms-powerpoint"
             | "application/vnd.ms-excel"
+            | "application/vnd.ms-outlook"
     );
     let zip_ext = metadata.format.basis == "extension"
         && matches!(
@@ -3945,6 +4472,7 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
                 | "xlsb"
                 | "xltx"
                 | "xltm"
+                | "xlam"
                 | "pptx"
                 | "pptm"
                 | "ppsx"
@@ -3960,9 +4488,14 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
                 | "pages"
                 | "numbers"
                 | "key"
+                | "kmz"
+                | "shz"
         );
     let ole_ext = metadata.format.basis == "extension"
-        && matches!(extension.as_str(), "doc" | "ppt" | "pps" | "pot" | "xls");
+        && matches!(
+            extension.as_str(),
+            "doc" | "dot" | "ppt" | "pps" | "pot" | "xls" | "xlt" | "xla" | "msg"
+        );
     let byte_opts = InspectOptions {
         thumbnail: None,
         allow_companions: false,
@@ -3986,6 +4519,40 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
         || (metadata.format.basis == "extension" && extension == "rtf")
     {
         inspect_rtf_bytes(bytes, metadata)
+    } else if mime == "application/vnd.wordperfect"
+        || {
+            let mut cursor = std::io::Cursor::new(bytes);
+            crate::wordperfect::is_wpc_header_from_reader(&mut cursor, bytes.len() as u64)
+        }
+        || (metadata.format.basis == "extension"
+            && matches!(extension.as_str(), "wpd" | "wp" | "wp5" | "wp6"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::wordperfect::inspect_wordperfect_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "text/x-opml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "opml")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::opml::inspect_opml_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if matches!(mime, "text/html" | "application/xhtml+xml")
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && matches!(extension.as_str(), "html" | "htm" | "xhtml" | "xht"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::web::inspect_html_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "multipart/related"
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "mhtml" | "mht"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::web::inspect_mhtml_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "message/rfc822"
+        || (metadata.format.basis == "extension" && extension == "eml")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::email::inspect_eml_reader(&mut cursor, bytes.len() as u64, metadata)
     } else if mime.contains("djvu")
         || (metadata.format.basis == "extension" && matches!(extension.as_str(), "djvu" | "djv"))
     {
@@ -4011,8 +4578,14 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
         || (metadata.format.basis == "extension" && extension == "pdf")
     {
         crate::pdf::metadata_from_bytes(bytes, metadata, None)
-    } else if metadata.format.bucket == "Images" {
-        if is_supported_raster_format(mime, &extension, &metadata.format.basis) {
+    } else if metadata.format.bucket == "Images"
+        || matches!(extension.as_str(), "tif" | "tiff" | "geotiff")
+        || crate::geospatial::is_tiff_or_bigtiff_magic(bytes)
+    {
+        if is_supported_raster_format(mime, &extension, &metadata.format.basis)
+            || matches!(extension.as_str(), "tif" | "tiff" | "geotiff")
+            || crate::geospatial::is_tiff_or_bigtiff_magic(bytes)
+        {
             inspect_image_bytes(bytes, None, metadata)
         } else {
             metadata.extraction_support = SupportStatus::Unsupported;
@@ -4028,6 +4601,65 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
             );
             Ok(())
         }
+    } else if matches!(extension.as_str(), "gpkg" | "gpkx") && {
+        let mut cursor = std::io::Cursor::new(bytes);
+        is_sqlite_header_from_reader(&mut cursor, bytes.len() as u64)
+    } {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::geospatial::inspect_geopackage_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "application/x-esri-shape"
+        || (metadata.format.basis == "extension" && extension == "shp")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::geospatial::inspect_shapefile_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "application/geo+json"
+        || ((metadata.format.basis == "extension" || mime == "application/json")
+            && extension == "geojson")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::geospatial::inspect_geojson_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "application/vnd.google-earth.kml+xml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "kml")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::geospatial::inspect_geo_xml_reader(&mut cursor, bytes.len() as u64, "kml", metadata)
+    } else if mime == "application/gpx+xml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "gpx")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::geospatial::inspect_geo_xml_reader(&mut cursor, bytes.len() as u64, "gpx", metadata)
+    } else if mime == "application/gml+xml"
+        || ((metadata.format.basis == "extension"
+            || matches!(mime, "application/xml" | "text/xml"))
+            && extension == "gml")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::geospatial::inspect_geo_xml_reader(&mut cursor, bytes.len() as u64, "gml", metadata)
+    } else if matches!(mime, "model/step" | "application/x-step")
+        || (metadata.format.basis == "extension"
+            && matches!(extension.as_str(), "ifc" | "stp" | "step"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::cad::inspect_step_or_ifc_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "model/iges"
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "igs" | "iges"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::cad::inspect_iges_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "image/vnd.dxf"
+        || (metadata.format.basis == "extension" && extension == "dxf")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::cad::inspect_dxf_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if mime == "application/x-dbf"
+        || (metadata.format.basis == "extension" && extension == "dbf")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::dbf::inspect_dbf_reader(&mut cursor, bytes.len() as u64, metadata)
     } else if (metadata.format.basis == "extension" && matches!(extension.as_str(), "csv" | "tsv"))
         || matches!(mime, "text/csv" | "text/tab-separated-values")
     {
@@ -4059,6 +4691,36 @@ fn dispatch_bytes(bytes: &[u8], metadata: &mut DocumentMetadata) -> ReaderResult
     {
         let mut cursor = std::io::Cursor::new(bytes);
         inspect_toml_reader(&mut cursor, metadata)
+    } else if matches!(mime, "text/vtt" | "application/x-subrip")
+        || (metadata.format.basis == "extension" && matches!(extension.as_str(), "vtt" | "srt"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::subtitles::inspect_subtitle_reader(&mut cursor, &extension, metadata)
+    } else if mime == "application/x-tar"
+        || (metadata.format.basis == "extension" && extension == "tar")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::media_and_archives::inspect_tar_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if matches!(mime, "application/gzip" | "application/x-gzip")
+        || (metadata.format.basis == "extension"
+            && matches!(extension.as_str(), "gz" | "tgz" | "tar.gz"))
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::media_and_archives::inspect_gzip_reader(&mut cursor, metadata)
+    } else if mime == "application/x-7z-compressed"
+        || (metadata.format.basis == "extension" && extension == "7z")
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::media_and_archives::inspect_7z_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if metadata.format.bucket == "Audio" {
+        metadata.extraction_support = SupportStatus::IdentificationOnly;
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::media_and_archives::inspect_audio_reader(&mut cursor, bytes.len() as u64, metadata)
+    } else if metadata.format.basis == "extension"
+        && let Some(dialect) = crate::markup::MarkupDialect::from_extension(&extension)
+    {
+        let mut cursor = std::io::Cursor::new(bytes);
+        crate::markup::inspect_markup_reader(&mut cursor, bytes.len() as u64, dialect, metadata)
     } else if metadata.format.basis == "extension"
         && matches!(metadata.format.bucket.as_str(), "Text" | "Source Code")
     {
@@ -4940,6 +5602,7 @@ mod tests {
             version: None,
             security_handler_revision: Some(4),
             permissions: Some(0x1f),
+            ..PdfDocumentSignals::default()
         });
         report.metadata.native_page_signals = vec![
             NativePageSignal {
@@ -5382,5 +6045,274 @@ mod tests {
             });
             println!("GLASSBOX_BENCH_JSON:{line}");
         }
+    }
+
+    fn build_synthetic_epub(encrypt_chapter_entry: bool) -> Vec<u8> {
+        use std::io::Write;
+        use zip::CompressionMethod;
+        use zip::write::SimpleFileOptions;
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+            zip.start_file("mimetype", stored).unwrap();
+            zip.write_all(b"application/epub+zip").unwrap();
+
+            zip.start_file("META-INF/container.xml", stored).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/content.opf", stored).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Encrypted Chapter Test</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#,
+            )
+            .unwrap();
+
+            zip.start_file("OEBPS/ch1.xhtml", stored).unwrap();
+            zip.write_all(
+                b"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>Secret</body></html>",
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+        let mut bytes = buf.into_inner();
+
+        if encrypt_chapter_entry {
+            let target = b"OEBPS/ch1.xhtml";
+            let mut patched_local = false;
+            let mut patched_central = false;
+            let mut pos = 0usize;
+            while pos + 4 <= bytes.len() {
+                if &bytes[pos..pos + 4] == b"PK\x03\x04" && pos + 30 <= bytes.len() {
+                    let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+                    if pos + 30 + name_len <= bytes.len()
+                        && &bytes[pos + 30..pos + 30 + name_len] == target
+                    {
+                        bytes[pos + 6] |= 0x01;
+                        patched_local = true;
+                    }
+                } else if &bytes[pos..pos + 4] == b"PK\x01\x02" && pos + 46 <= bytes.len() {
+                    let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+                    if pos + 46 + name_len <= bytes.len()
+                        && &bytes[pos + 46..pos + 46 + name_len] == target
+                    {
+                        bytes[pos + 8] |= 0x01;
+                        patched_central = true;
+                    }
+                }
+                pos += 1;
+            }
+            assert!(
+                patched_local && patched_central,
+                "failed to set ZIP encryption flag on OEBPS/ch1.xhtml"
+            );
+        }
+
+        bytes
+    }
+
+    #[test]
+    fn epub_with_zip_encrypted_chapter_preserves_encrypted_inaccessible_readiness() {
+        let bytes = build_synthetic_epub(true);
+        let report =
+            crate::inspect_bytes(&bytes, "book.epub", &crate::ByteInspectOptions::default());
+
+        assert_eq!(report.metadata.status, OperationStatus::Complete);
+        assert_eq!(report.metadata.format.extension, "epub");
+        assert_eq!(
+            report.metadata.encryption,
+            EncryptionStatus::EncryptedInaccessible
+        );
+        assert!(
+            report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "encrypted_document"),
+            "expected encrypted_document diagnostic for ZIP-encrypted EPUB chapter"
+        );
+
+        let v3 = report.to_v3(false);
+        assert_eq!(v3.readiness.encrypted, "locked");
+    }
+
+    #[test]
+    fn epub_without_encrypted_entries_reports_not_encrypted() {
+        let bytes = build_synthetic_epub(false);
+        let report =
+            crate::inspect_bytes(&bytes, "book.epub", &crate::ByteInspectOptions::default());
+
+        assert_eq!(report.metadata.status, OperationStatus::Complete);
+        assert_eq!(report.metadata.format.extension, "epub");
+        assert_eq!(report.metadata.encryption, EncryptionStatus::NotEncrypted);
+        assert!(
+            !report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "encrypted_document"),
+            "plain EPUB must not emit encrypted_document diagnostic"
+        );
+
+        let v3 = report.to_v3(false);
+        assert_eq!(v3.readiness.encrypted, "none");
+    }
+
+    fn build_synthetic_xlsb(encrypt_sheet_entry: bool) -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        // Minimal valid BIFF12 `xl/workbook.bin` with one BrtBundleSh (0x009C) record for "Sheet1".
+        let mut workbook_bin = Vec::new();
+        // Record ID 0x009C encoded as 2-byte BIFF12 varint: low 7 bits | 0x80, high 7 bits.
+        workbook_bin.push((0x009Cu16 & 0x7F) as u8 | 0x80);
+        workbook_bin.push((0x009Cu16 >> 7) as u8);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes()); // hsState = visible
+        payload.extend_from_slice(&1u32.to_le_bytes()); // iTabID
+        payload.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // strRelID = null
+        let sheet_name = "Sheet1";
+        payload.extend_from_slice(&(sheet_name.len() as u32).to_le_bytes());
+        for ch in sheet_name.encode_utf16() {
+            payload.extend_from_slice(&ch.to_le_bytes());
+        }
+        // Payload length (< 128 -> single byte).
+        workbook_bin.push(payload.len() as u8);
+        workbook_bin.extend_from_slice(&payload);
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let stored =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+            zip.start_file("[Content_Types].xml", stored).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Override PartName="/xl/workbook.bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/>
+</Types>"#,
+            )
+            .unwrap();
+
+            zip.start_file("_rels/.rels", stored).unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.bin"/>
+</Relationships>"#,
+            )
+            .unwrap();
+
+            zip.start_file("xl/workbook.bin", stored).unwrap();
+            zip.write_all(&workbook_bin).unwrap();
+
+            zip.start_file("xl/worksheets/sheet1.bin", stored).unwrap();
+            zip.write_all(b"sheet1-data").unwrap();
+
+            zip.finish().unwrap();
+        }
+        let mut bytes = buf.into_inner();
+
+        if encrypt_sheet_entry {
+            let target = b"xl/worksheets/sheet1.bin";
+            let mut patched_local = false;
+            let mut patched_central = false;
+            let mut pos = 0usize;
+            while pos + 4 <= bytes.len() {
+                if &bytes[pos..pos + 4] == b"PK\x03\x04" && pos + 30 <= bytes.len() {
+                    let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+                    if pos + 30 + name_len <= bytes.len()
+                        && &bytes[pos + 30..pos + 30 + name_len] == target
+                    {
+                        bytes[pos + 6] |= 0x01;
+                        patched_local = true;
+                    }
+                } else if &bytes[pos..pos + 4] == b"PK\x01\x02" && pos + 46 <= bytes.len() {
+                    let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+                    if pos + 46 + name_len <= bytes.len()
+                        && &bytes[pos + 46..pos + 46 + name_len] == target
+                    {
+                        bytes[pos + 8] |= 0x01;
+                        patched_central = true;
+                    }
+                }
+                pos += 1;
+            }
+            assert!(
+                patched_local && patched_central,
+                "failed to set ZIP encryption flag on xl/worksheets/sheet1.bin"
+            );
+        }
+
+        bytes
+    }
+
+    #[test]
+    fn xlsb_with_zip_encrypted_member_preserves_encrypted_inaccessible_readiness() {
+        let bytes = build_synthetic_xlsb(true);
+        let report =
+            crate::inspect_bytes(&bytes, "book.xlsb", &crate::ByteInspectOptions::default());
+
+        assert_eq!(report.metadata.status, OperationStatus::Complete);
+        assert_eq!(report.metadata.format.extension, "xlsb");
+        assert_eq!(
+            report.metadata.encryption,
+            EncryptionStatus::EncryptedInaccessible
+        );
+        assert!(
+            report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "encrypted_document"),
+            "expected encrypted_document diagnostic for ZIP-encrypted XLSB member"
+        );
+
+        let v3 = report.to_v3(false);
+        assert_eq!(v3.readiness.encrypted, "locked");
+    }
+
+    #[test]
+    fn xlsb_without_encrypted_entries_reports_not_encrypted() {
+        let bytes = build_synthetic_xlsb(false);
+        let report =
+            crate::inspect_bytes(&bytes, "book.xlsb", &crate::ByteInspectOptions::default());
+
+        assert_eq!(report.metadata.status, OperationStatus::Complete);
+        assert_eq!(report.metadata.format.extension, "xlsb");
+        assert_eq!(report.metadata.encryption, EncryptionStatus::NotEncrypted);
+        assert!(
+            !report
+                .metadata
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "encrypted_document"),
+            "clear XLSB must not emit encrypted_document diagnostic"
+        );
+
+        let v3 = report.to_v3(false);
+        assert_eq!(v3.readiness.encrypted, "none");
     }
 }

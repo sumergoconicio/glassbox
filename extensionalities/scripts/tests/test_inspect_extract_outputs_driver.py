@@ -420,7 +420,7 @@ class DocsOnlyValidatorTests(SandboxTestCase):
         (root / "docs").mkdir(parents=True, exist_ok=True)
         (root / "crates").mkdir(parents=True, exist_ok=True)
         (root / "fixtures").mkdir(parents=True, exist_ok=True)
-        types_table = "\n".join(f"| `{fmt}` | sample |" for fmt in driver.ALL_23_FORMAT_TYPES)
+        types_table = "\n".join(f"| `{fmt}` | sample |" for fmt in driver.ALL_25_FORMAT_TYPES)
         (root / "README.md").write_text(
             "# Glassbox\n\nSee [Inspect guide](docs/inspect.md) and [Extract guide](docs/extract.md#markers).\n"
             "```markdown\n[ignored broken link](docs/does-not-exist.md)\n```\n",

@@ -91,6 +91,7 @@ fn metadata_fixture() -> DocumentMetadata {
             stage: "native-object-walk".to_owned(),
             source: FactSource::NativeStructure,
         }],
+        ..DocumentMetadata::default()
     }
 }
 

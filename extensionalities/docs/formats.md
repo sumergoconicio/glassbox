@@ -12,11 +12,11 @@ container_id: "01M8A8KCH8CGBADTAZR9N6G7K9"
 
 Glassbox identifies files from bounded header probes and their filename suffix.
 Format identification never implies extraction support.
-This page lists the 24 canonical format types, per-format behavior, and fixed safety caps.
+This page lists the 25 canonical format types, per-format behavior, and fixed safety caps.
 
 ## Canonical `format.type` families
 
-Schema v3 classifies every file into one of 24 lowercase `format.type` identifiers.
+Schema v3 classifies every file into one of 25 lowercase `format.type` identifiers.
 Conclusive byte detection overrides the filename suffix.
 Tier A magic probes match these signatures without reading weight or batch payloads:
 
@@ -32,12 +32,12 @@ When byte detection is inconclusive, the longest known suffix decides (`tar.gz`,
 Unknown or missing suffixes map to `other`.
 
 - `pdf` (`pdf`)
-- `office_docs` (`doc`, `docx`, `docm`, `dotx`, `dotm`, `odt`, `ott`, `rtf`, `pages`)
+- `office_docs` (`doc`, `dot`, `docx`, `docm`, `dotx`, `dotm`, `odt`, `ott`, `rtf`, `pages`, `wpd`, `wp`, `wp5`, `wp6`)
 - `presentations` (`ppt`, `pptx`, `pptm`, `ppsx`, `ppsm`, `pps`, `pot`, `potx`, `potm`, `odp`, `otp`, `key`)
-- `spreadsheets` (`xls`, `xlsx`, `xlsm`, `xlsb`, `ods`, `numbers`)
-- `text` (`txt`, `md`, `rst`, `tex`)
+- `spreadsheets` (`xls`, `xlt`, `xla`, `xlsx`, `xlsm`, `xlsb`, `xltx`, `xltm`, `xlam`, `ods`, `ots`, `numbers`, `dbf`)
+- `text` (`txt`, `md`, `markdown`, `commonmark`, `rst`, `tex`, `org`, `adoc`, `asciidoc`, `dj`, `djot`, `mdx`, `qmd`, `rmd`, `doctags`)
 - `tabular_data` (`csv`, `tsv`, `parquet`, `arrow`, `feather`, `arrows`, `ipc`)
-- `structured_data` (`json`, `jsonl`, `ndjson`, `xml`, `yaml`, `yml`, `toml`)
+- `structured_data` (`json`, `jsonl`, `ndjson`, `xml`, `opml`, `yaml`, `yml`, `toml`)
 - `images` (`jpg`, `jpeg`, `png`, `gif`, `webp`, `heic`, `avif`, `tif`, `tiff`, `bmp`)
 - `vector_graphics` (`svg`, `eps`)
 - `ebooks` (`epub`, `mobi`, `azw`, `azw3`, `prc`, `djvu`, `djv`)
@@ -46,14 +46,15 @@ Unknown or missing suffixes map to `other`.
 - `video` (`mp4`, `mkv`, `mov`, `avi`, `webm`, `m4v`, `mpeg`)
 - `archives` (`tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst`, `zip`, `rar`, `7z`, `tar`, `gz`, `bz2`, `xz`, `zst`)
 - `source_code` (`py`, `go`, `js`, `ts`, `jsx`, `tsx`, `java`, `c`, `cpp`, `rs`, `sh`, `sql`)
-- `web` (`html`, `htm`, `css`, `mhtml`)
+- `web` (`html`, `htm`, `xhtml`, `xht`, `css`, `mhtml`)
 - `databases` (`sqlite`, `sqlite3`, `db`, `mdb`, `accdb`)
 - `personal_info` (`eml`, `msg`, `mbox`, `ics`, `vcf`)
 - `subtitles` (`srt`, `vtt`, `ass`)
 - `fonts` (`ttf`, `otf`, `woff`, `woff2`)
-- `3d_cad` (`stl`, `obj`, `gltf`, `glb`, `step`, `stp`, `dwg`, `dxf`)
+- `3d_cad` (`stl`, `obj`, `gltf`, `glb`, `step`, `stp`, `dwg`, `dxf`, `ifc`, `igs`, `iges`)
 - `applications` (`exe`, `msi`, `apk`, `deb`, `rpm`, `appimage`)
 - `ai_models` (`safetensors`, `gguf`, `onnx`)
+- `geospatial` (`shp`, `shz`, `geojson`, `kml`, `kmz`, `gpx`, `gml`, `gpkg`, `gpkx`)
 - `other` (unmapped or missing suffix)
 
 `format.extension` keeps the literal normalized lowercase suffix without a leading dot, and is omitted when absent.
@@ -64,18 +65,26 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 
 | Input | Inspection | Extraction | Native unit | Boundaries |
 | --- | --- | --- | --- | --- |
-| PDF | Pure-Rust structural inspection (`lopdf 0.42.0`, zero PDFium): verified effective version (`structure.pdf.version` when established), pages, geometry, `/UserUnit`, allowlisted `/Info`, security; validates `/PageLabels` (`pdf_page_labels_malformed` warning on malformed, cyclic, oversized `> 64`-char, or ambiguous trees, without emitting per-page label strings); leaves unsubstantiated `text_layer`/`ocr` as `unknown` | Yes (pure-Rust `pdf-inspector 1.14.2`, zero PDFium or OCR) | Physical page (`<page>` with verified `/PageLabels` on `extract` units/markers, `origin="native"`, verified `blank` or `ocr_needed` slots) | 256 MiB native (`64 MiB` browser default / `256 MiB` override); `4,096` pages; depth `64`; `100,000` xref objects; `16 MiB` single / `64 MiB` total `/ObjStm`; `256 MiB` native / `128 MiB` `wasm32` structural and text-bearing decoded-stream preflight (verified raster-only `/Subtype /Image` XObjects exempt); unified GFM retention bounds (depth `32`, `100,000` events, `64 MiB` bytes -> closed markup, `omitted: "safety_limit"`, `partial`); safe link allowlist (`http://`, `https://`, `mailto:`, `#fragment`). Use `glassbox parse` for OCR and `glassbox screenshot` for rendering |
-| Raster images | Image count, header-first pixel dimensions via 14 pure-Rust `image` codecs | Not supported in `extract` (`status: "unsupported"`, `needs_ocr`, exit 2) | One image unit | `16 MiB` single-range cap across native and byte/browser transports; `16,384 x 16,384` px dimension cap; 128 MiB decode allocation. Use native `glassbox parse` for OCR |
+| PDF | Pure-Rust structural inspection (`lopdf 0.42.0`, zero PDFium): verified effective version (`structure.pdf.version` when established), pages, geometry, `/UserUnit`, allowlisted `/Info` + XMP `/Metadata` fallback, security (`encryption`, `/JavaScript`, `/OpenAction`), `/AcroForm`/`/XFA`/signature/outline/annotation-subtype counts, tagged-PDF detection, `/EmbeddedFiles` attachment names; validates `/PageLabels` (`pdf_page_labels_malformed` warning on malformed, cyclic, oversized `> 64`-char, or ambiguous trees, without emitting per-page label strings); leaves unsubstantiated `text_layer`/`ocr` as `unknown` | Yes (pure-Rust `pdf-inspector 1.14.2`, zero PDFium or OCR; detects unmapped/broken-`/ToUnicode` glyph corruption via `pdf_unmapped_glyphs` warning or `ocr_needed`) | Physical page (`<page>` with verified `/PageLabels` on `extract` units/markers, `origin="native"`, verified `blank` or `ocr_needed` slots) | 256 MiB native (`64 MiB` browser default / `256 MiB` override); `4,096` pages; depth `64`; `100,000` xref objects; `16 MiB` single / `64 MiB` total `/ObjStm`; `256 MiB` native / `128 MiB` `wasm32` structural and text-bearing decoded-stream preflight (verified raster-only `/Subtype /Image` XObjects exempt); unified GFM retention bounds (depth `32`, `100,000` events, `64 MiB` bytes -> closed markup, `omitted: "safety_limit"`, `partial`); safe link allowlist (`http://`, `https://`, `mailto:`, `#fragment`). Use `glassbox parse` for OCR and `glassbox screenshot` for rendering |
+| Raster images | Image count, header-first pixel dimensions via 14 pure-Rust `image` codecs, allowlisted EXIF/XMP tags (`nom-exif`), and OGC GeoTIFF 1.1 IFD georeferencing (`structure.geospatial` EPSG, CRS, pixel scale, bounds on `.tif`/`.tiff`) | Not supported in `extract` (`status: "unsupported"`, `needs_ocr`, exit 2) | One image unit | `16 MiB` single-range cap across native and byte/browser transports; `16,384 x 16,384` px dimension cap; 128 MiB decode allocation. Use native `glassbox parse` for OCR |
 | Plain text, Markdown, source code | Exact line count (within 16 MiB window) | Yes | Logical line | UTF-8 only; `16 MiB` single-range read window across native and byte/browser paths; 65,536 emitted units |
 | DOCX, DOCM, DOTX, DOTM | `[Content_Types].xml` check, properties, counts | Yes (offline, zero LibreOffice) | Top-level paragraph, table (`<table>`), or explicit `<w:br w:type="page"/>` (`<page-break>`) | 4,096-unit cap; 65,536 chars/unit; splits mid-paragraph explicit breaks; ignores `<w:lastRenderedPageBreak/>` soft breaks; counts tables and breaks independently |
 | ODT, OTT | ODF `mimetype` check, properties, counts | Yes (offline, zero LibreOffice) | Top-level paragraph or table (`<table>`) | 4,096-unit cap; 65,536 chars/unit; counts tables independently; no page-break inference |
-| DOC, RTF | OLE2 stream or `{\rtf` signature check, encryption check | Yes (offline, zero LibreOffice) | Logical top-level block or data table (`<table>`) | Independent one-based data table counters; 65,536 chars/unit |
+| DOC, DOT, RTF | OLE2 stream or `{\rtf` signature check, encryption check | Yes (offline, zero LibreOffice) | Logical top-level block or data table (`<table>`) | Independent one-based data table counters; 65,536 chars/unit |
+| WordPerfect (`wpd`, `wp`, `wp5`, `wp6`) | Pure-Rust `\xFFWPC` or OLE2 `PerfectOffice_MAIN` prefix header and encryption check | Identification only (`readiness.extractable: "identification_only"`) | None | 64 KiB header/OLE2 prefix check; zero prose extraction; encrypted or legacy files fail closed on inspection without decoding body text |
+| Markup (`org`, `adoc`, `asciidoc`, `dj`, `djot`, `rst`, `mdx`, `qmd`, `rmd`, `commonmark`, `markdown`, `doctags`) | Frontmatter/header properties and line counts (zero body prose) | Yes (pure-Rust GFM Markdown via `org`, `jotdown`, and upgraded RST/AsciiDoc parsers, WASM-safe) | Logical Markdown block (`DocumentBlock`) | 16 MiB window; 4,096 units; 65,536 chars/unit; safe link allowlist |
+| OPML (`opml`) | `<opml>` `<head>` properties and `<outline>` counts (zero outline prose) | Yes (pure-Rust hierarchical GFM bullets, WASM-safe) | Top-level outline block (`DocumentBlock`) | 16 MiB window; 200,000 XML events; depth 32; safe link allowlist |
+| Web (`html`, `htm`, `xhtml`, `xht`, `mhtml`) | `<head>` metadata (`<title>`, `<meta>`, `lang`) and structural block/table counts (zero body prose) | Yes (pure-Rust HTML5 via `html-to-markdown-rs` / `html5ever` and `mail-parser` MHTML, WASM-safe) | Logical Markdown block (`DocumentBlock`) | 16 MiB window; strips `<script>`, `<style>`, comments, and unsafe links |
+| Email (`eml`, `msg`) | RFC 5322 MIME headers (`mail-parser`) or OLE2 MAPI properties + attachment filenames (zero body prose) | Yes (pure-Rust `mail-parser` EML and Xberg-ported OLE2 MSG with FAT-sector padding, MS-OXRTFCP LZFu RTF decompression, Windows codepages, FILETIME dates, and nested `.msg` attachments, WASM-safe) | Logical Markdown block (`DocumentBlock`) | 16 MiB window; 16 MIME nesting levels; 128 MIME parts; 256 MSG attachments; nested `.msg` depth cap 8; non-MSG attachments listed without auto-extraction |
 | PPTX, PPTM, PPSX, PPSM, POTX, POTM | `[Content_Types].xml` check, slides, properties, counts | Yes (offline, zero LibreOffice) | Slide (`<slide>`) | Source slide order; speaker notes attached to owning slide; skipped or unreadable slides leave ordinal holes; 65,536 chars/slide |
 | ODP, OTP | ODF `mimetype` check, slides, properties | Yes (offline, zero LibreOffice) | Slide (`<slide>`) | Source slide order; speaker notes attached to owning slide; skipped slides leave ordinal holes |
 | PPT, PPS, POT | OLE2 compound stream check, encryption check | Yes (offline, zero LibreOffice) | Single `document` unit (no `<slide>` markers) | Bare `--pages N` saturates at 1 (exit 0); explicit ranges above 1 fail with exit 1 (`unsupported_binary_deck_selection`) |
 | XLSX, XLSM, ODS | Streaming sheet visibility, dimensions, headers, and `structure.shape` (`multi_table`) | Bounded preview (native reader) | Worksheet (`<sheet name="...">` + GFM table) | Bounded native readers: 200,000 XML nodes, 262,144 cells, 64 MiB XML stream, 16,384 columns, 4,096 sheets; preview capped at 6 non-empty rows x 256 columns |
 | XLS, XLSB | BIFF8 `BoundSheet8` / XLSB `BrtBundleSh` directory metadata (names, visibility, type) and encryption check | Bounded preview (offline, zero LibreOffice) | Worksheet (`<sheet name="...">` + GFM table) | Monotonic case-insensitive directory pairing; single-entry-only direct bind; legacy `MultiTable` shape deferred; preview capped at 6 non-empty rows x 256 columns |
-| XLTX, XLTM, OTS | Identified as unsupported spreadsheet templates | Not supported (`readiness.extractable: "unsupported"`) | None | Out of scope; `inspect` and `extract` exit 2 (`status: "unsupported"`) |
+| XLTX, XLTM, XLAM, OTS | Identified as unsupported spreadsheet templates/add-ins with worksheet names (zero cell values) | Not supported (`readiness.extractable: "unsupported"`) | Worksheet | Out of scope; `inspect` and `extract` exit 2 (`status: "unsupported"`) |
+| XLT, XLA, DBF | BIFF8 `BoundSheet8` directory metadata (`.xlt`/`.xla`) or dBASE header + column descriptors (`.dbf`, zero row reads) | Identification only (`readiness.extractable: "identification_only"`) | Worksheet / Record / Column | Bounded header/field inspection; 4,096 fields for `.dbf` |
+| Geospatial (`shp`, `shz`, `geojson`, `kml`, `kmz`, `gpx`, `gml`, `gpkg`, `gpkx`) | Bounded header/schema/feature-count inspection plus Shapefile bounding box, `.prj` WKT/WKT2 CRS/EPSG in `.shz`, and GeoTIFF 1.1 georeferencing on `.tif`/`.tiff` (zero geometry vertex prose) | Identification only (`readiness.extractable: "identification_only"`) | Record / XmlElement / Table | 100 B SHP header + 4,096 seeks; 16 MiB XML/GeoJSON cap; read-only GeoPackage `sqlite_schema` |
+| CAD (`ifc`, `step`, `stp`, `igs`, `iges`, `dxf`) | Bounded ISO-10303-21 header, 80-column IGES section, or ASCII/Binary DXF header inspection | Identification only (`readiness.extractable: "identification_only"`) | Record | 64 KiB STEP/IFC header; 16 MiB entity scan window; zero geometry coordinate values |
 | EPUB | Spine, manifest, OPF properties | Yes (offline, zero LibreOffice) | Spine item (`<chapter number="..." href="...">`) | 4,096 manifest and spine entries; XHTML parts only; preserves original spine ordinal and `href` through omissions and recovery |
 | MOBI, AZW, AZW3, PRC | Headers, EXTH properties | Yes | Decoded text record | Uncompressed or PalmDOC only; 64 KiB/record; 32 MiB expanded |
 | CSV, TSV | Streaming 256 MiB scan with headers, canonical column types, and byte telemetry | Preview only | Dataset row (`<sheet>` + GFM table) | 256 MiB inspect scan; 16,384 columns; 1 MiB header; 1 MiB extract preview |
@@ -84,9 +93,10 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 | XML | Element paths, namespaces, and `structure.shape` tree with `@attr` keys | Preview only | Dataset preview | 16 MiB input; 200,000 elements; depth 128; 16,384 AST nodes; 1 MiB path budget |
 | YAML, YML | Streaming 256 MiB YAML 1.2 `tree` or `multi_doc` shape and scalar counts | Identification only | Document | 256 MiB scan; 1,024 anchors; 4,096 alias expansions; 64 multi-docs; depth 64 |
 | TOML | Bounded `tree` shape and scalar counts | Identification only | None | 16 MiB UTF-8 slice cap; depth 64; 16,384 AST nodes; 1 MiB key budget |
-| ZIP, CBZ | Central-directory-only entry names and counts; CBZ image count | Identification only | Archive entry | Zero per-entry local-header seeks; `"central-directory-declared"` provenance; local headers verified on member read; 4,096 entries; 16 MiB/entry; 256 MiB total |
+| ZIP, CBZ, TAR, TAR.GZ, GZ, 7z | Central-directory / header entry listing, uncompressed byte totals, and unsafe path-traversal detection (`structure.archive.unsafe_paths` + `archive_unsafe_entry_paths` warning); CBZ image count | Identification only | Archive entry | Zero per-entry local-header seeks on ZIP; 4,096 entries; 64 MiB GZIP scan; 256 MiB declared cap |
+| Subtitles (`vtt`, `srt`) | Cue count (`time_intervals`), track duration (`structure.audio.duration_ms`), and optional WebVTT title (zero cue text in `inspect`) | Yes (pure-Rust timestamped `TimeInterval` units emitting `<time>` markers, WASM-safe) | Time interval (`<time>`) | 16 MiB window; 65,536 cues; strips `NOTE`/`STYLE`/`REGION` blocks and cue HTML tags |
 | RAR, CBR | Header listing only | Not supported | None | No decompression; 16384 headers |
-| Apple iWork (Pages, Numbers, Key) | Embedded previews; prefers eligible embedded raster thumbnails (`QuickLook/Thumbnail.jpg`, `preview.jpg`) | Preview only (text or pure-Rust PDF preview text within bounds; image-only returns `unsupported`, `needs_ocr`, exit 2) | Derived preview (outer PDF fields omitted) | No complete native decoder; `QuickLook/Preview.pdf` as sole thumbnail source returns `pdf_thumbnail_unsupported` (`partial`, exit 2, destination untouched) |
+| Apple iWork (Pages, Numbers, Key) | Native `.iwa` package marker detection plus embedded QuickLook preview metadata | Yes (Xberg-ported pure-Rust `.iwa` Snappy+Protobuf + full Numbers `TST.Tile` v1–v5 decoder; Pages & Keynote in full; Numbers 6x256 Markdown preview or full RFC 4180 export via `--format csv`; QuickLook fallback for preview-only packages) | Paragraph (`.pages`), Slide (`.key`), Worksheet preview (`.numbers`), or Derived preview fallback | 16 MiB per `.iwa` / 64 MiB total expansion; 512 members; 4,096 units; 1,048,576 cell cap; Markdown/JSON preview capped at 6 rows x 256 columns (`origin: "derived_preview"`); `--format csv` exports full sheets |
 | DjVu (`djvu`, `djv`) | Identification | Identification only | None | No text, image, OCR, or page-count extraction |
 | Parquet | Thrift footer schema, row count, row-group count, and `structure.shape` table | Identification only | Dataset row | 4 MiB footer seek cap; encrypted `PARE` footers rejected; extraction deferred |
 | Apache Arrow IPC File (`arrow`, `feather` v2, `ipc`, `ARROW1\0\0`) | FlatBuffers `Footer` schema, `structure.shape` table, exact `record_batches`, and exact `rows` for `0..=5` batches within budget | Identification only | Record batch, Dataset row | 4 MiB + 18 B framing cap; 8 seeks; `> 5` batches or post-footer scan cap omit `rows` (`partial`, `shape_scan_cap_exceeded`); oversized footer returns `metadata_cap_exceeded` and `failed` (exit 1); zero payload reads in detection/parsing |
@@ -96,7 +106,7 @@ Valid aliases within the same family (such as `.jpg`/`.jpeg` or `.azw3`/MOBI) do
 | Safetensors (`safetensors`) | Streaming RFC 8259 JSON tensor directory, 22 wire dtypes, packed-quant checks, and `structure.model` | Identification only | Tensor, Model shard | 32 MiB header; 24 MiB retained budget; 262,144 tensors; 1,024 `__metadata__` entries; zero payload reads in detection/parsing |
 | ONNX (`onnx`) | Protobuf `ModelProto` opsets, nodes, initializers, I/O descriptors, `MatMulNBits` logical `K * N`, `external_data`, and `structure.model` | Identification only | Tensor, Model shard | 16 MiB metadata; 16,384 seeks; depth 16; subgraph depth 4; 500,000 elements; seek-only payloads in detection/parsing |
 | SQLite | Read-only `O_RDONLY` page-1 `sqlite_schema` tables, views, and DDL columns | Identification only | Table | 16 MiB read cap; 256 pages; `rows` omitted; zero WAL/SHM sidecars; non-SQLite `.db` unsupported |
-| Audio (`mp3`, `m4a`, `aac`, `flac`, `wav`, `ogg`, `opus`, `aiff`) | Metadata-only identification | Opt-in (`--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) | Requires FFmpeg; `--asr` needs an ASR backend; `--extract-audio` requires `--output-dir` |
+| Audio (`mp3`, `m4a`, `aac`, `flac`, `wav`, `ogg`, `opus`, `aiff`) | Pure-Rust metadata-only inspection via `lofty` (zero FFmpeg): tags (title, artist, year, language) plus `structure.audio` (container, duration, sample rate, channels, bitrate) | Opt-in (`--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) | Requires FFmpeg for extract; `--asr` needs an ASR backend; `--extract-audio` requires `--output-dir` |
 | Video (`mp4`, `mkv`, `mov`, `avi`, `webm`, `m4v`, `mpeg`) | Metadata-only identification | Opt-in (`--imagegrid`, `--asr`, `--extract-audio`) via FFmpeg | Time interval (`<time>`) for `--asr` | `--imagegrid` requires motion video and `-o` or `--output-dir` (250-tile custom cap); `--asr` and `--extract-audio` require an audio track |
 | Other formats | Identification | Not supported | None | Report marks `status: "unsupported"` |
 
@@ -111,12 +121,12 @@ Plain text reads stop at a 16 MiB window and cut cleanly on whole UTF-8 lines.
 A file past 16 MiB reports partial availability rather than a fabricated total.
 One extraction emits at most 65,536 selected units; withheld units are disclosed as truncated coverage.
 
-## Dataset and workbook outputs stay previews
+## Dataset and workbook outputs: previews versus `--format csv`
 
-CSV, TSV, JSON, XML, workbooks (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`), and iWork outputs are bounded previews.
-No flag converts them into full exports.
+CSV, TSV, JSON, XML, and workbooks (`.xlsx`, `.xlsm`, `.ods`, `.xls`, `.xlsb`, `.numbers`) stay bounded previews under `--format markdown`, `--format text`, and `--format json`.
+Pass `--format csv` to export full RFC 4180 CSV tables from `.numbers`, `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`, and `.tsv` (bounded by reader memory and cell safety caps, honoring `--pages` sheet selection, and writing one `.csv` file per sheet under `--output-dir`).
 
-All five workbook formats enforce the same preview ceiling:
+All six workbook formats enforce the same Markdown/JSON preview ceiling:
 
 - At most **6 non-empty rows** per worksheet (1 header row plus up to 5 data rows).
 - At most **256 columns** per row.
@@ -165,7 +175,7 @@ Unknown formats report `file`, `format`, and hashing facts with `readiness.extra
 Fatal input, hashing, detection, or parser errors report `status: "failed"` and exit 1.
 
 Identification-only formats report `readiness.extractable: "identification_only"`.
-This group covers generic ZIP, CBZ, Parquet, Arrow IPC, Feather v1, GGUF, Safetensors, ONNX, SQLite, JSONL, NDJSON, YAML, and TOML.
+This group covers generic ZIP, CBZ, Parquet, Arrow IPC, Feather v1, GGUF, Safetensors, ONNX, SQLite, JSONL, NDJSON, YAML, TOML, WordPerfect (`.wpd`, `.wp`, `.wp5`, `.wp6`), geospatial formats (`.shp`, `.shz`, `.geojson`, `.kml`, `.kmz`, `.gpx`, `.gml`, `.gpkg`, `.gpkx`), CAD formats (`.ifc`, `.step`, `.stp`, `.igs`, `.iges`, `.dxf`), and legacy spreadsheet variants (`.xlt`, `.xla`, `.dbf`).
 Exit codes follow final operation status: `complete` exits 0, `partial` or `unsupported` exits 2, and `failed` exits 1.
 Metadata readers or finalization can set `partial` status.
 Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
