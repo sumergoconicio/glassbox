@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -573,6 +574,107 @@ class TreeTests(unittest.TestCase):
             self.assertNotIsInstance(ctx.exception, sync.NotFoundError)
 
 
+    def _make_anydoc_mirror(self, *, lib_body=b"pub fn v2() {}\n", license_body=b"MIT License\n"):
+        mirror = Path(tempfile.mkdtemp(prefix="test-anydoc-mirror-", dir=TARGET))
+        self.addCleanup(shutil.rmtree, mirror, ignore_errors=True)
+        subprocess.run(["git", "init", "--quiet", str(mirror)], check=True)
+        (mirror / "src").mkdir()
+        (mirror / "tests").mkdir()
+        (mirror / "Cargo.toml").write_bytes(b'[package]\nname = "anydoc"\nversion = "0.2.6"\n')
+        (mirror / "LICENSE").write_bytes(license_body)
+        (mirror / "README.md").write_bytes(b"# anydoc\n")
+        (mirror / "src" / "lib.rs").write_bytes(lib_body)
+        (mirror / "tests" / "ignored.rs").write_bytes(b"// ignored\n")
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        }
+        subprocess.run(["git", "-C", str(mirror), "add", "-A"], check=True, env=env)
+        subprocess.run(["git", "-C", str(mirror), "commit", "--quiet", "-m", "anydoc"], check=True, env=env)
+        sha = sync.oid(mirror, "HEAD")
+        return mirror, sha
+
+    def test_plan_updates_anydoc_and_receipt_while_preserving_other_protected_entries(self):
+        mirror, anydoc_sha = self._make_anydoc_mirror()
+        result = sync.plan(self.root, self.base, self.base, anydoc_mirror=mirror, anydoc_commit="HEAD")
+        self.assertTrue(result["changed"])
+        self.assertFalse(result["liteparse_changed"])
+        self.assertTrue(result["anydoc_changed"])
+        self.assertEqual(result["anydoc_commit"], anydoc_sha)
+        self.assertEqual(result["parents"], [self.base])
+
+        # Protected non-anydoc entries remain byte-identical.
+        self.assertEqual(
+            sync.oid(self.root, f"{result['tree']}:extensionalities/Cargo.toml"),
+            sync.oid(self.root, f"{self.base}:extensionalities/Cargo.toml"),
+        )
+        self.assertEqual(
+            sync.oid(self.root, f"{result['tree']}:.github/workflows"),
+            sync.oid(self.root, f"{self.base}:.github/workflows"),
+        )
+        # Updated anydoc files and receipt are written; non-core tests/ are excluded.
+        entries = sync.tree_entries(self.root, result["tree"])
+        self.assertNotIn(b"firecrawl/anydoc/tests/ignored.rs", entries)
+        self.assertEqual(
+            sync.git(self.root, "show", result["tree"] + ":firecrawl/anydoc/src/lib.rs"),
+            b"pub fn v2() {}\n",
+        )
+        receipt = json.loads(
+            sync.git(self.root, "show", result["tree"] + ":extensionalities/UPSTREAM.json")
+        )
+        self.assertEqual(receipt["upstream"]["repository"], "firecrawl/anydoc")
+        self.assertEqual(receipt["upstream"]["commit"], anydoc_sha)
+        self.assertIn("firecrawl/anydoc/src/lib.rs", receipt["files"])
+
+    def test_plan_rejects_non_mit_anydoc_license(self):
+        mirror, _ = self._make_anydoc_mirror(license_body=b"GNU AGPL v3\n")
+        with self.assertRaisesRegex(sync.SyncError, "MIT License"):
+            sync.plan(self.root, self.base, self.base, anydoc_mirror=mirror, anydoc_commit="HEAD")
+
+    def test_automate_supersedes_stale_open_sync_pr(self):
+        upstream = self.upstream()
+        candidate = sync.plan(self.root, self.base, upstream)
+        calls = []
+
+        def api(repository, path="", payload=None, method="GET", paginate=False):
+            calls.append((path, payload, method))
+            if path == "branches/main/protection":
+                return protection()
+            if path == "":
+                return {"default_branch": "main", "allow_merge_commit": True}
+            if path.startswith("pulls?"):
+                return [[{
+                    "number": 10,
+                    "html_url": "https://github.com/example/repository/pull/10",
+                    "head": {"ref": "automation/upstream-sync/oldoldoldold-basebasebase"},
+                }]]
+            if path == "branches/main":
+                return {"commit": {"sha": self.base}}
+            if path.startswith("git/ref/"):
+                raise sync.NotFoundError(f"GitHub resource not found (GET {path})")
+            if path == "git/trees":
+                return {"sha": candidate["tree"]}
+            if path == "git/commits":
+                return {"sha": "e" * 40}
+            if path == "pulls":
+                return {"number": 21, "html_url": "https://github.com/example/repository/pull/21"}
+            return {}
+
+        with patch.dict(os.environ, {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REPOSITORY": sync.REPOSITORY,
+            "GH_TOKEN": "synthetic-test-credential",
+        }), patch.object(sync, "api", side_effect=api), patch.object(sync, "merge_when_green") as merge:
+            sync.automate(self.root, self.base, upstream)
+            merge.assert_called_once()
+
+        self.assertIn(("issues/10/comments", {"body": f"Superseded by upstream sync branch `automation/upstream-sync/{candidate['upstream'][:12]}-{candidate['base'][:12]}`."}, "POST"), calls)
+        self.assertIn(("pulls/10", {"state": "closed"}, "PATCH"), calls)
+
+
 class GateTests(unittest.TestCase):
     def test_real_workflow_gate_accepts_only_the_two_valid_job_combinations(self):
         source = (ci.ROOT / ".github/workflows/glassbox-ci.yml").read_text(encoding="utf-8")
@@ -782,9 +884,16 @@ class GateTests(unittest.TestCase):
         self.assertFalse(sync.all_green([]))
         self.assertFalse(sync.all_green([{"name": "other", "state": "SUCCESS"}]))
         self.assertTrue(sync.all_green(green()))
+        self.assertTrue(sync.all_green(green() + [
+            {"name": "format", "workflow": sync.WORKFLOW, "state": "SKIPPED"},
+            {"name": "checks (ubuntu-24.04)", "workflow": sync.WORKFLOW, "state": "SKIPPED"},
+            {"name": "WebAssembly browser checks", "workflow": sync.WORKFLOW, "state": "SKIPPED"},
+        ]))
+        with self.assertRaises(sync.SyncError):
+            sync.all_green([{"name": sync.GATE, "workflow": sync.WORKFLOW, "state": "SKIPPED"}])
         for state in ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING"]:
             self.assertFalse(sync.all_green(green() + [{"state": state}]))
-        for state in ["FAILURE", "CANCELLED", "SKIPPED", "NEUTRAL", "TIMED_OUT", None]:
+        for state in ["FAILURE", "CANCELLED", "NEUTRAL", "TIMED_OUT", None]:
             with self.subTest(state=state), self.assertRaises(sync.SyncError):
                 sync.all_green(green() + [{"state": state}])
 
@@ -812,6 +921,7 @@ class GateTests(unittest.TestCase):
             refs.assert_called_once_with("owner/repo", 7, "branch", "head", "base")
         self.assertEqual(calls[-1][1]["sha"], "head")
         self.assertEqual(calls[-1][2], "PUT")
+        self.assertIn("[skip ci]", calls[-1][1]["commit_message"])
 
     def test_failed_or_missing_checks_never_merge(self):
         with patch.object(sync, "pr_checks", return_value=[{"state": "FAILURE"}]), \
@@ -1239,13 +1349,77 @@ class ChangesTests(unittest.TestCase):
         ]:
             self.assertFalse(ci.relevant(path), path)
 
-    def test_missing_diff_is_fail_safe_and_sync_is_always_checked(self):
+    def test_missing_diff_is_fail_safe_and_sync_fast_pass_is_strictly_scoped(self):
         self.assertTrue(ci.needs_checks(Path("."), None, "head"))
         self.assertTrue(ci.needs_checks(Path("."), "0" * 40, "head"))
         self.assertTrue(ci.needs_checks(Path("."), "base", "head", force=True))
         result = subprocess.CompletedProcess([], 1, b"", b"missing")
         with patch.object(ci.subprocess, "run", return_value=result):
             self.assertTrue(ci.needs_checks(Path("."), "base", "head"))
+
+        upstream_only = b"\0".join([
+            b"crates/liteparse/src/lib.rs",
+            b"Cargo.toml",
+            b"Cargo.lock",
+            b"firecrawl/anydoc/src/lib.rs",
+            b"extensionalities/UPSTREAM.json",
+            b".gitignore",
+        ]) + b"\0"
+        ok_diff = subprocess.CompletedProcess([], 0, upstream_only, b"")
+        with patch.object(ci.subprocess, "run", return_value=ok_diff):
+            # Same-repo automation/upstream-sync PR with only upstream paths fast-passes.
+            self.assertFalse(ci.needs_checks(
+                Path("."), "base", "head",
+                event_name="pull_request",
+                head_branch="automation/upstream-sync/1234567890ab-abcdef123456",
+                head_repo="sumergoconicio/glassbox",
+                base_repo="sumergoconicio/glassbox",
+            ))
+            # Fork PR with the same branch name must still run full CI.
+            self.assertTrue(ci.needs_checks(
+                Path("."), "base", "head",
+                event_name="pull_request",
+                head_branch="automation/upstream-sync/1234567890ab-abcdef123456",
+                head_repo="outsider/glassbox",
+                base_repo="sumergoconicio/glassbox",
+            ))
+            # Ordinary feature PR touching the same upstream paths still runs full CI.
+            self.assertTrue(ci.needs_checks(
+                Path("."), "base", "head",
+                event_name="pull_request",
+                head_branch="feat/update-deps",
+                head_repo="sumergoconicio/glassbox",
+                base_repo="sumergoconicio/glassbox",
+            ))
+            # Non-PR events never fast-pass.
+            self.assertTrue(ci.needs_checks(
+                Path("."), "base", "head",
+                event_name="push",
+                head_branch="automation/upstream-sync/1234567890ab-abcdef123456",
+                head_repo="sumergoconicio/glassbox",
+                base_repo="sumergoconicio/glassbox",
+            ))
+
+        # Touching any protected downstream file on an upstream-sync branch still triggers full CI.
+        for protected_path in (
+            b".github/workflows/glassbox-ci.yml",
+            b"extensionalities/crates/litx/src/main.rs",
+            b"extensionalities/Cargo.toml",
+            b"extensionalities/scripts/ci.py",
+            b".cargo/config.toml",
+        ):
+            with self.subTest(protected_path=protected_path):
+                mixed_diff = subprocess.CompletedProcess(
+                    [], 0, upstream_only + protected_path + b"\0", b""
+                )
+                with patch.object(ci.subprocess, "run", return_value=mixed_diff):
+                    self.assertTrue(ci.needs_checks(
+                        Path("."), "base", "head",
+                        event_name="pull_request",
+                        head_branch="automation/upstream-sync/1234567890ab-abcdef123456",
+                        head_repo="sumergoconicio/glassbox",
+                        base_repo="sumergoconicio/glassbox",
+                    ))
 
 
 if __name__ == "__main__":

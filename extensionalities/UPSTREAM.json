@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream": {
     "name": "anydoc",
-    "repository": "MEDIA/anydoc",
+    "repository": "firecrawl/anydoc",
     "commit": "6feb6c2aedd69b97fa8af112ffeb187dcf79986e",
     "license": "MIT",
     "license_file": "firecrawl/anydoc/LICENSE"
