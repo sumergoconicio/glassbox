@@ -86,11 +86,12 @@ fn all_24_format_types_and_every_file_format_variant_map_cleanly() {
         "3d_cad",
         "applications",
         "ai_models",
+        "geospatial",
         "other",
     ]
     .into_iter()
     .collect();
-    assert_eq!(ALL_FORMAT_TYPES.len(), 24);
+    assert_eq!(ALL_FORMAT_TYPES.len(), 25);
     assert_eq!(ALL_FORMAT_TYPES.last().copied(), Some("other"));
     let actual_types: BTreeSet<&str> = ALL_FORMAT_TYPES.iter().copied().collect();
     assert_eq!(actual_types, expected_types);
@@ -98,23 +99,46 @@ fn all_24_format_types_and_every_file_format_variant_map_cleanly() {
     let extension_cases = [
         ("pdf", "pdf"),
         ("doc", "office_docs"),
+        ("dot", "office_docs"),
         ("docx", "office_docs"),
         ("odt", "office_docs"),
         ("rtf", "office_docs"),
         ("pages", "office_docs"),
+        ("wpd", "office_docs"),
+        ("wp", "office_docs"),
+        ("wp5", "office_docs"),
+        ("wp6", "office_docs"),
         ("ppt", "presentations"),
         ("pptx", "presentations"),
         ("odp", "presentations"),
         ("key", "presentations"),
         ("xls", "spreadsheets"),
+        ("xlt", "spreadsheets"),
+        ("xla", "spreadsheets"),
         ("xlsx", "spreadsheets"),
         ("xlsm", "spreadsheets"),
+        ("xltx", "spreadsheets"),
+        ("xltm", "spreadsheets"),
+        ("xlam", "spreadsheets"),
         ("ods", "spreadsheets"),
+        ("ots", "spreadsheets"),
         ("numbers", "spreadsheets"),
+        ("dbf", "spreadsheets"),
         ("txt", "text"),
         ("md", "text"),
+        ("markdown", "text"),
+        ("commonmark", "text"),
         ("rst", "text"),
         ("tex", "text"),
+        ("org", "text"),
+        ("adoc", "text"),
+        ("asciidoc", "text"),
+        ("dj", "text"),
+        ("djot", "text"),
+        ("mdx", "text"),
+        ("qmd", "text"),
+        ("rmd", "text"),
+        ("doctags", "text"),
         ("csv", "tabular_data"),
         ("tsv", "tabular_data"),
         ("parquet", "tabular_data"),
@@ -125,9 +149,24 @@ fn all_24_format_types_and_every_file_format_variant_map_cleanly() {
         ("json", "structured_data"),
         ("jsonl", "structured_data"),
         ("xml", "structured_data"),
+        ("opml", "structured_data"),
         ("yaml", "structured_data"),
         ("yml", "structured_data"),
         ("toml", "structured_data"),
+        ("shp", "geospatial"),
+        ("shz", "geospatial"),
+        ("geojson", "geospatial"),
+        ("kml", "geospatial"),
+        ("kmz", "geospatial"),
+        ("gpx", "geospatial"),
+        ("gml", "geospatial"),
+        ("gpkg", "geospatial"),
+        ("gpkx", "geospatial"),
+        ("ifc", "3d_cad"),
+        ("igs", "3d_cad"),
+        ("iges", "3d_cad"),
+        ("xhtml", "web"),
+        ("xht", "web"),
         ("jpg", "images"),
         ("jpeg", "images"),
         ("png", "images"),
@@ -1084,6 +1123,7 @@ fn extract_report_v3_inspector_hash_policy_and_v3_summaries() {
         version: None,
         security_handler_revision: None,
         permissions: Some(0xffff),
+        ..PdfDocumentSignals::default()
     });
     geo_report.metadata.native_page_signals = vec![NativePageSignal {
         page_index: 0,
@@ -1576,7 +1616,7 @@ fn spoofed_html_and_elf_named_parquet_do_not_misroute_to_parquet() {
     assert_eq!(html_v3.format.format_type, "web");
     assert_eq!(html_v3.format.extension.as_deref(), Some("parquet"));
     assert_eq!(html_v3.format.extension_mismatch, Some(true));
-    assert_eq!(html_v3.readiness.extractable, "unsupported");
+    assert_eq!(html_v3.readiness.extractable, "supported");
     assert!(
         !html_v3
             .diagnostics

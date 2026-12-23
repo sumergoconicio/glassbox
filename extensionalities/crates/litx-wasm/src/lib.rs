@@ -30,6 +30,7 @@ enum ExtractFormat {
     Markdown,
     Text,
     Json,
+    Csv,
 }
 
 /// Validated option payload for [`inspect_json`].
@@ -88,6 +89,14 @@ enum ExtractValue {
     Json {
         format: &'static str,
         report: ExtractReportV3,
+    },
+    Csv {
+        format: &'static str,
+        output: String,
+        sheets: Vec<glassbox_inspect::csv_export::CsvSheet>,
+        total_sheets: usize,
+        truncated: bool,
+        warnings: Vec<String>,
     },
 }
 
@@ -319,11 +328,12 @@ fn parse_extract_options(options_json: &str) -> Result<ParsedExtractOptions, Bou
             "markdown" => ExtractFormat::Markdown,
             "text" => ExtractFormat::Text,
             "json" => ExtractFormat::Json,
+            "csv" => ExtractFormat::Csv,
             _ => {
                 return Err(BoundaryError {
                     code: "invalid_options",
                     message: format!(
-                        "unsupported format `{raw}`; expected `markdown`, `text`, or `json`"
+                        "unsupported format `{raw}`; expected `markdown`, `text`, `json`, or `csv`"
                     ),
                     field: Some("format".to_owned()),
                 });
@@ -332,7 +342,7 @@ fn parse_extract_options(options_json: &str) -> Result<ParsedExtractOptions, Bou
         Some(_) => {
             return Err(BoundaryError {
                 code: "invalid_options",
-                message: "option `format` must be a string (`markdown`, `text`, or `json`)"
+                message: "option `format` must be a string (`markdown`, `text`, `json`, or `csv`)"
                     .to_owned(),
                 field: Some("format".to_owned()),
             });
@@ -377,6 +387,46 @@ fn validate_boundary_inputs<'a>(
         });
     }
     Ok(valid_name)
+}
+
+/// Maps a [`glassbox_inspect::csv_export::CsvExportError`] onto the canonical `GlassboxErrorCode`
+/// boundary union (`invalid_input`, `invalid_options`, `input_too_large`, `internal_error`).
+///
+/// Accepts any `CsvExportError` produced by `extract_csv_bytes_with_budget`. Returns a
+/// [`BoundaryError`] whose `code` is guaranteed to belong to `GlassboxErrorCode`, preserving
+/// the diagnostic `message` and assigning `field` when tied to a specific boundary input.
+fn map_csv_export_error(err: glassbox_inspect::csv_export::CsvExportError) -> BoundaryError {
+    let (code, field) = match err.code {
+        "invalid_selection" => ("invalid_options", Some("pages".to_owned())),
+        "invalid_filename" | "invalid_logical_filename" => {
+            ("invalid_input", Some("filename".to_owned()))
+        }
+        "input_too_large"
+        | "physical_byte_cap_exceeded"
+        | "zip_physical_cap_exceeded"
+        | "csv_xml_budget_exceeded"
+        | "resource_limit" => ("input_too_large", Some("bytes".to_owned())),
+        "csv_unsupported_format"
+        | "confirmed_encrypted_package"
+        | "metadata_admission_failed"
+        | "workbook_parse_failed"
+        | "numbers_decode_failed"
+        | "delimited_parse_failed" => ("invalid_input", None),
+        "csv_encode_failed" => ("internal_error", None),
+        _ => match err.status {
+            glassbox_inspect::reports::OperationStatus::Partial => {
+                ("input_too_large", Some("bytes".to_owned()))
+            }
+            glassbox_inspect::reports::OperationStatus::Unsupported
+            | glassbox_inspect::reports::OperationStatus::Failed => ("invalid_input", None),
+            _ => ("internal_error", None),
+        },
+    };
+    BoundaryError {
+        code,
+        message: err.message,
+        field,
+    }
 }
 
 /// Converts a `fullHash` boolean option into [`HashPolicy`].
@@ -444,6 +494,29 @@ pub fn extract_json(bytes: &[u8], filename: &str, options_json: &str) -> String 
         Ok(name) => name,
         Err(error) => return encode_err(error),
     };
+    if options.format == ExtractFormat::Csv {
+        let budget = glassbox_inspect::csv_export::CsvExportBudget {
+            max_chars: Some(options.max_chars),
+            max_tokens: options.max_tokens,
+            max_output_bytes: None,
+        };
+        return match glassbox_inspect::csv_export::extract_csv_bytes_with_budget(
+            bytes,
+            valid_name,
+            &options.selection,
+            budget,
+        ) {
+            Ok(exported) => encode_ok(ExtractValue::Csv {
+                format: "csv",
+                output: exported.render_stdout(),
+                sheets: exported.sheets,
+                total_sheets: exported.total_sheets,
+                truncated: exported.truncated,
+                warnings: exported.warnings,
+            }),
+            Err(err) => encode_err(map_csv_export_error(err)),
+        };
+    }
     let defaults = ByteExtractOptions::default();
     let byte_options = ByteExtractOptions {
         selection: options.selection,
@@ -470,6 +543,7 @@ pub fn extract_json(bytes: &[u8], filename: &str, options_json: &str) -> String 
             format: "json",
             report,
         },
+        ExtractFormat::Csv => unreachable!("handled above"),
     };
     encode_ok(value)
 }
@@ -779,5 +853,206 @@ mod tests {
             assert_eq!(resp["error"]["code"], json!("invalid_options"));
             assert_eq!(resp["error"]["field"], json!(field));
         }
+    }
+
+    #[test]
+    fn extract_json_csv_exports_spreadsheet_and_rejects_non_spreadsheet() {
+        let csv_input = b"col1,col2\na,1\nb,2\nc,3\nd,4\ne,5\nf,6\ng,7\n";
+        let resp: Value =
+            serde_json::from_str(&extract_json(csv_input, "data.csv", r#"{"format":"csv"}"#))
+                .unwrap();
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(resp["value"]["format"], json!("csv"));
+        assert_eq!(resp["value"]["total_sheets"], json!(1));
+        assert_eq!(resp["value"]["sheets"][0]["rows"], json!(8));
+        assert_eq!(resp["value"]["truncated"], json!(false));
+        assert_eq!(resp["value"]["warnings"], json!([]));
+        assert!(resp["value"]["output"].as_str().unwrap().contains("g,7\n"));
+
+        let budgeted: Value = serde_json::from_str(&extract_json(
+            csv_input,
+            "data.csv",
+            r#"{"format":"csv","maxChars":15}"#,
+        ))
+        .unwrap();
+        assert_eq!(budgeted["ok"], json!(true));
+        assert_eq!(budgeted["value"]["truncated"], json!(true));
+        assert!(
+            budgeted["value"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "csv_output_truncated")
+        );
+
+        let oob_pages: Value = serde_json::from_str(&extract_json(
+            csv_input,
+            "data.csv",
+            r#"{"format":"csv","pages":"99-100"}"#,
+        ))
+        .unwrap();
+        assert_eq!(oob_pages["ok"], json!(false));
+        assert_eq!(oob_pages["error"]["code"], json!("invalid_options"));
+        assert_eq!(oob_pages["error"]["field"], json!("pages"));
+
+        let pdf = minimal_digital_pdf_with_catalog_version("Not a sheet", None);
+        let non_sheet: Value =
+            serde_json::from_str(&extract_json(&pdf, "doc.pdf", r#"{"format":"csv"}"#)).unwrap();
+        assert_eq!(non_sheet["ok"], json!(false));
+        assert_eq!(non_sheet["error"]["code"], json!("invalid_input"));
+    }
+
+    /// Computes IEEE 802.3 CRC-32 for building uncompressed (stored) ZIP fixtures without extra deps.
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Builds a valid uncompressed (method 0) ZIP archive from `(name, bytes)` entries.
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extract_json_csv_bounds_xlsx_shared_string_amplification_with_max_chars() {
+        let payload = "A".repeat(65_536);
+        let sst = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1000" uniqueCount="1">
+  <si><t>{payload}</t></si>
+</sst>"#
+        );
+        let mut rows_xml = String::new();
+        for r in 1..=1_000 {
+            rows_xml.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+            ));
+        }
+        let sheet1 = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>{rows_xml}</sheetData>
+</worksheet>"#
+        );
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Amp" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+
+        let xlsx = build_stored_zip(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("xl/workbook.xml", workbook_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+            ("xl/sharedStrings.xml", sst.as_bytes()),
+        ]);
+
+        let resp: Value = serde_json::from_str(&extract_json(
+            &xlsx,
+            "amp.xlsx",
+            r#"{"format":"csv","maxChars":256}"#,
+        ))
+        .expect("valid JSON envelope");
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(resp["value"]["format"], json!("csv"));
+        assert_eq!(resp["value"]["truncated"], json!(true));
+        assert_eq!(resp["value"]["sheets"][0]["rows"], json!(0));
+        let warnings = resp["value"]["warnings"]
+            .as_array()
+            .expect("warnings array");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "csv_retained_text_cap_exceeded"),
+            "expected csv_retained_text_cap_exceeded warning, got: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w == "csv_output_truncated"),
+            "expected csv_output_truncated warning, got: {warnings:?}"
+        );
     }
 }

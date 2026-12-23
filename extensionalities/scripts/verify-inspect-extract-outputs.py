@@ -16,7 +16,7 @@ Modes:
   --docs-only:
     Verifies V-IO-10 across `extensionalities/README.md`, `extensionalities/DEPENDENCIES.md`,
     `extensionalities/docs/*.md`, `extensionalities/crates/`, and
-    `extensionalities/fixtures/`: relative Markdown link integrity, presence of all 23
+    `extensionalities/fixtures/`: relative Markdown link integrity, presence of all 25
     `format.type` IDs, sampled fingerprint spec, `bodymatter:v1` consumer recipe, CLI
     flags, and zero sibling-project references.
 
@@ -98,7 +98,7 @@ ATX_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
 HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-ALL_23_FORMAT_TYPES: tuple[str, ...] = (
+ALL_25_FORMAT_TYPES: tuple[str, ...] = (
     "pdf",
     "office_docs",
     "presentations",
@@ -121,6 +121,8 @@ ALL_23_FORMAT_TYPES: tuple[str, ...] = (
     "fonts",
     "3d_cad",
     "applications",
+    "ai_models",
+    "geospatial",
     "other",
 )
 
@@ -1349,7 +1351,7 @@ def validate_docs_tree(
     combined_docs = "\n".join(combined_doc_text_parts)
     missing_format_types = [
         fmt
-        for fmt in ALL_23_FORMAT_TYPES
+        for fmt in ALL_25_FORMAT_TYPES
         if not re.search(rf"(?<![a-z0-9_]){re.escape(fmt)}(?![a-z0-9_])", combined_docs)
     ]
 
@@ -1412,10 +1414,10 @@ def validate_docs_tree(
             "detail": f"checked {links_checked} links, broken={len(broken_links)}",
         },
         {
-            "name": "all_23_format_types_documented",
+            "name": "all_25_format_types_documented",
             "ok": len(missing_format_types) == 0,
             "detail": (
-                "all 23 format.type IDs present"
+                "all 25 format.type IDs present"
                 if not missing_format_types
                 else f"missing: {missing_format_types}"
             ),
@@ -3052,6 +3054,12 @@ def _run_v_io_04(
     psd_rep = psd_parsed or {}
     mis_fmt = mis_rep.get("format") if isinstance(mis_rep.get("format"), dict) else {}
     tgz_fmt = tgz_rep.get("format") if isinstance(tgz_rep.get("format"), dict) else {}
+    tgz_struct = (
+        tgz_rep.get("structure") if isinstance(tgz_rep.get("structure"), dict) else {}
+    )
+    tgz_archive = (
+        tgz_struct.get("archive") if isinstance(tgz_struct.get("archive"), dict) else {}
+    )
     extless_fmt = (
         extless_rep.get("format")
         if isinstance(extless_rep.get("format"), dict)
@@ -3088,8 +3096,8 @@ def _run_v_io_04(
                 "name": "misnamed_html_as_pdf_detected_as_web_with_mismatch",
                 "ok": (
                     mis_err is None
-                    and c_misnamed["returncode"] == 2
-                    and mis_rep.get("status") == "unsupported"
+                    and c_misnamed["returncode"] == 0
+                    and mis_rep.get("status") == "complete"
                     and mis_fmt.get("type") == "web"
                     and mis_fmt.get("extension") == "pdf"
                     and mis_fmt.get("extension_mismatch") is True
@@ -3098,23 +3106,24 @@ def _run_v_io_04(
                 "detail": (
                     f"parse_err={mis_err}"
                     if mis_err
-                    else f"rc={c_misnamed['returncode']}, format={mis_rep.get('format')}"
+                    else f"rc={c_misnamed['returncode']}, status={mis_rep.get('status')}, format={mis_rep.get('format')}"
                 ),
             },
             {
                 "name": "compound_tar_gz_preserves_tar_gz_extension",
                 "ok": (
                     tgz_err is None
-                    and c_targz["returncode"] == 2
-                    and tgz_rep.get("status") == "unsupported"
+                    and c_targz["returncode"] == 0
+                    and tgz_rep.get("status") == "complete"
                     and tgz_fmt.get("type") == "archives"
                     and tgz_fmt.get("extension") == "tar.gz"
                     and "extension_mismatch" not in tgz_fmt
+                    and tgz_archive.get("format") == "GZIP+TAR"
                 ),
                 "detail": (
                     f"parse_err={tgz_err}"
                     if tgz_err
-                    else f"rc={c_targz['returncode']}, format={tgz_rep.get('format')}"
+                    else f"rc={c_targz['returncode']}, status={tgz_rep.get('status')}, format={tgz_rep.get('format')}, archive={tgz_archive}"
                 ),
             },
             {

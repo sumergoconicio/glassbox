@@ -7,7 +7,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 206,
+          "line": 216,
           "path": "extensionalities/docs/formats.md"
         },
         {
@@ -19,17 +19,17 @@
           "path": "extensionalities/docs/installation.md"
         },
         {
-          "line": 591,
+          "line": 599,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary": [
         {
-          "line": 278,
+          "line": 280,
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 363,
+          "line": 371,
           "path": "extensionalities/docs/reports.md"
         }
       ],
@@ -39,11 +39,11 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 304,
+          "line": 306,
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 333,
+          "line": 353,
           "path": "extensionalities/docs/inspect.md"
         },
         {
@@ -51,13 +51,13 @@
           "path": "extensionalities/docs/ocr-and-troubleshooting.md"
         },
         {
-          "line": 610,
+          "line": 618,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/docs/automation.md#continuous-integration": [
         {
-          "line": 133,
+          "line": 136,
           "path": "extensionalities/crates/litx-wasm/README.md"
         }
       ],
@@ -69,13 +69,13 @@
       ],
       "extensionalities/docs/automation.md#offline-and-ci-model-fit-checks-calc-modelfit": [
         {
-          "line": 261,
+          "line": 263,
           "path": "extensionalities/docs/cli.md"
         }
       ],
       "extensionalities/docs/automation.md#save-artifacts": [
         {
-          "line": 248,
+          "line": 250,
           "path": "extensionalities/docs/extract.md"
         }
       ],
@@ -93,15 +93,15 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 287,
+          "line": 289,
           "path": "extensionalities/docs/extract.md"
         },
         {
-          "line": 213,
+          "line": 223,
           "path": "extensionalities/docs/formats.md"
         },
         {
-          "line": 331,
+          "line": 351,
           "path": "extensionalities/docs/inspect.md"
         },
         {
@@ -109,13 +109,13 @@
           "path": "extensionalities/docs/ocr-and-troubleshooting.md"
         },
         {
-          "line": 608,
+          "line": 616,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/docs/cli.md#calc-modelfit-exit-codes-and-recovery": [
         {
-          "line": 280,
+          "line": 282,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -127,13 +127,13 @@
       ],
       "extensionalities/docs/cli.md#migrations": [
         {
-          "line": 324,
+          "line": 344,
           "path": "extensionalities/docs/inspect.md"
         }
       ],
       "extensionalities/docs/cli.md#model-configuration-models": [
         {
-          "line": 234,
+          "line": 236,
           "path": "extensionalities/docs/extract.md"
         }
       ],
@@ -151,11 +151,11 @@
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 131,
+          "line": 141,
           "path": "extensionalities/docs/formats.md"
         },
         {
-          "line": 215,
+          "line": 225,
           "path": "extensionalities/docs/formats.md"
         },
         {
@@ -163,7 +163,7 @@
           "path": "extensionalities/docs/inspect.md"
         },
         {
-          "line": 118,
+          "line": 119,
           "path": "extensionalities/docs/inspect.md"
         },
         {
@@ -171,13 +171,13 @@
           "path": "extensionalities/docs/ocr-and-troubleshooting.md"
         },
         {
-          "line": 609,
+          "line": 617,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/docs/extract.md#media-extraction": [
         {
-          "line": 104,
+          "line": 114,
           "path": "extensionalities/docs/formats.md"
         }
       ],
@@ -191,15 +191,15 @@
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 181,
+          "line": 183,
           "path": "extensionalities/docs/extract.md"
         },
         {
-          "line": 289,
+          "line": 291,
           "path": "extensionalities/docs/extract.md"
         },
         {
-          "line": 332,
+          "line": 352,
           "path": "extensionalities/docs/inspect.md"
         },
         {
@@ -217,11 +217,11 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 288,
+          "line": 290,
           "path": "extensionalities/docs/extract.md"
         },
         {
-          "line": 214,
+          "line": 224,
           "path": "extensionalities/docs/formats.md"
         },
         {
@@ -229,23 +229,23 @@
           "path": "extensionalities/docs/ocr-and-troubleshooting.md"
         },
         {
-          "line": 249,
+          "line": 255,
           "path": "extensionalities/docs/reports.md"
         },
         {
-          "line": 609,
+          "line": 617,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/docs/inspect.md#ai-model-metadata-structuremodel": [
         {
-          "line": 247,
+          "line": 253,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/docs/inspect.md#content-flags-are-rejected": [
         {
-          "line": 528,
+          "line": 536,
           "path": "extensionalities/docs/reports.md"
         }
       ],
@@ -255,7 +255,7 @@
           "path": "extensionalities/docs/formats.md"
         },
         {
-          "line": 181,
+          "line": 191,
           "path": "extensionalities/docs/formats.md"
         },
         {
@@ -263,7 +263,7 @@
           "path": "extensionalities/docs/inspect.md"
         },
         {
-          "line": 172,
+          "line": 192,
           "path": "extensionalities/docs/inspect.md"
         },
         {
@@ -279,7 +279,7 @@
       ],
       "extensionalities/docs/inspect.md#structural-shape-structureshape": [
         {
-          "line": 162,
+          "line": 168,
           "path": "extensionalities/docs/reports.md"
         }
       ],
@@ -293,7 +293,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 604,
+          "line": 612,
           "path": "extensionalities/docs/reports.md"
         }
       ],
@@ -325,25 +325,25 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 306,
+          "line": 308,
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 210,
+          "line": 212,
           "path": "extensionalities/docs/extract.md"
         },
         {
-          "line": 216,
+          "line": 226,
           "path": "extensionalities/docs/formats.md"
         },
         {
-          "line": 335,
+          "line": 355,
           "path": "extensionalities/docs/inspect.md"
         }
       ],
       "extensionalities/docs/reports.md": [
         {
-          "line": 133,
+          "line": 136,
           "path": "extensionalities/crates/litx-wasm/README.md"
         },
         {
@@ -355,31 +355,31 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 301,
+          "line": 303,
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 305,
+          "line": 307,
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 290,
+          "line": 292,
           "path": "extensionalities/docs/extract.md"
         },
         {
-          "line": 334,
+          "line": 354,
           "path": "extensionalities/docs/inspect.md"
         }
       ],
       "extensionalities/docs/reports.md#browser-webassembly-api-glassbox-wasm": [
         {
-          "line": 363,
+          "line": 371,
           "path": "extensionalities/docs/reports.md"
         }
       ],
       "extensionalities/docs/reports.md#downstream-exit-codes-inspect-and-extract": [
         {
-          "line": 278,
+          "line": 280,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -389,7 +389,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 260,
+          "line": 262,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -406,83 +406,83 @@
         "anchors": [
           {
             "anchor": "glassbox-wasm",
-            "end_line": 133,
+            "end_line": 136,
             "parent": null,
             "start_line": 1,
             "title": "glassbox-wasm"
           },
           {
             "anchor": "supported-inputs",
-            "end_line": 21,
+            "end_line": 23,
             "parent": "glassbox-wasm",
             "start_line": 10,
             "title": "Supported inputs"
           },
           {
             "anchor": "browser-versus-native-boundary",
-            "end_line": 30,
+            "end_line": 32,
             "parent": "glassbox-wasm",
-            "start_line": 22,
+            "start_line": 24,
             "title": "Browser versus native boundary"
           },
           {
             "anchor": "quick-start-web-worker",
-            "end_line": 59,
+            "end_line": 61,
             "parent": "glassbox-wasm",
-            "start_line": 31,
+            "start_line": 33,
             "title": "Quick start (Web Worker)"
           },
           {
             "anchor": "api-reference",
-            "end_line": 116,
+            "end_line": 119,
             "parent": "glassbox-wasm",
-            "start_line": 60,
+            "start_line": 62,
             "title": "API reference"
           },
           {
             "anchor": "initialization",
-            "end_line": 75,
+            "end_line": 77,
             "parent": "api-reference",
-            "start_line": 62,
+            "start_line": 64,
             "title": "Initialization"
           },
           {
             "anchor": "inspectbytes-filename-options",
-            "end_line": 89,
+            "end_line": 91,
             "parent": "api-reference",
-            "start_line": 76,
+            "start_line": 78,
             "title": "inspect(bytes, filename, options?)"
           },
           {
             "anchor": "extractbytes-filename-options",
-            "end_line": 101,
+            "end_line": 103,
             "parent": "api-reference",
-            "start_line": 90,
+            "start_line": 92,
             "title": "extract(bytes, filename, options?)"
           },
           {
             "anchor": "return-types-and-error-boundary",
-            "end_line": 116,
+            "end_line": 119,
             "parent": "api-reference",
-            "start_line": 102,
+            "start_line": 104,
             "title": "Return types and error boundary"
           },
           {
             "anchor": "measured-footprint-and-resource-bounds",
-            "end_line": 122,
+            "end_line": 125,
             "parent": "glassbox-wasm",
-            "start_line": 117,
+            "start_line": 120,
             "title": "Measured footprint and resource bounds"
           },
           {
             "anchor": "local-build-and-verification",
-            "end_line": 133,
+            "end_line": 136,
             "parent": "glassbox-wasm",
-            "start_line": 123,
+            "start_line": 126,
             "title": "Local build and verification"
           }
         ],
-        "body_sha256": "8424de4375b3b7e63f0541c8f0b3ab3e7401449f30e82f0d79eee959c85f20dd",
+        "body_sha256": "aaf5b42207b0e68446beaf8ab599b3595ad57a69bb3ceb507c3e49fc8b652842",
         "body_start_line": 1,
         "canonical_tags": [],
         "classification": {},
@@ -493,22 +493,22 @@
         "features": [],
         "id": null,
         "keywords": [
-          "glassbox",
-          "wasm",
-          "runs",
-          "exposing",
-          "extracts",
-          "digital",
-          "bundler",
-          "declarations",
-          "pdfium",
-          "tesseract"
+          "mib",
+          "bytes",
+          "pages",
+          "native",
+          "pure-rust",
+          "extraction",
+          "format",
+          "markdown",
+          "string",
+          "browser"
         ],
         "parent_doc": null,
         "primary_feature": null,
         "section_tags": {},
-        "sha256": "8424de4375b3b7e63f0541c8f0b3ab3e7401449f30e82f0d79eee959c85f20dd",
-        "size": 12195,
+        "sha256": "aaf5b42207b0e68446beaf8ab599b3595ad57a69bb3ceb507c3e49fc8b652842",
+        "size": 14485,
         "snippet": "`glassbox-wasm` runs pure-Rust Glassbox document inspection and content extraction inside a local browser Web Worker.",
         "systems": [],
         "tags": [],
@@ -525,7 +525,7 @@
             "title": "Glassbox user documentation"
           }
         ],
-        "body_sha256": "a2592eca8200a54778b799a2d43c67c9aa1eec7f708a787eac6f07011152ba4b",
+        "body_sha256": "3780fce57a78a364f2637ec8a17a7eaf38716a6557630719ec9492ee1d2096cf",
         "body_start_line": 8,
         "canonical_tags": [],
         "classification": {},
@@ -537,23 +537,23 @@
         "id": "01M8A8KCH8CGBADTAZR9N6G7K9",
         "keywords": [
           "glassbox",
-          "documentation",
-          "output",
-          "authoritative",
-          "html",
-          "checkout",
-          "browse",
-          "search",
-          "prerequisites",
-          "toolchains"
+          "local",
+          "native",
+          "ocr",
+          "pure-rust",
+          "schema",
+          "browser",
+          "calc",
+          "cli",
+          "documentation"
         ],
         "metadata_profile": "docs",
         "parent_doc": null,
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "0f6b9a1668a0e0f5bd934b6c442ce0ddb7191aab474858cc10aeb9d2d00d4d12",
-        "size": 2878,
+        "sha256": "f03a9baff658fb1adb03dd6e5553e6963105721f71d1a0fe14485586c5335b7f",
+        "size": 3095,
         "snippet": "Glassbox provides local parsing, metadata inspection, content extraction, and local LLM fit calculation.",
         "systems": [],
         "tags": [
@@ -697,16 +697,16 @@
         "features": [],
         "id": "01M8A8KCH84ZF509VHFNJB9PZT",
         "keywords": [
-          "automation",
+          "checks",
+          "glassbox",
           "directory",
-          "inventories",
-          "dircompanioncache",
-          "command",
-          "scoped",
-          "optional",
-          "duplicated",
-          "carrying",
-          "ordinals"
+          "batch",
+          "ci",
+          "inventory",
+          "local",
+          "exit",
+          "workflow",
+          "inspection"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
@@ -736,7 +736,7 @@
         "anchors": [
           {
             "anchor": "cli-reference-and-parsing",
-            "end_line": 306,
+            "end_line": 308,
             "parent": null,
             "start_line": 8,
             "title": "CLI reference and parsing"
@@ -764,69 +764,69 @@
           },
           {
             "anchor": "extraction-extract",
-            "end_line": 164,
+            "end_line": 166,
             "parent": "cli-reference-and-parsing",
             "start_line": 85,
             "title": "Extraction: extract"
           },
           {
             "anchor": "common-extraction-examples",
-            "end_line": 164,
+            "end_line": 166,
             "parent": "extraction-extract",
             "start_line": 143,
             "title": "Common extraction examples"
           },
           {
             "anchor": "model-configuration-models",
-            "end_line": 204,
+            "end_line": 206,
             "parent": "cli-reference-and-parsing",
-            "start_line": 165,
+            "start_line": 167,
             "title": "Model configuration: models"
           },
           {
             "anchor": "media-and-asr-environment-variables",
-            "end_line": 204,
+            "end_line": 206,
             "parent": "model-configuration-models",
-            "start_line": 185,
+            "start_line": 187,
             "title": "Media and ASR environment variables"
           },
           {
             "anchor": "inference-calculator-calc-modelfit",
-            "end_line": 262,
+            "end_line": 264,
             "parent": "cli-reference-and-parsing",
-            "start_line": 205,
+            "start_line": 207,
             "title": "Inference calculator: calc modelfit"
           },
           {
             "anchor": "calc-modelfit-exit-codes-and-recovery",
-            "end_line": 262,
+            "end_line": 264,
             "parent": "inference-calculator-calc-modelfit",
-            "start_line": 252,
+            "start_line": 254,
             "title": "calc modelfit exit codes and recovery"
           },
           {
             "anchor": "exit-statuses",
-            "end_line": 285,
+            "end_line": 287,
             "parent": "cli-reference-and-parsing",
-            "start_line": 263,
+            "start_line": 265,
             "title": "Exit statuses"
           },
           {
             "anchor": "command-and-file-collisions",
-            "end_line": 290,
+            "end_line": 292,
             "parent": "cli-reference-and-parsing",
-            "start_line": 286,
+            "start_line": 288,
             "title": "Command and file collisions"
           },
           {
             "anchor": "migrations",
-            "end_line": 306,
+            "end_line": 308,
             "parent": "cli-reference-and-parsing",
-            "start_line": 291,
+            "start_line": 293,
             "title": "Migrations"
           }
         ],
-        "body_sha256": "b1e07d6279baa519daa423b916ace122d4afb4cafabf8aa007af9cfc251398a4",
+        "body_sha256": "d6a2d87963214c37755344c9525889550f5ebeb19ec9474a1de5eb94e04bc5ed",
         "body_start_line": 8,
         "canonical_tags": [],
         "classification": {},
@@ -837,24 +837,24 @@
         "features": [],
         "id": "01M8A8KCH8J8GPJAW1JN0BTZ9S",
         "keywords": [
-          "cli",
-          "reference",
-          "parsing",
-          "args",
-          "authoritative",
-          "libreoffice",
-          "manage",
-          "opt",
-          "estimate",
-          "persistent"
+          "glassbox",
+          "exit",
+          "default",
+          "extract",
+          "directory",
+          "path",
+          "asr",
+          "ocr",
+          "pages",
+          "local"
         ],
         "metadata_profile": "docs",
         "parent_doc": null,
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "e14a50b0caeb12bb0aff938d58df56e2152453a4f279cc89dc74dee3a1cfda03",
-        "size": 28975,
+        "sha256": "5c1218cbc461d95afd8fb5d3ca95ac17040f6164adc5f2f8acdefccba413f347",
+        "size": 29619,
         "snippet": "`glassbox` is one executable with six top-level commands.",
         "systems": [],
         "tags": [
@@ -876,188 +876,188 @@
         "anchors": [
           {
             "anchor": "content-extraction",
-            "end_line": 290,
+            "end_line": 292,
             "parent": null,
             "start_line": 11,
             "title": "Content extraction"
           },
           {
             "anchor": "choose-an-output-view",
-            "end_line": 25,
+            "end_line": 26,
             "parent": "content-extraction",
             "start_line": 18,
             "title": "Choose an output view"
           },
           {
             "anchor": "select-units-with---pages",
-            "end_line": 52,
+            "end_line": 53,
             "parent": "content-extraction",
-            "start_line": 26,
+            "start_line": 27,
             "title": "Select units with --pages"
           },
           {
             "anchor": "coverage-is-disclosed-never-guessed",
-            "end_line": 63,
+            "end_line": 64,
             "parent": "content-extraction",
-            "start_line": 53,
+            "start_line": 54,
             "title": "Coverage is disclosed, never guessed"
           },
           {
             "anchor": "bodymatterv1-markdown-structure-markers",
-            "end_line": 126,
+            "end_line": 128,
             "parent": "content-extraction",
-            "start_line": 64,
+            "start_line": 65,
             "title": "bodymatter:v1 Markdown structure markers"
           },
           {
             "anchor": "marker-syntax",
-            "end_line": 76,
+            "end_line": 77,
             "parent": "bodymatterv1-markdown-structure-markers",
-            "start_line": 69,
+            "start_line": 70,
             "title": "Marker syntax"
           },
           {
             "anchor": "elements",
-            "end_line": 89,
+            "end_line": 91,
             "parent": "bodymatterv1-markdown-structure-markers",
-            "start_line": 77,
+            "start_line": 78,
             "title": "Elements"
           },
           {
             "anchor": "placement-escaping-and-anti-forgery-rules",
-            "end_line": 100,
+            "end_line": 102,
             "parent": "bodymatterv1-markdown-structure-markers",
-            "start_line": 90,
+            "start_line": 92,
             "title": "Placement, escaping, and anti-forgery rules"
           },
           {
             "anchor": "example-markdown-output",
-            "end_line": 113,
+            "end_line": 115,
             "parent": "bodymatterv1-markdown-structure-markers",
-            "start_line": 101,
+            "start_line": 103,
             "title": "Example Markdown output"
           },
           {
             "anchor": "consumer-recipe",
-            "end_line": 121,
+            "end_line": 123,
             "parent": "bodymatterv1-markdown-structure-markers",
-            "start_line": 114,
+            "start_line": 116,
             "title": "Consumer recipe"
           },
           {
             "anchor": "suppressing-markers-with---no-markers",
-            "end_line": 126,
+            "end_line": 128,
             "parent": "bodymatterv1-markdown-structure-markers",
-            "start_line": 122,
+            "start_line": 124,
             "title": "Suppressing markers with --no-markers"
           },
           {
             "anchor": "shared-metadata-consumers",
-            "end_line": 161,
+            "end_line": 163,
             "parent": "content-extraction",
-            "start_line": 127,
+            "start_line": 129,
             "title": "Shared metadata consumers"
           },
           {
             "anchor": "registered-chai-bodymatter-extensions",
-            "end_line": 161,
+            "end_line": 163,
             "parent": "shared-metadata-consumers",
-            "start_line": 143,
+            "start_line": 145,
             "title": "Registered ChAI bodymatter extensions"
           },
           {
             "anchor": "shared-budgeting-safety-caps-and-recovery",
-            "end_line": 183,
+            "end_line": 185,
             "parent": "content-extraction",
-            "start_line": 162,
+            "start_line": 164,
             "title": "Shared budgeting, safety caps, and recovery"
           },
           {
             "anchor": "terminal-locks-caps-and-bounded-recovery",
-            "end_line": 183,
+            "end_line": 185,
             "parent": "shared-budgeting-safety-caps-and-recovery",
-            "start_line": 175,
+            "start_line": 177,
             "title": "Terminal locks, caps, and bounded recovery"
           },
           {
             "anchor": "pdf-extraction-blank-pages-and-ocr-recovery",
-            "end_line": 211,
+            "end_line": 213,
             "parent": "content-extraction",
-            "start_line": 184,
+            "start_line": 186,
             "title": "PDF extraction, blank pages, and OCR recovery"
           },
           {
             "anchor": "stderr-summary-and-exit-codes",
-            "end_line": 204,
+            "end_line": 206,
             "parent": "pdf-extraction-blank-pages-and-ocr-recovery",
-            "start_line": 193,
+            "start_line": 195,
             "title": "Stderr summary and exit codes"
           },
           {
             "anchor": "deprecated-ocr-flags-and-thumbnail-boundary",
-            "end_line": 211,
+            "end_line": 213,
             "parent": "pdf-extraction-blank-pages-and-ocr-recovery",
-            "start_line": 205,
+            "start_line": 207,
             "title": "Deprecated OCR flags and thumbnail boundary"
           },
           {
             "anchor": "media-extraction",
-            "end_line": 242,
+            "end_line": 244,
             "parent": "content-extraction",
-            "start_line": 212,
+            "start_line": 214,
             "title": "Media extraction"
           },
           {
             "anchor": "video-contact-sheets---imagegrid",
-            "end_line": 225,
+            "end_line": 227,
             "parent": "media-extraction",
-            "start_line": 217,
+            "start_line": 219,
             "title": "Video contact sheets (--imagegrid)"
           },
           {
             "anchor": "piped-asr---asr-and-audio-export---extract-audio",
-            "end_line": 237,
+            "end_line": 239,
             "parent": "media-extraction",
-            "start_line": 226,
+            "start_line": 228,
             "title": "Piped ASR (--asr) and audio export (--extract-audio)"
           },
           {
             "anchor": "combined-triage",
-            "end_line": 242,
+            "end_line": 244,
             "parent": "media-extraction",
-            "start_line": 238,
+            "start_line": 240,
             "title": "Combined triage"
           },
           {
             "anchor": "output-forms-and-hashing",
-            "end_line": 252,
+            "end_line": 254,
             "parent": "content-extraction",
-            "start_line": 243,
+            "start_line": 245,
             "title": "Output forms and hashing"
           },
           {
             "anchor": "provenance-per-unit",
-            "end_line": 270,
+            "end_line": 272,
             "parent": "content-extraction",
-            "start_line": 253,
+            "start_line": 255,
             "title": "Provenance per unit"
           },
           {
             "anchor": "example",
-            "end_line": 284,
+            "end_line": 286,
             "parent": "content-extraction",
-            "start_line": 271,
+            "start_line": 273,
             "title": "Example"
           },
           {
             "anchor": "where-to-go-next",
-            "end_line": 290,
+            "end_line": 292,
             "parent": "content-extraction",
-            "start_line": 285,
+            "start_line": 287,
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "70dd5457f8b1af2210271e82833c808aa138f1b9a840b22c9bced6efc513703f",
+        "body_sha256": "c5f98c3dff82aba2ea07a1287eba410869a3f5edb709d507f42c633bda7a84f8",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1068,24 +1068,24 @@
         "features": [],
         "id": "01M8A8KCH86QGN3TZXSRA2YETW",
         "keywords": [
-          "content",
-          "extraction",
-          "anydoc",
-          "mit",
-          "libreoffice",
-          "synchronized",
-          "github",
-          "flavored",
-          "opendocument",
-          "emphasis"
+          "glassbox",
+          "markdown",
+          "source",
+          "pages",
+          "units",
+          "partial",
+          "status",
+          "exit",
+          "extract",
+          "markers"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "ab451e95e92988349617c36335ed9c3eb6ebd1759a3a0b62c3e0c4a2ab39c299",
-        "size": 27351,
+        "sha256": "90e539956c310ed375099b88768e379e26893b693add0b228cf2a6c477e4c60e",
+        "size": 28619,
         "snippet": "`glassbox extract` returns document content offline in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency.",
         "systems": [],
         "tags": [
@@ -1107,69 +1107,69 @@
         "anchors": [
           {
             "anchor": "formats-and-limits",
-            "end_line": 216,
+            "end_line": 226,
             "parent": null,
             "start_line": 11,
             "title": "Formats and limits"
           },
           {
             "anchor": "canonical-formattype-families",
-            "end_line": 62,
+            "end_line": 63,
             "parent": "formats-and-limits",
             "start_line": 17,
             "title": "Canonical format.type families"
           },
           {
             "anchor": "support-matrix",
-            "end_line": 113,
+            "end_line": 123,
             "parent": "formats-and-limits",
-            "start_line": 63,
+            "start_line": 64,
             "title": "Support matrix"
           },
           {
-            "anchor": "dataset-and-workbook-outputs-stay-previews",
-            "end_line": 132,
+            "anchor": "dataset-and-workbook-outputs-previews-versus---format-csv",
+            "end_line": 142,
             "parent": "formats-and-limits",
-            "start_line": 114,
-            "title": "Dataset and workbook outputs stay previews"
+            "start_line": 124,
+            "title": "Dataset and workbook outputs: previews versus --format csv"
           },
           {
             "anchor": "schema-path-budgets",
-            "end_line": 141,
+            "end_line": 151,
             "parent": "formats-and-limits",
-            "start_line": 133,
+            "start_line": 143,
             "title": "Schema-path budgets"
           },
           {
             "anchor": "encryption",
-            "end_line": 160,
+            "end_line": 170,
             "parent": "formats-and-limits",
-            "start_line": 142,
+            "start_line": 152,
             "title": "Encryption"
           },
           {
             "anchor": "unsupported-and-identification-only-inputs",
-            "end_line": 177,
+            "end_line": 187,
             "parent": "formats-and-limits",
-            "start_line": 161,
+            "start_line": 171,
             "title": "Unsupported and identification-only inputs"
           },
           {
             "anchor": "safety-cap-inventory",
-            "end_line": 210,
+            "end_line": 220,
             "parent": "formats-and-limits",
-            "start_line": 178,
+            "start_line": 188,
             "title": "Safety cap inventory"
           },
           {
             "anchor": "where-to-go-next",
-            "end_line": 216,
+            "end_line": 226,
             "parent": "formats-and-limits",
-            "start_line": 211,
+            "start_line": 221,
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "eeaa3734eaf8ab0950044e62253eafba8ff435e4f7824b8642ce63cfb3a5e7f8",
+        "body_sha256": "5116981726fac125b0d5836087a2966fefd5eecbea3e9a28ddd281eca4d46b04",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1180,24 +1180,24 @@
         "features": [],
         "id": "01M8A8KCH859QZ4H83EXA9HRA7",
         "keywords": [
-          "formats",
-          "limits",
-          "identifies",
-          "implies",
-          "lists",
-          "classifies",
-          "overrides",
-          "signatures",
-          "ollama",
-          "runs"
+          "mib",
+          "cap",
+          "identification",
+          "exit",
+          "header",
+          "metadata",
+          "status",
+          "depth",
+          "native",
+          "preview"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "d1b71a8a9c91d71e0aaaf6f1a4810aa99e67469771b3e65d0e02176d335341c2",
-        "size": 27388,
+        "sha256": "270058bc4bf1a61d19f511786f777e73e2b198b88e3364fe05f1b091c7e5f7d8",
+        "size": 32601,
         "snippet": "Glassbox identifies files from bounded header probes and their filename suffix.",
         "systems": [],
         "tags": [
@@ -1219,7 +1219,7 @@
         "anchors": [
           {
             "anchor": "metadata-inspection",
-            "end_line": 335,
+            "end_line": 355,
             "parent": null,
             "start_line": 11,
             "title": "Metadata inspection"
@@ -1233,104 +1233,111 @@
           },
           {
             "anchor": "format-classification",
-            "end_line": 88,
+            "end_line": 89,
             "parent": "metadata-inspection",
             "start_line": 33,
             "title": "Format classification"
           },
           {
             "anchor": "description-and-date-normalization",
-            "end_line": 100,
+            "end_line": 101,
             "parent": "metadata-inspection",
-            "start_line": 89,
+            "start_line": 90,
             "title": "Description and date normalization"
           },
           {
             "anchor": "structure-and-readiness",
-            "end_line": 238,
+            "end_line": 258,
             "parent": "metadata-inspection",
-            "start_line": 101,
+            "start_line": 102,
             "title": "Structure and readiness"
           },
           {
-            "anchor": "structural-shape-structureshape",
-            "end_line": 168,
+            "anchor": "format-specific-structure-blocks-pdf-office-geospatial-audio-archive",
+            "end_line": 143,
             "parent": "structure-and-readiness",
-            "start_line": 124,
+            "start_line": 125,
+            "title": "Format-specific structure blocks (pdf, office, geospatial, audio, archive)"
+          },
+          {
+            "anchor": "structural-shape-structureshape",
+            "end_line": 188,
+            "parent": "structure-and-readiness",
+            "start_line": 144,
             "title": "Structural shape (structure.shape)"
           },
           {
             "anchor": "ai-model-metadata-structuremodel",
-            "end_line": 215,
+            "end_line": 235,
             "parent": "structure-and-readiness",
-            "start_line": 169,
+            "start_line": 189,
             "title": "AI model metadata (structure.model)"
           },
           {
             "anchor": "extraction-readiness-readiness",
-            "end_line": 238,
+            "end_line": 258,
             "parent": "structure-and-readiness",
-            "start_line": 216,
+            "start_line": 236,
             "title": "Extraction readiness (readiness)"
           },
           {
             "anchor": "digest-and-sampled-fingerprint",
-            "end_line": 256,
+            "end_line": 276,
             "parent": "metadata-inspection",
-            "start_line": 239,
+            "start_line": 259,
             "title": "Digest and sampled fingerprint"
           },
           {
             "anchor": "status-and-exit-codes",
-            "end_line": 286,
+            "end_line": 306,
             "parent": "metadata-inspection",
-            "start_line": 257,
+            "start_line": 277,
             "title": "Status and exit codes"
           },
           {
             "anchor": "model-and-arrow-diagnostic-codes",
-            "end_line": 286,
+            "end_line": 306,
             "parent": "status-and-exit-codes",
-            "start_line": 276,
+            "start_line": 296,
             "title": "Model and Arrow diagnostic codes"
           },
           {
             "anchor": "read-a-report",
-            "end_line": 304,
+            "end_line": 324,
             "parent": "metadata-inspection",
-            "start_line": 287,
+            "start_line": 307,
             "title": "Read a report"
           },
           {
             "anchor": "thumbnails-are-opt-in",
-            "end_line": 314,
+            "end_line": 334,
             "parent": "metadata-inspection",
-            "start_line": 305,
+            "start_line": 325,
             "title": "Thumbnails are opt-in"
           },
           {
             "anchor": "privacy",
-            "end_line": 320,
+            "end_line": 340,
             "parent": "metadata-inspection",
-            "start_line": 315,
+            "start_line": 335,
             "title": "Privacy"
           },
           {
             "anchor": "content-flags-are-rejected",
-            "end_line": 328,
+            "end_line": 348,
             "parent": "metadata-inspection",
-            "start_line": 321,
+            "start_line": 341,
             "title": "Content flags are rejected"
           },
           {
             "anchor": "where-to-go-next",
-            "end_line": 335,
+            "end_line": 355,
             "parent": "metadata-inspection",
-            "start_line": 329,
+            "start_line": 349,
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "4f9998e2e63a43b89e615e181549cfb0df3293a64f0a8fd835dc66028f660c39",
+        "body_sha256": "d77e1155ff0ab21c41bcedae122d92928422610b7c9c9c361a9fbaa8cabba52d",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1341,24 +1348,24 @@
         "features": [],
         "id": "01M8A8KCH87VDMX2AY8PF3JAYG",
         "keywords": [
-          "metadata",
+          "glassbox",
+          "format",
           "inspection",
-          "subject",
-          "keywords",
-          "serializes",
-          "properties",
-          "advice",
-          "hop",
-          "routing",
-          "block"
+          "onnx",
+          "status",
+          "mib",
+          "u64",
+          "exit",
+          "metadata",
+          "string"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "c1b44713f112f060a77e42ce2ab9e6838bf2746e552585ec6799ea5ad3647411",
-        "size": 25597,
+        "sha256": "ac2dc92bfb38cf9f57d7f66eea74db0e272a8eadcc61dd1792ecdfe2628551db",
+        "size": 28771,
         "snippet": "`glassbox inspect` reports what a file is without exposing content.",
         "systems": [],
         "tags": [
@@ -1481,16 +1488,16 @@
         "features": [],
         "id": "01M8A8KCH8ZRM84SE24T1C5X0E",
         "keywords": [
-          "installation",
-          "ships",
-          "stable",
-          "toolchain",
-          "linker",
-          "languages",
-          "inherited",
-          "contributing",
-          "disable",
-          "lopdf"
+          "glassbox",
+          "dependencies",
+          "native",
+          "tesseract",
+          "builds",
+          "default",
+          "directory",
+          "local",
+          "ocr",
+          "cargo"
         ],
         "metadata_profile": "docs",
         "parent_doc": null,
@@ -1586,16 +1593,16 @@
         "features": [],
         "id": "01M8A8KCH8M69K2NE0T5R7MFDH",
         "keywords": [
+          "glassbox",
           "ocr",
-          "troubleshooting",
-          "upstream",
-          "http",
-          "servers",
-          "explicitly",
-          "configured",
-          "renders",
-          "structure",
-          "encryption"
+          "pages",
+          "exit",
+          "extract",
+          "native",
+          "iwork",
+          "status",
+          "partial",
+          "cli"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
@@ -1625,118 +1632,118 @@
         "anchors": [
           {
             "anchor": "reports-and-programmatic-use",
-            "end_line": 610,
+            "end_line": 618,
             "parent": null,
             "start_line": 11,
             "title": "Reports and programmatic use"
           },
           {
             "anchor": "inspect-report-schema-v3",
-            "end_line": 250,
+            "end_line": 256,
             "parent": "reports-and-programmatic-use",
             "start_line": 22,
             "title": "Inspect report (schema v3)"
           },
           {
             "anchor": "structured-shape-example-structureshape",
-            "end_line": 163,
+            "end_line": 169,
             "parent": "inspect-report-schema-v3",
-            "start_line": 82,
+            "start_line": 88,
             "title": "Structured shape example (structure.shape)"
           },
           {
             "anchor": "ai-model-example-structuremodel",
-            "end_line": 250,
+            "end_line": 256,
             "parent": "inspect-report-schema-v3",
-            "start_line": 164,
+            "start_line": 170,
             "title": "AI model example (structure.model)"
           },
           {
             "anchor": "extract-report-schema-v3",
-            "end_line": 373,
+            "end_line": 381,
             "parent": "reports-and-programmatic-use",
-            "start_line": 251,
+            "start_line": 257,
             "title": "Extract report (schema v3)"
           },
           {
             "anchor": "office-workbook-and-recovery-diagnostics",
-            "end_line": 350,
+            "end_line": 358,
             "parent": "extract-report-schema-v3",
-            "start_line": 339,
+            "start_line": 345,
             "title": "Office, workbook, and recovery diagnostics"
           },
           {
             "anchor": "downstream-exit-codes-inspect-and-extract",
-            "end_line": 364,
+            "end_line": 372,
             "parent": "extract-report-schema-v3",
-            "start_line": 351,
+            "start_line": 359,
             "title": "Downstream exit codes (inspect and extract)"
           },
           {
             "anchor": "media-extraction-receipts-media",
-            "end_line": 373,
+            "end_line": 381,
             "parent": "extract-report-schema-v3",
-            "start_line": 365,
+            "start_line": 373,
             "title": "Media extraction receipts (media)"
           },
           {
             "anchor": "inference-calculator-reports-calc-modelfit",
-            "end_line": 518,
+            "end_line": 526,
             "parent": "reports-and-programmatic-use",
-            "start_line": 374,
+            "start_line": 382,
             "title": "Inference calculator reports (calc modelfit)"
           },
           {
             "anchor": "default-text-layout-99-column-jargon-firewall",
-            "end_line": 423,
+            "end_line": 431,
             "parent": "inference-calculator-reports-calc-modelfit",
-            "start_line": 380,
+            "start_line": 388,
             "title": "Default text layout (99-column Jargon Firewall)"
           },
           {
             "anchor": "projectionreport-json-schema_version-1",
-            "end_line": 518,
+            "end_line": 526,
             "parent": "inference-calculator-reports-calc-modelfit",
-            "start_line": 424,
+            "start_line": 432,
             "title": "ProjectionReport JSON (schema_version: 1)"
           },
           {
             "anchor": "migration-from-v2-and-legacy-shapes",
-            "end_line": 529,
+            "end_line": 537,
             "parent": "reports-and-programmatic-use",
-            "start_line": 519,
+            "start_line": 527,
             "title": "Migration from v2 and legacy shapes"
           },
           {
             "anchor": "rust-api",
-            "end_line": 580,
+            "end_line": 588,
             "parent": "reports-and-programmatic-use",
-            "start_line": 530,
+            "start_line": 538,
             "title": "Rust API"
           },
           {
             "anchor": "browser-webassembly-api-glassbox-wasm",
-            "end_line": 592,
+            "end_line": 600,
             "parent": "reports-and-programmatic-use",
-            "start_line": 581,
+            "start_line": 589,
             "title": "Browser WebAssembly API (glassbox-wasm)"
           },
           {
             "anchor": "build-from-source",
-            "end_line": 605,
+            "end_line": 613,
             "parent": "reports-and-programmatic-use",
-            "start_line": 593,
+            "start_line": 601,
             "title": "Build from source"
           },
           {
             "anchor": "where-to-go-next",
-            "end_line": 610,
+            "end_line": 618,
             "parent": "reports-and-programmatic-use",
-            "start_line": 606,
+            "start_line": 614,
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "e1588dbb29c9321faeab6ee3e09d8ddc3899f4ed638ac69cf2f6142e9c05c3c0",
+        "body_sha256": "d294f6a57fd89cbf37d875ea4123e3daf33b557453771b6657e37b024490fa8a",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1747,24 +1754,24 @@
         "features": [],
         "id": "01M8A8KCH9J3719VX2989Q1VKD",
         "keywords": [
+          "metadata",
           "reports",
-          "programmatic",
-          "separates",
-          "liteparse",
-          "upstream",
-          "examples",
-          "placeholders",
-          "lopdf",
-          "leaves",
-          "unsubstantiated"
+          "v3",
+          "glassbox",
+          "bytes",
+          "extract",
+          "mib",
+          "partial",
+          "status",
+          "exit"
         ],
         "metadata_profile": "docs",
         "parent_doc": "extensionalities/docs/README.md",
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "f739ca72c9ba1707dabebd62d5179beade848af05c39797784112a7264be224b",
-        "size": 41358,
+        "sha256": "7136a5b809626ad4729de77e06c48541522f2c4a1369a773c7d252d984bdc604",
+        "size": 43892,
         "snippet": "Downstream inspection and extraction emit schema version 3 JSON reports (`schema_version: 3`).",
         "systems": [],
         "tags": [
@@ -1786,12 +1793,12 @@
     "edges": [
       {
         "from": "extensionalities/crates/litx-wasm/README.md",
-        "line": 133,
+        "line": 136,
         "to": "extensionalities/docs/reports.md"
       },
       {
         "from": "extensionalities/crates/litx-wasm/README.md",
-        "line": 133,
+        "line": 136,
         "to": "extensionalities/docs/automation.md#continuous-integration"
       },
       {
@@ -1911,87 +1918,87 @@
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 260,
+        "line": 262,
         "to": "extensionalities/docs/reports.md#inference-calculator-reports-calc-modelfit"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 261,
+        "line": 263,
         "to": "extensionalities/docs/automation.md#offline-and-ci-model-fit-checks-calc-modelfit"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 278,
+        "line": 280,
         "to": "extensionalities/docs/reports.md#downstream-exit-codes-inspect-and-extract"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 278,
+        "line": 280,
         "to": "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 280,
+        "line": 282,
         "to": "extensionalities/docs/cli.md#calc-modelfit-exit-codes-and-recovery"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 301,
-        "to": "extensionalities/docs/reports.md"
-      },
-      {
-        "from": "extensionalities/docs/cli.md",
-        "line": 304,
-        "to": "extensionalities/docs/automation.md"
-      },
-      {
-        "from": "extensionalities/docs/cli.md",
-        "line": 305,
+        "line": 303,
         "to": "extensionalities/docs/reports.md"
       },
       {
         "from": "extensionalities/docs/cli.md",
         "line": 306,
+        "to": "extensionalities/docs/automation.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 307,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 308,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 181,
+        "line": 183,
         "to": "extensionalities/docs/formats.md"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 210,
+        "line": 212,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 234,
+        "line": 236,
         "to": "extensionalities/docs/cli.md#model-configuration-models"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 248,
+        "line": 250,
         "to": "extensionalities/docs/automation.md#save-artifacts"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 287,
+        "line": 289,
         "to": "extensionalities/docs/cli.md"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 288,
+        "line": 290,
         "to": "extensionalities/docs/inspect.md"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 289,
+        "line": 291,
         "to": "extensionalities/docs/formats.md"
       },
       {
         "from": "extensionalities/docs/extract.md",
-        "line": 290,
+        "line": 292,
         "to": "extensionalities/docs/reports.md"
       },
       {
@@ -2001,42 +2008,42 @@
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 104,
+        "line": 114,
         "to": "extensionalities/docs/extract.md#media-extraction"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 131,
+        "line": 141,
         "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 181,
+        "line": 191,
         "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 206,
+        "line": 216,
         "to": "extensionalities/crates/litx-wasm/README.md"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 213,
+        "line": 223,
         "to": "extensionalities/docs/cli.md"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 214,
+        "line": 224,
         "to": "extensionalities/docs/inspect.md"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 215,
+        "line": 225,
         "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/formats.md",
-        "line": 216,
+        "line": 226,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
@@ -2051,42 +2058,42 @@
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 118,
+        "line": 119,
         "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 172,
+        "line": 192,
         "to": "extensionalities/docs/inspect.md#digest-and-sampled-fingerprint"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 324,
+        "line": 344,
         "to": "extensionalities/docs/cli.md#migrations"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 331,
+        "line": 351,
         "to": "extensionalities/docs/cli.md"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 332,
+        "line": 352,
         "to": "extensionalities/docs/formats.md"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 333,
+        "line": 353,
         "to": "extensionalities/docs/automation.md"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 334,
+        "line": 354,
         "to": "extensionalities/docs/reports.md"
       },
       {
         "from": "extensionalities/docs/inspect.md",
-        "line": 335,
+        "line": 355,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
@@ -2146,62 +2153,62 @@
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 162,
+        "line": 168,
         "to": "extensionalities/docs/inspect.md#structural-shape-structureshape"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 247,
+        "line": 253,
         "to": "extensionalities/docs/inspect.md#ai-model-metadata-structuremodel"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 249,
+        "line": 255,
         "to": "extensionalities/docs/inspect.md"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 363,
+        "line": 371,
         "to": "extensionalities/docs/reports.md#browser-webassembly-api-glassbox-wasm"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 363,
+        "line": 371,
         "to": "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 528,
+        "line": 536,
         "to": "extensionalities/docs/inspect.md#content-flags-are-rejected"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 591,
+        "line": 599,
         "to": "extensionalities/crates/litx-wasm/README.md"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 604,
+        "line": 612,
         "to": "extensionalities/docs/installation.md"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 608,
+        "line": 616,
         "to": "extensionalities/docs/cli.md"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 609,
+        "line": 617,
         "to": "extensionalities/docs/inspect.md"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 609,
+        "line": 617,
         "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/reports.md",
-        "line": 610,
+        "line": 618,
         "to": "extensionalities/docs/automation.md"
       }
     ],
@@ -2828,6 +2835,6 @@
       "extensionalities/docs/reports.md"
     ]
   },
-  "navigation_sha256": "250b9eec89ecfe86e863bba1e78b45895af47a0ccb7820893d139974814aaca1",
-  "snapshot": "87381f2101d496a7e82dd0e721bada8c6aab9aee1fb43ef4a9c45043f4c99efd"
+  "navigation_sha256": "cc9ed08ebab020bd3397ae1a37ee28616a431eb7006d2f7e2c8cd49e00e783f1",
+  "snapshot": "b35d73e4e40a5dd236086de84fb25054fee9ba932cda7780b73c373f169c0402"
 }

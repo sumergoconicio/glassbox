@@ -1,6 +1,6 @@
 //! Module: glassbox-inspect bounded format detection.
 //! File: detect.rs.
-//! Responsibility: Identify file families from bounded byte prefixes and normalized suffixes, mapping every format into the 24 canonical v3 `format.type` identifiers.
+//! Responsibility: Identify file families from bounded byte prefixes and normalized suffixes, mapping every format into the 25 canonical v3 `format.type` identifiers.
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{Format, InspectReport};
@@ -10,8 +10,8 @@ use std::{
     path::Path,
 };
 
-/// All 24 canonical lowercase `format.type` identifiers in schema v3.
-pub const ALL_FORMAT_TYPES: [&str; 24] = [
+/// All 25 canonical lowercase `format.type` identifiers in schema v3.
+pub const ALL_FORMAT_TYPES: [&str; 25] = [
     "pdf",
     "office_docs",
     "presentations",
@@ -35,6 +35,7 @@ pub const ALL_FORMAT_TYPES: [&str; 24] = [
     "3d_cad",
     "applications",
     "ai_models",
+    "geospatial",
     "other",
 ];
 
@@ -85,21 +86,22 @@ pub fn normalize_extension(path: &Path) -> Option<String> {
 /// Maps one normalized filename suffix to its canonical v3 `format.type` identifier.
 ///
 /// Accepts a suffix with or without a leading dot in any ASCII letter case.
-/// Returns one of the 24 lowercase identifiers in [`ALL_FORMAT_TYPES`], defaulting
+/// Returns one of the 25 lowercase identifiers in [`ALL_FORMAT_TYPES`], defaulting
 /// to `"other"` for empty or unmapped suffixes. Performs no I/O and cannot fail.
 pub fn format_type_for_extension(ext: &str) -> &'static str {
     let normalized = ext.trim_start_matches('.').to_ascii_lowercase();
     match normalized.as_str() {
         "pdf" => "pdf",
-        "doc" | "docx" | "docm" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "pages" => {
-            "office_docs"
-        }
+        "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "pages"
+        | "wpd" | "wp" | "wp5" | "wp6" => "office_docs",
         "ppt" | "pptx" | "pptm" | "ppsx" | "ppsm" | "pps" | "pot" | "potx" | "potm" | "odp"
         | "otp" | "key" => "presentations",
-        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" | "numbers" => "spreadsheets",
-        "txt" | "md" | "rst" | "tex" => "text",
+        "xls" | "xlt" | "xla" | "xlsx" | "xlsm" | "xlsb" | "xltx" | "xltm" | "xlam" | "ods"
+        | "ots" | "numbers" | "dbf" => "spreadsheets",
+        "txt" | "md" | "markdown" | "commonmark" | "rst" | "tex" | "org" | "adoc" | "asciidoc"
+        | "dj" | "djot" | "mdx" | "qmd" | "rmd" | "doctags" => "text",
         "csv" | "tsv" | "parquet" | "arrow" | "feather" | "arrows" | "ipc" => "tabular_data",
-        "json" | "jsonl" | "ndjson" | "xml" | "yaml" | "yml" | "toml" => "structured_data",
+        "json" | "jsonl" | "ndjson" | "xml" | "opml" | "yaml" | "yml" | "toml" => "structured_data",
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "avif" | "tif" | "tiff" | "bmp" => {
             "images"
         }
@@ -113,19 +115,21 @@ pub fn format_type_for_extension(ext: &str) -> &'static str {
         "py" | "go" | "js" | "ts" | "jsx" | "tsx" | "java" | "c" | "cpp" | "rs" | "sh" | "sql" => {
             "source_code"
         }
-        "html" | "htm" | "css" | "mhtml" => "web",
+        "html" | "htm" | "xhtml" | "xht" | "css" | "mhtml" => "web",
         "sqlite" | "sqlite3" | "db" | "mdb" | "accdb" => "databases",
         "eml" | "msg" | "mbox" | "ics" | "vcf" => "personal_info",
         "srt" | "vtt" | "ass" => "subtitles",
         "ttf" | "otf" | "woff" | "woff2" => "fonts",
-        "stl" | "obj" | "gltf" | "glb" | "step" | "stp" | "dwg" | "dxf" => "3d_cad",
+        "stl" | "obj" | "gltf" | "glb" | "step" | "stp" | "dwg" | "dxf" | "ifc" | "igs"
+        | "iges" => "3d_cad",
         "exe" | "msi" | "apk" | "deb" | "rpm" | "appimage" => "applications",
         "safetensors" | "gguf" | "onnx" => "ai_models",
+        "shp" | "shz" | "geojson" | "kml" | "kmz" | "gpx" | "gml" | "gpkg" | "gpkx" => "geospatial",
         _ => "other",
     }
 }
 
-/// Maps any byte-detected [`FileFormat`] variant to one of the 24 canonical v3 `format.type` identifiers.
+/// Maps any byte-detected [`FileFormat`] variant to one of the 25 canonical v3 `format.type` identifiers.
 ///
 /// Accepts a `file_format::FileFormat` detected from source bytes. Returns an
 /// identifier from [`ALL_FORMAT_TYPES`], explicitly disambiguating colliding
@@ -156,6 +160,7 @@ pub fn format_type_for_file_format(format: FileFormat) -> &'static str {
             Kind::Ebook => "ebooks",
             Kind::Executable | Kind::Package => "applications",
             Kind::Font => "fonts",
+            Kind::Geospatial => "geospatial",
             Kind::Image => "images",
             Kind::Model => "3d_cad",
             Kind::Presentation => "presentations",
@@ -200,13 +205,14 @@ pub(crate) fn bucket_to_format_type(bucket: &str) -> &'static str {
         "3D CAD" | "3d_cad" => "3d_cad",
         "Applications" | "applications" => "applications",
         "AI Models" | "ai_models" => "ai_models",
+        "Geospatial" | "geospatial" => "geospatial",
         _ => "other",
     }
 }
 
 /// Converts a canonical lowercase v3 `format.type` identifier back to the legacy display bucket name.
 ///
-/// Accepts one of the 24 identifiers in [`ALL_FORMAT_TYPES`]. Returns the display
+/// Accepts one of the 25 identifiers in [`ALL_FORMAT_TYPES`]. Returns the display
 /// label consumed by internal reader dispatch branches, defaulting to `"Other"`.
 /// Performs no I/O and cannot fail.
 pub(crate) fn format_type_to_bucket(format_type: &str) -> &'static str {
@@ -234,6 +240,7 @@ pub(crate) fn format_type_to_bucket(format_type: &str) -> &'static str {
         "3d_cad" => "3D CAD",
         "applications" => "Applications",
         "ai_models" => "AI Models",
+        "geospatial" => "Geospatial",
         _ => "Other",
     }
 }
@@ -255,6 +262,7 @@ fn is_zip_container_extension(ext: &str) -> bool {
             | "xlsb"
             | "xltx"
             | "xltm"
+            | "xlam"
             | "pptx"
             | "pptm"
             | "ppsx"
@@ -272,6 +280,8 @@ fn is_zip_container_extension(ext: &str) -> bool {
             | "pages"
             | "numbers"
             | "key"
+            | "kmz"
+            | "shz"
             | "apk"
     )
 }
@@ -285,12 +295,16 @@ fn is_cfb_container_extension(ext: &str) -> bool {
     matches!(
         ext,
         "doc"
+            | "dot"
             | "xls"
+            | "xlt"
+            | "xla"
             | "ppt"
             | "pps"
             | "pot"
             | "msg"
             | "msi"
+            | "wpd"
             | "docx"
             | "docm"
             | "dotx"
@@ -300,6 +314,7 @@ fn is_cfb_container_extension(ext: &str) -> bool {
             | "xlsb"
             | "xltx"
             | "xltm"
+            | "xlam"
             | "pptx"
             | "pptm"
             | "ppsx"
@@ -327,6 +342,15 @@ pub(crate) fn is_conclusive_file_format(format: FileFormat, literal_ext: &str) -
         FileFormat::ApacheArrowColumnar => false,
         FileFormat::Zip if is_zip_container_extension(&ext) => false,
         FileFormat::CompoundFileBinary if is_cfb_container_extension(&ext) => false,
+        FileFormat::Sqlite3 if matches!(ext.as_str(), "gpkg" | "gpkx") => false,
+        FileFormat::ExtensibleMarkupLanguage
+            if matches!(
+                ext.as_str(),
+                "xhtml" | "xht" | "kml" | "gpx" | "gml" | "svg"
+            ) =>
+        {
+            false
+        }
         fmt if fmt.extension() == "rar" && ext == "cbr" => false,
         _ => true,
     }

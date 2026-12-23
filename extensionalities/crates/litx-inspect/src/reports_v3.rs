@@ -55,7 +55,7 @@ pub struct FileBlockV3 {
 
 /// Format classification and literal filename suffix facts in schema v3.
 ///
-/// `format_type` serializes as `"type"` using one of the 24 lowercase identifiers
+/// `format_type` serializes as `"type"` using one of the 25 lowercase identifiers
 /// in [`ALL_FORMAT_TYPES`]. `extension_mismatch` is serialized only when `Some(true)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormatBlockV3 {
@@ -168,7 +168,7 @@ impl StructureNamesV3 {
     }
 }
 
-/// Optional PDF structural version, geometry, and security signals in schema v3.
+/// Optional PDF structural version, geometry, catalog, and security signals in schema v3.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfStructureV3 {
     /// Verified effective PDF version (`major.minor`, accounting for catalog `/Version` override);
@@ -187,6 +187,24 @@ pub struct PdfStructureV3 {
     pub security_handler_revision: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_forms: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_xfa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_signatures: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_javascript: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_open_action: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_fields: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<BTreeMap<String, u64>>,
 }
 
 /// Atomic input and output modalities in schema v3 `structure.model.modalities`.
@@ -295,6 +313,16 @@ pub struct StructureBlockV3 {
     pub shape: Option<crate::shape::ShapeProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelStructureV3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office: Option<crate::reports::OfficeMetadataSignals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exif: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geospatial: Option<crate::reports::GeoMetadataSignals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<crate::reports::AudioMetadataSignals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::reports::ArchiveMetadataSignals>,
 }
 
 /// Single-hop extraction readiness summary in schema v3.
@@ -845,6 +873,21 @@ fn build_structure(metadata: &DocumentMetadata, verbose: bool) -> StructureBlock
         image: metadata.raster,
         shape: metadata.shape.clone(),
         model,
+        office: metadata.office.as_ref().filter(|o| !o.is_empty()).cloned(),
+        exif: (!metadata.exif.is_empty()).then(|| metadata.exif.clone()),
+        geospatial: metadata
+            .geospatial
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            .cloned(),
+        audio: metadata.audio.as_ref().filter(|a| !a.is_empty()).cloned(),
+        archive: metadata
+            .archive
+            .as_ref()
+            .filter(|a| {
+                a.format.is_some() || a.uncompressed_bytes.is_some() || a.unsafe_paths.is_some()
+            })
+            .cloned(),
     }
 }
 
@@ -892,13 +935,37 @@ fn build_pdf_structure(
         }
         None => (None, None, None),
     };
-    let (version, security_handler_revision, permissions) = match &metadata.pdf {
+    let (
+        version,
+        security_handler_revision,
+        permissions,
+        tagged,
+        has_forms,
+        has_xfa,
+        has_signatures,
+        has_javascript,
+        has_open_action,
+        outlines,
+        form_fields,
+        annotations,
+    ) = match &metadata.pdf {
         Some(pdf) => (
             pdf.version.clone(),
             pdf.security_handler_revision,
             pdf.permissions,
+            pdf.tagged,
+            pdf.has_forms,
+            pdf.has_xfa,
+            pdf.has_signatures,
+            pdf.has_javascript,
+            pdf.has_open_action,
+            pdf.outlines,
+            pdf.form_fields,
+            (!pdf.annotations.is_empty()).then(|| pdf.annotations.clone()),
         ),
-        None => (None, None, None),
+        None => (
+            None, None, None, None, None, None, None, None, None, None, None, None,
+        ),
     };
     Some(PdfStructureV3 {
         version,
@@ -908,6 +975,15 @@ fn build_pdf_structure(
         uniform_page_size,
         security_handler_revision,
         permissions,
+        tagged,
+        has_forms,
+        has_xfa,
+        has_signatures,
+        has_javascript,
+        has_open_action,
+        outlines,
+        form_fields,
+        annotations,
     })
 }
 
@@ -933,7 +1009,14 @@ fn build_readiness(metadata: &DocumentMetadata, format_type: &str) -> ReadinessB
 
     let text_layer_not_applicable = matches!(
         format_type,
-        "audio" | "video" | "archives" | "databases" | "fonts" | "3d_cad" | "applications"
+        "audio"
+            | "video"
+            | "archives"
+            | "databases"
+            | "fonts"
+            | "3d_cad"
+            | "geospatial"
+            | "applications"
     ) || (format_type == "other"
         && metadata.text_layer == TextLayerStatus::Unknown
         && metadata.native_page_signals.is_empty()
@@ -1378,5 +1461,30 @@ mod tests {
         assert_eq!(v3.structure.counts.get("columns"), Some(&7));
         assert_eq!(v3.structure.counts.get("records"), Some(&42));
         assert_eq!(v3.structure.counts.get("documents"), Some(&3));
+    }
+
+    /// Verifies v3 JSON omits `structure.archive` when `ArchiveMetadataSignals` has all `None`
+    /// fields and emits it when at least one field is populated.
+    #[test]
+    fn structure_block_omits_empty_archive_and_emits_populated_archive() {
+        let mut report = MetadataReport::default();
+        report.metadata.archive = Some(crate::reports::ArchiveMetadataSignals::default());
+        let v3_empty = report.to_v3(false);
+        assert!(v3_empty.structure.archive.is_none());
+        let json_empty = serde_json::to_value(&v3_empty).unwrap();
+        assert!(
+            json_empty["structure"].get("archive").is_none(),
+            "empty ArchiveMetadataSignals must be omitted from serialized v3 JSON"
+        );
+
+        report.metadata.archive = Some(crate::reports::ArchiveMetadataSignals {
+            format: Some("ZIP".to_owned()),
+            uncompressed_bytes: None,
+            unsafe_paths: None,
+        });
+        let v3_populated = report.to_v3(false);
+        assert!(v3_populated.structure.archive.is_some());
+        let json_populated = serde_json::to_value(&v3_populated).unwrap();
+        assert_eq!(json_populated["structure"]["archive"]["format"], "ZIP");
     }
 }

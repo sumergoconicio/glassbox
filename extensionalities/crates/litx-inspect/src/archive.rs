@@ -417,6 +417,51 @@ impl<R: Read + Seek> Archive<R> {
         self.inner
     }
 
+    /// Reports whether any central-directory entry in this ZIP archive has the encryption flag set.
+    ///
+    /// Accepts `&self`. Inspects central-directory metadata via `by_index_data` without seeking
+    /// to local headers or decompressing payloads. Returns `true` when at least one entry is
+    /// marked encrypted, or `false` otherwise.
+    pub(crate) fn has_encrypted_entries(&self) -> bool {
+        (0..self.inner.len()).any(|i| {
+            self.inner
+                .by_index_data(i)
+                .is_ok_and(|entry| entry.encrypted())
+        })
+    }
+
+    /// Reads at most `max_bytes` decompressed bytes from a single listed ZIP member without
+    /// decompressing the remainder of the member.
+    ///
+    /// Accepts `&mut self`, exact central-directory entry `name`, and `max_bytes` prefix cap
+    /// (clamped to [`MAX_ENTRY_BYTES`]). Returns `Ok(None)` when `name` is absent from the
+    /// audited central directory, `Ok(Some(bytes))` with up to `max_bytes` bytes on success,
+    /// or [`ArchiveError`] on missing/corrupt headers, I/O errors, or cumulative budget overflow.
+    pub(crate) fn read_prefix(
+        &mut self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ArchiveError> {
+        if !self.names.iter().any(|n| n == name) {
+            return Ok(None);
+        }
+        let limit = (max_bytes as u64).min(MAX_ENTRY_BYTES);
+        if self.read_bytes.saturating_add(limit) > MAX_TOTAL_BYTES {
+            return Err(ArchiveError::Limit(ERR_CUMULATIVE_READ_CAP));
+        }
+        let entry = self.inner.by_name(name)?;
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        if let Err(error) = entry.take(limit).read_to_end(&mut buf) {
+            self.read_bytes = self.read_bytes.saturating_add(limit).min(MAX_TOTAL_BYTES);
+            return Err(error.into());
+        }
+        self.read_bytes = self
+            .read_bytes
+            .saturating_add(buf.len() as u64)
+            .min(MAX_TOTAL_BYTES);
+        Ok(Some(buf))
+    }
+
     /// Reads and decompresses a single listed ZIP member within per-entry and cumulative byte caps.
     ///
     /// Accepts `&mut self` and the exact central-directory entry `name`. Returns `Ok(None)` when

@@ -291,7 +291,7 @@ pub struct Uncertainty {
     pub source: FactSource,
 }
 
-/// PDF document structural version and security facts that do not imply body extraction support.
+/// PDF document structural version, catalog, and security facts that do not imply body extraction support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PdfDocumentSignals {
     /// Verified effective PDF version (`major.minor`, accounting for catalog `/Version` override);
@@ -300,6 +300,140 @@ pub struct PdfDocumentSignals {
     pub version: Option<String>,
     pub security_handler_revision: Option<i32>,
     pub permissions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_forms: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_xfa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_signatures: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_javascript: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_open_action: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_fields: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub annotations: std::collections::BTreeMap<String, u64>,
+}
+
+/// Content-free structural and active-content triage signals for OOXML/ODF packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OfficeMetadataSignals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_macros: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_comments: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_revisions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_external_links: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_objects: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_tables: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_slides: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_property_keys: Vec<String>,
+}
+
+impl OfficeMetadataSignals {
+    pub fn is_empty(&self) -> bool {
+        self.has_macros.is_none()
+            && self.has_comments.is_none()
+            && self.has_revisions.is_none()
+            && self.has_external_links.is_none()
+            && self.embedded_objects.is_none()
+            && self.charts.is_none()
+            && self.pivot_tables.is_none()
+            && self.hidden_slides.is_none()
+            && self.custom_property_keys.is_empty()
+    }
+}
+
+/// Content-free geospatial CRS, bounding-box, and GeoTIFF metadata signals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GeoMetadataSignals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_epsg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geographic_epsg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_epsg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_scale: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiepoint_count: Option<u64>,
+}
+
+impl GeoMetadataSignals {
+    pub fn is_empty(&self) -> bool {
+        self.crs_type.is_none()
+            && self.crs_name.is_none()
+            && self.epsg.is_none()
+            && self.projected_epsg.is_none()
+            && self.geographic_epsg.is_none()
+            && self.vertical_epsg.is_none()
+            && self.raster_type.is_none()
+            && self.shape_type.is_none()
+            && self.bbox.is_none()
+            && self.pixel_scale.is_none()
+            && self.tiepoint_count.is_none()
+    }
+}
+
+/// Native pure-Rust audio stream properties inspected without spawning FFmpeg.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AudioMetadataSignals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+}
+
+impl AudioMetadataSignals {
+    pub fn is_empty(&self) -> bool {
+        self.container.is_none()
+            && self.duration_ms.is_none()
+            && self.sample_rate_hz.is_none()
+            && self.channels.is_none()
+            && self.bitrate_kbps.is_none()
+    }
+}
+
+/// Bounded archive sizing and path-safety signals (TAR, GZIP, 7z, ZIP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ArchiveMetadataSignals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncompressed_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsafe_paths: Option<u64>,
 }
 
 /// Decoded raster pixel geometry for image-only documents.
@@ -452,6 +586,21 @@ pub struct DocumentMetadata {
     /// non-model files so existing outputs stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<crate::models::ModelMetadata>,
+    /// Content-free OOXML/ODF active-content and structural triage signals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office: Option<OfficeMetadataSignals>,
+    /// Allowlisted bounded EXIF/XMP metadata tags for raster images.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exif: std::collections::BTreeMap<String, String>,
+    /// Content-free geospatial CRS, bounding-box, and GeoTIFF metadata signals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geospatial: Option<GeoMetadataSignals>,
+    /// Pure-Rust audio header stream properties (duration, sample rate, channels, bitrate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioMetadataSignals>,
+    /// Bounded archive sizing and unsafe-path security signals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveMetadataSignals>,
     pub status: OperationStatus,
     pub completeness: Completeness,
     pub diagnostics: Vec<Diagnostic>,

@@ -34,6 +34,10 @@ pub struct DerivedPreview {
 pub(crate) fn has_iwork_marker(names: &[String]) -> bool {
     names.iter().any(|name| {
         (name.starts_with("Index/") && name.ends_with(".iwa"))
+            || name
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case("Index.zip"))
             || matches!(
                 name.as_str(),
                 "index.xml" | "index.apxl" | "preview.png" | "preview.jpg"
@@ -128,6 +132,33 @@ fn inspect_with_limits<R: Read + Seek>(
     ) || !has_iwork_marker(&archive.names)
     {
         return false;
+    }
+    // Prefer native pure-Rust `.iwa` decoding for modern 2013+ iWork packages when present
+    // (extracting Pages & Keynote in full and Numbers under the 6x256 bounded preview ceiling).
+    // Packages lacking `.iwa` streams fall through to the existing QuickLook preview path.
+    if retention_limits.is_none()
+        && crate::iwork_native::extract_native_iwa(archive, report, options)
+    {
+        if options.native_selection.is_none() && report.markdown.content.is_empty() {
+            let text = report.text.content.clone();
+            if !text.is_empty() {
+                if report.format.extension == "numbers" {
+                    crate::markdown::append(report, &text, options, "native_structure");
+                } else {
+                    crate::markdown::append(
+                        report,
+                        &crate::markdown::escape(&text),
+                        options,
+                        "text_fallback",
+                    );
+                }
+            }
+            if report.markdown.basis.is_empty() {
+                report.markdown.basis = "native_structure";
+            }
+            report.markdown.truncated |= report.text.truncated;
+        }
+        return true;
     }
     for name in [
         "QuickLook/Preview.pdf",

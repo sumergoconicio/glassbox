@@ -12,12 +12,12 @@ Indexed documents: 10
 
 9 here, 9 including subfolders.
 
-- [Glassbox user documentation](../README.md)
-- [Automation and directory inventories](../automation.md)
-- [CLI reference and parsing](../cli.md)
-- [Content extraction](../extract.md)
-- [Formats and limits](../formats.md)
-- [Metadata inspection](../inspect.md)
-- [Installation](../installation.md)
-- [OCR and troubleshooting](../ocr-and-troubleshooting.md)
-- [Reports and programmatic use](../reports.md)
+- [Glassbox user documentation](../../docs/README.md)
+- [Automation and directory inventories](../../docs/automation.md)
+- [CLI reference and parsing](../../docs/cli.md)
+- [Content extraction](../../docs/extract.md)
+- [Formats and limits](../../docs/formats.md)
+- [Metadata inspection](../../docs/inspect.md)
+- [Installation](../../docs/installation.md)
+- [OCR and troubleshooting](../../docs/ocr-and-troubleshooting.md)
+- [Reports and programmatic use](../../docs/reports.md)
