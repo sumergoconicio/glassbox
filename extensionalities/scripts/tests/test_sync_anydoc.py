@@ -122,7 +122,7 @@ class SyncAnydocTests(IsolatedSandboxTestCase):
             "schema_version": 1,
             "upstream": {
                 "name": "anydoc",
-                "repository": "MEDIA/anydoc",
+                "repository": "firecrawl/anydoc",
                 "commit": commit,
                 "license": "MIT",
                 "license_file": "firecrawl/anydoc/LICENSE",
@@ -134,7 +134,7 @@ class SyncAnydocTests(IsolatedSandboxTestCase):
         return target, receipt
 
     def _init_temp_git_mirror(self, mirror: Path, *, include_symlink: bool = False) -> str:
-        """Create a local isolated Git repository mimicking `MEDIA/anydoc` and return HEAD SHA."""
+        """Create a local isolated Git repository mimicking `firecrawl/anydoc` and return HEAD SHA."""
         mirror.mkdir(parents=True, exist_ok=True)
         (mirror / "src").mkdir(parents=True, exist_ok=True)
         (mirror / "tests").mkdir(parents=True, exist_ok=True)
@@ -201,11 +201,44 @@ class SyncAnydocTests(IsolatedSandboxTestCase):
         res = _run_py(SYNC_SCRIPT, "--check", "--root", str(root_symlink), "--receipt", str(receipt_symlink))
         self.assertNotEqual(res.returncode, 0)
 
-        # 5. Wrong commit in receipt vs expected commit
+        # 5a. Wrong commit in receipt vs explicit --commit
         root_commit = self.tmp / "repo-commit"
         _, receipt_commit = self._create_valid_snapshot(root_commit, commit="0" * 40)
-        res = _run_py(SYNC_SCRIPT, "--check", "--root", str(root_commit), "--receipt", str(receipt_commit))
+        res = _run_py(
+            SYNC_SCRIPT,
+            "--check",
+            "--commit",
+            PINNED_COMMIT,
+            "--root",
+            str(root_commit),
+            "--receipt",
+            str(receipt_commit),
+        )
         self.assertNotEqual(res.returncode, 0)
+
+        # 5b. Valid rotated commit in receipt passes default receipt-driven --check
+        res_rotated = _run_py(
+            SYNC_SCRIPT,
+            "--check",
+            "--root",
+            str(root_commit),
+            "--receipt",
+            str(receipt_commit),
+        )
+        self.assertEqual(res_rotated.returncode, 0, msg=res_rotated.stderr)
+
+        # 5c. Malformed commit SHA in receipt fails default --check
+        root_bad_sha = self.tmp / "repo-bad-sha"
+        _, receipt_bad_sha = self._create_valid_snapshot(root_bad_sha, commit="not-a-sha")
+        res_bad_sha = _run_py(
+            SYNC_SCRIPT,
+            "--check",
+            "--root",
+            str(root_bad_sha),
+            "--receipt",
+            str(receipt_bad_sha),
+        )
+        self.assertNotEqual(res_bad_sha.returncode, 0)
 
         # 6. Wrong license (AGPL-3.0 instead of MIT)
         root_lic = self.tmp / "repo-license"

@@ -187,7 +187,7 @@ Checks cover:
 
 - Formatting for `glassbox-cli`, `glassbox-inspect`, `glassbox-calc`, and `glassbox-wasm` without following upstream path dependencies.
 - Workflow syntax, expressions, and the WASM/gate contract using `ci.py workflows` and pinned `actionlint`.
-- Offline custody verification of the pinned `firecrawl/anydoc` core (`python3 -B extensionalities/scripts/sync_anydoc.py --check`, 79 files at `6feb6c2aedd69b97fa8af112ffeb187dcf79986e`).
+- Offline custody verification of the vendored `firecrawl/anydoc` core (`python3 -B extensionalities/scripts/sync_anydoc.py --check`, verifying every tracked file and MIT license against `extensionalities/UPSTREAM.json`).
 - Clippy with warnings denied, full downstream workspace tests, and Python automation, `anydoc`-sync, verification-driver, and helper-installer tests.
 - Release builds and smoke checks: schema v3 inspection, pure-Rust PDF extraction with `pages_needing_ocr` (without touching or creating `TESSDATA_PREFIX`), `bodymatter:v1` markers, batch requests, and offline `calc modelfit`.
 - Blocking native checks cover Linux x64 (`ubuntu-24.04`) and Linux ARM64 (`ubuntu-24.04-arm`) on GitHub-hosted runners.
@@ -195,8 +195,8 @@ Checks cover:
 - Aggregate `Glassbox downstream gate` job (`gate`) requires `changes`, `format`, `workflows`, `checks`, and `wasm` to succeed when change detection selects work, and skips them cleanly on docs-only changes.
 - macOS Apple Silicon (`macos-latest`) runs non-blocking on demand through the manual [Glassbox macOS CI workflow](../../.github/workflows/glassbox-macos-ci.yml) (`workflow_dispatch`) or local macOS verification.
 
-Upstream dependency, `firecrawl/`, and `extensionalities/UPSTREAM.json` changes also trigger downstream checks.
-Change detection skips heavy jobs for unrelated changes while keeping `Glassbox downstream gate` reporting cleanly.
+Upstream dependency, `firecrawl/`, and `extensionalities/UPSTREAM.json` changes trigger downstream checks on ordinary feature PRs and pushes.
+Same-repo `automation/upstream-sync/*` PRs whose diff touches only upstream-mirror paths (`run-llama/liteparse` files, `firecrawl/anydoc/`, `extensionalities/UPSTREAM.json`, and `.gitignore`) skip heavy build/test/WASM jobs so `Glassbox downstream gate` passes cleanly without burning build time on upstream code.
 Existing ignored Rust tests remain ignored; CI never replaces independent local audit clearance.
 
 Run the same checks locally:
@@ -239,26 +239,26 @@ Stop if local `main` diverged or has uncommitted edits.
 Never push a local merge commit to protected `main`, and never delete branches without separate permission.
 Weekly upstream-sync PRs are the approved automatic exception.
 
-## Weekly upstream synchronization
+## Daily upstream synchronization
 
-The [sync workflow](../../.github/workflows/glassbox-upstream-sync.yml) runs Mondays at 03:17 UTC and supports manual dispatch.
-It opens a sync PR and waits up to 40 minutes for every reported check.
-The workflow merges only when every check succeeds.
-Failed, skipped, neutral, or cancelled checks stop the merge, as do base or head changes.
-Resolve any open sync PR before starting another sync.
+The [sync workflow](../../.github/workflows/glassbox-upstream-sync.yml) runs daily at 03:17 UTC and supports manual dispatch.
+It fetches both `run-llama/liteparse` `main` and `firecrawl/anydoc` `main`, opens a verified sync PR, and supersedes any stale open `automation/upstream-sync/*` PR automatically.
+Because verified same-repo upstream-sync PRs skip heavy downstream CI jobs, `Glassbox downstream gate` passes once `changes` confirms only upstream-mirror paths changed.
+The workflow merges when `Glassbox downstream gate` succeeds and no check fails, cancels, or times out, while base and head SHAs remain unchanged.
+Merge commits include `[skip ci]` so post-merge pushes to `main` trigger zero Actions runs.
 
 Ownership boundaries preserved by sync:
 
-- `extensionalities/` keeps its exact Git tree and lockfile.
-- `firecrawl/` keeps its exact pinned MIT `anydoc` Git tree.
+- `extensionalities/` keeps its exact Git tree and lockfile, updating only `extensionalities/UPSTREAM.json` when `firecrawl/anydoc` advances.
+- `firecrawl/anydoc/` mirrors the allowlisted MIT core of `firecrawl/anydoc` `main` (`Cargo.toml`, `LICENSE`, `README.md`, `src/`), preserving any other `firecrawl/` entries.
 - `.github/workflows/` keeps its exact Git tree.
 - `.github/README.md` and `.cargo/config.toml` keep their exact blobs.
 - Root `.gitignore` mirrors upstream while preserving `/extensionalities/dev/`.
 - All other tracked paths mirror `run-llama/liteparse`'s `main`, including upstream deletions.
 
 Keep fork-specific work inside protected paths.
-The automation never force-pushes, alters credentials, or edits downstream code.
-A broken build or dependency change leaves the sync PR unmerged.
+The automation never force-pushes, alters credentials, or edits downstream Rust code or `extensionalities/Cargo.lock`.
+If upstream changes cause downstream dependency or API drift, that drift surfaces on the next downstream feature PR rather than blocking upstream mirroring.
 
 ## One-time activation checklist
 

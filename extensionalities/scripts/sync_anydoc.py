@@ -27,7 +27,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_VERSION = 1
 UPSTREAM_NAME = "anydoc"
-UPSTREAM_REPOSITORY = "MEDIA/anydoc"
+UPSTREAM_REPOSITORY = "firecrawl/anydoc"
 PINNED_COMMIT = "6feb6c2aedd69b97fa8af112ffeb187dcf79986e"
 PINNED_LICENSE = "MIT"
 TARGET_ROOT = "firecrawl/anydoc"
@@ -163,21 +163,28 @@ def _ensure_real_directory_chain(root: Path, rel_parts: tuple[str, ...]) -> Path
     return current
 
 
-def _parse_and_validate_receipt(receipt_path: Path, expected_commit: str) -> dict[str, str]:
-    """Read and validate UPSTREAM.json schema, pinned metadata, and file digest map.
+def _parse_and_validate_receipt(
+    receipt_path: Path,
+    expected_commit: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Read and validate UPSTREAM.json schema, upstream metadata, and file digest map.
 
     Parameters:
         receipt_path (Path): Path to the UPSTREAM.json receipt file.
-        expected_commit (str): Required 40-character hexadecimal Git commit SHA-1.
+        expected_commit (str | None): Optional required 40-character hexadecimal Git commit
+            SHA-1. When None, validates and returns the commit recorded in UPSTREAM.json.
 
     Returns:
-        dict[str, str]: Validated mapping of repository-relative POSIX paths to SHA-256 digests.
+        tuple[str, dict[str, str]]: Validated commit SHA-1 and mapping of repository-relative
+            POSIX paths to SHA-256 digests.
 
     Raises:
         AnydocSyncError: If the receipt is missing, unreadable, malformed JSON, fails schema
-        checks, has mismatched commit/license/target_root, or contains invalid file entries.
+        checks, has an invalid or mismatched commit/license/target_root, or contains invalid
+        file entries.
     """
-    _validate_commit_sha(expected_commit)
+    if expected_commit is not None:
+        _validate_commit_sha(expected_commit)
     try:
         st = os.lstat(receipt_path)
     except OSError as error:
@@ -218,9 +225,10 @@ def _parse_and_validate_receipt(receipt_path: Path, expected_commit: str) -> dic
             f"Unexpected upstream.repository: expected {UPSTREAM_REPOSITORY!r}, "
             f"got {upstream.get('repository')!r}"
         )
-    if upstream.get("commit") != expected_commit:
+    recorded_commit = _validate_commit_sha(upstream.get("commit"))
+    if expected_commit is not None and recorded_commit != expected_commit:
         raise AnydocSyncError(
-            f"Commit mismatch: expected {expected_commit!r}, got {upstream.get('commit')!r}"
+            f"Commit mismatch: expected {expected_commit!r}, got {recorded_commit!r}"
         )
     if upstream.get("license") != PINNED_LICENSE:
         raise AnydocSyncError(
@@ -250,20 +258,21 @@ def _parse_and_validate_receipt(receipt_path: Path, expected_commit: str) -> dic
     if LICENSE_FILE not in validated:
         raise AnydocSyncError(f"Receipt must include license file {LICENSE_FILE}")
 
-    return validated
+    return recorded_commit, validated
 
 
 def check_snapshot(
     root: Path,
     receipt_path: Path,
-    expected_commit: str = PINNED_COMMIT,
+    expected_commit: str | None = None,
 ) -> dict[str, object]:
     """Verify firecrawl/anydoc offline against UPSTREAM.json without accessing any mirror.
 
     Parameters:
         root (Path): Repository root containing firecrawl/anydoc.
         receipt_path (Path): Path to the UPSTREAM.json receipt file.
-        expected_commit (str): Required 40-character hexadecimal Git commit SHA-1.
+        expected_commit (str | None): Optional required 40-character hexadecimal Git commit
+            SHA-1. When None, verifies the snapshot against the commit recorded in UPSTREAM.json.
 
     Returns:
         dict[str, object]: Summary containing commit, target_root, and verified file_count.
@@ -273,7 +282,7 @@ def check_snapshot(
         any symlink/special file/unexpected empty directory is present, any tracked file is
         missing or unexpected, or any file's SHA-256 digest does not match the receipt.
     """
-    expected_files = _parse_and_validate_receipt(receipt_path, expected_commit)
+    verified_commit, expected_files = _parse_and_validate_receipt(receipt_path, expected_commit)
     target_dir = _ensure_real_directory_chain(root, tuple(TARGET_ROOT.split("/")))
 
     expected_dirs: set[str] = {TARGET_ROOT}
@@ -331,7 +340,7 @@ def check_snapshot(
             )
 
     return {
-        "commit": expected_commit,
+        "commit": verified_commit,
         "target_root": TARGET_ROOT,
         "file_count": len(expected_files),
     }
@@ -618,8 +627,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--commit",
-        default=PINNED_COMMIT,
-        help=f"Pinned 40-character Git commit SHA-1 (default: {PINNED_COMMIT}).",
+        default=None,
+        help=(
+            "Optional 40-character Git commit SHA-1 (for --check, defaults to verifying "
+            f"against the commit recorded in UPSTREAM.json; for --sync, defaults to {PINNED_COMMIT})."
+        ),
     )
     parser.add_argument(
         "--root",
@@ -670,7 +682,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.mirror is None:
             raise AnydocSyncError("--sync requires --mirror <path>")
-        summary = sync_snapshot(root, args.mirror, receipt_path, commit=args.commit)
+        sync_commit = args.commit if args.commit is not None else PINNED_COMMIT
+        summary = sync_snapshot(root, args.mirror, receipt_path, commit=sync_commit)
         print(
             f"SYNCED: materialized and verified {summary['file_count']} files under "
             f"{summary['target_root']} at commit {summary['commit']}"

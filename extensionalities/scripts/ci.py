@@ -64,17 +64,84 @@ def relevant(path):
     )
 
 
-def needs_checks(root, base, head, force=False):
-    if force or not base or not head or set(base) == {"0"}:
+def upstream_sync_path(path):
+    """Report whether a changed path belongs strictly to automated upstream mirror outputs.
+
+    Accepts path (str): repository-relative POSIX path reported by Git diff.
+    Returns bool: True for upstream LiteParse paths, vendored firecrawl/anydoc/ files,
+    and extensionalities/UPSTREAM.json; False for all downstream-owned crates, scripts,
+    manifests, docs, workflows, and protected config files.
+    Raises AttributeError or TypeError if path is not a str.
+    """
+    if path == "extensionalities/UPSTREAM.json" or path.startswith("firecrawl/anydoc/"):
         return True
+    protected_roots = (
+        "extensionalities",
+        "firecrawl",
+        ".github/workflows",
+        ".github/README.md",
+        ".cargo/config.toml",
+    )
+    return not any(
+        path == root or path.startswith(root + "/")
+        for root in protected_roots
+    )
+
+
+def changed_paths(root, base, head):
+    """Return the list of changed POSIX paths between base and head, or None if unreadable.
+
+    Accepts root (Path), base (str | None), and head (str | None).
+    Returns list[str] | None: changed paths when git diff succeeds, or None when inputs
+    are missing, all-zero, or git diff exits non-zero.
+    Raises subprocess.TimeoutExpired if git diff exceeds 30 seconds.
+    """
+    if not base or not head or set(base) == {"0"}:
+        return None
     result = subprocess.run(
         ["git", "-C", str(root), "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
         capture_output=True,
         timeout=30,
     )
     if result.returncode:
+        return None
+    return [os.fsdecode(p) for p in result.stdout.split(b"\0") if p]
+
+
+def needs_checks(
+    root,
+    base,
+    head,
+    force=False,
+    *,
+    event_name="",
+    head_branch="",
+    head_repo="",
+    base_repo="",
+):
+    """Decide whether downstream CI checks must run for a Git diff and event context.
+
+    Accepts root (Path), base (str | None), head (str | None), force (bool), and optional
+    GitHub event metadata (event_name, head_branch, head_repo, base_repo).
+    Returns bool: False for same-repo automation/upstream-sync/* PRs whose diff touches
+    only upstream-owned mirror paths or when no relevant downstream paths changed; True
+    when forced, when the diff cannot be read, or when relevant paths changed.
+    Raises subprocess.TimeoutExpired if git diff exceeds 30 seconds.
+    """
+    if force:
         return True
-    return any(relevant(os.fsdecode(p)) for p in result.stdout.split(b"\0") if p)
+    paths = changed_paths(root, base, head)
+    if paths is None:
+        return True
+    if (
+        event_name == "pull_request"
+        and base_repo
+        and head_repo == base_repo
+        and head_branch.startswith("automation/upstream-sync/")
+        and all(upstream_sync_path(p) for p in paths)
+    ):
+        return False
+    return any(relevant(p) for p in paths)
 
 
 def run(*args):
@@ -390,9 +457,14 @@ def main():
     args = parser.parse_args()
     if args.command == "changes":
         required = needs_checks(
-            ROOT, os.environ.get("BASE_SHA"), os.environ.get("HEAD_SHA"),
-            os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            or os.environ.get("HEAD_BRANCH", "").startswith("automation/upstream-sync/"),
+            ROOT,
+            os.environ.get("BASE_SHA"),
+            os.environ.get("HEAD_SHA"),
+            os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
+            event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
+            head_branch=os.environ.get("HEAD_BRANCH", ""),
+            head_repo=os.environ.get("HEAD_REPO", ""),
+            base_repo=os.environ.get("BASE_REPO", ""),
         )
         value = str(required).lower()
         output = os.environ.get("GITHUB_OUTPUT")
