@@ -21,10 +21,12 @@ use std::path::{Component, Path, PathBuf};
 
 mod batch;
 mod calc;
+mod hardware;
 mod inventory;
 mod media;
 mod models;
 mod output;
+mod sysinfo;
 
 /// Maximum accepted `--jobs` value, shared by inspect and extract.
 ///
@@ -67,6 +69,8 @@ enum Commands {
     Models(ModelsArgs),
     /// Estimate local LLM memory fit, context capacity, and inference speed.
     Calc(calc::CalcArgs),
+    /// Inspect local hardware identity, sensors, power, network posture, and export profiles.
+    Sysinfo(sysinfo::Args),
     /// Print the upstream library's default configuration as JSON.
     #[cfg(feature = "native-parse")]
     Defaults,
@@ -631,6 +635,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     reject_inspect_content_flags(&args);
     let is_calc_route = args.get(1).is_some_and(|argument| argument == "calc");
+    let sysinfo_machine_error = sysinfo::preflight_machine_output(&args);
     let (cli, explicit_ocr_language) = match parse_cli_with_provenance(args) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -638,6 +643,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 error.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             );
+            if !success && sysinfo_machine_error {
+                let mut stdout = std::io::stdout().lock();
+                let code = sysinfo::emit_pre_clap_error(&error, &mut stdout);
+                let _ = stdout.flush();
+                drop(stdout);
+                std::process::exit(code);
+            }
             let _ = error.print();
             let err_exit = if is_calc_route { 1 } else { 64 };
             std::process::exit(if success { 0 } else { err_exit });
@@ -972,6 +984,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Calc(args) => {
             let code = calc::run_calc_command(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::Sysinfo(args) => {
+            let mut stdout = std::io::stdout().lock();
+            let code = sysinfo::run(args, &mut stdout);
+            let _ = stdout.flush();
+            drop(stdout);
             if code != 0 {
                 std::process::exit(code);
             }

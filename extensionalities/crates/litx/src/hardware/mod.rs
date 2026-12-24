@@ -1,0 +1,1263 @@
+//! Module: glassbox-cli unified passive hardware acquisition facade.
+//! File: hardware/mod.rs.
+//! Responsibility: Expose shared hardware facts, classification, platform providers, and bounded passive `collect()` shared by `sysinfo` and `calc::probe`.
+
+pub mod classify;
+pub mod facts;
+pub mod linux;
+pub mod macos;
+pub mod windows;
+
+#[allow(unused_imports)]
+pub use classify::{
+    ProbeSnapshot, classify_net_interface, classify_pools, compute_pcie_link, deduplicate_gpus,
+    is_apple_silicon_host, is_linux_gb10_facts, is_linux_gb10_uma, normalize_pci_slot,
+    validate_link_speed_mbps,
+};
+pub use facts::*;
+#[allow(unused_imports)]
+pub use linux::{
+    CgroupMount, CgroupMountKind, parse_cgroup_limit, parse_cgroup_mounts_from_mountinfo,
+    parse_nvidia_smi_csv, parse_proc_meminfo, resolve_linux_cgroup_memory_limit_with_mountinfo,
+};
+
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Acquisition mode governing whether only passive instant probes or legacy calc behavior applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum CollectMode {
+    /// Passive instant snapshot: zero sleeps, zero subprocesses, zero remote stats, zero GPU wakeups.
+    Instant,
+    /// Legacy calculator probe mode preserving explicit disk probe path targeting.
+    LegacyCalc {
+        /// Optional filesystem path whose free space should be checked.
+        disk_probe_path: Option<PathBuf>,
+    },
+}
+
+/// Boolean capability mask controlling which hardware families [`collect`] inspects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct FamilyMask {
+    /// Collect host identity, OS release, boot ID, and uptime.
+    pub host: bool,
+    /// Collect CPU model, topology, clocks, tick counters, and load average.
+    pub cpu: bool,
+    /// Collect physical/OS memory, cgroup caps, swap, ZFS ARC, PSI, and SMBIOS DIMMs.
+    pub memory: bool,
+    /// Collect deduplicated GPU devices across all vendors.
+    pub gpu: bool,
+    /// Inspect PCI/DRM GPU sleep status to gate hwmon probes even if GPU metrics are deselected.
+    pub gpu_sleep_check: bool,
+    /// Collect verified local filesystem mounts and block-device I/O counters.
+    pub disk: bool,
+    /// Collect local network interfaces, addresses, gateways, and link speeds.
+    pub net: bool,
+    /// Collect active and inactive RDMA (RoCE / InfiniBand) HCA ports.
+    pub rdma: bool,
+    /// Collect temperature sensors.
+    pub temp: bool,
+    /// Collect fan tachometer sensors.
+    pub fan: bool,
+    /// Collect scoped power and energy meters.
+    pub power: bool,
+    /// Collect local battery telemetry.
+    pub battery: bool,
+}
+
+impl FamilyMask {
+    /// Returns a [`FamilyMask`] enabling all passive instant hardware families.
+    ///
+    /// Accepts no arguments. Returns a [`FamilyMask`] with every field set to `true`.
+    /// Performs no I/O and cannot fail.
+    #[allow(dead_code)]
+    pub fn all_instant() -> Self {
+        Self {
+            host: true,
+            cpu: true,
+            memory: true,
+            gpu: true,
+            gpu_sleep_check: true,
+            disk: true,
+            net: true,
+            rdma: true,
+            temp: true,
+            fan: true,
+            power: true,
+            battery: true,
+        }
+    }
+
+    /// Returns a [`FamilyMask`] with every hardware family disabled.
+    ///
+    /// Accepts no arguments. Returns a [`FamilyMask`] with every field set to `false`.
+    /// Performs no I/O and cannot fail.
+    #[allow(dead_code)]
+    pub fn empty() -> Self {
+        Self {
+            host: false,
+            cpu: false,
+            memory: false,
+            gpu: false,
+            gpu_sleep_check: false,
+            disk: false,
+            net: false,
+            rdma: false,
+            temp: false,
+            fan: false,
+            power: false,
+            battery: false,
+        }
+    }
+}
+
+/// Collection request specifying acquisition mode, active capability families, and optional disk target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct Request {
+    /// Collection mode (`Instant` or `LegacyCalc`).
+    pub mode: CollectMode,
+    /// Capability family mask restricting which OS providers run.
+    pub families: FamilyMask,
+    /// Optional target path for disk free-space probing.
+    pub disk_probe_path: Option<PathBuf>,
+}
+
+impl Request {
+    /// Builds an [`CollectMode::Instant`] request for the specified `families` mask.
+    ///
+    /// Accepts `families: FamilyMask`. Returns a [`Request`] with `disk_probe_path = None`.
+    /// Performs no I/O and cannot fail.
+    #[allow(dead_code)]
+    pub fn instant(families: FamilyMask) -> Self {
+        Self {
+            mode: CollectMode::Instant,
+            families,
+            disk_probe_path: None,
+        }
+    }
+
+    /// Builds an [`CollectMode::Instant`] request with all passive families enabled.
+    ///
+    /// Accepts no arguments. Returns a [`Request`] with [`FamilyMask::all_instant`].
+    /// Performs no I/O and cannot fail.
+    #[allow(dead_code)]
+    pub fn all_instant() -> Self {
+        Self::instant(FamilyMask::all_instant())
+    }
+}
+
+/// Returns the current wall-clock timestamp in Unix epoch milliseconds.
+///
+/// Accepts no arguments. Returns `u64` milliseconds since 1970-01-01T00:00:00Z (`0` if system
+/// clock precedes the Unix epoch). Cannot panic.
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Collects passive local hardware [`Facts`] honoring `request.families` and `deadline`.
+///
+/// Accepts `request: &Request` and monotonic `deadline: Instant`.
+/// Immediately returns [`Reason::InstantBudgetSkipped`] facts when `deadline` has already elapsed
+/// without touching any OS provider. On live platforms, dispatches to the target OS collector
+/// without sleeping, spawning subprocesses, walking `/proc/<pid>`, opening outbound sockets,
+/// stat-ing remote mounts, or waking sleeping GPUs. Returns [`Facts`]. Cannot panic.
+#[allow(dead_code)]
+pub fn collect(request: &Request, deadline: Instant) -> Facts {
+    let start = Instant::now();
+    let at_unix_ms = current_unix_ms();
+
+    if start >= deadline {
+        let prov = Provenance::observed("hardware:budget", at_unix_ms);
+        let mut skipped = Facts::empty(
+            at_unix_ms,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            Reason::InstantBudgetSkipped,
+            &prov,
+        );
+        skipped.warnings.push((
+            "instant_budget_skipped".to_string(),
+            "Instant collection budget was already exhausted before provider entry.".to_string(),
+        ));
+        skipped.monotonic_elapsed_ms = 0;
+        return skipped;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::collect_linux(request, deadline, start, at_unix_ms)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::collect_macos(request, deadline, start, at_unix_ms)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::collect_windows(request, deadline, start, at_unix_ms)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let prov = Provenance::observed("hardware:unsupported", at_unix_ms);
+        let mut facts = Facts::empty(
+            at_unix_ms,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            Reason::UnsupportedOs,
+            &prov,
+        );
+        facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::linux::gpu::{
+        NvmlBackend, NvmlDeviceTelemetry, SysfsReader, collect_linux_gpus_with_reader,
+        is_device_sleeping, resolve_pcie_downstream_link_dir,
+    };
+    use crate::hardware::linux::net::{
+        collect_linux_net_with_reader, collect_linux_rdma_with_reader,
+        parse_proc_net_ipv6_route_default_gw, parse_proc_net_route_default_gw,
+        parse_rdma_port_rate_gbps, parse_rdma_port_state,
+    };
+    use crate::hardware::linux::sensors::collect_linux_sensors_with_reader;
+    use crate::hardware::linux::{
+        build_linux_memory_facts, detect_wsl_from_inputs, is_excluded_mount_fs, parse_meminfo_full,
+        parse_mountinfo_local_mounts, parse_proc_diskstats, parse_proc_stat, parse_smbios_type17,
+        parse_zfs_arcstats, resolve_linux_cgroup_memory_state,
+    };
+    use crate::hardware::macos::{
+        MacosMetalInput, MacosPowerSourceInput, MacosSmcInput, MacosSysctlInput,
+        build_macos_facts_from_inputs, parse_macos_ifmedia, resolve_macos_metal_device_name,
+    };
+    use crate::hardware::windows::{
+        MemoryStatusEx, WindowsDxgiAdapterInput, WindowsMemoryInput,
+        build_windows_facts_from_inputs, compute_windows_igpu_shared_ceiling,
+        parse_windows_nlm_category, parse_windows_wddm_vram,
+    };
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// Deterministic in-memory [`SysfsReader`] recording file opens for anti-wake (`SI-V-03`) tests.
+    struct MockSysfsReader {
+        files: BTreeMap<PathBuf, String>,
+        dirs: BTreeMap<PathBuf, Vec<String>>,
+        links: BTreeMap<PathBuf, PathBuf>,
+        canon: BTreeMap<PathBuf, PathBuf>,
+        hwmon_sensor_opens: AtomicUsize,
+    }
+
+    impl MockSysfsReader {
+        /// Creates an empty [`MockSysfsReader`].
+        ///
+        /// Accepts no arguments. Returns an empty mock reader with zero open counts. Cannot fail.
+        fn new() -> Self {
+            Self {
+                files: BTreeMap::new(),
+                dirs: BTreeMap::new(),
+                links: BTreeMap::new(),
+                canon: BTreeMap::new(),
+                hwmon_sensor_opens: AtomicUsize::new(0),
+            }
+        }
+
+        /// Inserts a mock UTF-8 sysfs text file.
+        ///
+        /// Accepts `path` and `content`. Returns `&mut Self` for chaining. Cannot fail.
+        fn file(&mut self, path: &str, content: &str) -> &mut Self {
+            self.files.insert(PathBuf::from(path), content.to_string());
+            self
+        }
+
+        /// Inserts a mock sysfs directory listing.
+        ///
+        /// Accepts `path` and `entries`. Returns `&mut Self` for chaining. Cannot fail.
+        fn dir(&mut self, path: &str, entries: &[&str]) -> &mut Self {
+            self.dirs.insert(
+                PathBuf::from(path),
+                entries.iter().map(|s| (*s).to_string()).collect(),
+            );
+            self
+        }
+
+        /// Inserts a mock symlink target.
+        ///
+        /// Accepts `path` and `target`. Returns `&mut Self` for chaining. Cannot fail.
+        fn link(&mut self, path: &str, target: &str) -> &mut Self {
+            self.links
+                .insert(PathBuf::from(path), PathBuf::from(target));
+            self
+        }
+
+        /// Inserts a mock canonical path mapping.
+        ///
+        /// Accepts `path` and `canonical`. Returns `&mut Self` for chaining. Cannot fail.
+        fn canonical(&mut self, path: &str, canonical: &str) -> &mut Self {
+            self.canon
+                .insert(PathBuf::from(path), PathBuf::from(canonical));
+            self
+        }
+    }
+
+    impl SysfsReader for MockSysfsReader {
+        /// Reads mock sysfs text and increments `hwmon_sensor_opens` on any hwmon attribute read.
+        ///
+        /// Accepts `path`. Returns `Option<String>`.
+        fn read_text(&self, path: &Path) -> Option<String> {
+            let s = path.to_string_lossy();
+            if s.starts_with("/sys/class/hwmon/")
+                && (s.ends_with("_input") || s.ends_with("_average") || s.ends_with("/name"))
+            {
+                self.hwmon_sensor_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            self.files.get(path).cloned()
+        }
+
+        /// Lists mock sysfs directory entries capped at 256.
+        ///
+        /// Accepts `path`. Returns `(entries, truncated)`.
+        fn read_dir_names(&self, path: &Path) -> (Vec<String>, bool) {
+            let Some(entries) = self.dirs.get(path) else {
+                return (Vec::new(), false);
+            };
+            let truncated = entries.len() > linux::MAX_DEVICES_PER_FAMILY;
+            let mut out: Vec<String> = entries
+                .iter()
+                .take(linux::MAX_DEVICES_PER_FAMILY)
+                .cloned()
+                .collect();
+            out.sort();
+            (out, truncated)
+        }
+
+        /// Reads a mock symlink target.
+        ///
+        /// Accepts `path`. Returns `Option<PathBuf>`.
+        fn read_link(&self, path: &Path) -> Option<PathBuf> {
+            self.links.get(path).cloned()
+        }
+
+        /// Resolves a mock canonical path.
+        ///
+        /// Accepts `path`. Returns `Option<PathBuf>`.
+        fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+            self.canon.get(path).cloned()
+        }
+
+        /// Checks whether `path` exists in mock files, dirs, or links.
+        ///
+        /// Accepts `path`. Returns `bool`.
+        fn path_exists(&self, path: &Path) -> bool {
+            self.files.contains_key(path)
+                || self.dirs.contains_key(path)
+                || self.links.contains_key(path)
+        }
+    }
+
+    /// Mock [`NvmlBackend`] recording initialization calls for `SI-V-03` tests.
+    struct MockNvmlBackend {
+        init_calls: AtomicUsize,
+        result: Result<Vec<NvmlDeviceTelemetry>, Reason>,
+    }
+
+    impl NvmlBackend for MockNvmlBackend {
+        /// Records each invocation and returns the configured mock NVML telemetry.
+        ///
+        /// Accepts `_is_wsl2_with_dxg`, `_at_unix_ms`, and `_deadline`.
+        /// Returns cloned mock result.
+        fn query_devices(
+            &self,
+            _is_wsl2_with_dxg: bool,
+            _at_unix_ms: u64,
+            _deadline: Instant,
+        ) -> Result<Vec<NvmlDeviceTelemetry>, Reason> {
+            self.init_calls.fetch_add(1, Ordering::SeqCst);
+            self.result.clone()
+        }
+    }
+
+    /// Verifies `SI-V-03`: sleeping `D3cold` / `suspended` GPU prevents hwmon opens AND skips global NVML init even with an awake peer.
+    ///
+    /// Accepts no arguments. Asserts zero hwmon sensor opens, zero NVML init calls, `Reason::GpuSleeping`
+    /// on sleeping GPU and hwmon sensors, and `Reason::InstantBudgetSkipped` on exhausted deadline.
+    /// Panics on assertion mismatch.
+    #[test]
+    fn si_v03_anti_wake_blocks_hwmon_and_global_nvml_and_honors_budget() {
+        assert!(is_device_sleeping(Some("suspended"), None));
+        assert!(is_device_sleeping(Some("suspending"), None));
+        assert!(is_device_sleeping(Some("active"), Some("D3cold")));
+        assert!(is_device_sleeping(None, Some("D3hot")));
+        assert!(!is_device_sleeping(Some("active"), Some("D0")));
+
+        let mut reader = MockSysfsReader::new();
+        reader
+            .dir("/sys/class/drm", &[])
+            .dir("/sys/bus/pci/devices", &["0000:01:00.0", "0000:02:00.0"])
+            // Awake NVIDIA peer on 01:00.0
+            .file("/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/device", "0x2684\n")
+            .file(
+                "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+                "active\n",
+            )
+            .file("/sys/bus/pci/devices/0000:01:00.0/power_state", "D0\n")
+            // Sleeping NVIDIA peer on 02:00.0 in D3cold
+            .file("/sys/bus/pci/devices/0000:02:00.0/class", "0x030200\n")
+            .file("/sys/bus/pci/devices/0000:02:00.0/vendor", "0x10de\n")
+            .file("/sys/bus/pci/devices/0000:02:00.0/device", "0x2684\n")
+            .file(
+                "/sys/bus/pci/devices/0000:02:00.0/power/runtime_status",
+                "suspended\n",
+            )
+            .file("/sys/bus/pci/devices/0000:02:00.0/power_state", "D3cold\n")
+            // hwmon0 bound to sleeping 02:00.0 — MUST NEVER BE OPENED!
+            .dir("/sys/class/hwmon", &["hwmon0"])
+            .link("/sys/class/hwmon/hwmon0/device", "../../../0000:02:00.0")
+            .canonical(
+                "/sys/class/hwmon/hwmon0/device",
+                "/sys/devices/pci0000:00/0000:00:02.0/0000:02:00.0",
+            )
+            .file("/sys/class/hwmon/hwmon0/name", "nouveau\n")
+            .file("/sys/class/hwmon/hwmon0/temp1_input", "55000\n")
+            .dir("/sys/class/hwmon/hwmon0", &["name", "temp1_input"]);
+
+        let nvml = MockNvmlBackend {
+            init_calls: AtomicUsize::new(0),
+            result: Ok(Vec::new()),
+        };
+        let prov = Provenance::observed("test", 1_700_000_000_000);
+        let host = HostIdentityFacts::unavailable("linux", "x86_64", Reason::NotPresent, &prov);
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        let gpu_col = collect_linux_gpus_with_reader(
+            &reader,
+            Some(&nvml),
+            false,
+            &host,
+            1_700_000_000_000,
+            deadline,
+        );
+        assert_eq!(
+            nvml.init_calls.load(Ordering::SeqCst),
+            0,
+            "global NVML init must be skipped whenever any NVIDIA PCI peer is sleeping"
+        );
+        assert_eq!(gpu_col.gpus.len(), 2);
+        let sleeping_gpu = gpu_col
+            .gpus
+            .iter()
+            .find(|g| g.dedup_key == "0:02:00.0")
+            .expect("sleeping GPU present");
+        assert!(sleeping_gpu.sleeping);
+        assert_eq!(sleeping_gpu.temp_c.reason(), Some(Reason::GpuSleeping));
+        assert!(gpu_col.sleeping_pci_slots.contains("0:02:00.0"));
+
+        let sensor_col = collect_linux_sensors_with_reader(
+            &reader,
+            &gpu_col.sleeping_pci_slots,
+            &FamilyMask::all_instant(),
+            1_700_000_000_000,
+            deadline,
+        );
+        assert_eq!(
+            reader.hwmon_sensor_opens.load(Ordering::SeqCst),
+            0,
+            "sleeping GPU hwmon attributes must never be opened"
+        );
+        assert_eq!(sensor_col.temps.len(), 1);
+        assert_eq!(
+            sensor_col.temps[0].temp_c.reason(),
+            Some(Reason::GpuSleeping)
+        );
+
+        // Exhausted deadline must emit InstantBudgetSkipped without probing.
+        let skipped = collect(&Request::all_instant(), Instant::now());
+        assert_eq!(
+            skipped.memory.effective_total_bytes.reason(),
+            Some(Reason::InstantBudgetSkipped)
+        );
+        assert_eq!(
+            skipped.cpu.load_avg_1m.reason(),
+            Some(Reason::InstantBudgetSkipped)
+        );
+    }
+
+    /// Verifies `SI-V-03`: missing optional NVML symbol degrades only that field while keeping sibling telemetry.
+    ///
+    /// Accepts no arguments. Returns `()` after checking isolated field degradation and GB10 UMA single pool.
+    /// Panics on assertion mismatch.
+    #[test]
+    fn si_v03_and_v02_gb10_nvml_partial_degradation_and_roce() {
+        let mut reader = MockSysfsReader::new();
+        reader
+            .dir("/sys/class/drm", &[])
+            .dir("/sys/bus/pci/devices", &["0000:01:00.0"])
+            .file("/sys/bus/pci/devices/0000:01:00.0/class", "0x030200\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/device", "0x2e12\n")
+            .file(
+                "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+                "active\n",
+            )
+            .canonical(
+                "/sys/bus/pci/devices/0000:01:00.0",
+                "/sys/devices/pci0000:00/0000:01:00.0",
+            )
+            // 200GbE RoCE port
+            .dir("/sys/class/infiniband", &["rocep1s0f0"])
+            .dir("/sys/class/infiniband/rocep1s0f0/ports", &["1"])
+            .file(
+                "/sys/class/infiniband/rocep1s0f0/ports/1/state",
+                "4: ACTIVE\n",
+            )
+            .file(
+                "/sys/class/infiniband/rocep1s0f0/ports/1/link_layer",
+                "Ethernet\n",
+            )
+            .file(
+                "/sys/class/infiniband/rocep1s0f0/ports/1/rate",
+                "200 Gb/sec (2X NDR)\n",
+            );
+
+        let prov = Provenance::observed("nvml", 1_700_000_000_000);
+        let nvml = MockNvmlBackend {
+            init_calls: AtomicUsize::new(0),
+            result: Ok(vec![NvmlDeviceTelemetry {
+                pci_slot: Some("00000000:01:00.0".to_string()),
+                vendor_id: Some(0x10de),
+                device_id: Some(0x2e12),
+                name: Reading::available("NVIDIA GB10".to_string(), prov.clone()),
+                // GB10 UMA returns NOT_SUPPORTED on nvmlDeviceGetMemoryInfo:
+                vram_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                vram_used_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                vram_free_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                compute_capability: Reading::available("12.1".to_string(), prov.clone()),
+                utilization_pct: Reading::available(0.0, prov.clone()),
+                clock_mhz: Reading::available(1500.0, prov.clone()),
+                mem_clock_mhz: Reading::unavailable(Reason::ToolMissing, prov.clone()),
+                temp_c: Reading::available(41.0, prov.clone()),
+                fan_rpm: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                // Simulate missing optional symbol for power only:
+                power_w: Reading::unavailable(Reason::ToolMissing, prov.clone()),
+            }]),
+        };
+
+        let mut host =
+            HostIdentityFacts::unavailable("linux", "aarch64", Reason::NotPresent, &prov);
+        host.dmi_product_name = Reading::available("DGX Spark GX10".to_string(), prov.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        let mut gpu_col = collect_linux_gpus_with_reader(
+            &reader,
+            Some(&nvml),
+            false,
+            &host,
+            1_700_000_000_000,
+            deadline,
+        );
+        assert_eq!(nvml.init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_col.gpus.len(), 1);
+        assert_eq!(gpu_col.gpus[0].temp_c.value(), Some(&41.0));
+        assert_eq!(gpu_col.gpus[0].utilization_pct.value(), Some(&0.0));
+        assert_eq!(
+            gpu_col.gpus[0]
+                .compute_capability
+                .value()
+                .map(String::as_str),
+            Some("12.1")
+        );
+        assert_eq!(gpu_col.gpus[0].power_w.reason(), Some(Reason::ToolMissing));
+        // Root-bus C2C GB10 must not invent a PCIe link.
+        assert!(!gpu_col.gpus[0].pcie_link.is_available());
+
+        let meminfo = parse_meminfo_full(
+            "MemTotal: 134217728 kB\nMemAvailable: 125829120 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        );
+        let mut memory = build_linux_memory_facts(
+            &meminfo,
+            &linux::CgroupMemoryState::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000_000,
+        );
+        // Genuine zero swap preserved as Available(0)!
+        assert_eq!(memory.swap_total_bytes.value(), Some(&0));
+
+        let pools = classify_pools(&host, &mut memory, &mut gpu_col.gpus, 1_700_000_000_000);
+        assert_eq!(pools.len(), 1, "GB10 must produce exactly one unified pool");
+        assert_eq!(pools[0].pool_id, PoolId("unified".to_string()));
+        assert_eq!(pools[0].kind, PoolKindFact::Unified);
+        assert_eq!(gpu_col.gpus[0].pool_id, PoolId("unified".to_string()));
+
+        let (rdma, trunc) = collect_linux_rdma_with_reader(&reader, 1_700_000_000_000, deadline);
+        assert!(!trunc);
+        assert_eq!(rdma.len(), 1);
+        assert!(rdma[0].active);
+        assert_eq!(rdma[0].link_layer, "Ethernet");
+        assert_eq!(rdma[0].rate_gbps.value(), Some(&200.0));
+        assert_eq!(
+            parse_rdma_port_state("1: DOWN"),
+            ("DOWN".to_string(), false)
+        );
+        assert_eq!(
+            parse_rdma_port_rate_gbps("100 Gb/sec (4X EDR)"),
+            Some(100.0)
+        );
+    }
+
+    /// Verifies `SI-V-02`: AMD APU BIOS carveout recovery without double-counting, Intel Arc bridge/xe/i915 + PCIe narrowed logic, and Asahi exclusion.
+    ///
+    /// Accepts no arguments. Returns `()` after asserting each vendor fixture. Panics on mismatch.
+    #[test]
+    fn si_v02_amd_apu_intel_arc_pcie_and_asahi_fixtures() {
+        // 1. PCIe ancestry walker + narrowed vs idle gen drop + Gen1-6 bandwidth
+        let arc_canon = Path::new(
+            "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:01.0/0000:03:00.0",
+        );
+        assert_eq!(
+            resolve_pcie_downstream_link_dir(arc_canon),
+            Some(PathBuf::from(
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0"
+            ))
+        );
+        assert_eq!(
+            resolve_pcie_downstream_link_dir(Path::new("/sys/devices/pci0000:00/0000:00:02.0")),
+            None,
+            "root-bus iGPU must not invent PCIe root-port link"
+        );
+
+        let idle_gen_drop =
+            compute_pcie_link(None, None, Some(16), Some(16), Some(2.5), Some(16.0));
+        assert!(
+            !idle_gen_drop.narrowed,
+            "idle gen drop alone must never set narrowed"
+        );
+        assert_eq!(idle_gen_drop.current_gen, Some(1));
+        assert_eq!(idle_gen_drop.max_gen, Some(4));
+        assert!(!idle_gen_drop.estimated);
+        assert!(idle_gen_drop.is_complete);
+        let bw1 = idle_gen_drop.bandwidth_gb_s.expect("gen1 bw");
+        assert!((bw1 - 4.0).abs() < 1e-6);
+
+        let narrowed_gen4_x8 =
+            compute_pcie_link(None, None, Some(8), Some(16), Some(16.0), Some(16.0));
+        assert!(narrowed_gen4_x8.narrowed);
+        let expected_g4_x8 = 16.0 * 8.0 * (128.0 / 130.0) / 8.0;
+        assert!((narrowed_gen4_x8.bandwidth_gb_s.expect("gen4 bw") - expected_g4_x8).abs() < 1e-6);
+
+        let gen6_x16 = compute_pcie_link(Some(6), Some(6), Some(16), Some(16), None, None);
+        assert!(
+            gen6_x16.estimated,
+            "Gen6 must be labeled estimated raw upper bound"
+        );
+        assert_eq!(gen6_x16.bandwidth_gb_s, Some(128.0));
+
+        // 2. Confirmed lone AMD APU with 512 MiB BIOS carveout + 16 GiB GTT on 32 GiB host (31.5 GiB OS-visible)
+        let prov = Provenance::observed("sysfs:amdgpu", 1_700_000_000_000);
+        let host = HostIdentityFacts::unavailable("linux", "x86_64", Reason::NotPresent, &prov);
+        let meminfo = parse_meminfo_full(
+            "MemTotal: 33030144 kB\nMemAvailable: 26214400 kB\n", // 31.5 GiB visible, 25 GiB avail
+        );
+        let mut memory = build_linux_memory_facts(
+            &meminfo,
+            &linux::CgroupMemoryState::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000_000,
+        );
+        let orig_os_visible = memory.os_visible_total_bytes.value().copied();
+        let orig_avail = memory.available_bytes.value().copied();
+
+        let mut apu_reader = MockSysfsReader::new();
+        apu_reader
+            .dir("/sys/class/drm", &[])
+            .dir("/sys/bus/pci/devices", &["0000:c4:00.0"])
+            .file("/sys/bus/pci/devices/0000:c4:00.0/class", "0x030000\n")
+            .file("/sys/bus/pci/devices/0000:c4:00.0/vendor", "0x1002\n")
+            .file("/sys/bus/pci/devices/0000:c4:00.0/device", "0x15bf\n")
+            .file(
+                "/sys/bus/pci/devices/0000:c4:00.0/mem_info_vram_total",
+                &format!("{}\n", 256 * MIB),
+            )
+            .file(
+                "/sys/bus/pci/devices/0000:c4:00.0/mem_info_vram_used",
+                &format!("{}\n", 64 * MIB),
+            )
+            .file(
+                "/sys/bus/pci/devices/0000:c4:00.0/mem_info_gtt_total",
+                &format!("{}\n", 16 * GIB),
+            )
+            .canonical(
+                "/sys/bus/pci/devices/0000:c4:00.0",
+                "/sys/devices/pci0000:00/0000:c4:00.0",
+            );
+
+        let mut apu_col = collect_linux_gpus_with_reader(
+            &apu_reader,
+            None,
+            false,
+            &host,
+            1_700_000_000_000,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(apu_col.gpus.len(), 1);
+        assert_eq!(apu_col.gpus[0].class, GpuClass::IntegratedApu);
+
+        let pools = classify_pools(&host, &mut memory, &mut apu_col.gpus, 1_700_000_000_000);
+        // Observed OS-visible and available RAM MUST NOT be mutated by modeled APU recovery!
+        assert_eq!(
+            memory.os_visible_total_bytes.value().copied(),
+            orig_os_visible
+        );
+        assert_eq!(memory.available_bytes.value().copied(), orig_avail);
+        assert_eq!(memory.amd_apu_carveout_bytes.value(), Some(&(256 * MIB)));
+        assert_eq!(
+            memory.amd_apu_recovered_ram_bytes.value(),
+            Some(&(orig_os_visible.expect("vis") + 256 * MIB))
+        );
+        let apu_pool = pools
+            .iter()
+            .find(|p| p.kind == PoolKindFact::ApuCarveout)
+            .expect("APU pool present");
+        assert_eq!(
+            apu_pool.modeled_working_set_bytes.provenance().class,
+            MetricClass::Modeled
+        );
+        assert_eq!(
+            apu_pool.modeled_working_set_bytes.value(),
+            Some(&(16 * GIB + 256 * MIB))
+        );
+
+        // 3. Intel Arc discrete (`xe` tiles summed once) + Asahi `DRIVER=asahi` vs excluded `apple-drm`
+        let mut intel_reader = MockSysfsReader::new();
+        intel_reader
+            .dir("/sys/class/drm", &["card0", "card1"])
+            .file("/sys/class/drm/card0/device/uevent", "DRIVER=apple-drm\n")
+            .file("/sys/class/drm/card1/device/uevent", "DRIVER=asahi\n")
+            .dir("/sys/bus/pci/devices", &["0000:03:00.0"])
+            .file("/sys/bus/pci/devices/0000:03:00.0/class", "0x030000\n")
+            .file("/sys/bus/pci/devices/0000:03:00.0/vendor", "0x8086\n")
+            .file("/sys/bus/pci/devices/0000:03:00.0/device", "0x56a0\n")
+            .file("/sys/bus/pci/devices/0000:03:00.0/uevent", "DRIVER=xe\n")
+            .dir("/sys/bus/pci/devices/0000:03:00.0", &["tile0", "tile1"])
+            .file(
+                "/sys/bus/pci/devices/0000:03:00.0/tile0/physical_vram_size_bytes",
+                &format!("{}\n", 8 * GIB),
+            )
+            .file(
+                "/sys/bus/pci/devices/0000:03:00.0/tile1/physical_vram_size_bytes",
+                &format!("{}\n", 8 * GIB),
+            )
+            .canonical(
+                "/sys/bus/pci/devices/0000:03:00.0",
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:01.0/0000:03:00.0",
+            )
+            .file(
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/current_link_width",
+                "16\n",
+            )
+            .file(
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/max_link_width",
+                "16\n",
+            )
+            .file(
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/current_link_speed",
+                "16.0 GT/s PCIe\n",
+            )
+            .file(
+                "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/max_link_speed",
+                "16.0 GT/s PCIe\n",
+            );
+
+        let intel_col = collect_linux_gpus_with_reader(
+            &intel_reader,
+            None,
+            false,
+            &host,
+            1_700_000_000_000,
+            Instant::now() + Duration::from_secs(2),
+        );
+        // Should contain Asahi (excluding apple-drm) + Intel Arc 16 GiB (two 8 GiB tiles).
+        assert_eq!(intel_col.gpus.len(), 2);
+        let arc = intel_col
+            .gpus
+            .iter()
+            .find(|g| g.vendor_id == Some(0x8086))
+            .expect("Intel Arc present");
+        assert_eq!(arc.class, GpuClass::Discrete);
+        assert_eq!(arc.vram_total_bytes.value(), Some(&(16 * GIB)));
+        assert!(arc.pcie_link.value().expect("pcie link").is_complete);
+
+        let asahi = intel_col
+            .gpus
+            .iter()
+            .find(|g| g.driver.value().map(String::as_str) == Some("asahi"))
+            .expect("Asahi GPU present");
+        assert_eq!(asahi.class, GpuClass::Unified);
+        assert!(!asahi.metal_recommended_max_bytes.is_available());
+    }
+
+    /// Verifies `SI-V-02`: macOS exact Metal recommendation, Windows DXGI/WDDM/LUID/NLM, WSL2, cgroup unknown-usage invalidation, SMBIOS, /proc/stat, mountinfo, and network classification.
+    ///
+    /// Accepts no arguments. Returns `()` after asserting every parser and classification invariant.
+    /// Panics on assertion mismatch.
+    #[test]
+    fn si_v02_cross_os_macos_windows_cgroup_smbios_stat_and_net() {
+        // 1. macOS Apple Silicon exact Metal working set distinct from current allocation & host avail
+        let mac_facts = build_macos_facts_from_inputs(
+            &MacosSysctlInput {
+                hostname: Some("psychedervish".to_string()),
+                os_release: Some("24.3.0".to_string()),
+                os_product_version: Some("15.3".to_string()),
+                arch: "aarch64".to_string(),
+                cpu_brand: Some("Apple M4 Pro".to_string()),
+                physical_cpu: Some(14),
+                logical_cpu: Some(14),
+                memsize_bytes: Some(48 * GIB),
+                available_ram_bytes: Some(30 * GIB),
+                boot_time_unix_secs: Some(1_700_000_000),
+                now_unix_secs: 1_700_003_600,
+                swap_total_bytes: Some(0),
+                swap_used_bytes: Some(0),
+                pressure_level: Some(1),
+                load_avg_1m: Some(1.25),
+            },
+            Some(&MacosMetalInput {
+                device_name: Some("Apple M4 Pro".to_string()),
+                registry_id: Some(0x1000_0042),
+                has_unified_memory: true,
+                recommended_max_working_set_bytes: Some(36 * GIB),
+                current_allocated_bytes: Some(4 * GIB),
+            }),
+            Some(&MacosSmcInput {
+                cpu_temp_c: Some(48.5),
+                gpu_temp_c: Some(44.0),
+                fans_rpm: vec![("Left".to_string(), 0.0)],
+                system_power_w: Some(18.2),
+            }),
+            &[MacosPowerSourceInput {
+                name: "InternalBattery-0".to_string(),
+                capacity_pct: Some(100.0),
+                status: Some("Charged".to_string()),
+                power_w: Some(0.0),
+                max_capacity: Some(5000),
+                design_capacity: Some(5200),
+                cycle_count: Some(0),
+            }],
+            Vec::new(),
+            Vec::new(),
+            1_700_003_600_000,
+        );
+        assert_eq!(mac_facts.pools.len(), 1);
+        assert_eq!(mac_facts.pools[0].pool_id, PoolId("unified".to_string()));
+        assert_eq!(
+            mac_facts.pools[0].metal_recommended_max_bytes.value(),
+            Some(&(36 * GIB))
+        );
+        assert_eq!(
+            mac_facts.pools[0].available_bytes.value(),
+            Some(&(30 * GIB))
+        );
+        assert_eq!(mac_facts.gpus[0].vram_used_bytes.value(), Some(&(4 * GIB)));
+        // Genuine zeros preserved on fan RPM and battery cycles!
+        assert_eq!(mac_facts.fans[0].rpm.value(), Some(&0.0));
+        assert_eq!(mac_facts.batteries[0].cycle_count.value(), Some(&0));
+        assert_eq!(parse_macos_ifmedia(0x20 | 17), Some(1000.0));
+        assert_eq!(parse_macos_ifmedia(0x20 | 30), Some(2500.0));
+
+        // 2. Windows WDDM < 64 MiB rejection, LUID dedup preserving identical models, 50% estimated iGPU ceiling, NLM trust
+        assert_eq!(parse_windows_wddm_vram(Some(32 * MIB), None), None);
+        assert_eq!(
+            parse_windows_wddm_vram(None, Some(&(24 * GIB).to_le_bytes())),
+            Some(24 * GIB)
+        );
+        assert_eq!(
+            parse_windows_wddm_vram(None, Some(&(2048 * MIB as u32).to_le_bytes())),
+            Some(2048 * MIB)
+        );
+        let est_ceiling = compute_windows_igpu_shared_ceiling(32 * GIB, None, 1_700_000_000_000);
+        assert_eq!(est_ceiling.value(), Some(&(16 * GIB)));
+        assert!(est_ceiling.provenance().estimated);
+        let explicit_ceiling =
+            compute_windows_igpu_shared_ceiling(32 * GIB, Some(75), 1_700_000_000_000);
+        assert_eq!(explicit_ceiling.value(), Some(&(24 * GIB)));
+        assert!(!explicit_ceiling.provenance().estimated);
+        assert_eq!(parse_windows_nlm_category(0), Some("public"));
+        assert_eq!(parse_windows_nlm_category(1), Some("private"));
+        assert_eq!(parse_windows_nlm_category(2), Some("domain"));
+
+        let win_facts = build_windows_facts_from_inputs(
+            Some("win-rig"),
+            "x86_64",
+            Some(1200.0),
+            WindowsMemoryInput::Observed(MemoryStatusEx {
+                dw_length: 64,
+                ull_total_phys: 64 * GIB,
+                ull_avail_phys: 40 * GIB,
+                ull_total_page_file: 72 * GIB,
+                ull_avail_page_file: 48 * GIB,
+                ..MemoryStatusEx::default()
+            }),
+            &[
+                WindowsDxgiAdapterInput {
+                    description: "NVIDIA GeForce RTX 4090".to_string(),
+                    vendor_id: 0x10de,
+                    device_id: 0x2684,
+                    adapter_luid: 0x0001_0001,
+                    dedicated_video_memory: 24 * GIB,
+                    shared_system_memory: 32 * GIB,
+                    is_software: false,
+                    wddm_qw_memory_size: None,
+                    wddm_memory_size_bytes: None,
+                },
+                // Second identical RTX 4090 with distinct LUID MUST NOT be merged by display name!
+                WindowsDxgiAdapterInput {
+                    description: "NVIDIA GeForce RTX 4090".to_string(),
+                    vendor_id: 0x10de,
+                    device_id: 0x2684,
+                    adapter_luid: 0x0001_0002,
+                    dedicated_video_memory: 24 * GIB,
+                    shared_system_memory: 32 * GIB,
+                    is_software: false,
+                    wddm_qw_memory_size: None,
+                    wddm_memory_size_bytes: None,
+                },
+                // Software WARP adapter must be excluded.
+                WindowsDxgiAdapterInput {
+                    description: "Microsoft Basic Render Driver".to_string(),
+                    vendor_id: 0x1414,
+                    device_id: 0x008c,
+                    adapter_luid: 0x0001_0003,
+                    dedicated_video_memory: 0,
+                    shared_system_memory: 32 * GIB,
+                    is_software: true,
+                    wddm_qw_memory_size: None,
+                    wddm_memory_size_bytes: None,
+                },
+            ],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            win_facts.gpus.len(),
+            2,
+            "two distinct LUIDs must not merge by display name"
+        );
+        assert_eq!(win_facts.pools.len(), 3, "host_ram + gpu:0 + gpu:1");
+
+        // Windows memory status distinction: ExcludedBySelect vs GlobalMemoryStatusEx failure vs BudgetSkipped.
+        let win_excluded = build_windows_facts_from_inputs(
+            Some("win-rig"),
+            "x86_64",
+            Some(10.0),
+            WindowsMemoryInput::ExcludedBySelect,
+            &[],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            win_excluded.memory.effective_total_bytes.reason(),
+            Some(Reason::ExcludedBySelect)
+        );
+        assert_eq!(
+            win_excluded.memory.available_bytes.reason(),
+            Some(Reason::ExcludedBySelect)
+        );
+
+        let win_failed = build_windows_facts_from_inputs(
+            Some("win-rig"),
+            "x86_64",
+            Some(10.0),
+            WindowsMemoryInput::QueryFailed,
+            &[],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            win_failed.memory.effective_total_bytes.reason(),
+            Some(Reason::InvalidData)
+        );
+        assert_eq!(
+            win_failed.memory.available_bytes.reason(),
+            Some(Reason::InvalidData)
+        );
+
+        let win_skipped = build_windows_facts_from_inputs(
+            Some("win-rig"),
+            "x86_64",
+            Some(10.0),
+            WindowsMemoryInput::BudgetSkipped,
+            &[],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            win_skipped.memory.effective_total_bytes.reason(),
+            Some(Reason::InstantBudgetSkipped)
+        );
+
+        // macOS Metal device name resolution: MTLDevice.name preferred; CPU brand fallback ONLY on UMA.
+        assert_eq!(
+            resolve_macos_metal_device_name(
+                Some("AMD Radeon Pro 5500M".to_string()),
+                false,
+                Some("Intel(R) Core(TM) i9-9880H CPU".to_string())
+            ),
+            Some("AMD Radeon Pro 5500M".to_string())
+        );
+        assert_eq!(
+            resolve_macos_metal_device_name(
+                None,
+                false,
+                Some("Intel(R) Core(TM) i9-9880H CPU".to_string())
+            ),
+            None,
+            "discrete Intel Mac must never fall back to CPU brand string"
+        );
+        assert_eq!(
+            resolve_macos_metal_device_name(None, true, Some("Apple M4 Pro".to_string())),
+            Some("Apple M4 Pro".to_string()),
+            "unified Apple Silicon may fall back to CPU brand string when MTLDevice.name is absent"
+        );
+
+        // 3. Linux WSL2 detection
+        assert_eq!(
+            detect_wsl_from_inputs("5.15.153.1-microsoft-standard-WSL2", true, true),
+            Some(2)
+        );
+        assert_eq!(
+            detect_wsl_from_inputs("4.4.0-19041-Microsoft", true, false),
+            Some(1)
+        );
+        assert_eq!(
+            detect_wsl_from_inputs("6.17.0-1026-nvidia", false, false),
+            None
+        );
+
+        // 4. Linux cgroup unknown constrained usage invalidates available_bytes!
+        let tmp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests/hardware-cg-unknown")
+            .join(format!("{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("pod1")).expect("create cgroup test dir");
+        std::fs::write(tmp_dir.join("pod1/memory.max"), format!("{}\n", 16 * GIB))
+            .expect("write memory.max");
+        // Intentionally DO NOT write memory.current -> usage unknown under finite cap!
+        let cg_missing = resolve_linux_cgroup_memory_state(&tmp_dir, Some("0::/pod1\n"), None);
+        assert_eq!(cg_missing.limit_bytes, Some(16 * GIB));
+        assert!(cg_missing.usage_missing_for_finite_limit);
+        let mem_raw = parse_meminfo_full("MemTotal: 67108864 kB\nMemAvailable: 50331648 kB\n");
+        let mem_constrained = build_linux_memory_facts(
+            &mem_raw,
+            &cg_missing,
+            None,
+            Some(4 * GIB),
+            None,
+            None,
+            None,
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            mem_constrained.effective_total_bytes.value(),
+            Some(&(16 * GIB))
+        );
+        assert!(
+            !mem_constrained.available_bytes.is_available(),
+            "unknown constrained cgroup usage must invalidate available_bytes"
+        );
+        assert_eq!(mem_constrained.zfs_arc_bytes.value(), Some(&(4 * GIB)));
+
+        // Now write memory.current = 10 GiB -> available capped at min(48 GiB, 6 GiB) = 6 GiB!
+        std::fs::write(
+            tmp_dir.join("pod1/memory.current"),
+            format!("{}\n", 10 * GIB),
+        )
+        .expect("write memory.current");
+        let cg_known = resolve_linux_cgroup_memory_state(&tmp_dir, Some("0::/pod1\n"), None);
+        let mem_known = build_linux_memory_facts(
+            &mem_raw,
+            &cg_known,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000_000,
+        );
+        assert_eq!(mem_known.available_bytes.value(), Some(&(6 * GIB)));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 5. /proc/stat guest tick non-duplication & single idle+iowait subtraction
+        // user=100 nice=20 sys=30 idle=500 iowait=50 irq=5 softirq=5 steal=10 guest=40 guest_nice=10
+        let stat = parse_proc_stat(
+            "cpu  100 20 30 500 50 5 5 10 40 10\ncpu0 50 10 15 250 25 2 3 5 20 5\n",
+        )
+        .expect("parse proc stat");
+        // Total = 100+20+30+500+50+5+5+10 = 720 (guest/guest_nice NOT added again!)
+        assert_eq!(stat.total_ticks, 720);
+        // Busy = 720 - (500 + 50) = 170
+        assert_eq!(stat.busy_ticks, 170);
+
+        // 6. SMBIOS Type 17 binary table (two 32 GiB DIMMs at 5600 MT/s)
+        let mut smbios = vec![0u8; 0x24];
+        smbios[0] = 17; // Type 17
+        smbios[1] = 0x22; // Length 34 bytes
+        smbios[0x0C..0x0E].copy_from_slice(&0x7FFFu16.to_le_bytes()); // Extended size
+        smbios[0x1C..0x20].copy_from_slice(&(32_768u32).to_le_bytes()); // 32 GiB in MiB
+        smbios[0x20..0x22].copy_from_slice(&(5600u16).to_le_bytes()); // 5600 MT/s
+        // Trailing double-NUL string terminator + second identical DIMM + Type 127 end
+        let mut table = Vec::new();
+        table.extend_from_slice(&smbios);
+        table.extend_from_slice(&smbios);
+        table.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
+        let parsed_smbios = parse_smbios_type17(&table);
+        assert_eq!(parsed_smbios.installed_bytes, Some(64 * GIB));
+        assert_eq!(parsed_smbios.dimm_transfer_mts, Some(5600));
+
+        // 7. Mountinfo local filter + diskstats + ZFS arcstats
+        assert!(is_excluded_mount_fs("nfs4", "10.0.0.1:/export"));
+        assert!(is_excluded_mount_fs("autofs", "systemd-1"));
+        assert!(is_excluded_mount_fs("fuse.sshfs", "host:/data"));
+        assert!(is_excluded_mount_fs("cifs", "//nas/share"));
+        assert!(!is_excluded_mount_fs("ext4", "/dev/nvme0n1p2"));
+        let (mounts, _) = parse_mountinfo_local_mounts(
+            "20 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n\
+             21 20 0:44 / /mnt/nas rw - nfs4 10.0.0.1:/share rw\n\
+             22 20 0:45 / /mnt/auto rw - autofs systemd-1 rw\n",
+        );
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mount_point, "/");
+
+        let ds = parse_proc_diskstats(" 259 2 nvme0n1p2 10 0 200 5 20 0 400 10 0 1 2\n");
+        assert_eq!(ds.get("nvme0n1p2"), Some(&(200 * 512, 400 * 512)));
+        assert_eq!(parse_zfs_arcstats("size 4 4294967296\n"), Some(4 * GIB));
+
+        // 8. Network classification, route parsing, and invalid speed rejection
+        assert_eq!(
+            classify_net_interface(
+                "eth0",
+                false,
+                false,
+                false,
+                Some("ethernet"),
+                &["100.64.1.2".to_string()],
+                &[]
+            ),
+            NetKind::Ethernet,
+            "CGNAT IP on eth0 alone must never classify as Tailscale"
+        );
+        assert_eq!(
+            classify_net_interface(
+                "tailscale0",
+                false,
+                false,
+                false,
+                None,
+                &["100.64.1.2".to_string()],
+                &[]
+            ),
+            NetKind::Tailscale
+        );
+        assert_eq!(
+            classify_net_interface(
+                "utun4",
+                false,
+                false,
+                false,
+                None,
+                &[],
+                &["fd7a:115c:a1e0::1".to_string()]
+            ),
+            NetKind::Tailscale
+        );
+        assert_eq!(
+            classify_net_interface(
+                "wg0",
+                false,
+                false,
+                false,
+                None,
+                &["10.9.0.1".to_string()],
+                &[]
+            ),
+            NetKind::Wireguard
+        );
+        assert_eq!(validate_link_speed_mbps(-1, Some("up"), Some(true)), None);
+        assert_eq!(
+            validate_link_speed_mbps(1000, Some("down"), Some(false)),
+            None
+        );
+        assert_eq!(
+            validate_link_speed_mbps(2500, Some("up"), Some(true)),
+            Some(2500.0)
+        );
+
+        let gw4 = parse_proc_net_route_default_gw(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
+        );
+        assert_eq!(gw4, Some(("eth0".to_string(), "192.168.0.1".to_string())));
+        let gw6 = parse_proc_net_ipv6_route_default_gw(
+            "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 eth0\n",
+        );
+        assert_eq!(gw6, Some(("eth0".to_string(), "fe80::1".to_string())));
+
+        // Verify net collector with MockSysfsReader rejects negative speed and down carrier cleanly.
+        let mut net_reader = MockSysfsReader::new();
+        net_reader
+            .dir("/sys/class/net", &["eth0"])
+            .file("/sys/class/net/eth0/operstate", "down\n")
+            .file("/sys/class/net/eth0/carrier", "0\n")
+            .file("/sys/class/net/eth0/speed", "1000\n")
+            .file("/sys/class/net/eth0/type", "1\n")
+            .file(
+                "/proc/net/dev",
+                "Inter-| Receive\n face |bytes\n eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+            );
+        let net_col = collect_linux_net_with_reader(
+            &net_reader,
+            &BTreeMap::new(),
+            1_700_000_000_000,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(net_col.interfaces.len(), 1);
+        assert!(!net_col.interfaces[0].link_speed_mbps.is_available());
+        assert_eq!(net_col.interfaces[0].rx_bytes_total.value(), Some(&0));
+    }
+}
