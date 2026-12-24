@@ -846,6 +846,147 @@ pub fn fetch_external_ip_sync(remaining_budget: Duration) -> Result<String, Poli
     })
 }
 
+/// Validates `--webhook-url` syntax and URL hygiene offline before admitting any alert delivery.
+///
+/// Requires `http` or `https` scheme, valid non-empty host without trailing dot or ambiguous
+/// authority characters, non-zero port, and no userinfo, fragments, or credential-like query keys.
+/// Accepts `raw: &str`. Returns the parsed [`Url`] and canonical origin `scheme://host[:port]` on
+/// success, or a content-free [`PolicyError`]. Performs no network I/O.
+pub fn validate_webhook_url_syntax(raw: &str) -> Result<(Url, String), PolicyError> {
+    let url = Url::parse(raw)
+        .map_err(|_| PolicyError::new("invalid_usage", "Webhook URL is malformed."))?;
+    validate_url_hygiene(&url, true)?;
+    let (scheme, host, port) = canonical_origin(&url)?;
+    if host.ends_with('.') {
+        return Err(PolicyError::new(
+            "invalid_usage",
+            "Webhook URL authority with trailing dot is rejected.",
+        ));
+    }
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let origin = format!("{scheme}://{host_part}:{port}");
+    Ok((url, origin))
+}
+
+/// Delivers one bounded JSON alert payload via HTTP(S) `POST` under [`Role::Webhook`].
+///
+/// Enforces ADR-005 destination policy: resolves the webhook host once, validates every resolved
+/// IP against `Role::Webhook` (loopback, private LAN with HTTPS, or verified encrypted tailnet),
+/// pins approved addresses on the connector, disables redirects/proxies/cookies/decompression,
+/// sends `Content-Type: application/json` plus optional `Authorization: Bearer <token>` only to
+/// the validated origin, rejects `3xx` redirects and non-2xx responses without echoing URLs,
+/// tokens, or bodies, caps response drainage at [`WEBHOOK_MAX_BYTES`] (`8 KiB`), and enforces the
+/// hard `timeout` (`<= 2s`) across DNS, connect, send, and response drain.
+/// Uses `shutdown_background()` so stalled DNS lookups can never hang teardown.
+/// Accepts `raw_url: &str`, `payload: &[u8]`, optional `bearer_token: Option<&str>`,
+/// `timeout: Duration`, and `verified_tailnet: bool`.
+/// Returns `Ok(())` on 2xx delivery or a content-free [`PolicyError`].
+pub fn deliver_webhook_json(
+    raw_url: &str,
+    payload: &[u8],
+    bearer_token: Option<&str>,
+    timeout: Duration,
+    verified_tailnet: bool,
+) -> Result<(), PolicyError> {
+    let (url, expected_origin) = validate_webhook_url_syntax(raw_url)?;
+    let effective_timeout = timeout.min(WEBHOOK_TIMEOUT);
+    if effective_timeout.is_zero() {
+        return Err(PolicyError::new(
+            "delivery_failed",
+            "Webhook delivery budget exhausted before dispatch.",
+        ));
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            PolicyError::new(
+                "delivery_failed",
+                "Failed to initialize runtime for webhook delivery.",
+            )
+        })?;
+
+    let payload_owned = payload.to_vec();
+    let token_owned = bearer_token.map(str::to_string);
+
+    let outcome = rt.block_on(async move {
+        let (_, host, port) = canonical_origin(&url)?;
+        let deadline = tokio::time::Instant::now() + effective_timeout;
+
+        let lookup_res =
+            tokio::time::timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port)))
+                .await
+                .map_err(|_| PolicyError::new("delivery_failed", "Webhook DNS lookup timed out."))?
+                .map_err(|_| PolicyError::new("delivery_failed", "Webhook DNS lookup failed."))?;
+
+        let resolved: Vec<SocketAddr> = lookup_res.collect();
+        let target = validate(
+            &Role::Webhook {
+                expected_origin,
+                verified_tailnet,
+            },
+            &url,
+            &resolved,
+        )?;
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(PolicyError::new(
+                "delivery_failed",
+                "Webhook delivery timed out before connect.",
+            ));
+        }
+        let client = build_pinned_client(&target, Some(remaining))?;
+
+        let mut req = client
+            .post(target.url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload_owned);
+        if let Some(tok) = token_owned.as_deref() {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+
+        let resp = tokio::time::timeout_at(deadline, req.send())
+            .await
+            .map_err(|_| {
+                PolicyError::new("delivery_failed", "Webhook delivery request timed out.")
+            })?
+            .map_err(|_| PolicyError::new("delivery_failed", "Webhook HTTP delivery failed."))?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(PolicyError::new(
+                "policy_denied",
+                "Webhook redirect was rejected by destination policy.",
+            ));
+        }
+
+        let _body =
+            tokio::time::timeout_at(deadline, read_bounded_body(resp, target.max_response_bytes))
+                .await
+                .map_err(|_| {
+                    PolicyError::new("delivery_failed", "Webhook response read timed out.")
+                })??;
+
+        if !status.is_success() {
+            return Err(PolicyError::new(
+                "delivery_failed",
+                "Webhook endpoint returned a non-success HTTP status.",
+            ));
+        }
+
+        Ok(())
+    });
+
+    rt.shutdown_background();
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

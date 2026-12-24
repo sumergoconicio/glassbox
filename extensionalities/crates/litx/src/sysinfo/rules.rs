@@ -894,8 +894,8 @@ fn compile_single_rule(cfg: &RuleConfig) -> Result<Rule, ConfigError> {
                     cfg.id
                 )));
             }
-            if !glob.matches_metric(DEFAULT_FLEET, "L4", "mem", "local", "agg", "oom_slope")
-                && !glob.matches_metric(DEFAULT_FLEET, "L2", "mem", "local", "agg", "val")
+            if !glob.matches_leaf_tuple("L4", "mem", "oom_slope")
+                && !glob.matches_leaf_tuple("L2", "mem", "val")
             {
                 return Err(ConfigError::invalid_config(format!(
                     "Slope rule '{}' selector must target L4 mem oom_slope or L2 mem available_bytes.",

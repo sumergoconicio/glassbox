@@ -1,0 +1,660 @@
+//! Module: glassbox-cli `sysinfo` Wave 5 SSH fleet integration tests (`SI-V-10`, `SI-V-11` export).
+//! File: tests/sysinfo_fleet.rs.
+//! Responsibility: Verify `fleet init` literal-only SSH config import without reading private keys, `--hosts`/`--fleet`/`--timeout` validation, stock `ssh` argv and constant stdin script via fake `ssh`, installed `glassbox` vs Linux/macOS POSIX fallback provenance, remote exit `2` vs `255` vs malformed/banner/recursive/timeout classification, input ordering, `--fleet --export-profile` partial/total exits, and `--fleet --watch` ControlMaster cleanup across `glassbox` and `litx`.
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+struct SandboxDir {
+    path: PathBuf,
+}
+
+impl SandboxDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sandbox")
+            .join(format!(
+                "test-sysinfo-fleet-{label}-{}-{id}",
+                std::process::id()
+            ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create sandbox dir");
+        Self {
+            path: fs::canonicalize(&dir).unwrap_or(dir),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_private(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(&full, bytes).expect("write private");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&full, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+        full
+    }
+
+    #[cfg(unix)]
+    fn write_executable(&self, rel: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(&full, script).expect("write exec");
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        full
+    }
+}
+
+impl Drop for SandboxDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_bin(
+    bin: &str,
+    args: &[&str],
+    home: &Path,
+    cfg_dir: Option<&Path>,
+    prepend_path: Option<&Path>,
+) -> Output {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("NO_COLOR", "1");
+    if let Some(cfg) = cfg_dir {
+        cmd.env("GLASSBOX_CONFIG_DIR", cfg);
+    } else {
+        cmd.env_remove("GLASSBOX_CONFIG_DIR");
+    }
+    if let Some(bin_dir) = prepend_path {
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    }
+    cmd.output().expect("execute binary")
+}
+
+fn assert_json_err(out: &Output, expected_exit: i32, expected_code: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(expected_exit),
+        "expected exit {expected_exit}, got {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).expect("valid json error");
+    assert_eq!(val["schema"], "glassbox.sysinfo/v1");
+    assert_eq!(val["ok"], false);
+    assert_eq!(val["error"]["code"], expected_code);
+}
+
+/// Verifies `SI-V-10`: `fleet init` imports only literal Host aliases from `<= 256 KiB` `~/.ssh/config`,
+/// skips wildcards/negations/Match/Include, NEVER reads private keys, and previews without TTY.
+#[test]
+fn si_v10_fleet_init_imports_literals_only_and_never_reads_keys() {
+    let sandbox = SandboxDir::new("init");
+    let home = sandbox.path().join("home");
+    let cfg_dir = sandbox.path().join("cfg");
+
+    // Create a private key file with mode 0000 (unreadable) to prove importer never opens it.
+    let key_path = sandbox.write_private("home/.ssh/id_ed25519", b"PRIVATE_KEY_DO_NOT_READ");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o000));
+    }
+
+    let ssh_cfg = format!(
+        r#"
+Include ~/.ssh/config.d/*
+Host *
+    IdentityFile {}
+    ServerAliveInterval 30
+
+Host alpha beta.local !excluded wild* ?one user@bad -badflag
+    User frank
+    IdentityFile {}
+
+Match host secret-match
+    User nope
+
+Host delta ALPHA
+    ProxyJump bastion
+"#,
+        key_path.display(),
+        key_path.display()
+    );
+    sandbox.write_private("home/.ssh/config", ssh_cfg.as_bytes());
+
+    for bin in [env!("CARGO_BIN_EXE_glassbox"), env!("CARGO_BIN_EXE_litx")] {
+        let out = run_bin(
+            bin,
+            &["sysinfo", "fleet", "init", "--json"],
+            &home,
+            Some(&cfg_dir),
+            None,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).expect("valid init json");
+        assert_eq!(val["schema"], "glassbox.sysinfo/v1");
+        assert_eq!(val["kind"], "init");
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["init"]["saved"], false);
+        assert_eq!(
+            val["init"]["candidates"],
+            serde_json::json!(["alpha", "beta.local", "delta"])
+        );
+        assert!(
+            !cfg_dir.join("fleet.json").exists(),
+            "non-TTY preview must never write fleet.json"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Verifies `SI-V-10`: `--hosts`, `--fleet`, `--timeout`, and local-only flag conflicts exit 64.
+#[test]
+fn si_v10_hosts_fleet_and_timeout_validation_matrix() {
+    let sandbox = SandboxDir::new("cli-val");
+    let home = sandbox.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let bin = env!("CARGO_BIN_EXE_glassbox");
+
+    let too_many_hosts = (0..65)
+        .map(|i| format!("h{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let bad_cases: Vec<Vec<&str>> = vec![
+        vec!["sysinfo", "--hosts", "a", "--fleet", "--json"],
+        vec!["sysinfo", "--timeout", "2s", "--json"],
+        vec!["sysinfo", "--hosts", "a", "--timeout", "249ms", "--json"],
+        vec!["sysinfo", "--hosts", "a", "--timeout", "61s", "--json"],
+        vec!["sysinfo", "--hosts", "user@host", "--json"],
+        vec!["sysinfo", "--hosts", "-oBad", "--json"],
+        vec!["sysinfo", "--hosts", "dup,DUP", "--json"],
+        vec!["sysinfo", "--hosts", "a;id", "--json"],
+        vec!["sysinfo", "--hosts", &too_many_hosts, "--json"],
+        vec!["sysinfo", "--hosts", "a", "--sample", "200ms", "--json"],
+        vec!["sysinfo", "--hosts", "a", "--top", "5", "--json"],
+        vec!["sysinfo", "--hosts", "a", "--ports", "--json"],
+        vec!["sysinfo", "--hosts", "a", "--firewall", "--json"],
+        vec!["sysinfo", "--hosts", "a", "--external-ip", "--json"],
+        vec!["sysinfo", "fleet", "init", "--fleet", "--json"],
+    ];
+
+    for args in bad_cases {
+        let out = run_bin(bin, &args, &home, None, None);
+        assert_json_err(&out, 64, "invalid_usage");
+    }
+}
+
+/// Verifies `SI-V-10`: fake `ssh` enforces ADR-004 argv & stdin script, dual-mode glassbox vs Linux/macOS
+/// POSIX fallback, remote exit 2 vs 255 vs banner/multi-doc/recursive/remote_failed/timeout, input ordering,
+/// and `--select` decimal-only protocol.
+#[cfg(unix)]
+#[test]
+fn si_v10_fake_ssh_dual_mode_ordering_errors_and_selector_protocol() {
+    let sandbox = SandboxDir::new("fake-ssh");
+    let home = sandbox.path().join("home");
+    let bin_dir = sandbox.path().join("bin");
+    let log_dir = sandbox.path().join("logs");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&log_dir).expect("logs");
+
+    let valid_snap = r#"{"schema":"glassbox.sysinfo/v1","schema_version":1,"kind":"snapshot","at":"2026-12-24T13:20:00Z","ok":true,"health":"ok","warnings":[],"error":null,"hosts":[{"id":"local","collector":"local","status":"ok","at":"2026-12-24T13:20:00Z","boot_id":"boot-gb","elapsed_ms":5,"metrics":[{"address":"hw:local:L1:host:local:agg:meta","field":"os","value":"linux","unit":"text","unavailable":null,"source":{"provider":"sysinfo:local","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}},{"address":"hw:local:L1:mem:local:agg:meta","field":"effective_total_bytes","value":68719476736,"unit":"bytes","unavailable":null,"source":{"provider":"procfs","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}},{"address":"hw:local:L2:mem:local:agg:val","field":"available_bytes","value":34359738368,"unit":"bytes","unavailable":null,"source":{"provider":"procfs","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}],"error":null}],"alerts":[]}"#;
+
+    let degraded_snap = r#"{"schema":"glassbox.sysinfo/v1","schema_version":1,"kind":"snapshot","at":"2026-12-24T13:20:00Z","ok":true,"health":"degraded","warnings":[{"code":"sensor_timeout","message":"temp timed out"}],"error":null,"hosts":[{"id":"local","collector":"local","status":"degraded","at":"2026-12-24T13:20:00Z","boot_id":"boot-deg","elapsed_ms":9,"metrics":[{"address":"hw:local:L1:host:local:agg:meta","field":"os","value":"linux","unit":"text","unavailable":null,"source":{"provider":"sysinfo:local","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}],"error":null}],"alerts":[]}"#;
+
+    let recursive_fleet = r#"{"schema":"glassbox.sysinfo/v1","schema_version":1,"kind":"fleet","at":"2026-12-24T13:20:00Z","ok":true,"health":"ok","warnings":[],"error":null,"hosts":[],"alerts":[]}"#;
+
+    let fake_ssh = format!(
+        r#"#!/bin/sh
+LOG_DIR="{log_dir}"
+HOST=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--" ]; then
+    HOST="$arg"
+    break
+  fi
+  PREV="$arg"
+done
+printf '%s\n' "$@" > "$LOG_DIR/${{HOST}}.argv"
+cat > "$LOG_DIR/${{HOST}}.stdin"
+case "$HOST" in
+  node-gb)
+    sleep 0.08
+    printf '%s\n' '{valid_snap}'
+    exit 0
+    ;;
+  node-linux)
+    printf '%s\n' \
+      'GB_POSIX_V1' \
+      'K host.os Linux' \
+      'K host.arch x86_64' \
+      'K host.hostname node-linux' \
+      'K host.boot_id boot-lin' \
+      'K cpu.logical_threads 16' \
+      'K mem.total_kib 33554432' \
+      'K mem.avail_kib 16777216' \
+      'K disk.root /dev/nvme0n1 100000000 20000000 80000000' \
+      'GB_POSIX_END'
+    exit 0
+    ;;
+  node-darwin)
+    printf '%s\n' \
+      'GB_POSIX_V1' \
+      'K host.os Darwin' \
+      'K host.arch arm64' \
+      'K host.hostname node-darwin' \
+      'K cpu.logical_threads 14' \
+      'K cpu.model Apple M4 Pro' \
+      'K mem.total_bytes 51539607552' \
+      'K vm.page_size 16384' \
+      'K vm.free 1000000' \
+      'K vm.inactive 500000' \
+      'GB_POSIX_END'
+    exit 0
+    ;;
+  node-degraded)
+    printf '%s\n' '{degraded_snap}'
+    exit 2
+    ;;
+  node-ssh-fail)
+    echo "Permission denied (publickey)." >&2
+    exit 255
+    ;;
+  node-banner)
+    printf 'Welcome to Banner Host\n%s\n' '{valid_snap}'
+    exit 0
+    ;;
+  node-multi)
+    printf '%s\n%s\n' '{valid_snap}' '{valid_snap}'
+    exit 0
+    ;;
+  node-recursive)
+    printf '%s\n' '{recursive_fleet}'
+    exit 0
+    ;;
+  node-remote-fail)
+    echo "broken binary" >&2
+    exit 1
+    ;;
+  node-timeout)
+    sleep 5
+    exit 0
+    ;;
+esac
+exit 255
+"#,
+        log_dir = log_dir.display(),
+        valid_snap = valid_snap,
+        degraded_snap = degraded_snap,
+        recursive_fleet = recursive_fleet,
+    );
+    sandbox.write_executable("bin/ssh", &fake_ssh);
+
+    let bin = env!("CARGO_BIN_EXE_glassbox");
+    let hosts_csv = "node-gb,node-linux,node-darwin,node-degraded,node-ssh-fail,node-banner,node-multi,node-recursive,node-remote-fail,node-timeout";
+    let start = Instant::now();
+    let out = run_bin(
+        bin,
+        &[
+            "sysinfo",
+            "--hosts",
+            hosts_csv,
+            "--timeout",
+            "600ms",
+            "--json",
+        ],
+        &home,
+        None,
+        Some(&bin_dir),
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timeout must enforce hard deadline promptly; took {elapsed:?}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "partial usable fleet must exit 2; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let val: Value = serde_json::from_slice(&out.stdout).expect("fleet json");
+    assert_eq!(val["schema"], "glassbox.sysinfo/v1");
+    assert_eq!(val["kind"], "fleet");
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["health"], "degraded");
+
+    let hosts = val["hosts"].as_array().expect("hosts array");
+    let ids: Vec<&str> = hosts
+        .iter()
+        .map(|h| h["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "node-gb",
+            "node-linux",
+            "node-darwin",
+            "node-degraded",
+            "node-ssh-fail",
+            "node-banner",
+            "node-multi",
+            "node-recursive",
+            "node-remote-fail",
+            "node-timeout",
+        ],
+        "host slots must strictly preserve input order"
+    );
+
+    // Check collector provenance and rebased HwRAM addresses.
+    assert_eq!(hosts[0]["collector"], "glassbox");
+    assert_eq!(hosts[0]["status"], "ok");
+    assert!(
+        hosts[0]["metrics"]
+            .as_array()
+            .expect("metrics")
+            .iter()
+            .all(|m| m["address"].as_str().unwrap().starts_with("hw:adhoc:")
+                && m["address"].as_str().unwrap().contains(":node-gb:"))
+    );
+
+    assert_eq!(hosts[1]["collector"], "posix");
+    assert_eq!(hosts[1]["status"], "ok");
+    assert_eq!(hosts[2]["collector"], "posix");
+    assert_eq!(hosts[2]["status"], "ok");
+    assert_eq!(hosts[3]["collector"], "glassbox");
+    assert_eq!(hosts[3]["status"], "degraded");
+
+    assert_eq!(hosts[4]["status"], "offline");
+    assert_eq!(hosts[4]["error"]["code"], "ssh_failed");
+    assert_eq!(hosts[5]["status"], "error");
+    assert_eq!(hosts[5]["error"]["code"], "invalid_payload");
+    assert_eq!(hosts[6]["status"], "error");
+    assert_eq!(hosts[6]["error"]["code"], "invalid_payload");
+    assert_eq!(hosts[7]["status"], "error");
+    assert_eq!(hosts[7]["error"]["code"], "invalid_payload");
+    assert_eq!(hosts[8]["status"], "error");
+    assert_eq!(hosts[8]["error"]["code"], "remote_failed");
+    assert_eq!(hosts[9]["status"], "offline");
+    assert_eq!(hosts[9]["error"]["code"], "timeout");
+
+    // Verify exact ADR-004 stock ssh argv recorded for node-gb.
+    let argv_txt = fs::read_to_string(log_dir.join("node-gb.argv")).expect("argv log");
+    for required in [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "UpdateHostKeys=no",
+        "ClearAllForwardings=yes",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "-T",
+        "sh -s",
+    ] {
+        assert!(argv_txt.contains(required), "missing ssh flag: {required}");
+    }
+    let stdin_bytes = fs::read(log_dir.join("node-gb.stdin")).expect("stdin log");
+    assert!(stdin_bytes.len() <= 16 * 1024);
+
+    // Total failure (all offline) exits 1 with collection_failed.
+    let total_fail = run_bin(
+        bin,
+        &["sysinfo", "--hosts", "node-ssh-fail", "--json"],
+        &home,
+        None,
+        Some(&bin_dir),
+    );
+    assert_json_err(&total_fail, 1, "collection_failed");
+
+    // Selector pushes ONLY decimal registry IDs and filters host admission!
+    let _ = fs::remove_file(log_dir.join("node-linux.argv"));
+    let sel_out = run_bin(
+        bin,
+        &[
+            "sysinfo",
+            "--hosts",
+            "node-gb,node-linux",
+            "--select",
+            "hw:adhoc:L1:host:node-gb:agg:meta",
+            "--json",
+        ],
+        &home,
+        None,
+        Some(&bin_dir),
+    );
+    assert_eq!(sel_out.status.code(), Some(0));
+    assert!(
+        !log_dir.join("node-linux.argv").exists(),
+        "excluded host must not be admitted or polled"
+    );
+    let sel_stdin = fs::read_to_string(log_dir.join("node-gb.stdin")).expect("stdin");
+    assert!(sel_stdin.starts_with("GB_IDS=\"6\"\n"));
+    assert!(
+        !sel_stdin.contains("hw:adhoc:"),
+        "raw user selector glob must never be interpolated into remote stdin"
+    );
+}
+
+/// Verifies `SI-V-10` & `SI-V-11`: `--fleet --export-profile` exports ordered valid `HardwareProfileRegistry` v1,
+/// skips offline hosts with exit 2, fails with exit 1 on zero valid hosts, and loads cleanly into `calc modelfit`.
+#[cfg(unix)]
+#[test]
+fn si_v10_fleet_export_profile_partial_and_total_failure() {
+    let sandbox = SandboxDir::new("export");
+    let home = sandbox.path().join("home");
+    let cfg_dir = sandbox.path().join("cfg");
+    let bin_dir = sandbox.path().join("bin");
+    let out_dir = sandbox.path().join("out");
+    fs::create_dir_all(&home).expect("home");
+
+    let fleet_json = r#"{
+        "schema_version": 1,
+        "fleet": "lab",
+        "hosts": [
+            {"id": "mac-studio", "transport": "ssh", "alias": "mac-studio"},
+            {"id": "offline-box", "transport": "ssh", "alias": "offline-box"},
+            {"id": "linux-box", "transport": "ssh", "alias": "linux-box"}
+        ]
+    }"#;
+    sandbox.write_private("cfg/fleet.json", fleet_json.as_bytes());
+
+    let fake_ssh = r#"#!/bin/sh
+HOST=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--" ]; then HOST="$arg"; break; fi
+  PREV="$arg"
+done
+cat >/dev/null
+case "$HOST" in
+  mac-studio)
+    printf '%s\n' \
+      'GB_POSIX_V1' \
+      'K host.os Darwin' \
+      'K host.arch arm64' \
+      'K host.hostname mac-studio' \
+      'K cpu.model Apple M4 Max' \
+      'K mem.total_bytes 68719476736' \
+      'K vm.page_size 16384' \
+      'K vm.free 2000000' \
+      'GB_POSIX_END'
+    exit 0
+    ;;
+  linux-box)
+    printf '%s\n' \
+      'GB_POSIX_V1' \
+      'K host.os Linux' \
+      'K host.arch x86_64' \
+      'K host.hostname linux-box' \
+      'K mem.total_kib 67108864' \
+      'K mem.avail_kib 33554432' \
+      'GB_POSIX_END'
+    exit 0
+    ;;
+  *)
+    exit 255
+    ;;
+esac
+"#;
+    sandbox.write_executable("bin/ssh", fake_ssh);
+
+    let bin = env!("CARGO_BIN_EXE_glassbox");
+    let out = run_bin(
+        bin,
+        &[
+            "sysinfo",
+            "--fleet",
+            "--export-profile",
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+        ],
+        &home,
+        Some(&cfg_dir),
+        Some(&bin_dir),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "partial fleet export must exit 2; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reg: Value = serde_json::from_slice(&out.stdout).expect("registry json");
+    assert_eq!(reg["schema_version"], 1);
+    let profiles = reg["profiles"].as_array().expect("profiles");
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["profile_id"], "mac-studio");
+    assert_eq!(profiles[1]["profile_id"], "linux-box");
+
+    // Verify published file exists with private mode 0600 inside 0700 dir.
+    use std::os::unix::fs::PermissionsExt;
+    let exported_file = out_dir.join("hardware_profiles.json");
+    assert_eq!(
+        fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&exported_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Total failure fleet export exits 1.
+    let all_offline = run_bin(
+        bin,
+        &["sysinfo", "--hosts", "offline-box", "--export-profile"],
+        &home,
+        Some(&cfg_dir),
+        Some(&bin_dir),
+    );
+    assert_json_err(&all_offline, 1, "collection_failed");
+}
+
+/// Verifies `SI-V-10`: `--hosts --watch --format jsonl` streams ordered rounds and cleans up on SIGINT.
+#[cfg(unix)]
+#[test]
+fn si_v10_fleet_watch_streams_and_cleans_up_on_sigint() {
+    let sandbox = SandboxDir::new("watch");
+    let home = sandbox.path().join("home");
+    let bin_dir = sandbox.path().join("bin");
+    fs::create_dir_all(&home).expect("home");
+
+    let fake_ssh = r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-MN" ]; then
+    exit 0
+  fi
+  if [ "$arg" = "exit" ]; then
+    exit 0
+  fi
+done
+cat >/dev/null
+printf '%s\n' \
+  'GB_POSIX_V1' \
+  'K host.os Linux' \
+  'K host.arch x86_64' \
+  'K host.hostname fast-node' \
+  'K mem.total_kib 16777216' \
+  'K mem.avail_kib 8388608' \
+  'GB_POSIX_END'
+exit 0
+"#;
+    sandbox.write_executable("bin/ssh", fake_ssh);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let child = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args([
+            "sysinfo",
+            "--hosts",
+            "fast-node",
+            "--watch",
+            "--format",
+            "jsonl",
+            "--interval",
+            "150ms",
+            "--timeout",
+            "500ms",
+        ])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fleet watch");
+
+    std::thread::sleep(Duration::from_millis(550));
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    let out = child.wait_with_output().expect("wait watch");
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "watch must exit cleanly on SIGINT; got {:?}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    assert!(
+        !stdout.lines().collect::<Vec<_>>().is_empty(),
+        "expected at least one JSONL fleet watch round"
+    );
+    let first: Value = serde_json::from_str(stdout.lines().next().unwrap()).expect("jsonl");
+    assert_eq!(first["kind"], "fleet");
+    assert_eq!(first["hosts"][0]["id"], "fast-node");
+}

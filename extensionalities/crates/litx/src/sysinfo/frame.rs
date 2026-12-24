@@ -359,6 +359,179 @@ pub struct ReportPayload {
     pub energy: Vec<ReportEnergy>,
 }
 
+/// Payload emitted by `glassbox sysinfo fleet init` inside [`InitFrameEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitPayload {
+    /// Ordered deduplicated literal SSH host aliases discovered from `~/.ssh/config`.
+    pub candidates: Vec<String>,
+    /// True when `fleet.json` was written privately (`0600`), false on preview/`--dry-run`.
+    pub saved: bool,
+    /// Selected aliases persisted when `saved == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    /// Destination `fleet.json` path when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Top-level `glassbox.sysinfo/v1` envelope for `kind: "init"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InitFrameEnvelope {
+    /// Base `glassbox.sysinfo/v1` envelope fields.
+    #[serde(flatten)]
+    pub frame: Frame,
+    /// Fleet alias discovery and save summary.
+    pub init: InitPayload,
+}
+
+/// Per-pool memory comparison entry inside [`FitHostEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitPoolEntry {
+    /// Stable memory pool identifier (`"unified"`, `"host_ram"`, or `"gpu:0"`).
+    pub pool_id: String,
+    /// Fixed physical/effective total capacity in bytes (unchanged between static and live).
+    pub total_bytes: u64,
+    /// Static profile usable bytes before live free-memory clamping.
+    pub static_usable_bytes: u64,
+    /// Fresh observed free/available bytes (`null` when unobserved or stale).
+    pub observed_free_bytes: Option<u64>,
+    /// Live clamped usable bytes (`min(static_usable_bytes, observed_free_bytes)`, or `null`).
+    pub live_usable_bytes: Option<u64>,
+    /// Optional provider provenance for the live observation.
+    pub source: Option<String>,
+    /// Optional reason why live headroom could not be established for this pool.
+    pub unavailable: Option<String>,
+}
+
+/// Per-pool placement peak and signed headroom summary inside [`FitProjection`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitPoolProjection {
+    /// Stable memory pool identifier.
+    pub pool_id: String,
+    /// Usable capacity bytes evaluated by the allocator.
+    pub usable_bytes: u64,
+    /// Stricter of startup peak and serving peak (`max(startup_peak, serving_peak)`).
+    pub binding_peak_bytes: u64,
+    /// Signed remaining headroom (`usable_bytes - binding_peak_bytes`; negative means overflow).
+    pub headroom_bytes: i64,
+}
+
+/// Single static or live placement projection inside [`FitRowEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitProjection {
+    /// Placement verdict (`fits`, `tight_fit`, `ram_offload_slow`, `does_not_fit`, or `exhausted`).
+    pub verdict: String,
+    /// Separate disk capacity check (`None` when free disk is unknown).
+    pub disk_fits: Option<bool>,
+    /// Number of layers offloaded to GPU/accelerator memory.
+    pub gpu_layers_offloaded: u32,
+    /// Per-pool usable, binding peak, and signed headroom breakdown.
+    pub pools: Vec<FitPoolProjection>,
+}
+
+/// Paired static capacity and live headroom evaluation for one quantization row (`row_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitRowEntry {
+    /// Stable row identifier paired strictly by `row_id` (never array index).
+    pub row_id: String,
+    /// Canonical quantization identifier.
+    pub quant_id: String,
+    /// Static capacity projection computed from the host's static export profile.
+    pub static_capacity: FitProjection,
+    /// Live headroom projection (`null` when live memory was missing, stale, or inconsistent).
+    pub live_headroom: Option<FitProjection>,
+    /// Explicit reason when `live_headroom` is `null` (or exhausted explanation).
+    pub live_reason: Option<String>,
+}
+
+/// Per-host placement evaluation entry inside [`FitPayload`], preserving fleet input order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitHostEntry {
+    /// Fleet host identifier.
+    pub id: String,
+    /// UTC RFC3339 timestamp of the host's underlying observation.
+    pub at: String,
+    /// Resolved KV cache quantization format used for both static and live runs on this host.
+    pub kv_quant: Option<String>,
+    /// Per-pool static vs live byte inputs.
+    pub pools: Vec<FitPoolEntry>,
+    /// Paired static + live row projections (empty when host collection or profile failed).
+    pub rows: Vec<FitRowEntry>,
+    /// Sanitized host error when the host could not be evaluated.
+    pub error: Option<FrameError>,
+}
+
+/// Independent static and live host rankings for one comparable `row_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitRankingEntry {
+    /// Row identifier ranked independently across hosts.
+    pub row_id: String,
+    /// Host IDs ordered by static capacity verdict, descending min headroom, ascending host ID.
+    pub static_capacity: Vec<String>,
+    /// Host IDs ordered by live headroom verdict, descending min headroom, ascending host ID (unknowns omitted).
+    pub live_headroom: Vec<String>,
+}
+
+/// Fleet placement payload carried inside [`FitFrameEnvelope`] for `kind: "fit"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitPayload {
+    /// Sanitized target model label (never leaking credentials).
+    pub target: String,
+    /// Target per-request context length in tokens.
+    pub ctx: u64,
+    /// Target concurrent chat count.
+    pub chats: u32,
+    /// Canonical engine allocator identifier (`llamacpp`, `llamacpp-partitioned`, `vllm`, `mlx`).
+    pub engine: String,
+    /// Explicit CLI `--kv-quant` override when provided, or `null` when allocator defaults apply.
+    pub kv_quant: Option<String>,
+    /// Per-host paired evaluations in fleet input order.
+    pub hosts: Vec<FitHostEntry>,
+    /// Independent per-row static and live rankings.
+    pub rankings: Vec<FitRankingEntry>,
+}
+
+/// Top-level `glassbox.sysinfo/v1` envelope for `kind: "fit"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitFrameEnvelope {
+    /// Base `glassbox.sysinfo/v1` envelope fields.
+    #[serde(flatten)]
+    pub frame: Frame,
+    /// Paired fleet placement comparison and per-row rankings.
+    pub fit: FitPayload,
+}
+
+/// Rebases a canonical `hw:<old_fleet>:<layer>:<noun>:<old_host>:<entity>:<sub_plane>` address
+/// onto `(new_fleet, new_host)`, rejecting `L3`, invalid segment counts, or non-`hw:` prefixes.
+///
+/// Accepts `raw_addr: &str`, `new_fleet: &str`, and `new_host: &str`.
+/// Returns `Some((rebased_address, layer, noun, entity, sub_plane))` on valid input or `None`.
+/// Performs no I/O and cannot panic.
+pub fn rebase_hw_address<'a>(
+    raw_addr: &'a str,
+    new_fleet: &str,
+    new_host: &str,
+) -> Option<(String, &'a str, &'a str, &'a str, &'a str)> {
+    let mut parts = raw_addr.split(':');
+    let ns = parts.next()?;
+    let _old_fleet = parts.next()?;
+    let layer = parts.next()?;
+    let noun = parts.next()?;
+    let _old_host = parts.next()?;
+    let entity = parts.next()?;
+    let sub_plane = parts.next()?;
+    if parts.next().is_some() || ns != "hw" || layer == "L3" {
+        return None;
+    }
+    if layer.is_empty() || noun.is_empty() || entity.is_empty() || sub_plane.is_empty() {
+        return None;
+    }
+    let fleet_seg = encode_segment(new_fleet);
+    let host_seg = encode_segment(new_host);
+    let rebased = format!("hw:{fleet_seg}:{layer}:{noun}:{host_seg}:{entity}:{sub_plane}");
+    Some((rebased, layer, noun, entity, sub_plane))
+}
+
 /// Top-level `glassbox.sysinfo/v1` telemetry and error envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -728,6 +901,257 @@ impl Frame {
         if degraded { 2 } else { 0 }
     }
 
+    /// Builds a `glassbox.sysinfo/v1` fleet frame from ordered [`HostFrame`] entries.
+    ///
+    /// Sets `ok = false` (`collection_failed`) only when zero hosts yielded usable observations
+    /// (`Ok` or `Degraded`) and at least one host was polled; sets `health = Degraded` when any
+    /// host is degraded, offline, or errored alongside usable hosts; sets `health = Ok` otherwise.
+    /// Accepts `hosts`, `warnings`, and optional `top_error`. Returns [`Frame`].
+    pub fn from_fleet_hosts(
+        hosts: Vec<HostFrame>,
+        warnings: Vec<FrameWarning>,
+        top_error: Option<FrameError>,
+    ) -> Self {
+        let usable_count = hosts
+            .iter()
+            .filter(|h| matches!(h.status, HostStatus::Ok | HostStatus::Degraded))
+            .count();
+        let any_skipped = hosts.iter().any(|h| h.status == HostStatus::Skipped);
+        let any_problem = hosts.iter().any(|h| {
+            matches!(
+                h.status,
+                HostStatus::Degraded | HostStatus::Offline | HostStatus::Error
+            )
+        });
+
+        let (ok, health, error) = if let Some(err) = top_error {
+            (false, HealthStatus::Unknown, Some(err))
+        } else if !hosts.is_empty() && usable_count == 0 && !any_skipped {
+            (
+                false,
+                HealthStatus::Unknown,
+                Some(FrameError {
+                    code: ERR_COLLECTION_FAILED.to_string(),
+                    message: "All fleet hosts failed or were unreachable during collection."
+                        .to_string(),
+                    hint: None,
+                    span: None,
+                    did_you_mean: None,
+                }),
+            )
+        } else if any_problem || !warnings.is_empty() {
+            (true, HealthStatus::Degraded, None)
+        } else {
+            (true, HealthStatus::Ok, None)
+        };
+
+        Self {
+            schema: SCHEMA_NAME.to_string(),
+            schema_version: SCHEMA_VERSION,
+            kind: FrameKind::Fleet,
+            at: now_utc_rfc3339(),
+            ok,
+            health,
+            warnings,
+            error,
+            hosts,
+            alerts: Vec::new(),
+            run_id: None,
+            sequence: None,
+            interval_ms: None,
+            report: None,
+        }
+    }
+
+    /// Builds a `glassbox.sysinfo/v1` [`InitFrameEnvelope`] for `glassbox sysinfo fleet init`.
+    ///
+    /// Accepts `payload: InitPayload` and `warnings: Vec<FrameWarning>`. Returns [`InitFrameEnvelope`].
+    pub fn from_init(payload: InitPayload, warnings: Vec<FrameWarning>) -> InitFrameEnvelope {
+        InitFrameEnvelope {
+            frame: Self {
+                schema: SCHEMA_NAME.to_string(),
+                schema_version: SCHEMA_VERSION,
+                kind: FrameKind::Init,
+                at: now_utc_rfc3339(),
+                ok: true,
+                health: HealthStatus::Ok,
+                warnings,
+                error: None,
+                hosts: Vec::new(),
+                alerts: Vec::new(),
+                run_id: None,
+                sequence: None,
+                interval_ms: None,
+                report: None,
+            },
+            init: payload,
+        }
+    }
+
+    /// Projects [`Facts`] for an arbitrary `(fleet, host_id, collector)` tuple through [`Plan`].
+    ///
+    /// Used by local snapshots (`local`/`local`/`Local`) and remote POSIX fallback collection.
+    /// Accepts `fleet`, `host_id`, `collector`, `facts`, and `plan`.
+    /// Returns `(HostFrame, Vec<FrameWarning>)`. Performs no I/O and cannot fail.
+    pub fn host_from_facts(
+        fleet: &str,
+        host_id: &str,
+        collector: CollectorKind,
+        facts: &Facts,
+        plan: &Plan,
+    ) -> (HostFrame, Vec<FrameWarning>) {
+        let frame_at = format_utc_rfc3339(facts.collected_at_unix_ms);
+        let provider_tag = match collector {
+            CollectorKind::Local => "sysinfo:local",
+            CollectorKind::Glassbox => "sysinfo:ssh:glassbox",
+            CollectorKind::Posix => "sysinfo:ssh:posix",
+            CollectorKind::Http => "sysinfo:http",
+        };
+        let default_prov = Provenance::observed(provider_tag, facts.collected_at_unix_ms);
+
+        let mut warnings = Vec::new();
+        for (code, msg) in &facts.warnings {
+            warnings.push(FrameWarning {
+                code: sanitize_message(code),
+                message: sanitize_message(msg),
+                host: Some(host_id.to_string()),
+            });
+        }
+        for family in &facts.truncated_families {
+            warnings.push(FrameWarning {
+                code: "family_truncated".to_string(),
+                message: sanitize_message(&format!(
+                    "Device discovery for family '{family}' reached the 256-entry cap."
+                )),
+                host: Some(host_id.to_string()),
+            });
+        }
+
+        let fleet_seg = encode_segment(fleet);
+        let host_seg = encode_segment(host_id);
+        let mut builder = MetricBuilder {
+            plan,
+            fleet: &fleet_seg,
+            host_id: &host_seg,
+            metrics: Vec::new(),
+            degraded_reading_seen: false,
+        };
+
+        let host_selected = plan.matches_host(&fleet_seg, &host_seg);
+        if host_selected {
+            builder.push_all_facts(facts, &default_prov, &frame_at, provider_tag, plan);
+        }
+
+        let degraded = !warnings.is_empty() || builder.degraded_reading_seen;
+        let health = if degraded {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Ok
+        };
+        let host_status = if degraded {
+            HostStatus::Degraded
+        } else {
+            HostStatus::Ok
+        };
+
+        if host_selected {
+            let derived_prov = Provenance::derived(provider_tag, facts.collected_at_unix_ms);
+            builder.push_value_text(
+                "L4",
+                "health",
+                AGG_ENTITY,
+                "status",
+                "status",
+                "text",
+                health.as_str(),
+                &derived_prov,
+            );
+            builder.push_value_u64(
+                "L4",
+                "alert",
+                AGG_ENTITY,
+                "status",
+                "active_count",
+                "count",
+                0,
+                &derived_prov,
+            );
+            if let Some(slope) = &facts.oom_slope {
+                let mut slope_meta_prov =
+                    Provenance::derived(&slope.provider, facts.collected_at_unix_ms);
+                slope_meta_prov.sample_count = slope.sample_count;
+                builder.push_reading_f64(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "oom_slope",
+                    "gib_per_min",
+                    &slope.slope_gib_per_min,
+                );
+                builder.push_value_u64(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "sample_count",
+                    "count",
+                    u64::from(slope.sample_count),
+                    &slope_meta_prov,
+                );
+                builder.push_value_f64(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "span_secs",
+                    "seconds",
+                    slope.span_secs,
+                    &slope_meta_prov,
+                );
+            } else {
+                builder.push_unavailable(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "oom_slope",
+                    "gib_per_min",
+                    Reason::InsufficientSamples,
+                    &derived_prov,
+                );
+            }
+        }
+
+        let mut metrics = builder.metrics;
+        metrics.sort_by(|a, b| {
+            a.address
+                .cmp(&b.address)
+                .then_with(|| a.field.cmp(&b.field))
+        });
+
+        let boot_id = facts
+            .host
+            .boot_id
+            .value()
+            .map(|id| sanitize_message(id))
+            .filter(|id| !id.is_empty());
+
+        let host_frame = HostFrame {
+            id: host_id.to_string(),
+            collector,
+            status: host_status,
+            at: frame_at,
+            boot_id,
+            elapsed_ms: facts
+                .sampled_elapsed_ms
+                .unwrap_or(facts.monotonic_elapsed_ms),
+            metrics,
+            error: None,
+        };
+        (host_frame, warnings)
+    }
+
     /// Projects local hardware [`Facts`] through a compiled [`Plan`] into a deterministic [`Frame`].
     ///
     /// Hides dependency-only readings not selected by `plan`, sanitizes non-finite floats into
@@ -762,6 +1186,8 @@ impl Frame {
 
         let mut builder = MetricBuilder {
             plan,
+            fleet: DEFAULT_FLEET,
+            host_id: DEFAULT_HOST,
             metrics: Vec::new(),
             degraded_reading_seen: false,
         };
@@ -2484,11 +2910,411 @@ impl Frame {
 /// Internal accumulator projecting typed [`Reading`] values through [`Plan`] into [`MetricEntry`] rows.
 struct MetricBuilder<'a> {
     plan: &'a Plan,
+    fleet: &'a str,
+    host_id: &'a str,
     metrics: Vec<MetricEntry>,
     degraded_reading_seen: bool,
 }
 
 impl<'a> MetricBuilder<'a> {
+    /// Projects core host/CPU/memory/GPU/disk/net/temp/fan/power/battery facts for remote POSIX hosts.
+    fn push_all_facts(
+        &mut self,
+        facts: &Facts,
+        default_prov: &Provenance,
+        _frame_at: &str,
+        _provider_tag: &str,
+        _plan: &Plan,
+    ) {
+        self.push_reading_str(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "hostname",
+            "text",
+            &facts.host.hostname,
+        );
+        self.push_value_text(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "os",
+            "text",
+            &facts.host.os,
+            default_prov,
+        );
+        self.push_reading_str(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "os_pretty",
+            "text",
+            &facts.host.os_pretty,
+        );
+        self.push_reading_str(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "kernel_release",
+            "text",
+            &facts.host.kernel_release,
+        );
+        self.push_value_text(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "arch",
+            "text",
+            &facts.host.arch,
+            default_prov,
+        );
+        self.push_reading_str(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "boot_id",
+            "text",
+            &facts.host.boot_id,
+        );
+        self.push_reading_str(
+            "L1",
+            "host",
+            AGG_ENTITY,
+            "meta",
+            "apple_chip_brand",
+            "text",
+            &facts.host.apple_chip_brand,
+        );
+        self.push_reading_f64(
+            "L2",
+            "host",
+            AGG_ENTITY,
+            "val",
+            "uptime_secs",
+            "seconds",
+            &facts.host.uptime_secs,
+        );
+
+        self.push_reading_str(
+            "L1",
+            "cpu",
+            AGG_ENTITY,
+            "meta",
+            "model",
+            "text",
+            &facts.cpu.model,
+        );
+        self.push_value_text(
+            "L1",
+            "cpu",
+            AGG_ENTITY,
+            "meta",
+            "arch",
+            "text",
+            &facts.cpu.arch,
+            default_prov,
+        );
+        self.push_reading_u32(
+            "L1",
+            "cpu",
+            AGG_ENTITY,
+            "meta",
+            "physical_cores",
+            "count",
+            &facts.cpu.physical_cores,
+        );
+        self.push_reading_u32(
+            "L1",
+            "cpu",
+            AGG_ENTITY,
+            "meta",
+            "logical_threads",
+            "count",
+            &facts.cpu.logical_threads,
+        );
+        self.push_reading_f64(
+            "L2",
+            "cpu",
+            AGG_ENTITY,
+            "val",
+            "busy_pct",
+            "percent",
+            &facts.cpu.busy_pct,
+        );
+        self.push_reading_f64(
+            "L2",
+            "cpu",
+            AGG_ENTITY,
+            "val",
+            "load_avg_1m",
+            "ratio",
+            &facts.cpu.load_avg_1m,
+        );
+        self.push_reading_u64(
+            "L0",
+            "cpu",
+            AGG_ENTITY,
+            "counter",
+            "total_ticks",
+            "count",
+            &facts.cpu.total_ticks,
+        );
+        self.push_reading_u64(
+            "L0",
+            "cpu",
+            AGG_ENTITY,
+            "counter",
+            "busy_ticks",
+            "count",
+            &facts.cpu.busy_ticks,
+        );
+
+        self.push_reading_u64(
+            "L1",
+            "mem",
+            AGG_ENTITY,
+            "meta",
+            "os_visible_total_bytes",
+            "bytes",
+            &facts.memory.os_visible_total_bytes,
+        );
+        self.push_reading_u64(
+            "L1",
+            "mem",
+            AGG_ENTITY,
+            "meta",
+            "cgroup_limit_bytes",
+            "bytes",
+            &facts.memory.cgroup_limit_bytes,
+        );
+        self.push_reading_u64(
+            "L1",
+            "mem",
+            AGG_ENTITY,
+            "meta",
+            "effective_total_bytes",
+            "bytes",
+            &facts.memory.effective_total_bytes,
+        );
+        self.push_reading_u64(
+            "L1",
+            "mem",
+            AGG_ENTITY,
+            "meta",
+            "swap_total_bytes",
+            "bytes",
+            &facts.memory.swap_total_bytes,
+        );
+        self.push_reading_u64(
+            "L2",
+            "mem",
+            AGG_ENTITY,
+            "val",
+            "available_bytes",
+            "bytes",
+            &facts.memory.available_bytes,
+        );
+        self.push_reading_u64(
+            "L2",
+            "mem",
+            AGG_ENTITY,
+            "val",
+            "used_bytes",
+            "bytes",
+            &facts.memory.used_bytes,
+        );
+        self.push_reading_u64(
+            "L2",
+            "mem",
+            AGG_ENTITY,
+            "val",
+            "swap_free_bytes",
+            "bytes",
+            &facts.memory.swap_free_bytes,
+        );
+        self.push_reading_u64(
+            "L2",
+            "mem",
+            AGG_ENTITY,
+            "val",
+            "swap_used_bytes",
+            "bytes",
+            &facts.memory.swap_used_bytes,
+        );
+
+        for pool in &facts.pools {
+            let entity = pool.pool_id.0.as_str();
+            self.push_value_text(
+                "L1",
+                "mem",
+                entity,
+                "meta",
+                "pool_kind",
+                "text",
+                pool.kind.as_str(),
+                default_prov,
+            );
+            self.push_reading_u64(
+                "L1",
+                "mem",
+                entity,
+                "meta",
+                "effective_limit_bytes",
+                "bytes",
+                &pool.effective_limit_bytes,
+            );
+            self.push_reading_u64(
+                "L2",
+                "mem",
+                entity,
+                "val",
+                "available_bytes",
+                "bytes",
+                &pool.available_bytes,
+            );
+            self.push_reading_u64(
+                "L2",
+                "mem",
+                entity,
+                "val",
+                "used_bytes",
+                "bytes",
+                &pool.used_bytes,
+            );
+        }
+
+        for disk in &facts.disks {
+            let entity = disk.entity_id.as_str();
+            self.push_value_text(
+                "L1",
+                "disk",
+                entity,
+                "meta",
+                "mount_point",
+                "text",
+                &disk.mount_point,
+                default_prov,
+            );
+            self.push_value_text(
+                "L1",
+                "disk",
+                entity,
+                "meta",
+                "device",
+                "text",
+                &disk.device,
+                default_prov,
+            );
+            self.push_value_text(
+                "L1",
+                "disk",
+                entity,
+                "meta",
+                "fs_type",
+                "text",
+                &disk.fs_type,
+                default_prov,
+            );
+            self.push_reading_u64(
+                "L1",
+                "disk",
+                entity,
+                "meta",
+                "total_bytes",
+                "bytes",
+                &disk.total_bytes,
+            );
+            self.push_reading_u64(
+                "L2",
+                "disk",
+                entity,
+                "val",
+                "available_bytes",
+                "bytes",
+                &disk.available_bytes,
+            );
+            self.push_reading_u64(
+                "L2",
+                "disk",
+                entity,
+                "val",
+                "used_bytes",
+                "bytes",
+                &disk.used_bytes,
+            );
+        }
+
+        for iface in &facts.interfaces {
+            let entity = iface.entity_id.as_str();
+            self.push_value_text(
+                "L1",
+                "net",
+                entity,
+                "meta",
+                "kind",
+                "text",
+                iface.kind.as_str(),
+                default_prov,
+            );
+            self.push_reading_str(
+                "L2",
+                "net",
+                entity,
+                "val",
+                "operstate",
+                "text",
+                &iface.operstate,
+            );
+            self.push_reading_u64(
+                "L0",
+                "net",
+                entity,
+                "counter",
+                "rx_bytes_total",
+                "bytes",
+                &iface.rx_bytes_total,
+            );
+            self.push_reading_u64(
+                "L0",
+                "net",
+                entity,
+                "counter",
+                "tx_bytes_total",
+                "bytes",
+                &iface.tx_bytes_total,
+            );
+        }
+
+        for temp in &facts.temps {
+            let entity = temp.entity_id.as_str();
+            self.push_value_text(
+                "L1",
+                "temp",
+                entity,
+                "meta",
+                "label",
+                "text",
+                &temp.label,
+                default_prov,
+            );
+            self.push_reading_f64(
+                "L2",
+                "temp",
+                entity,
+                "val",
+                "temp_c",
+                "celsius",
+                &temp.temp_c,
+            );
+        }
+    }
+
     /// Converts [`Provenance`] into a wire-safe [`MetricSource`].
     ///
     /// Accepts `prov: &Provenance`.
@@ -2565,12 +3391,13 @@ impl<'a> MetricBuilder<'a> {
         let entity = Self::canonical_entity_segment(entity_raw);
         if !self
             .plan
-            .matches_metric(DEFAULT_FLEET, layer, noun, DEFAULT_HOST, &entity, sub_plane)
+            .matches_metric(self.fleet, layer, noun, self.host_id, &entity, sub_plane)
         {
             return None;
         }
         Some(format!(
-            "hw:{DEFAULT_FLEET}:{layer}:{noun}:{DEFAULT_HOST}:{entity}:{sub_plane}"
+            "hw:{}:{layer}:{noun}:{}:{entity}:{sub_plane}",
+            self.fleet, self.host_id
         ))
     }
 

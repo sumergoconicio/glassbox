@@ -19,8 +19,20 @@ const MIN_SAMPLE_MS: u64 = 100;
 /// Maximum accepted `--sample` duration (`60s`).
 const MAX_SAMPLE_MS: u64 = 60_000;
 
+/// Minimum accepted `--timeout` duration (`250ms`).
+const MIN_TIMEOUT_MS: u64 = 250;
+
+/// Maximum accepted `--timeout` duration (`60s`).
+const MAX_TIMEOUT_MS: u64 = 60_000;
+
+/// Default per-host fleet timeout (`4s`).
+pub const DEFAULT_FLEET_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Default local watch interval (`5s`).
 pub const DEFAULT_LOCAL_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default fleet watch interval (`10s`).
+pub const DEFAULT_FLEET_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Default watch retention window (`5m`).
 pub const DEFAULT_WATCH_WINDOW: Duration = Duration::from_secs(300);
@@ -47,6 +59,35 @@ pub enum FormatArg {
 pub enum SysinfoCommand {
     /// Generate an offline bounded-memory summary report from a recorded JSONL history file.
     Report(ReportArgs),
+    /// Manage configured fleet inventory (`fleet init`).
+    Fleet(FleetCommandArgs),
+}
+
+/// CLI arguments for `glassbox sysinfo fleet`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct FleetCommandArgs {
+    /// Fleet management subcommand (`init`).
+    #[command(subcommand)]
+    pub action: FleetSubcommand,
+}
+
+/// Subcommands under `glassbox sysinfo fleet`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum FleetSubcommand {
+    /// Discover literal SSH aliases from `~/.ssh/config` and save selected hosts to `fleet.json`.
+    Init(FleetInitArgs),
+}
+
+/// CLI arguments for `glassbox sysinfo fleet init`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct FleetInitArgs {
+    /// Preview discovered literal SSH aliases without writing `fleet.json`.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Allow replacing an existing `fleet.json` file atomically.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
 }
 
 /// CLI arguments for `glassbox sysinfo report`.
@@ -64,7 +105,51 @@ pub struct ReportArgs {
 /// Internal sentinel inserted by Clap when bare `--rules` is passed without `=<PATH>`.
 const RULES_DEFAULT_SENTINEL: &str = "__GLASSBOX_DEFAULT_SYSINFO_CONFIG__";
 
-/// CLI arguments for `glassbox sysinfo` (Slices 1A–1D).
+/// Boxed Wave 5 fleet, placement fit, and external alert sink CLI flags flattened into [`Args`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct FleetAndSinkArgs {
+    /// Opt-in absolute executable path invoked with JSON transition payload on stdin (no shell).
+    #[arg(long)]
+    pub on_alert: Option<PathBuf>,
+
+    /// Opt-in local/private webhook URL receiving JSON POST transition payloads.
+    #[arg(long)]
+    pub webhook_url: Option<String>,
+
+    /// Ad-hoc comma-separated SSH host aliases (`1..=64`; excludes `--fleet`).
+    #[arg(long)]
+    pub hosts: Option<String>,
+
+    /// Poll hosts configured in `fleet.json` (excludes `--hosts`).
+    #[arg(long, default_value_t = false)]
+    pub fleet: bool,
+
+    /// Hard per-host fleet deadline (`250ms..=60s`, default `4s`; requires `--hosts` or `--fleet`).
+    #[arg(long)]
+    pub timeout: Option<String>,
+
+    /// Evaluate paired static and live model placement across configured `--fleet` hosts.
+    #[arg(long)]
+    pub fit: Option<String>,
+
+    /// Target per-request context length for `--fleet --fit` (default `32768`; supports `k`/`m`).
+    #[arg(long)]
+    pub ctx: Option<String>,
+
+    /// Target concurrent chats for `--fleet --fit` (default `1`).
+    #[arg(long)]
+    pub chats: Option<u32>,
+
+    /// Static engine allocator for `--fleet --fit` (`llamacpp`, `llamacpp-partitioned`, `vllm`, `mlx`).
+    #[arg(long, value_enum)]
+    pub engine: Option<crate::calc::CalcEngineArg>,
+
+    /// Optional KV cache quantization override for `--fleet --fit` (`f16`, `fp8`, `q8_0`, `q4_0`, `mlx-4bit`).
+    #[arg(long, value_enum)]
+    pub kv_quant: Option<crate::calc::CalcKvQuantArg>,
+}
+
+/// CLI arguments for `glassbox sysinfo` (Slices 1A–2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct Args {
     /// Optional `sysinfo` subcommand (such as `report`).
@@ -142,6 +227,10 @@ pub struct Args {
     /// Opt-in private directory (`0700`/`0600`) publishing one immutable transition JSON per event ID.
     #[arg(long)]
     pub alert_dir: Option<PathBuf>,
+
+    /// Flattened boxed fleet, placement fit, and external alert sink options.
+    #[command(flatten)]
+    pub ext: Box<FleetAndSinkArgs>,
 
     /// Emit a bare `HardwareProfileRegistry` v1 JSON document for `glassbox calc modelfit`.
     #[arg(long, default_value_t = false)]
@@ -258,12 +347,60 @@ pub enum RunMode {
     Snapshot,
     /// Local paired delta sample over `100ms..=60s`.
     Sample,
-    /// Bounded continuous watch loop (`text` or `jsonl`).
+    /// Bounded continuous watch loop (`text` or `jsonl`; local or fleet).
     Watch,
-    /// Bare `HardwareProfileRegistry` v1 export.
+    /// Bare `HardwareProfileRegistry` v1 export (local or fleet).
     ExportProfile,
     /// Offline history rollup report (`report --from <PATH> --since <DUR>`).
     Report,
+    /// Multi-host one-shot fleet collection (`--hosts` or `--fleet`).
+    Fleet,
+    /// SSH alias discovery and private `fleet.json` creation (`fleet init`).
+    FleetInit,
+    /// Paired static + live headroom model placement across configured fleet (`--fleet --fit`).
+    Fit,
+}
+
+/// Source of fleet hosts when `--hosts` or `--fleet` is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FleetSource {
+    /// Configured `$GLASSBOX_CONFIG_DIR` / XDG `fleet.json`.
+    ConfiguredFleet,
+    /// Validated ordered unique ad-hoc SSH aliases (`1..=64`).
+    AdHocHosts(Vec<String>),
+}
+
+/// Validated fleet targeting and timeout options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedFleetArgs {
+    /// Configured fleet or ad-hoc SSH alias list.
+    pub source: FleetSource,
+    /// Hard per-host deadline (`250ms..=60s`, default `4s`).
+    pub timeout: Duration,
+}
+
+/// Validated arguments for `glassbox sysinfo fleet init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedFleetInitArgs {
+    /// Preview only without writing `fleet.json`.
+    pub dry_run: bool,
+    /// Allow replacing an existing `fleet.json`.
+    pub force: bool,
+}
+
+/// Validated arguments for `glassbox sysinfo --fleet --fit <TARGET>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedFitArgs {
+    /// Target model path, Hugging Face repo ID, or Hugging Face URL.
+    pub target: String,
+    /// Target context string (default `"32768"`).
+    pub ctx: String,
+    /// Target simultaneous chats (default `1`).
+    pub chats: u32,
+    /// Engine allocator (default `llamacpp`).
+    pub engine: crate::calc::CalcEngineArg,
+    /// Optional explicit KV quantization override.
+    pub kv_quant: Option<crate::calc::CalcKvQuantArg>,
 }
 
 /// Validated recording configuration for `--record <PATH>` and optional `--max-file-mb <N>`.
@@ -293,7 +430,7 @@ pub enum RulesSource {
     ExplicitPath(PathBuf),
 }
 
-/// Validated Slice 1D alerting, checkpoint, and sink options.
+/// Validated Slice 1D–2 alerting, checkpoint, and sink options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertConfig {
     /// Optional explicit rules source (`--rules[=<PATH>]`).
@@ -302,19 +439,29 @@ pub struct AlertConfig {
     pub state_file: Option<PathBuf>,
     /// Optional private transition publication directory (`--alert-dir <DIR>`).
     pub alert_dir: Option<PathBuf>,
+    /// Optional validated absolute executable path (`--on-alert <ABS_EXEC>`).
+    pub on_alert: Option<PathBuf>,
+    /// Optional validated webhook destination URL (`--webhook-url <URL>`).
+    pub webhook_url: Option<String>,
 }
 
-/// Complete validated `glassbox sysinfo` invocation combining core planner args with Slices 1C–1D options.
+/// Complete validated `glassbox sysinfo` invocation combining core planner args with Slices 1C–2 options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedInvocation {
     /// Core HwRAM planner and rendering arguments.
     pub core: ValidatedArgs,
-    /// Opt-in history recording configuration (snapshot/sample/watch only).
+    /// Opt-in history recording configuration (snapshot/sample/watch/fleet/fit).
     pub record: Option<RecordConfig>,
     /// Offline report configuration when `core.mode == RunMode::Report`.
     pub report: Option<ValidatedReportArgs>,
     /// Opt-in rules, scheduled state checkpoint, and alert sink configuration.
     pub alerts: AlertConfig,
+    /// Validated fleet target source and timeout when `--hosts` or `--fleet` is active.
+    pub fleet: Option<ValidatedFleetArgs>,
+    /// Validated `fleet init` options when `core.mode == RunMode::FleetInit`.
+    pub fleet_init: Option<ValidatedFleetInitArgs>,
+    /// Validated `--fleet --fit` options when `core.mode == RunMode::Fit`.
+    pub fit: Option<ValidatedFitArgs>,
 }
 
 /// Validated configuration for `--watch`.
@@ -369,13 +516,16 @@ impl Args {
         {
             return true;
         }
-        if matches!(self.command, Some(SysinfoCommand::Report(_))) {
+        if matches!(
+            self.command,
+            Some(SysinfoCommand::Report(_) | SysinfoCommand::Fleet(_))
+        ) {
             return false;
         }
         self.output_dir.is_some() && self.format != Some(FormatArg::Text)
     }
 
-    /// Validates all CLI arguments and subcommands, returning [`ValidatedInvocation`] (core args plus Slice 1C options).
+    /// Validates all CLI arguments and subcommands, returning [`ValidatedInvocation`] (core args plus Slices 1C–2 options).
     ///
     /// Accepts `&self`.
     /// Returns [`ValidatedInvocation`] on success.
@@ -387,6 +537,90 @@ impl Args {
                 "Conflicting output formats: --json cannot be combined with --format text or --format jsonl.",
             )
             .with_hint("Remove --json or pass --format json."));
+        }
+
+        if let Some(SysinfoCommand::Fleet(fleet_cmd)) = &self.command {
+            let FleetSubcommand::Init(init_args) = &fleet_cmd.action;
+            if self.select.is_some()
+                || self.sample.is_some()
+                || self.top.is_some()
+                || self.ports
+                || self.firewall
+                || self.external_ip
+                || self.watch
+                || self.interval.is_some()
+                || self.window.is_some()
+                || self.max_ring_mb.is_some()
+                || self.record.is_some()
+                || self.max_file_mb.is_some()
+                || self.rules.is_some()
+                || self.state_file.is_some()
+                || self.alert_dir.is_some()
+                || self.ext.on_alert.is_some()
+                || self.ext.webhook_url.is_some()
+                || self.ext.hosts.is_some()
+                || self.ext.fleet
+                || self.ext.timeout.is_some()
+                || self.ext.fit.is_some()
+                || self.ext.ctx.is_some()
+                || self.ext.chats.is_some()
+                || self.ext.engine.is_some()
+                || self.ext.kv_quant.is_some()
+                || self.export_profile
+                || self.output_dir.is_some()
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "`sysinfo fleet init` accepts only --dry-run, --force, --format, --json, and --pretty.",
+                )
+                .with_hint("Remove collection, watch, fit, export, sink, or output-dir flags."));
+            }
+
+            if self.format == Some(FormatArg::Jsonl) {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "`sysinfo fleet init` supports text or single JSON only (not jsonl).",
+                ));
+            }
+
+            let format = if self.json || self.format == Some(FormatArg::Json) {
+                ResolvedFormat::Json
+            } else {
+                ResolvedFormat::Text
+            };
+
+            if self.pretty && format != ResolvedFormat::Json {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--pretty requires single JSON output (not text).",
+                )
+                .with_hint("Pass --json or --format json alongside --pretty."));
+            }
+
+            return Ok(ValidatedInvocation {
+                core: ValidatedArgs {
+                    mode: RunMode::FleetInit,
+                    format,
+                    pretty: self.pretty,
+                    select: None,
+                    output_dir: None,
+                    sample: None,
+                    top: None,
+                    ports: false,
+                    firewall: false,
+                    external_ip: false,
+                    watch: None,
+                },
+                record: None,
+                report: None,
+                alerts: AlertConfig::default(),
+                fleet: None,
+                fleet_init: Some(ValidatedFleetInitArgs {
+                    dry_run: init_args.dry_run,
+                    force: init_args.force,
+                }),
+                fit: None,
+            });
         }
 
         if let Some(SysinfoCommand::Report(rep)) = &self.command {
@@ -405,13 +639,23 @@ impl Args {
                 || self.rules.is_some()
                 || self.state_file.is_some()
                 || self.alert_dir.is_some()
+                || self.ext.on_alert.is_some()
+                || self.ext.webhook_url.is_some()
+                || self.ext.hosts.is_some()
+                || self.ext.fleet
+                || self.ext.timeout.is_some()
+                || self.ext.fit.is_some()
+                || self.ext.ctx.is_some()
+                || self.ext.chats.is_some()
+                || self.ext.engine.is_some()
+                || self.ext.kv_quant.is_some()
                 || self.export_profile
             {
                 return Err(UsageError::new(
                     "invalid_usage",
                     "`sysinfo report` accepts only --from, --since, --format, --json, --pretty, and --output-dir.",
                 )
-                .with_hint("Remove live collection, watch, selector, rules, export, or recording flags."));
+                .with_hint("Remove live collection, watch, selector, rules, fleet, fit, export, or recording flags."));
             }
 
             if rep.from.as_os_str().is_empty() {
@@ -468,7 +712,154 @@ impl Args {
                     since,
                 }),
                 alerts: AlertConfig::default(),
+                fleet: None,
+                fleet_init: None,
+                fit: None,
             });
+        }
+
+        // Validate fleet sources (`--hosts` vs `--fleet`) and `--timeout`.
+        if self.ext.fleet && self.ext.hosts.is_some() {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--hosts cannot be combined with --fleet.",
+            )
+            .with_hint("Choose either --hosts <CSV> or configured --fleet."));
+        }
+
+        let fleet_source = if self.ext.fleet {
+            Some(FleetSource::ConfiguredFleet)
+        } else if let Some(raw_hosts) = self.ext.hosts.as_deref() {
+            let parsed = parse_hosts_csv(raw_hosts)?;
+            Some(FleetSource::AdHocHosts(parsed))
+        } else {
+            None
+        };
+
+        if self.ext.timeout.is_some() && fleet_source.is_none() {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--timeout requires --hosts <CSV> or --fleet.",
+            )
+            .with_hint("Pass --hosts <CSV> or --fleet alongside --timeout."));
+        }
+
+        let fleet_timeout = match self.ext.timeout.as_deref() {
+            Some(raw) => {
+                let dur = parse_duration(raw)?;
+                let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+                if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) {
+                    return Err(UsageError::new(
+                        "invalid_usage",
+                        "--timeout must be between 250ms and 60s.",
+                    )
+                    .with_hint("Example: --timeout 4s"));
+                }
+                dur
+            }
+            None => DEFAULT_FLEET_TIMEOUT,
+        };
+
+        let validated_fleet = fleet_source.map(|source| ValidatedFleetArgs {
+            source,
+            timeout: fleet_timeout,
+        });
+
+        // Validate `--fit` pass-through flags and conflicts.
+        let has_fit_passthrough = self.ext.ctx.is_some()
+            || self.ext.chats.is_some()
+            || self.ext.engine.is_some()
+            || self.ext.kv_quant.is_some();
+        if has_fit_passthrough && self.ext.fit.is_none() {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--ctx, --chats, --engine, and --kv-quant require --fleet --fit <TARGET>.",
+            ));
+        }
+
+        let validated_fit = if let Some(target_raw) = self.ext.fit.as_deref() {
+            if !self.ext.fleet {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--fit requires --fleet (and cannot be combined with --hosts or local-only mode).",
+                )
+                .with_hint("Run `glassbox sysinfo --fleet --fit <TARGET>`."));
+            }
+            if target_raw.trim().is_empty() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--fit requires a non-empty model path, repo ID, or URL.",
+                ));
+            }
+            if self.watch
+                || self.select.is_some()
+                || self.output_dir.is_some()
+                || self.export_profile
+                || self.sample.is_some()
+                || self.top.is_some()
+                || self.ports
+                || self.firewall
+                || self.external_ip
+                || self.rules.is_some()
+                || self.state_file.is_some()
+                || self.alert_dir.is_some()
+                || self.ext.on_alert.is_some()
+                || self.ext.webhook_url.is_some()
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--fleet --fit cannot be combined with --watch, --hosts, --select, --output-dir, --export-profile, --sample, posture, or alert flags.",
+                ));
+            }
+            let ctx = self.ext.ctx.clone().unwrap_or_else(|| "32768".to_string());
+            let chats = self.ext.chats.unwrap_or(1);
+            if chats == 0 {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--chats must be at least 1.",
+                ));
+            }
+            if crate::calc::parse_token_count(&ctx).is_err() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--ctx must be a positive integer or scaled token count (for example 32768 or 32k).",
+                ));
+            }
+            let engine = self
+                .ext
+                .engine
+                .unwrap_or(crate::calc::CalcEngineArg::Llamacpp);
+            if let Some(kv) = self.ext.kv_quant
+                && crate::calc::validate_kv_quant_for_allocator(engine.into(), kv.into()).is_err()
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--kv-quant is incompatible with the selected --engine.",
+                ));
+            }
+            Some(ValidatedFitArgs {
+                target: target_raw.to_string(),
+                ctx,
+                chats,
+                engine,
+                kv_quant: self.ext.kv_quant,
+            })
+        } else {
+            None
+        };
+
+        // Local-only posture and paired-sample flags cannot be used with fleet mode.
+        if validated_fleet.is_some()
+            && (self.sample.is_some()
+                || self.top.is_some()
+                || self.ports
+                || self.firewall
+                || self.external_ip)
+        {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--sample, --top, --ports, --firewall, and --external-ip are local-only and cannot be combined with --hosts or --fleet.",
+            ));
         }
 
         if self.max_file_mb.is_some() && self.record.is_none() {
@@ -563,17 +954,43 @@ impl Args {
                 || self.interval.is_some()
                 || self.window.is_some()
                 || self.max_ring_mb.is_some()
-                || self.record.is_some()
-                || self.max_file_mb.is_some()
                 || self.rules.is_some()
                 || self.state_file.is_some()
                 || self.alert_dir.is_some()
+                || self.ext.on_alert.is_some()
+                || self.ext.webhook_url.is_some()
             {
                 return Err(UsageError::new(
                     "invalid_usage",
-                    "--export-profile cannot be combined with --watch, --sample, --record, --rules, --state-file, --alert-dir, or posture flags.",
+                    "--export-profile cannot be combined with --watch, --sample, --rules, --state-file, alert sinks, or posture flags.",
                 ));
             }
+        }
+
+        if let Some(on_alert) = &self.ext.on_alert {
+            if on_alert.as_os_str().is_empty() || !on_alert.is_absolute() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--on-alert must specify an absolute executable path.",
+                )
+                .with_hint("Example: --on-alert /usr/local/bin/notify-alert"));
+            }
+            if on_alert
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--on-alert path must not contain '..' traversal segments.",
+                ));
+            }
+        }
+
+        if let Some(raw_url) = self.ext.webhook_url.as_deref()
+            && let Err(err) = crate::calc::net_policy::validate_webhook_url_syntax(raw_url)
+        {
+            return Err(UsageError::new("invalid_usage", err.message)
+                .with_hint("Provide a valid http:// or https:// URL without embedded credentials or fragments."));
         }
 
         let rules_source = match self.rules.as_deref() {
@@ -656,7 +1073,13 @@ impl Args {
         let watch_cfg = if self.watch {
             let interval = match &self.interval {
                 Some(raw) => parse_duration(raw)?,
-                None => DEFAULT_LOCAL_WATCH_INTERVAL,
+                None => {
+                    if validated_fleet.is_some() {
+                        DEFAULT_FLEET_WATCH_INTERVAL
+                    } else {
+                        DEFAULT_LOCAL_WATCH_INTERVAL
+                    }
+                }
             };
             let window = match &self.window {
                 Some(raw) => parse_duration(raw)?,
@@ -726,8 +1149,12 @@ impl Args {
 
         let mode = if self.export_profile {
             RunMode::ExportProfile
+        } else if validated_fit.is_some() {
+            RunMode::Fit
         } else if self.watch {
             RunMode::Watch
+        } else if validated_fleet.is_some() {
+            RunMode::Fleet
         } else if sample_dur.is_some() {
             RunMode::Sample
         } else {
@@ -754,7 +1181,12 @@ impl Args {
                 rules: rules_source,
                 state_file: self.state_file.clone(),
                 alert_dir: self.alert_dir.clone(),
+                on_alert: self.ext.on_alert.clone(),
+                webhook_url: self.ext.webhook_url.clone(),
             },
+            fleet: validated_fleet,
+            fleet_init: None,
+            fit: validated_fit,
         })
     }
 
@@ -767,6 +1199,53 @@ impl Args {
     pub fn validate(&self) -> Result<ValidatedArgs, UsageError> {
         self.validate_full().map(|inv| inv.core)
     }
+}
+
+/// Parses and validates a comma-separated `--hosts <CSV>` alias list (`1..=64` unique aliases).
+///
+/// Enforces ADR-004 alias syntax `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`, rejecting empty entries,
+/// whitespace, options, `user@host`, shell syntax, duplicates (case-insensitive), and >64 hosts.
+/// Accepts `raw: &str`. Returns ordered `Vec<String>` or [`UsageError`] (exit `64`).
+pub fn parse_hosts_csv(raw: &str) -> Result<Vec<String>, UsageError> {
+    if raw.is_empty() {
+        return Err(UsageError::new(
+            "invalid_usage",
+            "--hosts must contain at least one SSH host alias.",
+        ));
+    }
+    let mut hosts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for token in raw.split(',') {
+        if token.is_empty() {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--hosts contains an empty alias entry.",
+            ));
+        }
+        if !crate::sysinfo::config::is_valid_host_identifier(token) {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "Invalid SSH host alias in --hosts; expected [A-Za-z0-9][A-Za-z0-9._-]{0,62}.",
+            )
+            .with_hint(
+                "Use literal ~/.ssh/config Host aliases without user@, flags, or shell syntax.",
+            ));
+        }
+        if !seen.insert(token.to_ascii_lowercase()) {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "Duplicate host alias in --hosts (aliases must be unique case-insensitively).",
+            ));
+        }
+        hosts.push(token.to_string());
+        if hosts.len() > crate::sysinfo::config::MAX_FLEET_HOSTS {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--hosts exceeds the maximum of 64 hosts.",
+            ));
+        }
+    }
+    Ok(hosts)
 }
 
 /// Parses a strictly positive bounded duration string (`ms`, `s`, `m`, `h`, or `d` through `365d`).
@@ -860,7 +1339,7 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
     let mut explicit_machine = false;
     let mut saw_output_dir = false;
     let mut explicit_text = false;
-    let mut saw_report_subcommand = false;
+    let mut saw_subcommand = false;
 
     let mut idx = 2;
     while idx < argv.len() {
@@ -877,8 +1356,8 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
             }
 
             match arg {
-                "report" => {
-                    saw_report_subcommand = true;
+                "report" | "fleet" => {
+                    saw_subcommand = true;
                 }
                 "--json" | "--export-profile" | "--format=json" | "--format=jsonl" => {
                     explicit_machine = true;
@@ -910,7 +1389,8 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
                 }
                 "--select" | "--sample" | "--top" | "--interval" | "--window" | "--max-ring-mb"
                 | "--record" | "--max-file-mb" | "--from" | "--since" | "--state-file"
-                | "--alert-dir" => {
+                | "--alert-dir" | "--on-alert" | "--webhook-url" | "--hosts" | "--timeout"
+                | "--fit" | "--ctx" | "--chats" | "--engine" | "--kv-quant" => {
                     if let Some(next) = argv.get(idx + 1)
                         && !next.as_encoded_bytes().starts_with(b"-")
                     {
@@ -920,7 +1400,7 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
                 "--rules" => {
                     if let Some(next) = argv.get(idx + 1)
                         && !next.as_encoded_bytes().starts_with(b"-")
-                        && next.to_str() != Some("report")
+                        && !matches!(next.to_str(), Some("report" | "fleet"))
                     {
                         idx += 1;
                     }
@@ -938,7 +1418,7 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
         idx += 1;
     }
 
-    explicit_machine || (saw_output_dir && !explicit_text && !saw_report_subcommand)
+    explicit_machine || (saw_output_dir && !explicit_text && !saw_subcommand)
 }
 
 /// Sanitizes diagnostic text by collapsing ASCII control characters into spaces,

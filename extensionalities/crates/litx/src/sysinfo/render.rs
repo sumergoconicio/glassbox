@@ -4,7 +4,8 @@
 
 use crate::hardware::{Facts, Reading};
 use crate::sysinfo::frame::{
-    Frame, FrameError, FrameKind, HostFrame, MetricEntry, MetricValue, sanitize_message,
+    FitFrameEnvelope, Frame, FrameError, FrameKind, HostFrame, InitFrameEnvelope, MetricEntry,
+    MetricValue, sanitize_message,
 };
 use std::io::{self, Write};
 
@@ -30,6 +31,149 @@ pub fn encode_json(frame: &Frame, pretty: bool) -> Result<Vec<u8>, serde_json::E
     };
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+/// Encodes any serializable `glassbox.sysinfo/v1` envelope as compact or pretty JSON + LF.
+///
+/// Accepts `value: &T` and `pretty: bool`.
+/// Returns `Ok(Vec<u8>)` ending with `\n` or [`serde_json::Error`].
+pub fn encode_envelope_json<T: serde::Serialize>(
+    value: &T,
+    pretty: bool,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut bytes = if pretty {
+        serde_json::to_vec_pretty(value)?
+    } else {
+        serde_json::to_vec(value)?
+    };
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Renders an [`InitFrameEnvelope`] as human-readable plain text.
+///
+/// Accepts `env: &InitFrameEnvelope` and `out: &mut dyn Write`. Returns `io::Result<()>`.
+pub fn render_init_text(env: &InitFrameEnvelope, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(out, "Fleet Init: {}", env.frame.schema)?;
+    writeln!(
+        out,
+        "Time: {}  Saved: {}",
+        env.frame.at,
+        if env.init.saved {
+            "yes"
+        } else {
+            "no (preview)"
+        }
+    )?;
+    if let Some(path) = &env.init.path {
+        writeln!(out, "File: {path}")?;
+    }
+    if !env.frame.warnings.is_empty() {
+        writeln!(out, "Warnings ({}):", env.frame.warnings.len())?;
+        for w in &env.frame.warnings {
+            writeln!(out, "  - [{}] {}", w.code, w.message)?;
+        }
+    }
+    if env.init.candidates.is_empty() {
+        writeln!(out, "\nNo literal SSH host aliases found in ~/.ssh/config.")?;
+    } else {
+        writeln!(out, "\nCandidates ({}):", env.init.candidates.len())?;
+        for (idx, alias) in env.init.candidates.iter().enumerate() {
+            writeln!(out, "  {}. {alias}", idx + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Renders a [`FitFrameEnvelope`] as human-readable plain text showing paired static vs live verdicts and rankings.
+///
+/// Accepts `env: &FitFrameEnvelope` and `out: &mut dyn Write`. Returns `io::Result<()>`.
+pub fn render_fit_text(env: &FitFrameEnvelope, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(out, "Fleet Fit: {}", env.fit.target)?;
+    writeln!(
+        out,
+        "Time: {}  Health: {}  Engine: {}  Ctx: {}  Chats: {}  KV: {}",
+        env.frame.at,
+        env.frame.health.as_str(),
+        env.fit.engine,
+        env.fit.ctx,
+        env.fit.chats,
+        env.fit.kv_quant.as_deref().unwrap_or("default")
+    )?;
+    render_alerts_and_warnings(&env.frame, out)?;
+
+    for host in &env.fit.hosts {
+        writeln!(
+            out,
+            "\n[Host: {}] (at {}  kv={})",
+            host.id,
+            host.at,
+            host.kv_quant.as_deref().unwrap_or("n/a")
+        )?;
+        if let Some(err) = &host.error {
+            writeln!(out, "  error[{}]: {}", err.code, err.message)?;
+            continue;
+        }
+        for pool in &host.pools {
+            let live_s = pool.live_usable_bytes.map(format_bytes).unwrap_or_else(|| {
+                format!(
+                    "unavailable ({})",
+                    pool.unavailable.as_deref().unwrap_or("unknown")
+                )
+            });
+            writeln!(
+                out,
+                "  Pool {}: total {}  static_usable {}  live_usable {}",
+                pool.pool_id,
+                format_bytes(pool.total_bytes),
+                format_bytes(pool.static_usable_bytes),
+                live_s
+            )?;
+        }
+        for row in &host.rows {
+            let static_min_hr = row
+                .static_capacity
+                .pools
+                .iter()
+                .map(|p| p.headroom_bytes)
+                .min()
+                .unwrap_or(0);
+            let live_desc = match &row.live_headroom {
+                Some(live) => {
+                    let live_min_hr = live
+                        .pools
+                        .iter()
+                        .map(|p| p.headroom_bytes)
+                        .min()
+                        .unwrap_or(0);
+                    format!("{} (headroom {} B)", live.verdict, live_min_hr)
+                }
+                None => format!(
+                    "unknown ({})",
+                    row.live_reason.as_deref().unwrap_or("unavailable")
+                ),
+            };
+            writeln!(
+                out,
+                "  {} ({}): static={} (headroom {} B)  live={}",
+                row.row_id, row.quant_id, row.static_capacity.verdict, static_min_hr, live_desc
+            )?;
+        }
+    }
+
+    if !env.fit.rankings.is_empty() {
+        writeln!(out, "\n[Rankings]")?;
+        for r in &env.fit.rankings {
+            writeln!(
+                out,
+                "  {}: static=[{}]  live=[{}]",
+                r.row_id,
+                r.static_capacity.join(", "),
+                r.live_headroom.join(", ")
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Renders a [`Frame`] as compact single-line JSONL plus trailing LF to `out`.
@@ -83,6 +227,9 @@ pub fn render_text(
         writeln!(out, "Time: {}  Health: {}", frame.at, frame.health.as_str())?;
         return render_alerts_and_warnings(frame, out);
     }
+    if frame.kind == FrameKind::Fleet {
+        return render_fleet_text(frame, out);
+    }
 
     let primary_host = frame.hosts.first();
     render_header(frame, primary_host, facts, out)?;
@@ -103,6 +250,46 @@ pub fn render_text(
         )?;
     }
 
+    Ok(())
+}
+
+/// Renders a multi-host `FrameKind::Fleet` observation round in deterministic plain text.
+///
+/// Accepts `frame: &Frame` and `out: &mut dyn Write`. Returns `io::Result<()>`.
+fn render_fleet_text(frame: &Frame, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "Fleet: {} hosts  Time: {}  Health: {}",
+        frame.hosts.len(),
+        frame.at,
+        frame.health.as_str()
+    )?;
+    render_alerts_and_warnings(frame, out)?;
+    for host in &frame.hosts {
+        let collector = match host.collector {
+            crate::sysinfo::frame::CollectorKind::Local => "local",
+            crate::sysinfo::frame::CollectorKind::Glassbox => "glassbox",
+            crate::sysinfo::frame::CollectorKind::Posix => "posix",
+            crate::sysinfo::frame::CollectorKind::Http => "http",
+        };
+        let status = match host.status {
+            crate::sysinfo::frame::HostStatus::Ok => "ok",
+            crate::sysinfo::frame::HostStatus::Degraded => "degraded",
+            crate::sysinfo::frame::HostStatus::Offline => "offline",
+            crate::sysinfo::frame::HostStatus::Skipped => "skipped",
+            crate::sysinfo::frame::HostStatus::Error => "error",
+        };
+        writeln!(
+            out,
+            "\n=== Host: {} (collector={collector} status={status} at={} elapsed={}ms) ===",
+            host.id, host.at, host.elapsed_ms
+        )?;
+        if let Some(err) = &host.error {
+            writeln!(out, "  error[{}]: {}", err.code, err.message)?;
+        } else {
+            render_projected_metrics(host, out)?;
+        }
+    }
     Ok(())
 }
 

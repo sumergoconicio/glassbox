@@ -4,6 +4,8 @@
 
 pub mod args;
 pub mod config;
+pub mod fit;
+pub mod fleet;
 pub mod frame;
 pub mod history;
 pub mod plan;
@@ -12,6 +14,7 @@ pub mod report;
 pub mod rules;
 pub mod sample;
 pub mod sinks;
+pub mod ssh;
 pub mod state;
 pub mod watch;
 
@@ -185,35 +188,44 @@ fn emit_config_error(cfg_err: &config::ConfigError, machine_out: bool, out: &mut
     cfg_err.exit_code()
 }
 
-/// Evaluates presets and explicit rules on one-shot `snapshot`/`sample` frames, persisting
-/// optional locked `--state-file` checkpoints before and after `--alert-dir` transition delivery.
+/// Evaluates presets and explicit rules on one-shot `snapshot`/`sample`/`fleet` frames, persisting
+/// optional locked `--state-file` checkpoints before and after transition delivery.
 ///
-/// Preserves `SI-AC-01` (zero disk writes when neither `--state-file` nor `--alert-dir` is passed).
-/// Returns `Ok(())` on success, or `Err(exit_code)` after emitting a structured operational error.
+/// Preserves `SI-AC-01` (zero disk writes when neither `--state-file` nor sinks are passed).
+/// On external delivery failures (`--on-alert` / `--webhook-url`), attaches the structured error
+/// onto `out_frame` while PRESERVING collected `health`, `hosts`, and `alerts` (and keeping the
+/// pending event ID unacknowledged in `--state-file` for at-least-once retry), returning `Ok(Some(1))`
+/// so the caller renders the health-preserving frame and exits `1`.
+/// On `--alert-dir` publication/collision or state errors, emits the operational error and returns `Err(1)`.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_and_deliver_oneshot(
     compiled_plan: &plan::Plan,
-    facts: &crate::hardware::Facts,
+    facts: Option<&crate::hardware::Facts>,
     out_frame: &mut frame::Frame,
     compiled_rules: &[rules::Rule],
     checkpoint_and_state: Option<(state::StateCheckpoint, rules::RuleState)>,
     alert_sinks: &sinks::AlertSinks,
     machine_out: bool,
     out: &mut dyn Write,
-) -> Result<(), i32> {
+) -> Result<Option<i32>, i32> {
     let (mut checkpoint, mut rule_state) = match checkpoint_and_state {
         Some((ckpt, st)) => (Some(ckpt), st),
         None => (None, rules::RuleState::stateless()),
     };
 
-    let transitions = if compiled_plan.is_filtered() && !compiled_rules.is_empty() {
+    let transitions = if compiled_plan.is_filtered()
+        && !compiled_rules.is_empty()
+        && let Some(local_facts) = facts
+    {
         let eval_plan = compiled_plan.for_rule_evaluation();
-        let eval_frame = frame::Frame::from_local_facts(facts, &eval_plan);
+        let eval_frame = frame::Frame::from_local_facts(local_facts, &eval_plan);
         rules::evaluate_and_apply(&eval_frame, out_frame, compiled_rules, &mut rule_state)
     } else {
         let eval_snapshot = out_frame.clone();
         rules::evaluate_and_apply(&eval_snapshot, out_frame, compiled_rules, &mut rule_state)
     };
+
+    let mut delivery_err: Option<sinks::SinkError> = None;
 
     if let Some(ckpt) = checkpoint.as_mut() {
         // Persist bounded pending delivery IDs BEFORE sink publication when any sink is configured.
@@ -263,32 +275,51 @@ fn evaluate_and_deliver_oneshot(
                     out,
                 ));
             }
-            if let Some(sink_err) = first_err {
-                return Err(emit_operational_error(
-                    sink_err.code(),
-                    sink_err.message(),
-                    machine_out,
-                    out,
-                ));
-            }
+            delivery_err = first_err;
         }
     } else if alert_sinks.has_any() {
         for tr in &transitions {
             if tr.suppressed_by_cooldown {
                 continue;
             }
-            if let Err(sink_err) = sinks::deliver_transition(alert_sinks, tr) {
-                return Err(emit_operational_error(
-                    sink_err.code(),
-                    sink_err.message(),
-                    machine_out,
-                    out,
-                ));
+            if let Err(sink_err) = sinks::deliver_transition(alert_sinks, tr)
+                && delivery_err.is_none()
+            {
+                delivery_err = Some(sink_err);
             }
         }
     }
 
-    Ok(())
+    if let Some(sink_err) = delivery_err {
+        if sink_err.is_external_delivery() {
+            // Preserve collected `health`, `hosts`, and `alerts` while surfacing exit `1` operational error.
+            out_frame.ok = false;
+            out_frame.error = Some(frame::FrameError {
+                code: sink_err.code().to_string(),
+                message: frame::sanitize_message(sink_err.message()),
+                hint: None,
+                span: None,
+                did_you_mean: None,
+            });
+            out_frame.warnings.push(frame::FrameWarning {
+                code: sink_err.code().to_string(),
+                message: frame::sanitize_message(sink_err.message()),
+                host: None,
+            });
+            if !machine_out {
+                eprintln!("error[{}]: {}", sink_err.code(), sink_err.message());
+            }
+            return Ok(Some(1));
+        }
+        return Err(emit_operational_error(
+            sink_err.code(),
+            sink_err.message(),
+            machine_out,
+            out,
+        ));
+    }
+
+    Ok(None)
 }
 
 /// Executes `glassbox sysinfo` synchronously without config file reads, Tokio startup, or sleeps.
@@ -318,8 +349,15 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
         return run_report(&validated, &rep_args, machine_out, out);
     }
 
-    // SI-AC-01: NEVER read sysinfo.json, fleet.json, or models.json unless `--rules` is explicitly activated.
-    let compiled_rules = if let Some(rules_src) = &invocation.alerts.rules {
+    if validated.mode == args::RunMode::FleetInit {
+        let init_args = invocation
+            .fleet_init
+            .expect("validated fleet init mode always carries ValidatedFleetInitArgs");
+        return run_fleet_init_command(&validated, init_args, machine_out, out);
+    }
+
+    // SI-AC-01: NEVER read sysinfo.json, fleet.json, or models.json unless explicitly activated.
+    let (compiled_rules, webhook_token_env) = if let Some(rules_src) = &invocation.alerts.rules {
         let cfg_path = match rules_src {
             args::RulesSource::DefaultConfig => match config::resolve_sysinfo_config_path() {
                 Ok(path) => path,
@@ -331,12 +369,13 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             Ok(cfg) => cfg,
             Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
         };
-        match rules::compile_rules(&sysinfo_cfg.rules) {
+        let compiled = match rules::compile_rules(&sysinfo_cfg.rules) {
             Ok(rules_vec) => rules_vec,
             Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
-        }
+        };
+        (compiled, sysinfo_cfg.webhook_token_env)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let compiled_plan = match plan::compile(&validated, &compiled_rules) {
@@ -346,14 +385,87 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
 
     let alert_sinks = sinks::AlertSinks {
         alert_dir: invocation.alerts.alert_dir.clone(),
+        on_alert: invocation.alerts.on_alert.clone(),
+        webhook_url: invocation.alerts.webhook_url.clone(),
+        webhook_token_env,
+        verified_tailnet: false,
+    };
+
+    // Resolve fleet hosts strictly when `--fleet` or `--hosts` is active.
+    let resolved_fleet_hosts: Option<(Vec<fleet::Host>, Duration)> = if let Some(fleet_args) =
+        invocation.fleet.as_ref()
+    {
+        let hosts = match &fleet_args.source {
+            args::FleetSource::ConfiguredFleet => {
+                let fleet_path = match config::resolve_fleet_config_path() {
+                    Ok(p) => p,
+                    Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+                };
+                let fleet_cfg = match config::load_fleet_config(&fleet_path) {
+                    Ok(cfg) => cfg,
+                    Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+                };
+                fleet::Host::list_from_config(&fleet_cfg)
+            }
+            args::FleetSource::AdHocHosts(aliases) => fleet::Host::list_from_adhoc_aliases(aliases),
+        };
+        Some((hosts, fleet_args.timeout))
+    } else {
+        None
     };
 
     match validated.mode {
-        args::RunMode::Report => unreachable!("handled above"),
+        args::RunMode::Report | args::RunMode::FleetInit => unreachable!("handled above"),
+        args::RunMode::Fit => {
+            let fit_args = invocation
+                .fit
+                .expect("validated fit mode always carries ValidatedFitArgs");
+            let (hosts, timeout) = resolved_fleet_hosts
+                .expect("validated fit mode always carries configured fleet hosts");
+            run_fleet_fit(
+                &validated,
+                &compiled_plan,
+                &fit_args,
+                &hosts,
+                timeout,
+                invocation.record.as_ref(),
+                machine_out,
+                out,
+            )
+        }
+        args::RunMode::Fleet => {
+            let (hosts, timeout) =
+                resolved_fleet_hosts.expect("validated fleet mode always carries hosts");
+            run_fleet_oneshot(
+                &validated,
+                &compiled_plan,
+                &hosts,
+                timeout,
+                &compiled_rules,
+                invocation.alerts.state_file.as_deref(),
+                &alert_sinks,
+                invocation.record.as_ref(),
+                machine_out,
+                out,
+            )
+        }
         args::RunMode::Watch => {
             let watch_cfg = validated
                 .watch
                 .expect("validated watch mode always carries WatchConfig");
+            if let Some((hosts, timeout)) = resolved_fleet_hosts {
+                return fleet::run_fleet_watch(
+                    hosts,
+                    &validated,
+                    &compiled_plan,
+                    watch_cfg,
+                    timeout,
+                    invocation.record,
+                    compiled_rules,
+                    alert_sinks,
+                    out,
+                );
+            }
             watch::run_watch_with_options(
                 &validated,
                 &compiled_plan,
@@ -387,9 +499,9 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let (derived_facts, mut sampled_frame) =
                 sample::collect_sample_pair(&compiled_plan, sample_dur);
 
-            if let Err(exit_code) = evaluate_and_deliver_oneshot(
+            let delivery_override = match evaluate_and_deliver_oneshot(
                 &compiled_plan,
-                &derived_facts,
+                Some(&derived_facts),
                 &mut sampled_frame,
                 &compiled_rules,
                 checkpoint_and_state,
@@ -397,8 +509,9 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
                 machine_out,
                 out,
             ) {
-                return exit_code;
-            }
+                Ok(code_opt) => code_opt,
+                Err(exit_code) => return exit_code,
+            };
 
             if let Some(rec) = invocation.record.as_ref() {
                 let mut recorder = history::HistoryRecorder::new(
@@ -418,15 +531,26 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
                     }
                 }
             }
-            emit_snapshot_or_sample(
+            let emit_code = emit_snapshot_or_sample(
                 &validated,
                 &compiled_plan,
-                &derived_facts,
+                Some(&derived_facts),
                 &sampled_frame,
                 out,
-            )
+            );
+            delivery_override.unwrap_or(emit_code)
         }
         args::RunMode::ExportProfile => {
+            if let Some((hosts, timeout)) = resolved_fleet_hosts {
+                return run_fleet_export_profile(
+                    &validated,
+                    &compiled_plan,
+                    &hosts,
+                    timeout,
+                    invocation.record.as_ref(),
+                    out,
+                );
+            }
             let deadline = Instant::now() + Duration::from_millis(INSTANT_BUDGET_MS);
             let mut families = crate::hardware::FamilyMask::empty();
             families.host = true;
@@ -471,9 +595,9 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let facts = crate::hardware::collect(&request, deadline);
             let mut snapshot_frame = frame::Frame::from_local_facts(&facts, &compiled_plan);
 
-            if let Err(exit_code) = evaluate_and_deliver_oneshot(
+            let delivery_override = match evaluate_and_deliver_oneshot(
                 &compiled_plan,
-                &facts,
+                Some(&facts),
                 &mut snapshot_frame,
                 &compiled_rules,
                 checkpoint_and_state,
@@ -481,8 +605,9 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
                 machine_out,
                 out,
             ) {
-                return exit_code;
-            }
+                Ok(code_opt) => code_opt,
+                Err(exit_code) => return exit_code,
+            };
 
             if let Some(rec) = invocation.record.as_ref() {
                 let mut recorder =
@@ -499,8 +624,271 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
                     }
                 }
             }
-            emit_snapshot_or_sample(&validated, &compiled_plan, &facts, &snapshot_frame, out)
+            let emit_code = emit_snapshot_or_sample(
+                &validated,
+                &compiled_plan,
+                Some(&facts),
+                &snapshot_frame,
+                out,
+            );
+            delivery_override.unwrap_or(emit_code)
         }
+    }
+}
+
+/// Runs `glassbox sysinfo fleet init` without touching hardware or private SSH keys.
+fn run_fleet_init_command(
+    validated: &args::ValidatedArgs,
+    init_args: args::ValidatedFleetInitArgs,
+    machine_out: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    let env = match ssh::run_fleet_init(init_args.dry_run, init_args.force) {
+        Ok(e) => e,
+        Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+    };
+
+    let res = match validated.format {
+        args::ResolvedFormat::Json | args::ResolvedFormat::Jsonl => {
+            render::encode_envelope_json(&env, validated.pretty)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+                .and_then(|bytes| out.write_all(&bytes))
+        }
+        args::ResolvedFormat::Text => render::render_init_text(&env, out),
+    };
+    if res.is_err() || out.flush().is_err() {
+        return 1;
+    }
+    0
+}
+
+/// Runs one-shot multi-host fleet collection (`--hosts` or `--fleet`) with optional rules, state, sinks, and recording.
+#[allow(clippy::too_many_arguments)]
+fn run_fleet_oneshot(
+    validated: &args::ValidatedArgs,
+    compiled_plan: &plan::Plan,
+    hosts: &[fleet::Host],
+    timeout: Duration,
+    compiled_rules: &[rules::Rule],
+    state_file: Option<&Path>,
+    alert_sinks: &sinks::AlertSinks,
+    record: Option<&args::RecordConfig>,
+    machine_out: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    let checkpoint_and_state = match state_file {
+        Some(path) => match state::StateCheckpoint::open(path) {
+            Ok(pair) => Some(pair),
+            Err(st_err) => {
+                return emit_operational_error(st_err.code(), st_err.message(), machine_out, out);
+            }
+        },
+        None => None,
+    };
+
+    let results = fleet::poll_fleet_once(
+        hosts,
+        compiled_plan,
+        timeout,
+        ssh::SshInvokeOptions::default(),
+    );
+    let mut host_frames = Vec::with_capacity(results.len());
+    let mut warnings = Vec::new();
+    for r in results {
+        warnings.extend(r.warnings);
+        host_frames.push(r.frame);
+    }
+    if compiled_plan.is_filtered() && host_frames.is_empty() {
+        warnings.push(frame::FrameWarning {
+            code: "empty_selection".to_string(),
+            message: "Selector matched no fleet hosts.".to_string(),
+            host: None,
+        });
+    }
+
+    let mut fleet_frame = frame::Frame::from_fleet_hosts(host_frames, warnings, None);
+
+    let delivery_override = match evaluate_and_deliver_oneshot(
+        compiled_plan,
+        None,
+        &mut fleet_frame,
+        compiled_rules,
+        checkpoint_and_state,
+        alert_sinks,
+        machine_out,
+        out,
+    ) {
+        Ok(code_opt) => code_opt,
+        Err(exit_code) => return exit_code,
+    };
+
+    // Preserve collected host frames (including error rows!) in history independently of presentation.
+    if let Some(rec) = record {
+        let mut recorder =
+            history::HistoryRecorder::new(rec.path.clone(), rec.max_file_bytes, None);
+        match recorder.record_frame(&fleet_frame) {
+            Ok(rep) => fleet_frame.warnings.extend(rep.warnings),
+            Err(io_err) => {
+                return emit_operational_error(
+                    frame::ERR_HISTORY_INVALID,
+                    &sanitize_history_io_error(&io_err),
+                    machine_out,
+                    out,
+                );
+            }
+        }
+    }
+
+    let emit_code = emit_snapshot_or_sample(validated, compiled_plan, None, &fleet_frame, out);
+    delivery_override.unwrap_or(emit_code)
+}
+
+/// Runs multi-host `--export-profile` (`--fleet` or `--hosts`) in deterministic input order.
+fn run_fleet_export_profile(
+    validated: &args::ValidatedArgs,
+    compiled_plan: &plan::Plan,
+    hosts: &[fleet::Host],
+    timeout: Duration,
+    record: Option<&args::RecordConfig>,
+    out: &mut dyn Write,
+) -> i32 {
+    let results = fleet::poll_fleet_once(
+        hosts,
+        compiled_plan,
+        timeout,
+        ssh::SshInvokeOptions::default(),
+    );
+
+    if let Some(rec) = record {
+        let host_frames: Vec<frame::HostFrame> = results.iter().map(|r| r.frame.clone()).collect();
+        let raw_frame = frame::Frame::from_fleet_hosts(host_frames, Vec::new(), None);
+        let mut recorder =
+            history::HistoryRecorder::new(rec.path.clone(), rec.max_file_bytes, None);
+        if let Err(io_err) = recorder.record_frame(&raw_frame) {
+            emit_error_frame(
+                frame::ERR_HISTORY_INVALID,
+                &sanitize_history_io_error(&io_err),
+                out,
+            );
+            return 1;
+        }
+    }
+
+    let (json_bytes, skipped, _count) =
+        match fleet::build_fleet_profile_registry_json(&results, validated.pretty) {
+            Ok(tuple) => tuple,
+            Err(msg) => {
+                emit_error_frame(frame::ERR_COLLECTION_FAILED, &msg, out);
+                return 1;
+            }
+        };
+
+    if let Some(dir) = validated.output_dir.as_deref()
+        && let Err(io_err) = publish_sysinfo_artifact(dir, "hardware_profiles.json", &json_bytes)
+    {
+        emit_error_frame(
+            frame::ERR_PUBLICATION_FAILED,
+            &sanitize_io_pub_error(&io_err),
+            out,
+        );
+        return 1;
+    }
+
+    if out.write_all(&json_bytes).is_err() || out.flush().is_err() {
+        return 1;
+    }
+    if skipped > 0 { 2 } else { 0 }
+}
+
+/// Runs `--fleet --fit <TARGET>`: resolves model geometry ONCE on the controller before polling
+/// any remote hosts, evaluates paired static capacity and live headroom per host, and emits
+/// ranked `glassbox.sysinfo/v1` `kind: "fit"` output.
+#[allow(clippy::too_many_arguments)]
+fn run_fleet_fit(
+    validated: &args::ValidatedArgs,
+    compiled_plan: &plan::Plan,
+    fit_args: &args::ValidatedFitArgs,
+    hosts: &[fleet::Host],
+    timeout: Duration,
+    record: Option<&args::RecordConfig>,
+    machine_out: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    let hf_cfg = crate::calc::hf::HfClientConfig::from_env();
+    let target_req = crate::calc::FitTargetRequest {
+        target: &fit_args.target,
+        ctx: &fit_args.ctx,
+        chats: fit_args.chats,
+        engine: fit_args.engine,
+        kv_quant: fit_args.kv_quant,
+    };
+
+    // Resolve target ONCE on the controller BEFORE polling any remote hosts!
+    let prepared_target = match crate::calc::prepare_fit_target(&target_req, &hf_cfg) {
+        Ok(t) => t,
+        Err(err) => {
+            let code = if err.exit_code == 1 {
+                frame::ERR_INVALID_USAGE
+            } else {
+                frame::ERR_COLLECTION_FAILED
+            };
+            if err.exit_code == 1 {
+                let usage = args::UsageError::new(code, err.message);
+                return emit_usage_error(&usage, machine_out, out);
+            }
+            return emit_operational_error(code, &err.message, machine_out, out);
+        }
+    };
+
+    let results = fleet::poll_fleet_once(
+        hosts,
+        compiled_plan,
+        timeout,
+        ssh::SshInvokeOptions::default(),
+    );
+
+    if let Some(rec) = record {
+        let host_frames: Vec<frame::HostFrame> = results.iter().map(|r| r.frame.clone()).collect();
+        let raw_frame = frame::Frame::from_fleet_hosts(host_frames, Vec::new(), None);
+        let mut recorder =
+            history::HistoryRecorder::new(rec.path.clone(), rec.max_file_bytes, None);
+        if let Err(io_err) = recorder.record_frame(&raw_frame) {
+            return emit_operational_error(
+                frame::ERR_HISTORY_INVALID,
+                &sanitize_history_io_error(&io_err),
+                machine_out,
+                out,
+            );
+        }
+    }
+
+    let env = fit::build_fleet_fit_envelope(
+        &prepared_target,
+        &results,
+        Some(fit::DEFAULT_MAX_LIVE_AGE_MS),
+        fit::current_fit_now_ms(),
+    );
+
+    let write_res = match validated.format {
+        args::ResolvedFormat::Json => render::encode_envelope_json(&env, validated.pretty)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+            .and_then(|bytes| out.write_all(&bytes)),
+        args::ResolvedFormat::Jsonl => render::encode_envelope_json(&env, false)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+            .and_then(|bytes| out.write_all(&bytes)),
+        args::ResolvedFormat::Text => render::render_fit_text(&env, out),
+    };
+    if write_res.is_err() || out.flush().is_err() {
+        return 1;
+    }
+
+    if !env.frame.ok {
+        return 1;
+    }
+    if env.frame.health == frame::HealthStatus::Degraded {
+        2
+    } else {
+        0
     }
 }
 
@@ -704,7 +1092,7 @@ fn run_export_profile(
 fn emit_snapshot_or_sample(
     validated: &args::ValidatedArgs,
     compiled_plan: &plan::Plan,
-    facts: &crate::hardware::Facts,
+    facts: Option<&crate::hardware::Facts>,
     snapshot_frame: &frame::Frame,
     out: &mut dyn Write,
 ) -> i32 {
@@ -741,8 +1129,8 @@ fn emit_snapshot_or_sample(
         args::ResolvedFormat::Jsonl => render::render_jsonl(snapshot_frame, out),
         args::ResolvedFormat::Text => render::render_text(
             snapshot_frame,
-            Some(facts),
-            compiled_plan.is_filtered(),
+            facts,
+            compiled_plan.is_filtered() || facts.is_none(),
             out,
         ),
     };

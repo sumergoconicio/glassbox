@@ -1,22 +1,67 @@
-//! Module: glassbox-cli `sysinfo` private transition alert publication (`--alert-dir`) and sink seam.
+//! Module: glassbox-cli `sysinfo` alert transition sinks (`--alert-dir`, `--on-alert`, `--webhook-url`) and bounded worker.
 //! File: sysinfo/sinks.rs.
-//! Responsibility: Publish one immutable private (`0700`/`0600`) transition JSON file per safe event ID via `output::publish_single_file`, support crash-safe byte-identical idempotent replay while rejecting conflicting content without overwriting, return explicit `Unsupported` on non-Unix hosts, and expose a clean extension seam for Wave 5 (`--on-alert`, `--webhook-url`).
+//! Responsibility: Publish immutable private (`0700`/`0600`) transition JSON files under `--alert-dir` with byte-identical crash replay, invoke opt-in absolute `--on-alert` executables without a shell in a clean minimal environment with hard 2s process-group kill/reap, POST JSON transitions to `--webhook-url` via `net_policy::Role::Webhook` with isolated `webhook_token_env` credentials, and provide a 1-worker 32-slot bounded `DeliveryWorker`.
 
-use crate::sysinfo::frame::{ERR_DELIVERY_FAILED, ERR_PUBLICATION_FAILED, Frame, sanitize_message};
+use crate::calc::net_policy::{WEBHOOK_TIMEOUT, deliver_webhook_json};
+use crate::sysinfo::frame::{
+    ERR_DELIVERY_FAILED, ERR_MISSING_CREDENTIAL, ERR_POLICY_DENIED, ERR_PUBLICATION_FAILED, Frame,
+    sanitize_message,
+};
 use crate::sysinfo::render::encode_json;
 use crate::sysinfo::rules::Transition;
+use crate::sysinfo::ssh::terminate_and_reap_child;
+use std::collections::VecDeque;
 use std::fmt;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Maximum permitted byte size for one immutable alert transition JSON file (`256 KiB`).
 pub const MAX_ALERT_FILE_BYTES: usize = 256 * 1024;
 
-/// Active transition delivery sink configuration (extended with `--on-alert` and `--webhook-url` in Wave 5).
+/// Maximum input payload bytes passed to `--on-alert` stdin or `--webhook-url` POST (`64 KiB`).
+pub const MAX_SINK_INPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum stdout/stderr bytes drained from an `--on-alert` child process (`8 KiB`).
+pub const MAX_SINK_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// Hard per-delivery timeout for `--on-alert` and `--webhook-url` (`2s`).
+pub const SINK_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum number of queued transition events in the bounded [`DeliveryWorker`] (`32`).
+pub const MAX_DELIVERY_QUEUE: usize = 32;
+
+/// Non-serializable, redacted secret token wrapper (never prints raw secret values in `Debug`).
+struct SecretBearerToken(String);
+
+impl fmt::Debug for SecretBearerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBearerToken([REDACTED])")
+    }
+}
+
+impl SecretBearerToken {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Active opt-in transition delivery sink configuration (`--alert-dir`, `--on-alert`, `--webhook-url`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertSinks {
     /// Optional private directory receiving one immutable `<event_id>.json` per transition.
     pub alert_dir: Option<PathBuf>,
+    /// Optional validated absolute executable invoked directly (no shell) with JSON stdin.
+    pub on_alert: Option<PathBuf>,
+    /// Optional validated local/private webhook URL receiving JSON POST transition payloads.
+    pub webhook_url: Option<String>,
+    /// Optional environment variable name from active `--rules` `sysinfo.json` supplying bearer auth.
+    pub webhook_token_env: Option<String>,
+    /// True only when an encrypted local Tailscale egress path is verified.
+    pub verified_tailnet: bool,
 }
 
 impl AlertSinks {
@@ -24,7 +69,7 @@ impl AlertSinks {
     ///
     /// Accepts `&self`. Returns `bool`. Performs no I/O and cannot fail.
     pub fn has_any(&self) -> bool {
-        self.alert_dir.is_some()
+        self.alert_dir.is_some() || self.on_alert.is_some() || self.webhook_url.is_some()
     }
 }
 
@@ -46,22 +91,36 @@ pub enum SinkError {
     Publication(String),
     /// Private publication is unsupported on this host platform (for example Windows before IDEA-016).
     Unsupported(String),
-    /// Bounded delivery queue overflow or sink dispatch failure (extended in Wave 5).
-    #[allow(dead_code)]
+    /// Configured `webhook_token_env` environment variable was missing or empty.
+    MissingCredential(String),
+    /// Webhook destination or redirect was rejected by `net_policy::Role::Webhook`.
+    PolicyDenied(String),
+    /// Bounded delivery queue overflow, command/webhook timeout, or delivery failure.
     Delivery(String),
 }
 
 impl SinkError {
     /// Returns the stable `glassbox.sysinfo/v1` wire error code for this sink failure.
     ///
-    /// Accepts `&self`. Returns `"publication_failed"` or `"delivery_failed"`. Cannot fail.
+    /// Accepts `&self`. Returns a stable error code string. Cannot fail.
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Collision(_) | Self::Publication(_) | Self::Unsupported(_) => {
                 ERR_PUBLICATION_FAILED
             }
+            Self::MissingCredential(_) => ERR_MISSING_CREDENTIAL,
+            Self::PolicyDenied(_) => ERR_POLICY_DENIED,
             Self::Delivery(_) => ERR_DELIVERY_FAILED,
         }
+    }
+
+    /// Reports whether this error came from an external delivery sink (`--on-alert` / `--webhook-url`)
+    /// where collected health status should be preserved on exit `1`.
+    pub const fn is_external_delivery(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingCredential(_) | Self::PolicyDenied(_) | Self::Delivery(_)
+        )
     }
 
     /// Returns the sanitized diagnostic message capped at 256 UTF-8 bytes.
@@ -72,6 +131,8 @@ impl SinkError {
             Self::Collision(m)
             | Self::Publication(m)
             | Self::Unsupported(m)
+            | Self::MissingCredential(m)
+            | Self::PolicyDenied(m)
             | Self::Delivery(m) => m.as_str(),
         }
     }
@@ -112,7 +173,7 @@ pub fn validate_safe_event_id(event_id: &str) -> Result<(), SinkError> {
 /// Encodes one [`Transition`] into its canonical deterministic `glassbox.sysinfo/v1` `kind: "alert"` JSON bytes.
 ///
 /// Replaying the same [`Transition`] always yields byte-identical output so `--alert-dir` replay
-/// verification is exact.
+/// verification is exact and external deliveries reuse the same deterministic `id`.
 /// Accepts `transition: &Transition`. Returns `Ok(Vec<u8>)` (LF-terminated, `<= 256 KiB`) or [`SinkError`].
 pub fn encode_transition_payload(transition: &Transition) -> Result<Vec<u8>, SinkError> {
     let alert_frame = Frame::from_transition(transition);
@@ -132,12 +193,8 @@ pub fn encode_transition_payload(transition: &Transition) -> Result<Vec<u8>, Sin
 /// Publishes one immutable private transition JSON file into `--alert-dir` via `output::publish_single_file`.
 ///
 /// On Linux and macOS, ensures `dir` is an anchored `0700` directory with no symlinks and publishes
-/// `<event_id>.json` with exclusive `0600` no-overwrite semantics. If `<event_id>.json` already
-/// exists, reads it safely without following symlinks: byte-identical content succeeds as an
-/// idempotent crash replay (`PublishOutcome::ReplayedIdentical`), whereas any differing bytes fail
-/// safely (`SinkError::Collision`, exit `1`) without modifying the existing file.
-/// On Windows / unsupported hosts, delegates directly to `output::publish_single_file` which
-/// returns `Unsupported` without writing any directory or file.
+/// `<event_id>.json` with exclusive `0600` no-overwrite semantics. Byte-identical replay succeeds
+/// as [`PublishOutcome::ReplayedIdentical`]; conflicting bytes fail safely with [`SinkError::Collision`].
 /// Accepts `dir: &Path` and `transition: &Transition`. Returns [`PublishOutcome`] or [`SinkError`].
 pub fn publish_transition_to_dir(
     dir: &Path,
@@ -177,15 +234,373 @@ pub fn publish_transition_to_dir(
     }
 }
 
-/// Dispatches one transition through all configured explicit sinks (Wave 4: `--alert-dir`).
+/// Invokes an explicit absolute `--on-alert` executable directly (no shell) with JSON stdin,
+/// clean minimal environment, `<= 64 KiB` input, `<= 8 KiB` drained stdout/stderr, and a hard
+/// `<= 2s` deadline with Unix process-group kill/reap on timeout.
+///
+/// Accepts `exec_path: &Path`, `payload: &[u8]`, and `timeout: Duration`.
+/// Returns `Ok(())` when the child exits `0` within `timeout`, or [`SinkError::Delivery`].
+pub fn deliver_on_alert_executable(
+    exec_path: &Path,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), SinkError> {
+    if exec_path.as_os_str().is_empty() || !exec_path.is_absolute() {
+        return Err(SinkError::Delivery(
+            "Alert executable path must be absolute.".to_string(),
+        ));
+    }
+    if payload.len() > MAX_SINK_INPUT_BYTES {
+        return Err(SinkError::Delivery(
+            "Alert transition payload exceeds 64 KiB sink input cap.".to_string(),
+        ));
+    }
+
+    let effective_timeout = timeout
+        .min(SINK_DELIVERY_TIMEOUT)
+        .max(Duration::from_millis(50));
+    let deadline = Instant::now() + effective_timeout;
+
+    let mut cmd = Command::new(exec_path);
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setpgid(0, 0)` isolates the child process group so timeout kills grandchildren too.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|_| {
+        SinkError::Delivery("Failed to execute configured --on-alert binary.".to_string())
+    })?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let payload_owned = payload.to_vec();
+
+    let stdin_thread = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin_pipe {
+            let _ = stdin.write_all(&payload_owned);
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+    });
+    let stdout_thread = std::thread::spawn(move || {
+        if let Some(pipe) = stdout_pipe {
+            drain_discard_bounded(pipe, MAX_SINK_OUTPUT_BYTES);
+        }
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        if let Some(pipe) = stderr_pipe {
+            drain_discard_bounded(pipe, MAX_SINK_OUTPUT_BYTES);
+        }
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    terminate_and_reap_child(&mut child, now + Duration::from_millis(100));
+                    break None;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                terminate_and_reap_child(&mut child, Instant::now() + Duration::from_millis(100));
+                break None;
+            }
+        }
+    };
+
+    let _ = stdin_thread.join();
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+
+    match status {
+        None => Err(SinkError::Delivery(
+            "Alert executable timed out after 2s and was terminated.".to_string(),
+        )),
+        Some(st) if st.success() => Ok(()),
+        Some(_) => Err(SinkError::Delivery(
+            "Alert executable exited with a non-zero status.".to_string(),
+        )),
+    }
+}
+
+/// Delivers one JSON transition payload via `--webhook-url` using `net_policy::Role::Webhook`.
+///
+/// Resolves optional `webhook_token_env` ONLY at dispatch time into a redacted token handle.
+/// Never echoes URLs, tokens, or response bodies in errors.
+pub fn deliver_webhook_transition(
+    raw_url: &str,
+    payload: &[u8],
+    webhook_token_env: Option<&str>,
+    verified_tailnet: bool,
+    timeout: Duration,
+) -> Result<(), SinkError> {
+    if payload.len() > MAX_SINK_INPUT_BYTES {
+        return Err(SinkError::Delivery(
+            "Alert transition payload exceeds 64 KiB webhook input cap.".to_string(),
+        ));
+    }
+
+    let token: Option<SecretBearerToken> = match webhook_token_env {
+        Some(env_name) => {
+            let val = std::env::var(env_name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    SinkError::MissingCredential(
+                        "Configured webhook_token_env environment variable is unset or empty."
+                            .to_string(),
+                    )
+                })?;
+            Some(SecretBearerToken(val))
+        }
+        None => None,
+    };
+
+    let effective_timeout = timeout.min(WEBHOOK_TIMEOUT);
+    deliver_webhook_json(
+        raw_url,
+        payload,
+        token.as_ref().map(SecretBearerToken::as_str),
+        effective_timeout,
+        verified_tailnet,
+    )
+    .map_err(|err| {
+        if err.code == "policy_denied" {
+            SinkError::PolicyDenied(err.message.to_string())
+        } else {
+            SinkError::Delivery(err.message.to_string())
+        }
+    })
+}
+
+/// Drains and discards a child output pipe up to `cap` bytes without retaining or logging output.
+fn drain_discard_bounded<R: Read>(mut reader: R, cap: usize) {
+    let mut total = 0usize;
+    let mut buf = [0u8; 2048];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if total > cap {
+                    // Continue draining or drop pipe cleanly once cap exceeded.
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Dispatches one transition through all configured explicit sinks (`--alert-dir`, `--on-alert`, `--webhook-url`).
 ///
 /// Accepts `sinks: &AlertSinks` and `transition: &Transition`.
 /// Returns `Ok(())` when every configured sink succeeded, or the first [`SinkError`].
 pub fn deliver_transition(sinks: &AlertSinks, transition: &Transition) -> Result<(), SinkError> {
-    if let Some(dir) = sinks.alert_dir.as_deref() {
-        let _ = publish_transition_to_dir(dir, transition)?;
+    let mut first_err: Option<SinkError> = None;
+
+    if let Some(dir) = sinks.alert_dir.as_deref()
+        && let Err(err) = publish_transition_to_dir(dir, transition)
+        && first_err.is_none()
+    {
+        first_err = Some(err);
     }
-    Ok(())
+
+    if sinks.on_alert.is_some() || sinks.webhook_url.is_some() {
+        let payload = match encode_transition_payload(transition) {
+            Ok(p) => p,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                return Err(first_err.unwrap());
+            }
+        };
+
+        if let Some(exec_path) = sinks.on_alert.as_deref()
+            && let Err(err) =
+                deliver_on_alert_executable(exec_path, &payload, SINK_DELIVERY_TIMEOUT)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+
+        if let Some(url) = sinks.webhook_url.as_deref()
+            && let Err(err) = deliver_webhook_transition(
+                url,
+                &payload,
+                sinks.webhook_token_env.as_deref(),
+                sinks.verified_tailnet,
+                SINK_DELIVERY_TIMEOUT,
+            )
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Internal shared state for the bounded 1-worker, 32-event [`DeliveryWorker`].
+struct DeliveryQueueState {
+    queue: VecDeque<Transition>,
+    closed: bool,
+    had_failure: bool,
+    overflow_drops: u64,
+    last_error: Option<SinkError>,
+}
+
+/// Single-worker bounded alert delivery queue (`1` worker thread, `<= 32` queued events, `2s` timeout).
+///
+/// Surfaces queue overflow and delivery failures visibly without blocking watch collection ticks,
+/// and joins its single worker cleanly on [`Self::shutdown`] or [`Drop`].
+pub struct DeliveryWorker {
+    state: Arc<(Mutex<DeliveryQueueState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DeliveryWorker {
+    /// Starts the single background alert delivery worker for `sinks`.
+    pub fn start(sinks: AlertSinks) -> Self {
+        let state = Arc::new((
+            Mutex::new(DeliveryQueueState {
+                queue: VecDeque::with_capacity(MAX_DELIVERY_QUEUE),
+                closed: false,
+                had_failure: false,
+                overflow_drops: 0,
+                last_error: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+
+        let handle = std::thread::spawn(move || {
+            let (lock, cv) = &*worker_state;
+            loop {
+                let next_item = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(item) = guard.queue.pop_front() {
+                            break Some(item);
+                        }
+                        if guard.closed {
+                            break None;
+                        }
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(tr) = next_item else {
+                    break;
+                };
+                if let Err(err) = deliver_transition(&sinks, &tr) {
+                    eprintln!("warning[{}]: {}", err.code(), err.message());
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.had_failure = true;
+                    guard.last_error = Some(err);
+                }
+            }
+        });
+
+        Self {
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    /// Attempts to enqueue one transition event without blocking; fails visibly when queue has 32 items.
+    pub fn try_enqueue(&self, transition: Transition) -> Result<(), SinkError> {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(SinkError::Delivery(
+                "Alert delivery worker is shutting down.".to_string(),
+            ));
+        }
+        if guard.queue.len() >= MAX_DELIVERY_QUEUE {
+            guard.overflow_drops = guard.overflow_drops.saturating_add(1);
+            guard.had_failure = true;
+            let err = SinkError::Delivery(format!(
+                "Alert delivery queue reached capacity ({MAX_DELIVERY_QUEUE}); transition dropped."
+            ));
+            guard.last_error = Some(err.clone());
+            return Err(err);
+        }
+        guard.queue.push_back(transition);
+        cv.notify_one();
+        Ok(())
+    }
+
+    /// Reports whether any queue overflow or sink delivery failure occurred.
+    pub fn has_failures(&self) -> bool {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).had_failure
+    }
+
+    /// Returns the count of transitions dropped due to the 32-event queue cap.
+    #[allow(dead_code)]
+    pub fn overflow_drops(&self) -> u64 {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overflow_drops
+    }
+
+    /// Returns the most recent [`SinkError`], if any.
+    #[allow(dead_code)]
+    pub fn last_error(&self) -> Option<SinkError> {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_error
+            .clone()
+    }
+
+    /// Closes admission, waits for the single worker thread to drain and exit, and returns `had_failure`.
+    pub fn shutdown(mut self) -> bool {
+        self.close_and_join();
+        self.has_failures()
+    }
+
+    fn close_and_join(&mut self) {
+        let (lock, cv) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DeliveryWorker {
+    fn drop(&mut self) {
+        self.close_and_join();
+    }
 }
 
 /// Maps a raw `output.rs` [`io::Error`] into a sanitized [`SinkError`].
@@ -377,7 +792,6 @@ mod tests {
 
         let original_bytes = std::fs::read(&published_path).expect("read original");
 
-        // Idempotent replay with exact same transition succeeds without mutating bytes!
         let out2 = publish_transition_to_dir(&alert_dir, &tr1).expect("byte-identical replay");
         assert!(matches!(out2, PublishOutcome::ReplayedIdentical(_)));
         assert_eq!(
@@ -385,7 +799,6 @@ mod tests {
             original_bytes
         );
 
-        // Conflicting content for the SAME event ID fails safely WITHOUT overwriting!
         let conflicting = sample_transition("evt-0123456789abcdef01234567", 99.9);
         let err = publish_transition_to_dir(&alert_dir, &conflicting)
             .expect_err("conflicting replay must fail");
@@ -396,11 +809,9 @@ mod tests {
             "existing file must remain completely untouched on collision"
         );
 
-        // Path-traversal event ID rejected.
         let traversal = sample_transition("../escape", 91.5);
         assert!(publish_transition_to_dir(&alert_dir, &traversal).is_err());
 
-        // Broad directory permissions (`0755`) rejected.
         let public_dir = root.join("public_alerts");
         std::fs::create_dir(&public_dir).expect("mkdir");
         std::fs::set_permissions(&public_dir, std::fs::Permissions::from_mode(0o755))
@@ -420,5 +831,48 @@ mod tests {
         let sink_err = map_io_sink_error(&io_err);
         assert!(matches!(sink_err, SinkError::Unsupported(_)));
         assert_eq!(sink_err.code(), ERR_PUBLICATION_FAILED);
+    }
+
+    /// Verifies `SecretBearerToken` never leaks raw secret values through `Debug`.
+    #[test]
+    fn secret_token_redacted_in_debug() {
+        let tok = SecretBearerToken("SENTINEL_TOP_SECRET_12345".to_string());
+        let dbg = format!("{tok:?}");
+        assert!(!dbg.contains("SENTINEL_TOP_SECRET_12345"));
+        assert!(dbg.contains("REDACTED"));
+    }
+
+    /// Verifies bounded `DeliveryWorker` enforces the 32-event queue limit visibly and shuts down cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn delivery_worker_enforces_32_queue_limit_visibly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir("queue-cap");
+        let sleeper = root.join("slow_hook.sh");
+        std::fs::write(&sleeper, "#!/bin/sh\nsleep 0.25\n").expect("write hook");
+        std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let sinks = AlertSinks {
+            on_alert: Some(sleeper),
+            ..AlertSinks::default()
+        };
+        let worker = DeliveryWorker::start(sinks);
+
+        let mut overflowed = false;
+        for i in 0..40 {
+            let tr = sample_transition(&format!("evt-cap-{i:04}"), 90.0);
+            if worker.try_enqueue(tr).is_err() {
+                overflowed = true;
+            }
+        }
+        assert!(
+            overflowed,
+            "queue must reject admissions beyond 32 pending items"
+        );
+        assert!(worker.overflow_drops() > 0);
+        let had_fail = worker.shutdown();
+        assert!(had_fail);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

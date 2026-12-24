@@ -10,7 +10,7 @@ use crate::sysinfo::plan::Plan;
 use crate::sysinfo::render::{encode_json, render_text};
 use crate::sysinfo::rules::{Rule, RuleState, evaluate_and_apply};
 use crate::sysinfo::sample::{HelperSupervisor, derive_facts};
-use crate::sysinfo::sinks::{AlertSinks, deliver_transition};
+use crate::sysinfo::sinks::{AlertSinks, DeliveryWorker, deliver_transition};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -1052,6 +1052,12 @@ where
             let mut recorder = record.map(|rc| {
                 HistoryRecorder::new(rc.path, rc.max_file_bytes, interval_ms)
             });
+            let delivery_worker = if sinks.on_alert.is_some() || sinks.webhook_url.is_some() {
+                Some(DeliveryWorker::start(sinks.clone()))
+            } else {
+                None
+            };
+            let mut delivery_failed = false;
             let start = Instant::now();
             let mut next_tick = start;
             let mut prev_sample: Option<(Instant, Facts)> = None;
@@ -1126,8 +1132,25 @@ where
                     evaluate_and_apply(&eval_snapshot, &mut frame, &rules, &mut rule_state)
                 };
 
-                // Deliver non-cooldown-suppressed transitions to configured sinks (`--alert-dir`).
-                if sinks.has_any() {
+                // Deliver non-cooldown-suppressed transitions to configured sinks.
+                if let Some(worker) = delivery_worker.as_ref() {
+                    for tr in transitions {
+                        if tr.suppressed_by_cooldown {
+                            continue;
+                        }
+                        if let Err(err) = worker.try_enqueue(tr) {
+                            delivery_failed = true;
+                            frame.warnings.push(FrameWarning {
+                                code: err.code().to_string(),
+                                message: sanitize_message(err.message()),
+                                host: None,
+                            });
+                        }
+                    }
+                    if worker.has_failures() {
+                        delivery_failed = true;
+                    }
+                } else if sinks.has_any() {
                     for tr in &transitions {
                         if tr.suppressed_by_cooldown {
                             continue;
@@ -1244,7 +1267,12 @@ where
             }
 
             slot_prod.close();
-            last_status
+            if let Some(worker) = delivery_worker
+                && worker.shutdown()
+            {
+                delivery_failed = true;
+            }
+            if delivery_failed { 1 } else { last_status }
         });
 
         // Main thread drains the 1-slot render queue into `out: &mut dyn Write` using cancellable chunks.

@@ -403,7 +403,25 @@ impl CompiledGlob {
     /// Returns `true` when both `fleet` and `host` match `"local"`.
     /// Cannot fail.
     pub(crate) fn matches_local_host(&self) -> bool {
-        self.fleet.matches(DEFAULT_FLEET) && self.host.matches(DEFAULT_HOST)
+        self.matches_fleet_host(DEFAULT_FLEET, DEFAULT_HOST)
+    }
+
+    /// Reports whether this glob matches a specific `(fleet, host)` pair.
+    ///
+    /// Accepts `&self`, `fleet: &str`, and `host: &str`.
+    /// Returns `true` when both segments match case-sensitively.
+    /// Cannot fail.
+    pub(crate) fn matches_fleet_host(&self, fleet: &str, host: &str) -> bool {
+        self.fleet.matches(fleet) && self.host.matches(host)
+    }
+
+    /// Reports whether this glob matches a specific `(layer, noun, sub_plane)` tuple regardless of fleet/host.
+    ///
+    /// Accepts `&self`, `layer`, `noun`, and `sub_plane`.
+    /// Returns `true` when layer, noun, and sub-plane all match.
+    /// Cannot fail.
+    pub(crate) fn matches_leaf_tuple(&self, layer: &str, noun: &str, sub_plane: &str) -> bool {
+        self.layer.matches(layer) && self.noun.matches(noun) && self.sub_plane.matches(sub_plane)
     }
 
     /// Reports whether this glob matches a specific `(layer, noun, sub_plane)` registry leaf.
@@ -464,6 +482,7 @@ pub struct Plan {
     matches_local_host: bool,
     families: FamilyMask,
     globs: Vec<CompiledGlob>,
+    rule_globs: Vec<CompiledGlob>,
     disabled_leaves: Vec<DisabledLeaf>,
 }
 
@@ -525,6 +544,72 @@ impl Plan {
         self.matches_local_host
     }
 
+    /// Reports whether at least one selector (or unfiltered plan) matches `(fleet, host)` before admission.
+    ///
+    /// Accepts `&self`, `fleet: &str`, and `host: &str`.
+    /// Returns `true` when unfiltered or when any compiled glob or active rule matches `(fleet, host)`.
+    /// Cannot fail.
+    pub fn matches_host(&self, fleet: &str, host: &str) -> bool {
+        if !self.filtered {
+            return true;
+        }
+        self.globs
+            .iter()
+            .any(|glob| glob.matches_fleet_host(fleet, host))
+            || self
+                .rule_globs
+                .iter()
+                .any(|glob| glob.matches_fleet_host(fleet, host))
+    }
+
+    /// Compiles locally validated decimal registry IDs for a remote `(fleet, host)` SSH query.
+    ///
+    /// Returns `None` when unfiltered (requesting a full remote local snapshot) or `Some(ids)`
+    /// containing sorted unique decimal indices into `REGISTRY` for all enabled leaves matched by
+    /// `--select` or active rules for `(fleet, host)`. Zero user strings are ever sent remotely.
+    /// Accepts `&self`, `fleet: &str`, and `host: &str`. Cannot fail.
+    pub fn compiled_remote_registry_ids(&self, fleet: &str, host: &str) -> Option<Vec<usize>> {
+        if !self.filtered {
+            return None;
+        }
+        let mut ids = BTreeSet::new();
+        for (idx, &leaf) in REGISTRY.iter().enumerate() {
+            if !leaf.is_enabled(self.capabilities) {
+                continue;
+            }
+            let selected = self
+                .globs
+                .iter()
+                .any(|g| g.matches_fleet_host(fleet, host) && g.matches_leaf(leaf));
+            let needed_by_rule = self
+                .rule_globs
+                .iter()
+                .any(|g| g.matches_fleet_host(fleet, host) && g.matches_leaf(leaf));
+            if selected || needed_by_rule {
+                ids.insert(idx);
+            }
+        }
+        Some(ids.into_iter().collect())
+    }
+
+    /// Returns the total number of registered HwRAM leaves (upper bound for remote decimal protocol).
+    ///
+    /// Accepts no arguments. Returns `usize`. Cannot fail.
+    #[allow(dead_code)]
+    pub const fn registry_len() -> usize {
+        REGISTRY.len()
+    }
+
+    /// Maps a validated decimal registry ID (`0..REGISTRY.len()`) to its constant remote local selector.
+    ///
+    /// Accepts `id: usize`. Returns `Some((layer, noun, sub_plane))` or `None` if out of range.
+    #[allow(dead_code)]
+    pub fn registry_leaf_tuple(id: usize) -> Option<(&'static str, &'static str, &'static str)> {
+        REGISTRY
+            .get(id)
+            .map(|leaf| (leaf.layer, leaf.noun, leaf.sub_plane))
+    }
+
     /// Returns explicitly requested disabled leaves that must emit `excluded_by_select`.
     ///
     /// Accepts `&self`.
@@ -546,6 +631,7 @@ impl Plan {
             matches_local_host: true,
             families: self.families,
             globs: Vec::new(),
+            rule_globs: self.rule_globs.clone(),
             disabled_leaves: Vec::new(),
         }
     }
@@ -692,6 +778,7 @@ fn compile_with_capabilities(
     rules: &[Rule],
     capabilities: Capabilities,
 ) -> Result<Plan, UsageError> {
+    let rule_globs: Vec<CompiledGlob> = rules.iter().map(|r| r.glob.clone()).collect();
     let Some(raw_select) = &args.select else {
         let mut families = FamilyMask::all_instant();
         if capabilities.top_processes {
@@ -706,6 +793,7 @@ fn compile_with_capabilities(
             matches_local_host: true,
             families,
             globs: Vec::new(),
+            rule_globs,
             disabled_leaves: Vec::new(),
         });
     };
@@ -763,6 +851,7 @@ fn compile_with_capabilities(
         matches_local_host,
         families,
         globs,
+        rule_globs,
         disabled_leaves: disabled_set.into_iter().collect(),
     })
 }

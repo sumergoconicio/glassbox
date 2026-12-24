@@ -349,10 +349,10 @@ fn si_v09_config_rejection_limits_and_cli_conflicts() {
         );
         assert_json_error(&out_129, 1, "invalid_config");
 
-        // Reserved Wave 5 flags (`--on-alert`, `--webhook-url`) rejected with exit 64.
+        // Invalid Wave 5 external sink syntax (relative `--on-alert`, credentialed `--webhook-url`) rejected with exit 64.
         let out_on_alert = run_with_env(
             bin,
-            &["sysinfo", "--on-alert", "/bin/true", "--json"],
+            &["sysinfo", "--on-alert", "relative/hook.sh", "--json"],
             Some(&home),
             None,
             None,
@@ -364,7 +364,7 @@ fn si_v09_config_rejection_limits_and_cli_conflicts() {
             &[
                 "sysinfo",
                 "--webhook-url",
-                "http://127.0.0.1:9999",
+                "http://user:pass@127.0.0.1:9999/hook",
                 "--json",
             ],
             Some(&home),

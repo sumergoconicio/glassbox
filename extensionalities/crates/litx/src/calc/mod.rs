@@ -329,6 +329,121 @@ pub(crate) fn execute_modelfit(
     Ok(report)
 }
 
+/// Controller-only prepared model target shared across every host in `--fleet --fit <TARGET>`.
+///
+/// Resolved once on the controller before polling any fleet hosts so targets and credentials
+/// are never transmitted remotely and geometry, workload parameters, task profile, and quant
+/// catalog stay strictly frozen across static and live host evaluations.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedTarget {
+    /// Sanitized display label safe for inclusion in `glassbox.sysinfo/v1` `fit.target`.
+    pub target_label: String,
+    /// Normalized architectural geometry resolved once from local files or Hugging Face.
+    pub geometry: ModelGeometry,
+    /// Non-fatal warnings collected during target resolution.
+    pub warnings: Vec<String>,
+    /// Embedded single-counted quantization catalog frozen for all host pairs.
+    pub quant_catalog: QuantCatalog,
+    /// True when resolved strictly offline from a local file or directory.
+    pub is_local: bool,
+    /// Validated per-request target context length (`>= 1`).
+    pub target_ctx: u64,
+    /// Validated concurrent chat count (`>= 1`).
+    pub concurrency: u32,
+    /// Primary static engine allocator model.
+    pub primary_allocator: AllocatorModel,
+    /// Optional explicit KV cache quantization override (`None` uses allocator/host default).
+    pub explicit_kv_quant: Option<KvQuantFormat>,
+    /// Frozen reference task profile (`StandardChat` or `Reasoning`).
+    pub task_profile: TaskProfile,
+}
+
+/// Parameters controlling controller-side target preparation for `--fleet --fit <TARGET>`.
+#[derive(Debug, Clone)]
+pub(crate) struct FitTargetRequest<'a> {
+    /// Local path, Hugging Face repo ID (`org/repo`), or Hugging Face URL.
+    pub target: &'a str,
+    /// Requested context length string (supports `k`/`m` suffixes; default `"32768"`).
+    pub ctx: &'a str,
+    /// Requested concurrent chats (`>= 1`; default `1`).
+    pub chats: u32,
+    /// Engine allocator (`llamacpp`, `llamacpp-partitioned`, `vllm`, or `mlx`).
+    pub engine: CalcEngineArg,
+    /// Optional explicit KV quantization override.
+    pub kv_quant: Option<CalcKvQuantArg>,
+}
+
+/// Resolves and freezes a controller-only [`PreparedTarget`] once for `--fleet --fit <TARGET>`.
+///
+/// Validates `--chats`, `--ctx`, `--engine`, and `--kv-quant` offline before touching disk or
+/// network. Only an explicit remote Hugging Face target authorizes bounded HF metadata requests;
+/// local targets run strictly offline. Never exposes URL credentials in `target_label`.
+/// Accepts `req: &FitTargetRequest<'_>` and `hf_cfg: &HfClientConfig`.
+/// Returns [`PreparedTarget`] or [`CalcIoError`].
+pub(crate) fn prepare_fit_target(
+    req: &FitTargetRequest<'_>,
+    hf_cfg: &HfClientConfig,
+) -> Result<PreparedTarget, CalcIoError> {
+    if req.chats == 0 {
+        return Err(CalcIoError::usage(
+            "invalid_chats",
+            "--chats must be at least 1.",
+        ));
+    }
+    let target_ctx = parse_token_count(req.ctx)?;
+    let primary_allocator: AllocatorModel = req.engine.into();
+    let explicit_kv_quant = req.kv_quant.map(KvQuantFormat::from);
+    if let Some(kv) = explicit_kv_quant {
+        validate_kv_quant_for_allocator(primary_allocator, kv)?;
+    }
+
+    let quant_catalog = load_embedded_quant_catalog().map_err(|err| {
+        CalcIoError::usage(
+            "invalid_quant_catalog",
+            format!("Failed to load quantization catalog: {err}"),
+        )
+    })?;
+
+    let is_local = local::is_likely_local_target(req.target);
+    let (geometry, warnings, raw_label) = if is_local {
+        let (geom, warns) = resolve_local_geometry(Path::new(req.target))?;
+        let label = geom.display_name.clone();
+        (geom, warns, label)
+    } else {
+        let repo_id = hf::parse_hf_repo_id(req.target)?;
+        let (geom, warns) = resolve_hf_geometry(&repo_id, hf_cfg)?;
+        (geom, warns, repo_id)
+    };
+
+    if geometry.fit_completeness == GeometryCompleteness::Insufficient {
+        return Err(CalcIoError::target(
+            "insufficient_geometry",
+            "Model metadata does not include enough architecture dimensions to size memory safely.",
+        ));
+    }
+
+    let task_profile = if geometry.is_reasoning_model == Some(true) {
+        TaskProfile::Reasoning
+    } else {
+        TaskProfile::StandardChat
+    };
+
+    let target_label = crate::sysinfo::frame::sanitize_message(&raw_label);
+
+    Ok(PreparedTarget {
+        target_label,
+        geometry,
+        warnings,
+        quant_catalog,
+        is_local,
+        target_ctx,
+        concurrency: req.chats,
+        primary_allocator,
+        explicit_kv_quant,
+        task_profile,
+    })
+}
+
 /// Renders a [`ProjectionReport`] as text or JSON v1 and writes it cleanly to stdout.
 ///
 /// Accepts `report: &ProjectionReport`, `format: CalcFormatArg`, and `verbose: bool`. Returns

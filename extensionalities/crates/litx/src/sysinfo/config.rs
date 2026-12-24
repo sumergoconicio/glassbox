@@ -382,6 +382,177 @@ pub fn parse_fleet_config_str(raw: &str) -> Result<FleetConfig, ConfigError> {
     Ok(cfg)
 }
 
+/// Saves a validated [`FleetConfig`] privately (`0700` dir, `0600` file) to `path`.
+///
+/// Refuses overwriting an existing file unless `force` is `true`, in which case it writes a
+/// private `0600` sibling temporary file, syncs it, atomically renames over `path`, and syncs the
+/// parent directory. Returns [`ConfigError::InvalidConfig`] on validation, symlink, or I/O failure.
+pub fn save_fleet_config_private(
+    path: &Path,
+    cfg: &FleetConfig,
+    force: bool,
+) -> Result<PathBuf, ConfigError> {
+    validate_fleet_config(cfg)?;
+    let mut encoded = serde_json::to_string_pretty(cfg).map_err(|err| {
+        ConfigError::invalid_config(format!("Failed to encode fleet.json: {err}"))
+    })?;
+    encoded.push('\n');
+    if encoded.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::invalid_config(
+            "Encoded fleet configuration exceeds maximum size of 256 KiB.",
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            ConfigError::invalid_config("fleet.json destination path has no parent directory.")
+        })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            ConfigError::invalid_config("fleet.json destination filename is invalid.")
+        })?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let validated_dir = crate::output::initialize_output_directory(parent).map_err(|err| {
+            ConfigError::invalid_config(format!("Failed to initialize config directory: {err}"))
+        })?;
+        let target = validated_dir.join(file_name);
+        if !force {
+            return crate::output::publish_single_file(&target, encoded.as_bytes()).map_err(
+                |err| {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        ConfigError::invalid_config(
+                            "fleet.json already exists; pass --force to replace it.",
+                        )
+                    } else {
+                        ConfigError::invalid_config(format!("Failed to save fleet.json: {err}"))
+                    }
+                },
+            );
+        }
+        // Atomic private replacement when `--force` is explicitly set.
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir_c = CString::new(validated_dir.as_os_str().as_bytes())
+            .map_err(|_| ConfigError::invalid_config("NUL byte in config directory path."))?;
+        // SAFETY: opens already-validated private 0700 directory with O_NOFOLLOW.
+        let dir_fd = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(ConfigError::invalid_config(format!(
+                "Cannot open config directory: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: owns freshly opened directory FD.
+        let dir_file = unsafe { std::fs::File::from_raw_fd(dir_fd) };
+
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            crate::sysinfo::frame::now_utc_unix_ms()
+        );
+        let tmp_c = CString::new(tmp_name.as_bytes())
+            .map_err(|_| ConfigError::invalid_config("NUL byte in temp filename."))?;
+        let final_c = CString::new(file_name.as_bytes())
+            .map_err(|_| ConfigError::invalid_config("NUL byte in fleet.json filename."))?;
+
+        // Reject symlink at target before replacing.
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: anchored fstatat with AT_SYMLINK_NOFOLLOW.
+        if unsafe {
+            libc::fstatat(
+                dir_file.as_raw_fd(),
+                final_c.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            // SAFETY: fstatat succeeded.
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                return Err(ConfigError::invalid_config(
+                    "Symbolic-link fleet.json target rejected.",
+                ));
+            }
+        }
+
+        // SAFETY: create exclusive 0600 temp file inside validated directory.
+        let tmp_fd = unsafe {
+            libc::openat(
+                dir_file.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tmp_fd < 0 {
+            return Err(ConfigError::invalid_config(format!(
+                "Failed to create temporary fleet.json: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: owns freshly created temp FD.
+        let mut tmp_file = unsafe { std::fs::File::from_raw_fd(tmp_fd) };
+        if let Err(err) = tmp_file
+            .write_all(encoded.as_bytes())
+            .and_then(|()| tmp_file.sync_all())
+        {
+            drop(tmp_file);
+            // SAFETY: best-effort cleanup of owned temp file.
+            unsafe {
+                libc::unlinkat(dir_file.as_raw_fd(), tmp_c.as_ptr(), 0);
+            }
+            return Err(ConfigError::invalid_config(format!(
+                "Failed to write fleet.json: {err}"
+            )));
+        }
+        drop(tmp_file);
+
+        // SAFETY: atomic rename inside validated directory.
+        if unsafe {
+            libc::renameat(
+                dir_file.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir_file.as_raw_fd(),
+                final_c.as_ptr(),
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: best-effort cleanup of temp file.
+            unsafe {
+                libc::unlinkat(dir_file.as_raw_fd(), tmp_c.as_ptr(), 0);
+            }
+            return Err(ConfigError::invalid_config(format!(
+                "Failed to replace fleet.json: {err}"
+            )));
+        }
+        let _ = dir_file.sync_all();
+        Ok(target)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (force, parent, file_name);
+        crate::output::publish_single_file(path, encoded.as_bytes())
+            .map_err(|err| ConfigError::invalid_config(format!("Failed to save fleet.json: {err}")))
+    }
+}
+
 /// Validates a parsed [`SysinfoConfig`] struct against ADR-003 invariants.
 ///
 /// Accepts `cfg: &SysinfoConfig`. Returns `Ok(())` or [`ConfigError`]. Performs no I/O.
