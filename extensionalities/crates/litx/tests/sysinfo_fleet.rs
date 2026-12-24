@@ -1172,3 +1172,164 @@ exit 0
         );
     }
 }
+
+/// Regression test for `final-fleet-watch-output-blocks-cancellation`: merges `stdout` + `stderr`
+/// into ONE initially writable Unix pipe with an intermittent reader thread that drains briefly
+/// (so frames stream live) and then pauses (so the merged pipe transitions from writable to 100%
+/// full mid-run while backpressure stderr warnings are queued), then sends `SIGTERM` and verifies
+/// the process exits cleanly within `< 2s` with zero signal-masked producer pipe deadlocks!
+#[cfg(unix)]
+#[test]
+fn final_fleet_watch_sigterm_exits_promptly_on_intermittent_merged_pipe() {
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let sb = SandboxDir::new("fleet-intermittent-pipe");
+    let home = sb.path().join("home");
+    let bin_dir = sb.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Emit a multi-metric snapshot (~6 KiB per JSONL round) so the 64 KiB kernel pipe fills
+    // rapidly once the intermittent reader pauses mid-run.
+    let mut metrics_json = String::from("[");
+    for idx in 0..32 {
+        if idx > 0 {
+            metrics_json.push(',');
+        }
+        metrics_json.push_str(&format!(
+            r#"{{"address":"hw:local:L2:temp:local:sensor{idx}:val","field":"temp_c","value":{}.5,"unit":"celsius","unavailable":null,"source":{{"provider":"sysfs:hwmon","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}}}"#,
+            40 + (idx % 20)
+        ));
+    }
+    metrics_json.push(']');
+    let snap = format!(
+        r#"{{"schema":"glassbox.sysinfo/v1","schema_version":1,"kind":"snapshot","at":"2026-12-24T13:20:00Z","ok":true,"health":"ok","warnings":[],"error":null,"hosts":[{{"id":"local","collector":"local","status":"ok","at":"2026-12-24T13:20:00Z","boot_id":"boot-pipe","elapsed_ms":2,"metrics":{metrics_json},"error":null}}],"alerts":[]}}"#
+    );
+
+    let fake_ssh = format!(
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-MN" ] || [ "$arg" = "exit" ]; then exit 0; fi
+done
+cat >/dev/null
+printf '%s\n' '{snap}'
+exit 0
+"#
+    );
+    sb.write_executable("bin/ssh", &fake_ssh);
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
+    let mut read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write_stdout = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    let write_stderr = write_stdout.try_clone().expect("dup merged pipe fd");
+
+    let reader_paused = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let bytes_drained = Arc::new(AtomicUsize::new(0));
+
+    let rp_bg = Arc::clone(&reader_paused);
+    let sr_bg = Arc::clone(&stop_reader);
+    let bd_bg = Arc::clone(&bytes_drained);
+    let reader_thread = std::thread::spawn(move || {
+        // Phase 1: Drain 2 small bursts while pipe is writable so child streams frames live.
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            match read_end.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bd_bg.fetch_add(n, Ordering::SeqCst);
+                }
+                Err(_) => break,
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Phase 2: Pause reading while keeping the read end open so the merged pipe transitions
+        // from writable to 100% full mid-run (triggering backpressure + stderr diagnostics).
+        rp_bg.store(true, Ordering::SeqCst);
+        while !sr_bg.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(read_end);
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args([
+            "sysinfo",
+            "--hosts",
+            "pipe-node",
+            "--watch",
+            "--format",
+            "jsonl",
+            "--interval",
+            "25ms",
+            "--timeout",
+            "500ms",
+        ])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(write_stdout))
+        .stderr(Stdio::from(write_stderr))
+        .spawn()
+        .expect("spawn fleet watch with intermittent merged pipe");
+
+    // Wait until Phase 1 finishes draining briefly and the reader pauses.
+    let phase1_dl = Instant::now() + Duration::from_secs(3);
+    while !reader_paused.load(Ordering::SeqCst) && Instant::now() < phase1_dl {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        reader_paused.load(Ordering::SeqCst),
+        "intermittent reader must finish brief drain phase"
+    );
+    assert!(
+        bytes_drained.load(Ordering::SeqCst) > 0,
+        "child must stream active output during writable phase"
+    );
+
+    // Let child run while reader is paused so the merged 64 KiB pipe fills completely mid-run
+    // and producer hits render backpressure queuing stderr warnings through the main writer.
+    std::thread::sleep(Duration::from_millis(450));
+
+    let term_at = Instant::now();
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let wait_dl = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if Instant::now() >= wait_dl {
+            let _ = child.kill();
+            let _ = child.wait();
+            stop_reader.store(true, Ordering::SeqCst);
+            let _ = reader_thread.join();
+            panic!(
+                "fleet watch with intermittent merged stdout+stderr pipe hung > 2s after SIGTERM"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let exit_elapsed = term_at.elapsed();
+
+    stop_reader.store(true, Ordering::SeqCst);
+    reader_thread.join().expect("reader thread join");
+
+    assert!(
+        exit_elapsed < Duration::from_secs(2),
+        "fleet watch must exit within < 2s after SIGTERM on intermittent merged pipe; took {exit_elapsed:?}"
+    );
+    assert!(
+        matches!(status.code(), Some(0 | 2)),
+        "expected clean exit 0/2 on SIGTERM, got {:?}",
+        status.code()
+    );
+}

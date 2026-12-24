@@ -18,7 +18,7 @@ use crate::sysinfo::ssh::{
     SshInvokeOptions, SshPollOutcome, poll_ssh_host, terminate_and_reap_child,
 };
 use crate::sysinfo::watch::{
-    BoundedRenderSlot, RenderSubmitError, Ring, WritableWait, WriteOutcome,
+    BoundedRenderSlot, RenderSlotItem, RenderSubmitError, Ring, WritableWait, WriteOutcome,
     advance_absolute_deadline, is_cancelled, point_from_facts, write_cancellable,
     write_cancellable_stderr,
 };
@@ -1111,7 +1111,10 @@ where
             let mut recorder =
                 record.map(|rc| HistoryRecorder::new(rc.path, rc.max_file_bytes, interval_ms));
             let delivery_worker = if sinks.has_any() {
-                Some(DeliveryWorker::start(sinks.clone()))
+                Some(DeliveryWorker::start_with_stderr_slot(
+                    sinks.clone(),
+                    Arc::clone(&slot_prod),
+                ))
             } else {
                 None
             };
@@ -1383,12 +1386,11 @@ where
                     match rec.record_frame(&record_frame) {
                         Ok(rep) => frame.warnings.extend(rep.warnings),
                         Err(err) => {
-                            write_cancellable_stderr(
-                                &format!(
+                            slot_prod.submit_stderr(
+                                format!(
                                     "error[history_invalid]: {}",
                                     sanitize_message(&err.to_string())
                                 ),
-                                &cancel_prod,
                                 false,
                             );
                             let _ = drain_and_teardown(
@@ -1420,9 +1422,8 @@ where
                             last_completed_exit = i32::from(frame.exit_code());
                         }
                         Err(RenderSubmitError::Backpressure) => {
-                            write_cancellable_stderr(
+                            slot_prod.submit_stderr(
                                 "warning[render_backpressure]: output writer stalled; dropped fleet watch frame",
-                                &cancel_prod,
                                 true,
                             );
                         }
@@ -1458,18 +1459,34 @@ where
             }
         });
 
-        while let Some(bytes) = slot.take_next_cancellable(&cancel) {
-            match write_cancellable(out, &bytes, &cancel, &mut wait_ready) {
-                WriteOutcome::Completed => {}
-                WriteOutcome::Cancelled => {
-                    cancel.store(true, Ordering::SeqCst);
-                    slot.close();
-                    break;
+        // Unmasked main writer thread drains BOTH stdout frames and producer stderr diagnostics
+        // so the signal-masked producer thread NEVER performs blocking pipe writes.
+        while let Some(item) = slot.take_next_item_cancellable(&cancel) {
+            match item {
+                RenderSlotItem::Stderr(diag) => {
+                    if write_cancellable_stderr(&diag.msg, &cancel, diag.best_effort)
+                        == WriteOutcome::Cancelled
+                        && is_cancelled(&cancel, false)
+                    {
+                        cancel.store(true, Ordering::SeqCst);
+                        slot.close();
+                        break;
+                    }
                 }
-                WriteOutcome::FatalIo => {
-                    slot.mark_fatal_io();
-                    cancel.store(true, Ordering::SeqCst);
-                    break;
+                RenderSlotItem::Stdout(bytes) => {
+                    match write_cancellable(out, &bytes, &cancel, &mut wait_ready) {
+                        WriteOutcome::Completed => {}
+                        WriteOutcome::Cancelled => {
+                            cancel.store(true, Ordering::SeqCst);
+                            slot.close();
+                            break;
+                        }
+                        WriteOutcome::FatalIo => {
+                            slot.mark_fatal_io();
+                            cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
                 }
             }
         }

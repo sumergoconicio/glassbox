@@ -721,22 +721,110 @@ pub fn parse_macos_ioreport_residency_pct(
     }
 }
 
+/// Paired macOS `IOReport` channel snapshot input ready for [`apply_macos_ioreport_delta`].
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct MacosIoReportDeltaInput {
+    /// Baseline `IOReport` channels (or zero-baseline channels when derived from native delta).
+    pub prev_channels: Vec<MacosIoReportChannel>,
+    /// Current `IOReport` channels (or native delta channels).
+    pub now_channels: Vec<MacosIoReportChannel>,
+}
+
+/// Captured macOS `IOReport` snapshot stamping the exact monotonic instant `IOReportCreateSamples`
+/// completed, optionally owning its native `CFDictionaryRef` on macOS.
+#[allow(dead_code)]
+pub struct MacosIoReportSample {
+    #[cfg(target_os = "macos")]
+    raw: *const std::ffi::c_void,
+    #[cfg(target_os = "macos")]
+    cf_release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    /// Exact monotonic instant when `IOReportCreateSamples` completed.
+    pub captured_at: std::time::Instant,
+    /// Extracted `IOReport` channels from this sample.
+    pub channels: Vec<MacosIoReportChannel>,
+}
+
+// SAFETY: on macOS, `raw` is an immutable `CFDictionaryRef` transferred linearly across sample/watch steps.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacosIoReportSample {}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosIoReportSample {
+    fn drop(&mut self) {
+        if !self.raw.is_null()
+            && let Some(release) = self.cf_release
+        {
+            // SAFETY: `self.raw` was created by `IOReportCreateSamples` and matches `release`.
+            unsafe { release(self.raw) };
+        }
+    }
+}
+
+impl MacosIoReportSample {
+    /// Constructs a pure portable [`MacosIoReportSample`] with explicit capture timestamp and channels.
+    ///
+    /// Accepts `captured_at: std::time::Instant` and `channels: Vec<MacosIoReportChannel>`.
+    /// Returns [`MacosIoReportSample`]. Performs no I/O and cannot fail.
+    #[allow(dead_code)]
+    pub fn from_channels(
+        captured_at: std::time::Instant,
+        channels: Vec<MacosIoReportChannel>,
+    ) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            raw: std::ptr::null(),
+            #[cfg(target_os = "macos")]
+            cf_release: None,
+            captured_at,
+            channels,
+        }
+    }
+
+    /// Computes paired channels and the exact measured `IOReport` capture interval since `previous`.
+    ///
+    /// Uses `self.captured_at.saturating_duration_since(previous.captured_at)` — never an outer
+    /// `--sample` or `--watch` wall or collection interval — and returns `None` when the measured
+    /// interval is zero or either channel slice is empty.
+    #[allow(dead_code)]
+    pub fn delta_since(
+        &self,
+        previous: &MacosIoReportSample,
+    ) -> Option<(MacosIoReportDeltaInput, std::time::Duration)> {
+        let ioreport_elapsed = self
+            .captured_at
+            .saturating_duration_since(previous.captured_at);
+        if ioreport_elapsed.is_zero() || previous.channels.is_empty() || self.channels.is_empty() {
+            return None;
+        }
+        Some((
+            MacosIoReportDeltaInput {
+                prev_channels: previous.channels.clone(),
+                now_channels: self.channels.clone(),
+            },
+            ioreport_elapsed,
+        ))
+    }
+}
+
 /// Applies paired macOS `IOReport` channel snapshots to [`Facts`], computing validated watts via
 /// [`parse_macos_ioreport_delta`] and CPU/GPU active utilization from frequency-residency bins.
 ///
-/// Accepts `facts`, `prev_channels`, `now_channels`, monotonic `elapsed`, and `at_unix_ms`.
-/// Enriches `facts.power_meters` (marking component meters `nested = true` when a whole-system
-/// power meter is already present), populates `facts.gpus[0].power_w` / `utilization_pct`, and
-/// updates `facts.cpu.busy_pct` when residency counters are valid. Performs no I/O and cannot panic.
+/// Accepts `facts`, `prev_channels`, `now_channels`, exact measured `ioreport_elapsed` (NOT the
+/// outer `--sample`/`--watch` collection interval), and `at_unix_ms`. Guards against
+/// `ioreport_elapsed.is_zero()`, enriches `facts.power_meters` (marking component meters
+/// `nested = true` when a whole-system power meter is already present), populates
+/// `facts.gpus[0].power_w` / `utilization_pct`, and updates `facts.cpu.busy_pct` when residency
+/// counters are valid. Performs no I/O and cannot panic.
 #[allow(dead_code)]
 pub fn apply_macos_ioreport_delta(
     facts: &mut Facts,
     prev_channels: &[MacosIoReportChannel],
     now_channels: &[MacosIoReportChannel],
-    elapsed: std::time::Duration,
+    ioreport_elapsed: std::time::Duration,
     at_unix_ms: u64,
 ) {
-    if prev_channels.is_empty() || now_channels.is_empty() {
+    if prev_channels.is_empty() || now_channels.is_empty() || ioreport_elapsed.is_zero() {
         return;
     }
 
@@ -753,7 +841,7 @@ pub fn apply_macos_ioreport_delta(
 
         // 1. Energy Model channels (`nJ`, `uJ`, `mJ`) -> watts via `parse_macos_ioreport_delta`.
         if matches!(now_ch.unit.as_str(), "nJ" | "uJ" | "mJ") {
-            let watts = parse_macos_ioreport_delta(prev_ch, now_ch, elapsed, at_unix_ms);
+            let watts = parse_macos_ioreport_delta(prev_ch, now_ch, ioreport_elapsed, at_unix_ms);
             let (slug, label, scope, nested, is_gpu) = if lower.contains("gpu") {
                 (
                     "gpu".to_string(),
@@ -820,7 +908,7 @@ pub fn apply_macos_ioreport_delta(
             let busy = parse_macos_ioreport_residency_pct(
                 &prev_ch.residency_bins,
                 &now_ch.residency_bins,
-                elapsed,
+                ioreport_elapsed,
                 at_unix_ms,
             );
             if busy.is_available() {
@@ -836,6 +924,30 @@ pub fn apply_macos_ioreport_delta(
             }
         }
     }
+}
+
+/// Applies a paired delta between two timestamped [`MacosIoReportSample`] snapshots to [`Facts`]
+/// using the exact measured `IOReport` capture interval from [`MacosIoReportSample::delta_since`].
+///
+/// Accepts `facts`, `previous`, `current`, and `at_unix_ms`. Ignores any outer `--sample` /
+/// `--watch` wall or collection interval and returns `None` if the measured capture interval is
+/// zero or either sample has no channels. Performs no I/O and cannot panic.
+#[allow(dead_code)]
+pub fn apply_macos_ioreport_sample_delta(
+    facts: &mut Facts,
+    previous: &MacosIoReportSample,
+    current: &MacosIoReportSample,
+    at_unix_ms: u64,
+) -> Option<std::time::Duration> {
+    let (delta, ioreport_elapsed) = current.delta_since(previous)?;
+    apply_macos_ioreport_delta(
+        facts,
+        &delta.prev_channels,
+        &delta.now_channels,
+        ioreport_elapsed,
+        at_unix_ms,
+    );
+    Some(ioreport_elapsed)
 }
 
 /// Encodes a 4-byte AppleSMC ASCII key (for example `*b"Tp09"` or `*b"PSTR"`) into its big-endian `u32` fourcc.
@@ -2115,25 +2227,6 @@ mod live {
         0
     }
 
-    /// Captured raw macOS `IOReport` snapshot owning its `CFDictionaryRef` and parsed channels.
-    pub struct MacosIoReportSample {
-        raw: *const c_void,
-        cf_release: FnCfRelease,
-        pub channels: Vec<MacosIoReportChannel>,
-    }
-
-    // SAFETY: `raw` is an immutable `CFDictionaryRef` transferred only linearly across watch/sample steps.
-    unsafe impl Send for MacosIoReportSample {}
-
-    impl Drop for MacosIoReportSample {
-        fn drop(&mut self) {
-            if !self.raw.is_null() {
-                // SAFETY: `self.raw` was created by `IOReportCreateSamples`.
-                unsafe { (self.cf_release)(self.raw) };
-            }
-        }
-    }
-
     /// Dynamically loaded macOS `libIOReport.dylib` subscription session with RAII cleanup.
     pub struct MacosIoReportSession {
         _ior_lib: DlGuard,
@@ -2407,60 +2500,75 @@ mod live {
             ctx.out
         }
 
-        /// Captures one raw `IOReport` sample snapshot via `IOReportCreateSamples`.
+        /// Captures one raw `IOReport` sample snapshot via `IOReportCreateSamples`, stamping
+        /// `captured_at` at the exact monotonic instant `IOReportCreateSamples` completes.
         pub fn capture_sample(&self) -> Option<MacosIoReportSample> {
             let raw = unsafe {
                 (self.create_samples)(self.subscription, self.subbed_channels, std::ptr::null())
             };
+            let captured_at = Instant::now();
             if raw.is_null() {
                 return None;
             }
             let channels = self.extract_channels(raw);
             Some(MacosIoReportSample {
                 raw,
-                cf_release: self.cf_release,
+                cf_release: Some(self.cf_release),
+                captured_at,
                 channels,
             })
         }
 
-        /// Computes and applies a paired native `IOReport` delta between `prev` and `now` over `elapsed`.
+        /// Computes and applies a paired native `IOReport` delta between `prev` and `now` using
+        /// the exact measured capture interval `now.captured_at.saturating_duration_since(prev.captured_at)`.
         ///
         /// Validates the native `IOReportCreateSamplesDelta` dictionary (releasing it cleanly via
         /// RAII) and feeds the paired channels through [`apply_macos_ioreport_delta`] and
-        /// [`parse_macos_ioreport_delta`].
+        /// [`parse_macos_ioreport_delta`] with the exact `ioreport_elapsed` duration.
         pub fn apply_paired_delta(
             &self,
             facts: &mut Facts,
             prev: &MacosIoReportSample,
             now: &MacosIoReportSample,
-            elapsed: std::time::Duration,
             at_unix_ms: u64,
         ) {
-            let delta_raw =
-                unsafe { (self.create_samples_delta)(prev.raw, now.raw, std::ptr::null()) };
-            if !delta_raw.is_null() {
-                let _delta_guard = IoCfGuard {
-                    ptr: delta_raw,
-                    release: self.cf_release,
-                };
-                // Extract native delta channels; convert to zero-baseline pair so `parse_macos_ioreport_delta`
-                // validates window >= 100ms, unit scaling, and residency bin lengths uniformly.
-                let delta_ch = self.extract_channels(delta_raw);
-                if !delta_ch.is_empty() {
-                    let zero_prev: Vec<MacosIoReportChannel> = delta_ch
-                        .iter()
-                        .map(|c| MacosIoReportChannel {
-                            name: c.name.clone(),
-                            unit: c.unit.clone(),
-                            energy_value: 0,
-                            residency_bins: vec![0u64; c.residency_bins.len()],
-                        })
-                        .collect();
-                    apply_macos_ioreport_delta(facts, &zero_prev, &delta_ch, elapsed, at_unix_ms);
-                    return;
+            let ioreport_elapsed = now.captured_at.saturating_duration_since(prev.captured_at);
+            if ioreport_elapsed.is_zero() {
+                return;
+            }
+            if !prev.raw.is_null() && !now.raw.is_null() {
+                let delta_raw =
+                    unsafe { (self.create_samples_delta)(prev.raw, now.raw, std::ptr::null()) };
+                if !delta_raw.is_null() {
+                    let _delta_guard = IoCfGuard {
+                        ptr: delta_raw,
+                        release: self.cf_release,
+                    };
+                    // Extract native delta channels; convert to zero-baseline pair so `parse_macos_ioreport_delta`
+                    // validates window >= 100ms, unit scaling, and residency bin lengths uniformly.
+                    let delta_ch = self.extract_channels(delta_raw);
+                    if !delta_ch.is_empty() {
+                        let zero_prev: Vec<MacosIoReportChannel> = delta_ch
+                            .iter()
+                            .map(|c| MacosIoReportChannel {
+                                name: c.name.clone(),
+                                unit: c.unit.clone(),
+                                energy_value: 0,
+                                residency_bins: vec![0u64; c.residency_bins.len()],
+                            })
+                            .collect();
+                        apply_macos_ioreport_delta(
+                            facts,
+                            &zero_prev,
+                            &delta_ch,
+                            ioreport_elapsed,
+                            at_unix_ms,
+                        );
+                        return;
+                    }
                 }
             }
-            apply_macos_ioreport_delta(facts, &prev.channels, &now.channels, elapsed, at_unix_ms);
+            let _ = apply_macos_ioreport_sample_delta(facts, prev, now, at_unix_ms);
         }
     }
 
@@ -2474,7 +2582,6 @@ mod live {
         let Some(session) = MacosIoReportSession::open() else {
             return false;
         };
-        let t0 = Instant::now();
         let Some(prev) = session.capture_sample() else {
             return false;
         };
@@ -2482,11 +2589,10 @@ mod live {
         let Some(now) = session.capture_sample() else {
             return false;
         };
-        let elapsed = t0.elapsed();
-        session.apply_paired_delta(facts, &prev, &now, elapsed, at_unix_ms);
+        session.apply_paired_delta(facts, &prev, &now, at_unix_ms);
         true
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use live::{MacosIoReportSample, MacosIoReportSession, collect_macos, sample_ioreport_delta};
+pub use live::{MacosIoReportSession, collect_macos, sample_ioreport_delta};

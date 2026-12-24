@@ -11,6 +11,7 @@ use crate::sysinfo::render::{encode_json, render_text};
 use crate::sysinfo::rules::{Rule, RuleState, evaluate_and_apply};
 use crate::sysinfo::sample::{HelperError, HelperSupervisor, derive_facts};
 use crate::sysinfo::sinks::{AlertSinks, DeliveryWorker, deliver_transition};
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -475,9 +476,31 @@ pub enum RenderSubmitError {
     FatalIo,
 }
 
+/// Maximum queued diagnostic lines buffered inside [`BoundedRenderSlot`] for the unmasked main writer.
+const MAX_PENDING_STDERR_MESSAGES: usize = 16;
+
+/// Diagnostic line queued by the signal-masked producer for the unmasked main writer thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingStderr {
+    /// Diagnostic text (newline appended when written to `stderr`).
+    pub(crate) msg: String,
+    /// When `true`, drops cleanly if `stderr` remains full past one bounded poll slice.
+    pub(crate) best_effort: bool,
+}
+
+/// Output item drained exclusively by the unmasked main writer thread from [`BoundedRenderSlot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RenderSlotItem {
+    /// Encoded watch frame destined for `stdout`.
+    Stdout(Vec<u8>),
+    /// Diagnostic line destined for `stderr`.
+    Stderr(PendingStderr),
+}
+
 /// Internal state of the 1-slot bounded render handoff queue.
 struct RenderSlotState {
     pending: Option<Vec<u8>>,
+    pending_stderr: VecDeque<PendingStderr>,
     closed: bool,
     fatal_io: bool,
     backpressure_drops: u64,
@@ -497,12 +520,35 @@ impl BoundedRenderSlot {
         Self {
             state: Mutex::new(RenderSlotState {
                 pending: None,
+                pending_stderr: VecDeque::new(),
                 closed: false,
                 fatal_io: false,
                 backpressure_drops: 0,
             }),
             cv: Condvar::new(),
         }
+    }
+
+    /// Enqueues a bounded diagnostic line for the unmasked main writer thread to drain to `stderr`.
+    ///
+    /// Never blocks or writes to `stderr` from a signal-masked producer or delivery thread.
+    /// Drops oldest best-effort diagnostics when the bounded queue (`16`) is full.
+    pub(crate) fn submit_stderr(&self, msg: impl Into<String>, best_effort: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fatal_io {
+            return;
+        }
+        if guard.pending_stderr.len() >= MAX_PENDING_STDERR_MESSAGES {
+            if best_effort {
+                return;
+            }
+            guard.pending_stderr.pop_front();
+        }
+        guard.pending_stderr.push_back(PendingStderr {
+            msg: msg.into(),
+            best_effort,
+        });
+        self.cv.notify_one();
     }
 
     /// Attempts to enqueue one rendered frame without blocking or exceeding 1 pending item.
@@ -541,13 +587,39 @@ impl BoundedRenderSlot {
         guard.fatal_io = true;
         guard.closed = true;
         guard.pending = None;
+        guard.pending_stderr.clear();
         self.cv.notify_all();
+    }
+
+    /// Waits for the next pending frame or stderr diagnostic, waking promptly on cancellation or closure.
+    ///
+    /// Accepts `&self` and `cancel: &AtomicBool`. Returns `Some(RenderSlotItem)` for each queued
+    /// stderr diagnostic or stdout frame, or `None` when closed and empty (or cancelled while idle).
+    pub(crate) fn take_next_item_cancellable(&self, cancel: &AtomicBool) -> Option<RenderSlotItem> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(diag) = guard.pending_stderr.pop_front() {
+                return Some(RenderSlotItem::Stderr(diag));
+            }
+            if let Some(buf) = guard.pending.take() {
+                return Some(RenderSlotItem::Stdout(buf));
+            }
+            if guard.closed || is_cancelled(cancel, false) {
+                return None;
+            }
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, Duration::from_millis(25))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
     }
 
     /// Waits for the next pending frame, waking promptly on cancellation or slot closure.
     ///
     /// Accepts `&self` and `cancel: &AtomicBool`. Returns `Some(Vec<u8>)` for each submitted frame
     /// or `None` when closed and empty (or when cancelled while waiting for new frames).
+    #[allow(dead_code)]
     pub fn take_next_cancellable(&self, cancel: &AtomicBool) -> Option<Vec<u8>> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -805,37 +877,79 @@ pub(crate) enum WritableWait {
     Cancelled,
 }
 
-/// Waits on Unix `STDOUT_FILENO` for `POLLOUT` in short cancellable slices so a full 64 KiB pipe
-/// never traps `LineWriter` inside an uninterruptible internal `write_all` / `flush` retry loop.
-///
-/// Performs a non-blocking readiness check first so a final completed frame can drain cleanly when
-/// stdout is not backpressured; if the pipe is full and cancellation is active (or arrives via
-/// `SIGINT`/`SIGTERM`), returns [`WritableWait::Cancelled`] immediately without blocking.
-/// Accepts `cancel: &AtomicBool`. Returns [`WritableWait`].
+/// Unbuffered Unix file-descriptor writer exposing raw `EINTR` directly on `SIGTERM`/`SIGINT`
+/// (with `sa_flags = 0`) so `LineWriter`/`write_all` never swallow interrupted syscalls or buffer
+/// leftover bytes across a merged pipe stall.
 #[cfg(unix)]
-pub(crate) fn wait_stdout_writable(cancel: &AtomicBool) -> WritableWait {
+pub(crate) struct RawFdWriter(pub(crate) libc::c_int);
+
+#[cfg(unix)]
+impl Write for RawFdWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: `buf` is a valid readable slice of `buf.len()` bytes.
+        let n = unsafe { libc::write(self.0, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Waits on Unix descriptor `fd` for `POLLOUT` in short 25 ms cancellable slices, returning
+/// [`WritableWait::Cancelled`] immediately when cancellation is active or (for bounded best-effort
+/// stderr diagnostics) when `max_slices` elapses on a full pipe.
+#[cfg(unix)]
+fn wait_fd_writable(fd: libc::c_int, cancel: &AtomicBool, max_slices: Option<u32>) -> WritableWait {
+    if is_cancelled(cancel, false) {
+        return WritableWait::Cancelled;
+    }
     let mut pfd = libc::pollfd {
-        fd: libc::STDOUT_FILENO,
+        fd,
         events: libc::POLLOUT,
         revents: 0,
     };
-    // Fast non-blocking check: if stdout is already writable (or closed/errored), drain without blocking.
-    // SAFETY: zero-timeout poll on standard output FD 1.
+    // Fast non-blocking check when the descriptor is immediately writable.
+    // SAFETY: zero-timeout poll on caller-owned descriptor `fd`.
     if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+        if max_slices.is_some()
+            && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+        {
+            return WritableWait::Cancelled;
+        }
         return WritableWait::Ready;
     }
 
+    let mut slices = 0u32;
     loop {
         if is_cancelled(cancel, false) {
             return WritableWait::Cancelled;
         }
+        if let Some(limit) = max_slices
+            && slices >= limit
+        {
+            return WritableWait::Cancelled;
+        }
+        slices = slices.saturating_add(1);
         pfd.revents = 0;
-        // SAFETY: polling standard output FD 1 with a bounded 25ms timeout.
+        // SAFETY: polling descriptor `fd` with a bounded 25ms timeout.
         let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
         if is_cancelled(cancel, false) {
             return WritableWait::Cancelled;
         }
         if rc > 0 {
+            if max_slices.is_some()
+                && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            {
+                return WritableWait::Cancelled;
+            }
             return WritableWait::Ready;
         }
         if rc < 0 {
@@ -843,15 +957,27 @@ pub(crate) fn wait_stdout_writable(cancel: &AtomicBool) -> WritableWait {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            // Fall through to `write()` on non-EINTR poll errors so fatal I/O is surfaced.
+            if max_slices.is_some() {
+                return WritableWait::Cancelled;
+            }
+            // Fall through to `write()` on non-EINTR poll errors so fatal stdout I/O is surfaced.
             return WritableWait::Ready;
         }
     }
 }
 
-/// Writes `bytes` in bounded `<= 4096`-byte chunks, checking readiness before each chunk and
-/// aborting immediately on `ErrorKind::Interrupted` (`EINTR`) or full-pipe backpressure when
-/// cancelled, instead of retrying indefinitely inside `Write::write_all`.
+/// Waits on Unix `STDOUT_FILENO` for `POLLOUT` in short cancellable slices so a full 64 KiB pipe
+/// never traps output writes on shutdown.
+///
+/// Accepts `cancel: &AtomicBool`. Returns [`WritableWait`].
+#[cfg(unix)]
+pub(crate) fn wait_stdout_writable(cancel: &AtomicBool) -> WritableWait {
+    wait_fd_writable(libc::STDOUT_FILENO, cancel, None)
+}
+
+/// Writes `bytes` in bounded `<= 4096`-byte (`PIPE_BUF`) chunks, checking readiness and `cancel`
+/// before and after every `write()` and on every `ErrorKind::Interrupted` (`EINTR`), instead of
+/// retrying indefinitely inside `Write::write_all`.
 ///
 /// Accepts `out: &mut dyn Write`, `bytes: &[u8]`, `cancel: &AtomicBool`, and `wait_ready`.
 /// Flushes `out` cleanly when all bytes were written and cancellation did not interrupt the flush.
@@ -901,84 +1027,37 @@ where
     }
 }
 
-/// Writes a diagnostic message line to `stderr` without blocking cancellation or stalling a
-/// producer thread when `stderr` is merged into a full stalled `stdout` pipe.
+/// Writes a diagnostic message line to `stderr` EXCLUSIVELY from the unmasked main writer thread
+/// using chunked `<= 4096 B` [`write_cancellable`] over raw `STDERR_FILENO`.
 ///
-/// On Unix, polls `STDERR_FILENO` for `POLLOUT` in 25 ms cancellable slices (bounded to 1 slice
-/// for best-effort warnings so backpressure never stalls watch cadence, or until cancellation on
-/// fatal errors) and writes directly via bounded `libc::write` chunks, dropping cleanly on cancel
-/// or full-pipe timeout. On non-Unix targets, falls back to `eprintln!`.
-pub(crate) fn write_cancellable_stderr(msg: &str, cancel: &AtomicBool, best_effort: bool) {
+/// Because `SIGINT`/`SIGTERM` are unmasked with `sa_flags = 0` on the main writer thread, even if
+/// a merged stdout+stderr pipe transitions from writable to full right between `poll()` and
+/// `write()`, a signal immediately interrupts `write()` with `EINTR` and returns
+/// [`WriteOutcome::Cancelled`].
+pub(crate) fn write_cancellable_stderr(
+    msg: &str,
+    cancel: &AtomicBool,
+    best_effort: bool,
+) -> WriteOutcome {
     #[cfg(unix)]
     {
         let mut line = Vec::with_capacity(msg.len() + 1);
         line.extend_from_slice(msg.as_bytes());
         line.push(b'\n');
-
-        let mut offset = 0usize;
-        let max_wait_slices: u32 = if best_effort { 1 } else { 8 };
-        while offset < line.len() {
-            if is_cancelled(cancel, false) {
-                return;
-            }
-            let mut pfd = libc::pollfd {
-                fd: libc::STDERR_FILENO,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let mut ready = false;
-            for _ in 0..max_wait_slices {
-                if is_cancelled(cancel, false) {
-                    return;
-                }
-                pfd.revents = 0;
-                // SAFETY: bounded 25ms poll on STDERR_FILENO.
-                let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
-                if is_cancelled(cancel, false) {
-                    return;
-                }
-                if rc > 0 {
-                    ready = (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0;
-                    break;
-                }
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        return;
-                    }
-                }
-            }
-            if !ready {
-                // Pipe is full or broken; drop diagnostic cleanly rather than blocking producer teardown.
-                return;
-            }
-            let end = (offset + WATCH_WRITE_CHUNK_BYTES).min(line.len());
-            let slice = &line[offset..end];
-            // SAFETY: `slice` is a valid buffer of `slice.len()` bytes; STDERR_FILENO was just POLLOUT-ready.
-            let written =
-                unsafe { libc::write(libc::STDERR_FILENO, slice.as_ptr().cast(), slice.len()) };
-            if written > 0 {
-                offset += written as usize;
-            } else if written == 0 {
-                return;
-            } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    if is_cancelled(cancel, false) {
-                        return;
-                    }
-                    continue;
-                }
-                return;
-            }
-        }
+        let max_slices = Some(if best_effort { 1 } else { 8 });
+        let mut stderr_raw = RawFdWriter(libc::STDERR_FILENO);
+        write_cancellable(&mut stderr_raw, &line, cancel, |c| {
+            wait_fd_writable(libc::STDERR_FILENO, c, max_slices)
+        })
     }
     #[cfg(not(unix))]
     {
-        if !is_cancelled(cancel, false) {
-            let _ = best_effort;
-            eprintln!("{msg}");
+        let _ = best_effort;
+        if is_cancelled(cancel, false) {
+            return WriteOutcome::Cancelled;
         }
+        eprintln!("{msg}");
+        WriteOutcome::Completed
     }
 }
 
@@ -1060,7 +1139,7 @@ pub(crate) fn collect_supervised_hwmon_from_root(
     let want_p = if families.power { "1" } else { "0" };
 
     for chip_dir_name in chips {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || supervisor.is_cancelled() {
             break;
         }
         // Reject any malformed path component before passing to out-of-process helper.
@@ -1187,7 +1266,7 @@ fn collect_watch_supervised(
         base_req.families.gpu_sleep_check = true;
         let mut facts = crate::hardware::collect(&base_req, deadline);
 
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || supervisor.is_cancelled() {
             return facts;
         }
 
@@ -1384,7 +1463,7 @@ where
             }
 
             let mut ring = Ring::new(cfg.max_ring_mb, cfg.window);
-            let mut supervisor = HelperSupervisor::new();
+            let mut supervisor = HelperSupervisor::with_cancel(Arc::clone(&cancel_prod));
             let interval_ms = u64::try_from(cfg.interval.as_millis()).ok();
             let mut rule_state = RuleState::watch(interval_ms.unwrap_or(5_000));
             let eval_plan = plan.for_rule_evaluation();
@@ -1392,7 +1471,10 @@ where
                 HistoryRecorder::new(rc.path, rc.max_file_bytes, interval_ms)
             });
             let delivery_worker = if sinks.on_alert.is_some() || sinks.webhook_url.is_some() {
-                Some(DeliveryWorker::start(sinks.clone()))
+                Some(DeliveryWorker::start_with_stderr_slot(
+                    sinks.clone(),
+                    Arc::clone(&slot_prod),
+                ))
             } else {
                 None
             };
@@ -1403,8 +1485,7 @@ where
             #[cfg(target_os = "macos")]
             let ioreport_session = crate::hardware::macos::MacosIoReportSession::open();
             #[cfg(target_os = "macos")]
-            let mut prev_ioreport: Option<(Instant, crate::hardware::macos::MacosIoReportSample)> =
-                None;
+            let mut prev_ioreport: Option<crate::hardware::macos::MacosIoReportSample> = None;
             let mut round_idx: u64 = 0;
             let mut last_status: i32 = 0;
             let mut pending_backpressure_notice = false;
@@ -1451,17 +1532,17 @@ where
                     None => raw_facts.clone(),
                 };
 
-                // On macOS, apply paired native IOReport delta across consecutive watch ticks.
+                // On macOS, apply paired native IOReport delta across consecutive watch ticks using
+                // the exact measured `IOReportCreateSamples` capture interval (never the outer tick interval).
                 #[cfg(target_os = "macos")]
                 if let Some(sess) = ioreport_session.as_ref()
                     && let Some(curr_io) = sess.capture_sample()
                 {
-                    if let Some((prev_io_at, prev_io)) = prev_ioreport.as_ref() {
-                        let io_elapsed = tick_start.saturating_duration_since(*prev_io_at);
+                    if let Some(prev_io) = prev_ioreport.as_ref() {
                         let at_ms = facts.collected_at_unix_ms;
-                        sess.apply_paired_delta(&mut facts, prev_io, &curr_io, io_elapsed, at_ms);
+                        sess.apply_paired_delta(&mut facts, prev_io, &curr_io, at_ms);
                     }
-                    prev_ioreport = Some((tick_start, curr_io));
+                    prev_ioreport = Some(curr_io);
                 }
 
                 // Push into bounded fixed arena and compute L4 oom_slope + L5 summaries.
@@ -1523,11 +1604,7 @@ where
                                     let _ = slot_prod.try_submit(err_bytes);
                                 }
                             } else {
-                                write_cancellable_stderr(
-                                    &format!("error[{code}]: {msg}"),
-                                    &cancel_prod,
-                                    false,
-                                );
+                                slot_prod.submit_stderr(format!("error[{code}]: {msg}"), false);
                             }
                             slot_prod.close();
                             return 1;
@@ -1586,9 +1663,8 @@ where
                                     let _ = slot_prod.try_submit(err_bytes);
                                 }
                             } else {
-                                write_cancellable_stderr(
-                                    &format!("error[{ERR_HISTORY_INVALID}]: {msg}"),
-                                    &cancel_prod,
+                                slot_prod.submit_stderr(
+                                    format!("error[{ERR_HISTORY_INVALID}]: {msg}"),
                                     false,
                                 );
                             }
@@ -1611,9 +1687,8 @@ where
                         }
                         Err(RenderSubmitError::Backpressure) => {
                             pending_backpressure_notice = true;
-                            write_cancellable_stderr(
+                            slot_prod.submit_stderr(
                                 "warning[render_backpressure]: output writer stalled; dropped watch frame to enforce 1-frame bound",
-                                &cancel_prod,
                                 true,
                             );
                         }
@@ -1644,19 +1719,34 @@ where
             if delivery_failed { 1 } else { last_status }
         });
 
-        // Main thread drains the 1-slot render queue into `out: &mut dyn Write` using cancellable chunks.
-        while let Some(bytes) = slot.take_next_cancellable(&cancel) {
-            match write_cancellable(out, &bytes, &cancel, &mut wait_ready) {
-                WriteOutcome::Completed => {}
-                WriteOutcome::Cancelled => {
-                    cancel.store(true, Ordering::SeqCst);
-                    slot.close();
-                    break;
+        // Unmasked main writer thread drains BOTH stdout frames and producer stderr diagnostics
+        // so the signal-masked producer thread NEVER performs blocking pipe writes.
+        while let Some(item) = slot.take_next_item_cancellable(&cancel) {
+            match item {
+                RenderSlotItem::Stderr(diag) => {
+                    if write_cancellable_stderr(&diag.msg, &cancel, diag.best_effort)
+                        == WriteOutcome::Cancelled
+                        && is_cancelled(&cancel, false)
+                    {
+                        cancel.store(true, Ordering::SeqCst);
+                        slot.close();
+                        break;
+                    }
                 }
-                WriteOutcome::FatalIo => {
-                    slot.mark_fatal_io();
-                    cancel.store(true, Ordering::SeqCst);
-                    break;
+                RenderSlotItem::Stdout(bytes) => {
+                    match write_cancellable(out, &bytes, &cancel, &mut wait_ready) {
+                        WriteOutcome::Completed => {}
+                        WriteOutcome::Cancelled => {
+                            cancel.store(true, Ordering::SeqCst);
+                            slot.close();
+                            break;
+                        }
+                        WriteOutcome::FatalIo => {
+                            slot.mark_fatal_io();
+                            cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
                 }
             }
         }

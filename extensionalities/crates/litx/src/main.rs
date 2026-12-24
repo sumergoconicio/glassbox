@@ -989,10 +989,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Sysinfo(args) => {
-            let mut stdout = std::io::stdout().lock();
-            let code = sysinfo::run(args, &mut stdout);
-            let _ = stdout.flush();
-            drop(stdout);
+            #[cfg(unix)]
+            let code = {
+                let mut stdout = sysinfo::watch::RawFdWriter(libc::STDOUT_FILENO);
+                sysinfo::run(args, &mut stdout)
+            };
+            #[cfg(not(unix))]
+            let code = {
+                let mut stdout = std::io::stdout().lock();
+                let code = sysinfo::run(args, &mut stdout);
+                let _ = stdout.flush();
+                code
+            };
             if code != 0 {
                 std::process::exit(code);
             }

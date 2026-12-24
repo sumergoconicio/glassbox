@@ -11,7 +11,8 @@ use crate::sysinfo::frame::Frame;
 use crate::sysinfo::plan::{Plan, compile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,10 @@ pub const MAX_HELPER_REPLY_BYTES: usize = 64 * 1024;
 
 /// Maximum per-helper execution wall-clock timeout (`2s`).
 pub const MAX_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded synchronous reap window after `SIGKILL` (`20ms`) before handing an un-reaped child
+/// (e.g., stuck in uninterruptible kernel `D`-state I/O) to a detached background reaper thread.
+const HELPER_SYNC_REAP_WINDOW: Duration = Duration::from_millis(20);
 
 /// Initial AMD SMU failure backoff duration (`2s`).
 pub const SMU_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
@@ -474,7 +479,7 @@ pub fn collect_sample_pair(plan: &Plan, sample_duration: Duration) -> (Facts, Fr
         && let Some(now_s) = sess.capture_sample()
     {
         let at_ms = facts_now.collected_at_unix_ms;
-        sess.apply_paired_delta(&mut facts_now, prev_s, &now_s, actual_elapsed, at_ms);
+        sess.apply_paired_delta(&mut facts_now, prev_s, &now_s, at_ms);
     }
 
     derive_with_plan(Some(&facts_prev), &facts_now, actual_elapsed, plan)
@@ -574,6 +579,40 @@ pub struct HelperSupervisor {
     active_devices: Arc<Mutex<BTreeSet<String>>>,
     timed_out_total: u64,
     smu_backoff: SmuBackoffTracker,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Sends `SIGKILL` to the child's isolated process group and polls `child.try_wait()` for up to
+/// `sync_reap_window` (`20ms`). Returns `None` if reaped synchronously, or `Some(child)` if the
+/// child is still un-reaped (for example stuck in uninterruptible kernel `D`-state I/O) so the
+/// caller can transfer ownership + device lease to a detached background reaper thread.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn kill_and_try_reap_bounded(mut child: Child, sync_reap_window: Duration) -> Option<Child> {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: `pid` is the leader of our isolated child process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+
+    let reap_deadline = Instant::now() + sync_reap_window;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return None,
+            Ok(None) => {
+                if Instant::now() >= reap_deadline {
+                    return Some(child);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 impl HelperSupervisor {
@@ -583,6 +622,25 @@ impl HelperSupervisor {
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`HelperSupervisor`] cooperatively wired to watch cancellation.
+    ///
+    /// Accepts `cancel: Arc<AtomicBool>`. Returns [`HelperSupervisor`]. Cannot fail.
+    pub fn with_cancel(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel: Some(cancel),
+            ..Self::default()
+        }
+    }
+
+    /// Reports whether cooperative cancellation has been requested for this supervisor.
+    ///
+    /// Accepts `&self`. Returns `bool`. Performs no blocking I/O.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| crate::sysinfo::watch::is_cancelled(c, false))
     }
 
     /// Returns a bounded L5 [`LeaseSummaryFact`] reflecting active leases, timeouts, and SMU backoff.
@@ -633,9 +691,12 @@ impl HelperSupervisor {
     /// Executes one isolated child helper command under strict lease, `64 KiB` cap, and `<= 2s` deadline.
     ///
     /// Accepts `device_key`, `program`, `args`, `deadline`, and `is_smu_device`.
-    /// Retains the device lease until the child is explicitly reaped via `wait()`, terminates and
-    /// reaps on timeout while discarding any late stdout bytes, and updates [`SmuBackoffTracker`]
-    /// when `is_smu_device` is `true`. Returns `Ok(Vec<u8>)` or `Err(HelperError)`.
+    /// On timeout or cancellation, sends `SIGKILL` to the isolated child process group (`-pid`) and
+    /// polls `try_wait()` briefly (`<= 20ms`). If the child is still un-reaped (e.g., stuck in
+    /// uninterruptible kernel `D`-state I/O), transfers `Child`, reader thread, device lease, and
+    /// 4-helper slot ownership to a detached background reaper thread that calls `child.wait()` and
+    /// releases the lease ONLY when the OS actually reaps the child — returning control immediately
+    /// at the deadline without stalling watch ticks or shutdown. Returns `Ok(Vec<u8>)` or `Err(HelperError)`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn run_helper(
         &mut self,
@@ -645,6 +706,34 @@ impl HelperSupervisor {
         deadline: Instant,
         is_smu_device: bool,
     ) -> Result<Vec<u8>, HelperError> {
+        self.run_helper_with_timeout_handler(
+            device_key,
+            program,
+            args,
+            deadline,
+            is_smu_device,
+            |child| kill_and_try_reap_bounded(child, HELPER_SYNC_REAP_WINDOW),
+        )
+    }
+
+    /// Internal implementation of [`Self::run_helper`] accepting an injectable timeout reap policy
+    /// so tests can deterministically exercise the detached background reaper handoff path.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    fn run_helper_with_timeout_handler<F>(
+        &mut self,
+        device_key: &str,
+        program: &str,
+        args: &[&str],
+        deadline: Instant,
+        is_smu_device: bool,
+        on_timeout: F,
+    ) -> Result<Vec<u8>, HelperError>
+    where
+        F: FnOnce(Child) -> Option<Child>,
+    {
+        if self.is_cancelled() {
+            return Err(HelperError::TimedOut);
+        }
         let now = Instant::now();
         self.try_acquire_lease(device_key, now)?;
 
@@ -686,21 +775,6 @@ impl HelperSupervisor {
             }
         };
 
-        let kill_and_reap = |child: &mut std::process::Child| {
-            #[cfg(unix)]
-            {
-                let pid = child.id() as libc::pid_t;
-                if pid > 0 {
-                    // SAFETY: `pid` is the leader of our isolated child process group.
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        };
-
         let stdout_pipe = child.stdout.take();
         // Read up to MAX_HELPER_REPLY_BYTES + 1 to detect oversize replies cleanly.
         let reader = std::thread::spawn(move || {
@@ -718,31 +792,45 @@ impl HelperSupervisor {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
-                    if Instant::now() >= wait_deadline {
-                        kill_and_reap(&mut child);
+                    if Instant::now() >= wait_deadline || self.is_cancelled() {
                         break None;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => {
-                    kill_and_reap(&mut child);
-                    break None;
-                }
+                Err(_) => break None,
             }
         };
 
-        let output = reader.join().unwrap_or_default();
-        // Child is guaranteed reaped before releasing the lease!
-        self.release_reaped_lease(device_key);
-
         let Some(status) = exit_status else {
-            // Timeout: discard late output and back off SMU if applicable.
             self.timed_out_total = self.timed_out_total.saturating_add(1);
             if is_smu_device {
                 self.smu_backoff.record_failure(device_key, Instant::now());
             }
+            if let Some(mut un_reaped_child) = on_timeout(child) {
+                // Child is still un-reaped (e.g., kernel D-state I/O): move Child, reader thread,
+                // device lease, and active-helper slot ownership to a detached background reaper
+                // thread releasing the lease ONLY after OS `wait()` completes!
+                let active_devices = Arc::clone(&self.active_devices);
+                let owned_key = device_key.to_string();
+                std::thread::spawn(move || {
+                    let _ = un_reaped_child.wait();
+                    active_devices
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&owned_key);
+                    let _ = reader.join();
+                });
+            } else {
+                // Child was reaped synchronously; release lease and discard late output without blocking.
+                self.release_reaped_lease(device_key);
+                drop(reader);
+            }
             return Err(HelperError::TimedOut);
         };
+
+        // Child is guaranteed reaped synchronously before releasing the lease!
+        self.release_reaped_lease(device_key);
+        let output = reader.join().unwrap_or_default();
 
         if !status.success() {
             if is_smu_device {
@@ -1201,5 +1289,86 @@ mod tests {
 
         let alf_denied = parse_macos_alf_globalstate(None, 1);
         assert_eq!(alf_denied.enabled.reason(), Some(Reason::PermissionDenied));
+    }
+
+    /// Regression test for `final-smu-supervision-unwired`: when a timed-out child helper cannot
+    /// be reaped synchronously (simulating uninterruptible kernel `D`-state I/O), `run_helper`
+    /// transfers `Child` + device lease + active-helper slot ownership to a detached background
+    /// reaper thread, returns promptly at the deadline, strictly holds the device lease and
+    /// 4-helper cap until the child actually exits, and releases both once reaped.
+    #[cfg(unix)]
+    #[test]
+    fn final_helper_timeout_unreaped_child_hands_off_to_detached_reaper_and_holds_lease() {
+        let mut sup = HelperSupervisor::new();
+        let started = Instant::now();
+
+        // Simulate a child that stays un-reapable for ~350ms past a 60ms deadline (passing
+        // `Some(child)` from the timeout handler to model a D-state child still un-reaped after
+        // SIGKILL + 20ms try_wait poll).
+        let err = sup
+            .run_helper_with_timeout_handler(
+                "hwmon:dstate0",
+                "/bin/sh",
+                &["-c", "sleep 0.35"],
+                Instant::now() + Duration::from_millis(60),
+                false,
+                Some,
+            )
+            .unwrap_err();
+        let returned_after = started.elapsed();
+        assert_eq!(err, HelperError::TimedOut);
+        assert!(
+            returned_after < Duration::from_millis(220),
+            "run_helper must return promptly at the deadline instead of blocking on D-state wait(); took {returned_after:?}"
+        );
+
+        // Immediately on return (while the child is still alive!), the detached reaper MUST still
+        // hold BOTH the per-device lease AND 1 slot against the 4-helper cap!
+        let now = Instant::now();
+        let summary = sup.lease_summary(now);
+        assert_eq!(
+            summary.active_leases, 1,
+            "un-reaped child must continue holding its active lease"
+        );
+        assert_eq!(summary.timed_out_total, 1);
+        assert_eq!(
+            sup.try_acquire_lease("hwmon:dstate0", now),
+            Err(HelperError::LeaseSaturated),
+            "same device key must remain saturated while child is un-reaped"
+        );
+
+        // Acquire 3 additional helper slots -> total = 4 (at cap), so a 4th new device MUST fail!
+        assert!(sup.try_acquire_lease("hwmon:other1", now).is_ok());
+        assert!(sup.try_acquire_lease("hwmon:other2", now).is_ok());
+        assert!(sup.try_acquire_lease("hwmon:other3", now).is_ok());
+        assert_eq!(
+            sup.try_acquire_lease("hwmon:other4", now),
+            Err(HelperError::LeaseSaturated),
+            "un-reaped child must count against the 4-helper global cap"
+        );
+        for other in ["hwmon:other1", "hwmon:other2", "hwmon:other3"] {
+            sup.release_reaped_lease(other);
+        }
+
+        // Once the child exits (~350ms), the detached reaper finishes `child.wait()` and releases
+        // both the per-device lease and the active-helper slot!
+        let reap_wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < reap_wait_deadline {
+            if sup.lease_summary(Instant::now()).active_leases == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            sup.lease_summary(Instant::now()).active_leases,
+            0,
+            "detached reaper must release active lease once child exits"
+        );
+        assert!(
+            sup.try_acquire_lease("hwmon:dstate0", Instant::now())
+                .is_ok(),
+            "device lease must be acquirable again once detached reaper finishes wait()"
+        );
+        sup.release_reaped_lease("hwmon:dstate0");
     }
 }

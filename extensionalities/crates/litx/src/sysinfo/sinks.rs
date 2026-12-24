@@ -484,7 +484,25 @@ pub struct DeliveryWorker {
 
 impl DeliveryWorker {
     /// Starts the single background alert delivery worker for `sinks`.
+    #[allow(dead_code)]
     pub fn start(sinks: AlertSinks) -> Self {
+        Self::start_inner(sinks, None)
+    }
+
+    /// Starts the single background alert delivery worker for `sinks`, routing failure warnings
+    /// through `stderr_slot` so signal-masked background threads never write directly to `stderr`.
+    pub(crate) fn start_with_stderr_slot(
+        sinks: AlertSinks,
+        stderr_slot: Arc<crate::sysinfo::watch::BoundedRenderSlot>,
+    ) -> Self {
+        Self::start_inner(sinks, Some(stderr_slot))
+    }
+
+    /// Shared implementation starting the single background alert delivery worker.
+    fn start_inner(
+        sinks: AlertSinks,
+        stderr_slot: Option<Arc<crate::sysinfo::watch::BoundedRenderSlot>>,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(DeliveryQueueState {
                 queue: VecDeque::with_capacity(MAX_DELIVERY_QUEUE),
@@ -516,7 +534,12 @@ impl DeliveryWorker {
                     break;
                 };
                 if let Err(err) = deliver_transition(&sinks, &tr) {
-                    eprintln!("warning[{}]: {}", err.code(), err.message());
+                    let msg = format!("warning[{}]: {}", err.code(), err.message());
+                    if let Some(slot) = stderr_slot.as_ref() {
+                        slot.submit_stderr(msg, true);
+                    } else {
+                        eprintln!("{msg}");
+                    }
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     guard.had_failure = true;
                     guard.last_error = Some(err);

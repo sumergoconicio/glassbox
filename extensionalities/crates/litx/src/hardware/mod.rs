@@ -1786,4 +1786,139 @@ mod tests {
             "expected 80% GPU residency utilization_pct"
         );
     }
+
+    /// Regression test for `final-macos-native-vitals-unwired`: proves that when the outer
+    /// `--sample`/`--watch` collector elapsed window (`100ms`) diverges from the actual native
+    /// `IOReportCreateSamples` capture interval (`1000ms`), `MacosIoReportSample::delta_since` and
+    /// `apply_macos_ioreport_delta` divide by the measured `1000ms` capture interval (`10.0 J / 1s = 10.0 W`,
+    /// NOT `100.0 W`) and record `elapsed_ms = Some(1000)` in provenance, while guarding zero intervals.
+    #[test]
+    fn final_macos_ioreport_uses_exact_capture_interval_not_outer_elapsed() {
+        use crate::hardware::macos::{
+            MacosIoReportChannel, MacosIoReportSample, MacosMetalInput, MacosSysctlInput,
+            apply_macos_ioreport_delta, apply_macos_ioreport_sample_delta,
+            build_macos_facts_from_inputs,
+        };
+        use crate::sysinfo::sample::derive_facts;
+
+        let sysctl = MacosSysctlInput {
+            hostname: Some("m4-delayed".to_string()),
+            os_release: Some("24.2.0".to_string()),
+            os_product_version: Some("15.2".to_string()),
+            arch: "aarch64".to_string(),
+            cpu_brand: Some("Apple M4 Pro".to_string()),
+            physical_cpu: Some(14),
+            logical_cpu: Some(14),
+            memsize_bytes: Some(48 * GIB),
+            available_ram_bytes: Some(32 * GIB),
+            boot_time_unix_secs: Some(1_700_000_000),
+            now_unix_secs: 1_700_003_600,
+            ..MacosSysctlInput::default()
+        };
+        let metal = MacosMetalInput {
+            device_name: Some("Apple M4 Pro".to_string()),
+            registry_id: Some(0x1000_0099),
+            has_unified_memory: true,
+            recommended_max_working_set_bytes: Some(36 * GIB),
+            current_allocated_bytes: Some(2 * GIB),
+        };
+        let at_ms = 1_700_003_600_000;
+        let prev_facts = build_macos_facts_from_inputs(
+            &sysctl,
+            Some(&metal),
+            None,
+            &[],
+            Vec::new(),
+            Vec::new(),
+            at_ms,
+        );
+        let mut facts = build_macos_facts_from_inputs(
+            &sysctl,
+            Some(&metal),
+            None,
+            &[],
+            Vec::new(),
+            Vec::new(),
+            at_ms + 1_000,
+        );
+
+        // Simulate outer `--sample`/`--watch` interval of 100ms while actual IOReportCreateSamples
+        // captures were separated by 1000ms (e.g., 900ms delayed outer collector).
+        let outer_elapsed = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1000);
+        let prev_sample = MacosIoReportSample::from_channels(
+            t0,
+            vec![MacosIoReportChannel {
+                name: "GPU Energy".to_string(),
+                unit: "mJ".to_string(),
+                energy_value: 2_000,
+                residency_bins: Vec::new(),
+            }],
+        );
+        let now_sample = MacosIoReportSample::from_channels(
+            t1,
+            vec![MacosIoReportChannel {
+                name: "GPU Energy".to_string(),
+                unit: "mJ".to_string(),
+                energy_value: 12_000, // +10_000 mJ = +10.0 J
+                residency_bins: Vec::new(),
+            }],
+        );
+
+        let (delta, ioreport_elapsed) = now_sample
+            .delta_since(&prev_sample)
+            .expect("positive IOReport capture interval must produce delta");
+        assert_eq!(ioreport_elapsed, Duration::from_millis(1000));
+        assert_ne!(ioreport_elapsed, outer_elapsed);
+
+        apply_macos_ioreport_delta(
+            &mut facts,
+            &delta.prev_channels,
+            &delta.now_channels,
+            ioreport_elapsed,
+            at_ms + 1_000,
+        );
+        // Outer derive_facts runs with outer_elapsed = 100ms and must preserve IOReport watts + provenance.
+        let derived = derive_facts(Some(&prev_facts), &facts, outer_elapsed);
+        assert_eq!(derived.sampled_elapsed_ms, Some(100));
+
+        let gpu_pwr = derived
+            .power_meters
+            .iter()
+            .find(|m| m.entity_id == "power:ioreport:gpu")
+            .expect("gpu ioreport meter");
+        let watts = *gpu_pwr.watts.value().expect("gpu watts available");
+        assert!(
+            (watts - 10.0).abs() < 1e-6,
+            "expected 10.0 W from 10.0 J / 1000ms (NOT 100.0 W from 100ms outer_elapsed), got {watts}"
+        );
+        assert_eq!(
+            gpu_pwr.watts.provenance().elapsed_ms,
+            Some(1000),
+            "provenance interval_ms/elapsed_ms must reflect actual IOReport capture interval (1000ms)"
+        );
+        assert!((*derived.gpus[0].power_w.value().expect("gpu.power_w") - 10.0).abs() < 1e-6);
+        assert_eq!(derived.gpus[0].power_w.provenance().elapsed_ms, Some(1000));
+
+        // Zero capture interval must be rejected by both `delta_since` and `apply_macos_ioreport_delta`.
+        let zero_now = MacosIoReportSample::from_channels(t0, now_sample.channels.clone());
+        assert!(zero_now.delta_since(&prev_sample).is_none());
+        let mut zero_facts = prev_facts.clone();
+        assert!(
+            apply_macos_ioreport_sample_delta(&mut zero_facts, &prev_sample, &zero_now, at_ms)
+                .is_none()
+        );
+        apply_macos_ioreport_delta(
+            &mut zero_facts,
+            &delta.prev_channels,
+            &delta.now_channels,
+            Duration::ZERO,
+            at_ms,
+        );
+        assert!(
+            zero_facts.power_meters.is_empty(),
+            "zero ioreport_elapsed must not emit power meters"
+        );
+    }
 }
