@@ -1140,6 +1140,7 @@ where
                 }
             };
             let permit_pool = AsyncPermitPool::new(MAX_FLEET_CONCURRENCY);
+            let probe_cancel = Arc::new(AtomicBool::new(false));
             let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
             let start = Instant::now();
@@ -1148,14 +1149,16 @@ where
             let mut last_completed_exit: i32 = 0;
             let mut delivery_failed = false;
 
-            let drain_and_teardown = |cancel_flag: &AtomicBool,
+            let drain_and_teardown = |probe_cancel_flag: &AtomicBool,
                                       tasks: &mut Vec<tokio::task::JoinHandle<()>>,
                                       rt: tokio::runtime::Runtime,
                                       master_pool: Option<ControlMasterPool>,
                                       delivery_worker: Option<DeliveryWorker>,
                                       slot_ref: &BoundedRenderSlot|
              -> bool {
-                cancel_flag.store(true, Ordering::SeqCst);
+                // Cancel only in-flight SSH probes; preserve external `cancel` so queued
+                // producer diagnostics/frames still drain cleanly on internal error/exit.
+                probe_cancel_flag.store(true, Ordering::SeqCst);
                 slot_ref.close();
                 rt.block_on(async {
                     let _ = tokio::time::timeout(Duration::from_millis(500), async {
@@ -1242,7 +1245,7 @@ where
                     let opts = SshInvokeOptions {
                         ssh_bin: PathBuf::from("ssh"),
                         control_path,
-                        cancel: Some(Arc::clone(&cancel_prod)),
+                        cancel: Some(Arc::clone(&probe_cancel)),
                     };
                     let plan_clone = plan.clone();
                     let permits = permit_pool.clone();
@@ -1269,6 +1272,7 @@ where
                 let drain_until = tick_start + timeout.min(cfg.interval);
                 while Instant::now() < drain_until {
                     if is_cancelled(&cancel_prod, poll_quit()) {
+                        probe_cancel.store(true, Ordering::SeqCst);
                         break;
                     }
                     if slot_table.all_non_skipped_done(&skipped_mask) {
@@ -1278,6 +1282,7 @@ where
                 }
 
                 if is_cancelled(&cancel_prod, poll_quit()) {
+                    probe_cancel.store(true, Ordering::SeqCst);
                     break;
                 }
 
@@ -1394,7 +1399,7 @@ where
                                 false,
                             );
                             let _ = drain_and_teardown(
-                                &cancel_prod,
+                                &probe_cancel,
                                 &mut active_tasks,
                                 rt,
                                 master_pool,
@@ -1443,7 +1448,7 @@ where
             // Deterministic teardown: cancel in-flight SSH probes, join active tasks within 500ms,
             // close ControlMasters, drain/stop delivery worker, and shut down runtime cleanly.
             if drain_and_teardown(
-                &cancel_prod,
+                &probe_cancel,
                 &mut active_tasks,
                 rt,
                 master_pool,

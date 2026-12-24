@@ -1333,3 +1333,68 @@ exit 0
         status.code()
     );
 }
+
+/// Regression test for `fleet-watch-history-error-dropped-on-teardown`: when `--record` fails
+/// during `--hosts ... --watch` (e.g. unwritable `/proc/glassbox-missing`), internal teardown MUST
+/// NOT flip external signal cancellation and drop queued `pending_stderr`; the process must exit
+/// `1` and reliably emit `error[history_invalid]` on stderr across repeated runs.
+#[cfg(unix)]
+#[test]
+fn fleet_watch_record_error_emits_history_invalid_on_stderr_with_exit_one() {
+    let sb = SandboxDir::new("fleet-record-err");
+    let home = sb.path().join("home");
+    let bin_dir = sb.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let fake_ssh = r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-MN" ] || [ "$arg" = "exit" ]; then exit 0; fi
+done
+cat >/dev/null
+printf '%s\n' \
+  'GB_POSIX_V1' \
+  'K host.os Linux' \
+  'K host.arch x86_64' \
+  'K host.hostname dummy' \
+  'K mem.total_kib 16777216' \
+  'K mem.avail_kib 8388608' \
+  'GB_POSIX_END'
+exit 0
+"#;
+    sb.write_executable("bin/ssh", fake_ssh);
+    let bin = env!("CARGO_BIN_EXE_glassbox");
+
+    // Verify 5 consecutive runs to prove zero race between producer teardown and stderr drain.
+    for run_idx in 0..5 {
+        let out = run_bin(
+            bin,
+            &[
+                "sysinfo",
+                "--hosts",
+                "dummy",
+                "--watch",
+                "--interval",
+                "100ms",
+                "--timeout",
+                "500ms",
+                "--record",
+                "/proc/glassbox-missing",
+            ],
+            &home,
+            None,
+            Some(&bin_dir),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "run {run_idx}: expected exit 1 on --record failure; stdout={} stderr={stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("history_invalid"),
+            "run {run_idx}: expected `history_invalid` on stderr, got: `{stderr}`"
+        );
+    }
+}
