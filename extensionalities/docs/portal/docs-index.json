@@ -3,7 +3,7 @@
     "backlinks": {
       "extensionalities/crates/litx-wasm/README.md": [
         {
-          "line": 22,
+          "line": 23,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -25,7 +25,7 @@
       ],
       "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary": [
         {
-          "line": 280,
+          "line": 366,
           "path": "extensionalities/docs/cli.md"
         },
         {
@@ -35,11 +35,11 @@
       ],
       "extensionalities/docs/automation.md": [
         {
-          "line": 24,
+          "line": 25,
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 306,
+          "line": 394,
           "path": "extensionalities/docs/cli.md"
         },
         {
@@ -69,7 +69,7 @@
       ],
       "extensionalities/docs/automation.md#offline-and-ci-model-fit-checks-calc-modelfit": [
         {
-          "line": 263,
+          "line": 264,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -85,7 +85,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 28,
+          "line": 29,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -115,7 +115,7 @@
       ],
       "extensionalities/docs/cli.md#calc-modelfit-exit-codes-and-recovery": [
         {
-          "line": 282,
+          "line": 368,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -137,9 +137,21 @@
           "path": "extensionalities/docs/extract.md"
         }
       ],
+      "extensionalities/docs/cli.md#sysinfo-exit-codes-and-recovery": [
+        {
+          "line": 370,
+          "path": "extensionalities/docs/cli.md"
+        }
+      ],
+      "extensionalities/docs/cli.md#system-telemetry-and-fleet-inspection-sysinfo": [
+        {
+          "line": 20,
+          "path": "extensionalities/docs/README.md"
+        }
+      ],
       "extensionalities/docs/extract.md": [
         {
-          "line": 21,
+          "line": 22,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -147,7 +159,7 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 141,
+          "line": 142,
           "path": "extensionalities/docs/cli.md"
         },
         {
@@ -183,11 +195,11 @@
       ],
       "extensionalities/docs/formats.md": [
         {
-          "line": 23,
+          "line": 24,
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 141,
+          "line": 142,
           "path": "extensionalities/docs/cli.md"
         },
         {
@@ -209,7 +221,7 @@
       ],
       "extensionalities/docs/inspect.md": [
         {
-          "line": 20,
+          "line": 21,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -289,7 +301,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 28,
+          "line": 29,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -305,7 +317,7 @@
       ],
       "extensionalities/docs/installation.md#build-the-cli-without-liteparse": [
         {
-          "line": 25,
+          "line": 26,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -317,7 +329,7 @@
       ],
       "extensionalities/docs/ocr-and-troubleshooting.md": [
         {
-          "line": 26,
+          "line": 27,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -325,7 +337,7 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 308,
+          "line": 396,
           "path": "extensionalities/docs/cli.md"
         },
         {
@@ -347,7 +359,7 @@
           "path": "extensionalities/crates/litx-wasm/README.md"
         },
         {
-          "line": 25,
+          "line": 26,
           "path": "extensionalities/docs/README.md"
         },
         {
@@ -355,11 +367,11 @@
           "path": "extensionalities/docs/automation.md"
         },
         {
-          "line": 303,
+          "line": 391,
           "path": "extensionalities/docs/cli.md"
         },
         {
-          "line": 307,
+          "line": 395,
           "path": "extensionalities/docs/cli.md"
         },
         {
@@ -379,7 +391,7 @@
       ],
       "extensionalities/docs/reports.md#downstream-exit-codes-inspect-and-extract": [
         {
-          "line": 280,
+          "line": 366,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -389,7 +401,7 @@
           "path": "extensionalities/docs/README.md"
         },
         {
-          "line": 262,
+          "line": 263,
           "path": "extensionalities/docs/cli.md"
         }
       ],
@@ -519,13 +531,13 @@
         "anchors": [
           {
             "anchor": "glassbox-user-documentation",
-            "end_line": 29,
+            "end_line": 30,
             "parent": null,
             "start_line": 8,
             "title": "Glassbox user documentation"
           }
         ],
-        "body_sha256": "3780fce57a78a364f2637ec8a17a7eaf38716a6557630719ec9492ee1d2096cf",
+        "body_sha256": "945c1da8e894e289632ac8864252baec771d3d1254404cc437acf510d43c3e94",
         "body_start_line": 8,
         "canonical_tags": [],
         "classification": {},
@@ -540,21 +552,21 @@
           "local",
           "native",
           "ocr",
+          "offline",
           "pure-rust",
           "schema",
           "browser",
           "calc",
-          "cli",
-          "documentation"
+          "cli"
         ],
         "metadata_profile": "docs",
         "parent_doc": null,
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "f03a9baff658fb1adb03dd6e5553e6963105721f71d1a0fe14485586c5335b7f",
-        "size": 3095,
-        "snippet": "Glassbox provides local parsing, metadata inspection, content extraction, and local LLM fit calculation.",
+        "sha256": "f235b8bbf8c349d5d9424a2d60ff1b19afadd7f55353b4ea6bb0df1326a8b465",
+        "size": 3532,
+        "snippet": "Glassbox provides local parsing, metadata inspection, content extraction, local LLM fit calculation, and offline hardware and fleet telemetry (`sysinfo`).",
         "systems": [],
         "tags": [
           "glassbox",
@@ -566,7 +578,8 @@
           "wasm",
           "glassbox-wasm",
           "alpacacpp",
-          "cli"
+          "cli",
+          "sysinfo"
         ],
         "title": "Glassbox user documentation",
         "type": "documentation"
@@ -736,97 +749,132 @@
         "anchors": [
           {
             "anchor": "cli-reference-and-parsing",
-            "end_line": 308,
+            "end_line": 396,
             "parent": null,
             "start_line": 8,
             "title": "CLI reference and parsing"
           },
           {
             "anchor": "command-surface",
-            "end_line": 26,
+            "end_line": 27,
             "parent": "cli-reference-and-parsing",
             "start_line": 13,
             "title": "Command surface"
           },
           {
             "anchor": "upstream-parsing-and-rendering-parse-and-screenshot",
-            "end_line": 44,
+            "end_line": 45,
             "parent": "cli-reference-and-parsing",
-            "start_line": 27,
+            "start_line": 28,
             "title": "Upstream parsing and rendering: parse and screenshot"
           },
           {
             "anchor": "inspection-inspect",
-            "end_line": 84,
+            "end_line": 85,
             "parent": "cli-reference-and-parsing",
-            "start_line": 45,
+            "start_line": 46,
             "title": "Inspection: inspect"
           },
           {
             "anchor": "extraction-extract",
-            "end_line": 166,
+            "end_line": 167,
             "parent": "cli-reference-and-parsing",
-            "start_line": 85,
+            "start_line": 86,
             "title": "Extraction: extract"
           },
           {
             "anchor": "common-extraction-examples",
-            "end_line": 166,
+            "end_line": 167,
             "parent": "extraction-extract",
-            "start_line": 143,
+            "start_line": 144,
             "title": "Common extraction examples"
           },
           {
             "anchor": "model-configuration-models",
-            "end_line": 206,
+            "end_line": 207,
             "parent": "cli-reference-and-parsing",
-            "start_line": 167,
+            "start_line": 168,
             "title": "Model configuration: models"
           },
           {
             "anchor": "media-and-asr-environment-variables",
-            "end_line": 206,
+            "end_line": 207,
             "parent": "model-configuration-models",
-            "start_line": 187,
+            "start_line": 188,
             "title": "Media and ASR environment variables"
           },
           {
             "anchor": "inference-calculator-calc-modelfit",
-            "end_line": 264,
+            "end_line": 265,
             "parent": "cli-reference-and-parsing",
-            "start_line": 207,
+            "start_line": 208,
             "title": "Inference calculator: calc modelfit"
           },
           {
             "anchor": "calc-modelfit-exit-codes-and-recovery",
-            "end_line": 264,
+            "end_line": 265,
             "parent": "inference-calculator-calc-modelfit",
-            "start_line": 254,
+            "start_line": 255,
             "title": "calc modelfit exit codes and recovery"
           },
           {
-            "anchor": "exit-statuses",
-            "end_line": 287,
+            "anchor": "system-telemetry-and-fleet-inspection-sysinfo",
+            "end_line": 350,
             "parent": "cli-reference-and-parsing",
-            "start_line": 265,
+            "start_line": 266,
+            "title": "System telemetry and fleet inspection: sysinfo"
+          },
+          {
+            "anchor": "sysinfo-subcommands-and-flags",
+            "end_line": 312,
+            "parent": "system-telemetry-and-fleet-inspection-sysinfo",
+            "start_line": 287,
+            "title": "sysinfo subcommands and flags"
+          },
+          {
+            "anchor": "common-sysinfo-workflows",
+            "end_line": 333,
+            "parent": "system-telemetry-and-fleet-inspection-sysinfo",
+            "start_line": 313,
+            "title": "Common sysinfo workflows"
+          },
+          {
+            "anchor": "sysinfo-exit-codes-and-recovery",
+            "end_line": 342,
+            "parent": "system-telemetry-and-fleet-inspection-sysinfo",
+            "start_line": 334,
+            "title": "sysinfo exit codes and recovery"
+          },
+          {
+            "anchor": "sysinfo-platform-support-tiers",
+            "end_line": 350,
+            "parent": "system-telemetry-and-fleet-inspection-sysinfo",
+            "start_line": 343,
+            "title": "sysinfo platform support tiers"
+          },
+          {
+            "anchor": "exit-statuses",
+            "end_line": 375,
+            "parent": "cli-reference-and-parsing",
+            "start_line": 351,
             "title": "Exit statuses"
           },
           {
             "anchor": "command-and-file-collisions",
-            "end_line": 292,
+            "end_line": 380,
             "parent": "cli-reference-and-parsing",
-            "start_line": 288,
+            "start_line": 376,
             "title": "Command and file collisions"
           },
           {
             "anchor": "migrations",
-            "end_line": 308,
+            "end_line": 396,
             "parent": "cli-reference-and-parsing",
-            "start_line": 293,
+            "start_line": 381,
             "title": "Migrations"
           }
         ],
-        "body_sha256": "d6a2d87963214c37755344c9525889550f5ebeb19ec9474a1de5eb94e04bc5ed",
+        "body_sha256": "804545ed5a22b2186d8248e9f2af5c030e91d7cc0a2df52764b14402cf07bd24",
         "body_start_line": 8,
         "canonical_tags": [],
         "classification": {},
@@ -840,22 +888,22 @@
           "glassbox",
           "exit",
           "default",
-          "extract",
+          "local",
           "directory",
           "path",
+          "extract",
           "asr",
-          "ocr",
-          "pages",
-          "local"
+          "format",
+          "ocr"
         ],
         "metadata_profile": "docs",
         "parent_doc": null,
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "5c1218cbc461d95afd8fb5d3ca95ac17040f6164adc5f2f8acdefccba413f347",
-        "size": 29619,
-        "snippet": "`glassbox` is one executable with six top-level commands.",
+        "sha256": "460358bbb757ab15e7d025f1a2529cbfb0f6d74c1bf3349e4c5723ff0ac376f9",
+        "size": 41232,
+        "snippet": "`glassbox` is one executable with seven top-level commands.",
         "systems": [],
         "tags": [
           "cli",
@@ -1824,46 +1872,51 @@
       {
         "from": "extensionalities/docs/README.md",
         "line": 20,
-        "to": "extensionalities/docs/inspect.md"
+        "to": "extensionalities/docs/cli.md#system-telemetry-and-fleet-inspection-sysinfo"
       },
       {
         "from": "extensionalities/docs/README.md",
         "line": 21,
-        "to": "extensionalities/docs/extract.md"
+        "to": "extensionalities/docs/inspect.md"
       },
       {
         "from": "extensionalities/docs/README.md",
         "line": 22,
-        "to": "extensionalities/crates/litx-wasm/README.md"
+        "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/README.md",
         "line": 23,
-        "to": "extensionalities/docs/formats.md"
+        "to": "extensionalities/crates/litx-wasm/README.md"
       },
       {
         "from": "extensionalities/docs/README.md",
         "line": 24,
-        "to": "extensionalities/docs/automation.md"
+        "to": "extensionalities/docs/formats.md"
       },
       {
         "from": "extensionalities/docs/README.md",
         "line": 25,
-        "to": "extensionalities/docs/reports.md"
+        "to": "extensionalities/docs/automation.md"
       },
       {
         "from": "extensionalities/docs/README.md",
         "line": 26,
+        "to": "extensionalities/docs/reports.md"
+      },
+      {
+        "from": "extensionalities/docs/README.md",
+        "line": 27,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
         "from": "extensionalities/docs/README.md",
-        "line": 28,
+        "line": 29,
         "to": "extensionalities/docs/installation.md"
       },
       {
         "from": "extensionalities/docs/README.md",
-        "line": 28,
+        "line": 29,
         "to": "extensionalities/docs/cli.md"
       },
       {
@@ -1903,62 +1956,67 @@
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 25,
+        "line": 26,
         "to": "extensionalities/docs/installation.md#build-the-cli-without-liteparse"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 141,
+        "line": 142,
         "to": "extensionalities/docs/formats.md"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 141,
+        "line": 142,
         "to": "extensionalities/docs/extract.md"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 262,
+        "line": 263,
         "to": "extensionalities/docs/reports.md#inference-calculator-reports-calc-modelfit"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 263,
+        "line": 264,
         "to": "extensionalities/docs/automation.md#offline-and-ci-model-fit-checks-calc-modelfit"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 280,
+        "line": 366,
         "to": "extensionalities/docs/reports.md#downstream-exit-codes-inspect-and-extract"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 280,
+        "line": 366,
         "to": "extensionalities/crates/litx-wasm/README.md#return-types-and-error-boundary"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 282,
+        "line": 368,
         "to": "extensionalities/docs/cli.md#calc-modelfit-exit-codes-and-recovery"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 303,
+        "line": 370,
+        "to": "extensionalities/docs/cli.md#sysinfo-exit-codes-and-recovery"
+      },
+      {
+        "from": "extensionalities/docs/cli.md",
+        "line": 391,
         "to": "extensionalities/docs/reports.md"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 306,
+        "line": 394,
         "to": "extensionalities/docs/automation.md"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 307,
+        "line": 395,
         "to": "extensionalities/docs/reports.md"
       },
       {
         "from": "extensionalities/docs/cli.md",
-        "line": 308,
+        "line": 396,
         "to": "extensionalities/docs/ocr-and-troubleshooting.md"
       },
       {
@@ -2260,6 +2318,11 @@
       },
       {
         "detail": "cli",
+        "kind": "unknown-tag",
+        "path": "extensionalities/docs/README.md"
+      },
+      {
+        "detail": "sysinfo",
         "kind": "unknown-tag",
         "path": "extensionalities/docs/README.md"
       },
@@ -2678,7 +2741,7 @@
       {
         "detail": "extensionalities/README.md",
         "kind": "outside-scope",
-        "line": 29,
+        "line": 30,
         "path": "extensionalities/docs/README.md"
       },
       {
@@ -2835,6 +2898,6 @@
       "extensionalities/docs/reports.md"
     ]
   },
-  "navigation_sha256": "a4c3f36b495b5f540762909697d40ffb83a1e5f88c0d01c49572fca701c26992",
-  "snapshot": "4530e7f9dbbf74ff470626eac0d5677576d6d1435dd8ab42f7c0bf08f1d61077"
+  "navigation_sha256": "cc9ed08ebab020bd3397ae1a37ee28616a431eb7006d2f7e2c8cd49e00e783f1",
+  "snapshot": "3471a1b00fdcd1e39342815f353edb0f4e0438f679da8b7661a86ace0fdf53ea"
 }

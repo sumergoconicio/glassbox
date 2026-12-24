@@ -7,7 +7,7 @@ tags: ["cli", "reference", "parsing", "inspect", "extract", "screenshot", "ocr",
 ---
 # CLI reference and parsing
 
-`glassbox` is one executable with six top-level commands.
+`glassbox` is one executable with seven top-level commands.
 The runtime `--help` output of your build is the authoritative reference.
 
 ## Command surface
@@ -19,10 +19,11 @@ The runtime `--help` output of your build is the authoritative reference.
 | `glassbox extract PATH` | Pure-Rust offline schema v3 content extraction (zero PDFium, Tesseract, or LibreOffice) with rich GFM `bodymatter:v1` Markdown and explicit PDF OCR-needed slots, plus opt-in FFmpeg media extraction. |
 | `glassbox models SUBCOMMAND` | Manage persistent model endpoints and capability bindings (`models.json`). |
 | `glassbox calc SUBCOMMAND` | Estimate local LLM memory fit, context capacity, and inference speed (`modelfit`). |
+| `glassbox sysinfo [OPTIONS] [SUBCOMMAND]` | Passive offline hardware telemetry, bounded watch/history/alerts, zero-install SSH/HTTP fleet polling, profile export, fleet LLM placement, and lazy read-only serving. |
 | `glassbox defaults` | Print the upstream library default configuration as JSON. |
 
 The default build includes the full command set.
-The [build without LiteParse](installation.md#build-the-cli-without-liteparse) exposes `inspect`, `extract`, `models`, and `calc`.
+The [build without LiteParse](installation.md#build-the-cli-without-liteparse) exposes `inspect`, `extract`, `models`, `calc`, and `sysinfo`.
 
 ## Upstream parsing and rendering: `parse` and `screenshot`
 
@@ -262,6 +263,91 @@ Flag conflicts and validation rules:
 See [Reports](reports.md#inference-calculator-reports-calc-modelfit) for text columns and schema v1 JSON fields.
 See [Automation](automation.md#offline-and-ci-model-fit-checks-calc-modelfit) for offline CI workflows and custom registries.
 
+## System telemetry and fleet inspection: `sysinfo`
+
+Run `glassbox sysinfo` to inspect local hardware identity, capacity pools, sensors, power, and network posture offline.
+A plain invocation reads no configuration files (`sysinfo.json`, `fleet.json`, `models.json`), writes no files, opens no network sockets, wakes no suspended GPUs, and spawns no child processes.
+Every side effect (sampling sleep, posture walks, external IP lookup, history recording, rules, alert sinks, fleet polling, and HTTP serving) requires an explicit flag.
+
+```sh
+# Passive offline local snapshot (text or glassbox.sysinfo/v1 JSON)
+"$GLASSBOX" sysinfo
+"$GLASSBOX" sysinfo --format json --select 'hw:local:L2:power:*'
+
+# Local paired delta rates and bounded JSONL watch
+"$GLASSBOX" sysinfo --sample 200ms --format json
+"$GLASSBOX" sysinfo --watch --format jsonl --interval 5s --window 5m --max-ring-mb 32
+
+# Export a bare HardwareProfileRegistry v1 file for `calc modelfit`
+mkdir -m 0700 -p ./out
+"$GLASSBOX" sysinfo --export-profile --output-dir ./out
+"$GLASSBOX" calc modelfit /path/to/model --offline --profile-file ./out/hardware_profiles.json --host local
+```
+
+### `sysinfo` subcommands and flags
+
+| Subcommand or flag | Meaning |
+| --- | --- |
+| *(no flags)* | Passive local instant snapshot to stdout as plain text (40 ms soft collection budget). |
+| `--format text\|json\|jsonl`, `--json`, `--pretty` | Output format. `--json` aliases `--format json`. `--pretty` applies to single JSON documents only. `--format jsonl` emits one compact `glassbox.sysinfo/v1` line per round. |
+| `--output-dir <DIR>` | Publish one-shot snapshot JSON (`sysinfo.json`), profile registry (`hardware_profiles.json`), or report (`report.{txt,json,jsonl}`) under an anchored `0700` directory with exclusive `0600` no-overwrite files. Text reports print the saved path; machine modes retain the payload on stdout. Returns `Unsupported` on Windows. |
+| `--select <GLOBS>` | Up to 32 comma-separated HwRAM globs (`hw:<fleet>:<layer>:<noun>:<host>[:<entity>[:<sub_plane>]]`, max 4096 bytes). Closes hardware dependencies once, hides dependency-only inputs, and rejects `L3` or unknown literals with exit 64. |
+| `--sample <DUR>` | Local paired delta sample over `100ms..=60s` for CPU utilization, disk/network byte rates, and watts. Conflicts with `--watch` and fleet flags. |
+| `--top <N>`, `--ports`, `--firewall`, `--external-ip` | Opt-in local snapshot/watch posture flags. `--top` accepts `1..=100` (short process names only; no arguments or environment). Process and socket walks cap at 4096 entries each. `--firewall` stays read-only with no `sudo`. `--external-ip` queries only `https://api.ipify.org` (2 s, 128 B max, public IP pinned). |
+| `--watch`, `--interval <DUR>`, `--window <DUR>`, `--max-ring-mb <N>` | Bounded periodic streaming (`text` or `jsonl`; rejects `--format json` and `--output-dir`). Defaults: `5s` local / `10s` fleet interval (warns below `1s`), `5m` window (`>= interval`), `32` MiB arena (`1..=1024`). Computes L4 `oom_slope` (GiB/min) over at least three contiguous same-boot points. Exits cleanly on `q`, `SIGINT`, or `SIGTERM`. |
+| `--record <PATH>`, `--max-file-mb <N>` | Append-only self-contained UTC JSONL history (snapshot/watch/fleet/fit). Requires local anchored storage and owner-only single-link `0600` files under a nonblocking exclusive sibling lock. Rotates exclusively before exceeding `--max-file-mb` MiB or after a torn tail; never truncates or deletes segments. |
+| `report --from <PATH> --since <DUR>` | Offline bounded-memory rollup over one recorded history file up to its opening length. Summarizes up to 4096 series (count, min, mean, max, approximate log-bin p95 bounds), timeline gaps/reboots, and trapezoidal watt-hour energy (`kWh`) over covered spans. Accepts only format and `--output-dir` flags. |
+| `--rules[=<PATH>]` | Load declarative rules from `sysinfo.json` (precedence: `$GLASSBOX_CONFIG_DIR`, `$XDG_CONFIG_HOME/glassbox`, `~/.config/glassbox`) or `<PATH>` (max 256 KiB, `schema_version: 1`, unique keys, max 128 rules, no interpolation or literal credentials). Evaluates built-in presets alongside explicit rules. |
+| `--state-file <PATH>` | Opt-in locked atomic checkpoint file for scheduled one-shot rule continuity (snapshot/sample/fleet; conflicts with `--watch`). Persists pending delivery IDs before sink delivery and acknowledges success afterwards. |
+| `--alert-dir <DIR>`, `--on-alert <CMD>`, `--webhook-url <URL>` | Opt-in independent alert transition sinks (snapshot/watch/fleet). `--alert-dir` publishes immutable `0600` JSON per event ID via private no-overwrite rules. `--on-alert` runs an absolute executable directly with JSON stdin (no shell, clean env, 2 s timeout). `--webhook-url` posts JSON to a local, private HTTPS, or verified encrypted tailnet origin (no redirects/proxies, 2 s timeout, 8 KiB reply cap; optional `webhook_token_env` from active `sysinfo.json`). |
+| `fleet init [--dry-run] [--force]` | Read up to 256 KiB of `~/.ssh/config`, import literal `Host` aliases only (skipping wildcards, `!`, `Match`, and `Include`, never reading keys), preview without a TTY, and save selected aliases privately to `fleet.json`. |
+| `--hosts <CSV>`, `--fleet`, `--timeout <DUR>` | Mutually exclusive fleet targets (up to 64 ordered hosts, 8 concurrent transfers). `--hosts` takes comma-separated literal SSH aliases. `--fleet` loads `fleet.json` (mixing `ssh` and `http` hosts). `--timeout` sets the hard per-host deadline (`250ms..=60s`, default `4s`). Stock `ssh` prefers installed `glassbox` and falls back to read-only POSIX collection only when `glassbox` is absent. Unix `--watch` owns foreground `ssh -MN` masters in a `0700` directory and cleans owned sockets on exit. |
+| `--export-profile` | Emit bare `HardwareProfileRegistry` v1 JSON (local or configured fleet/hosts), round-tripped through schema v1 validation before publication. Rejects `--select`, `--fit`, `--record`, and `--watch`. |
+| `--fleet --fit <TARGET>` | Resolve `<TARGET>` once on the controller (never sent remotely) and run paired static capacity and live headroom `calc modelfit` evaluations per host. Supports `--ctx` (default `32768`), `--chats` (default `1`), `--engine` (`llamacpp`, `llamacpp-partitioned`, `vllm`, `mlx`), and `--kv-quant` (`f16`, `fp8`, `q8_0`, `q4_0`, `mlx-4bit`). Rejects `--watch`, `--hosts`, `--select`, `--output-dir`, and `--export-profile`. |
+| `--serve`, `--bind <ADDR>`, `--token-env <VAR>` | Exclusive lazy read-only HTTP/1 server exposing `GET /v1/sysinfo` only (max 16 connections, 8 KiB headers, 2 s read timeout, 1 MiB response cap, `Connection: close`, no upgrades/pipelining). Default bind `127.0.0.1:7420`, or `unix:<abs-path>` under a verified `0700` parent with a `0600` socket (refuses existing paths and unlinks only the owned inode). Rejects wildcards (`0.0.0.0`, `::`), public IPs, and direct LAN binds with exit 64. Non-loopback tailnet binds require `--token-env`, `serve.transport="tailnet"` + `serve.interface` in `sysinfo.json`, verified local tunnel interface, and interface-restricted ingress. Constant-time Bearer auth runs before cache, ring, or hardware reads. Coalesces concurrent reads with a 1 s monotonic cache and zero idle polling. |
+| `--ring <DUR>`, `--idle-sleep <DUR>` | Optional lazy idle-sleeping ring sampler for `--serve` (accepts `--interval` and `--max-ring-mb`, `--ring >= --interval`). Starts only on the first authorized request, stops polling and clears baselines and rule continuity after `--idle-sleep` (default `15m`), and resumes fresh on the next authorized read. |
+
+Durations use positive checked integers with unit `ms`, `s`, `m`, `h`, or `d` through `365d`.
+For ordinary LAN access to `--serve`, terminate HTTPS at an operator-managed reverse proxy forwarding to authenticated loopback (`127.0.0.1:7420`) or `unix:<abs-path>`; Glassbox ignores `X-Forwarded-*` trust headers.
+
+### Common `sysinfo` workflows
+
+```sh
+# Record periodic history and summarize power/memory offline
+"$GLASSBOX" sysinfo --watch --interval 5s --record ./history.jsonl --max-file-mb 16 --format jsonl
+"$GLASSBOX" sysinfo report --from ./history.jsonl --since 1h --format text
+
+# Scheduled alerting with checkpointed rule continuity and private alert directory
+"$GLASSBOX" sysinfo --rules --state-file ./sysinfo.state.json --alert-dir ./alerts --format json
+
+# Zero-install SSH/HTTP fleet inspection and live model placement
+"$GLASSBOX" sysinfo fleet init --dry-run
+"$GLASSBOX" sysinfo --hosts node1,node2 --timeout 4s --format json
+"$GLASSBOX" sysinfo --fleet --fit /path/to/model --ctx 32k --engine llamacpp
+
+# Lazy authenticated loopback or Unix socket server with idle-sleeping ring
+export GLASSBOX_SYSINFO_TOKEN="replace-with-strong-random-token"
+"$GLASSBOX" sysinfo --serve --bind 127.0.0.1:7420 --token-env GLASSBOX_SYSINFO_TOKEN --ring 10m --idle-sleep 15m
+"$GLASSBOX" sysinfo --serve --bind unix:/run/user/1000/glassbox-private/sysinfo.sock
+```
+
+### `sysinfo` exit codes and recovery
+
+| Outcome | Exit code | Recovery action |
+| --- | ---: | --- |
+| Healthy snapshot, report, init, or valid calculation (including ordinary optional hardware absence or negative fit verdicts) | 0 | Consume stdout or saved artifact; no action required. |
+| Degraded health, active alerts, or usable partial fleet/profile export (`ok: true`) | 2 | Inspect `health`, `alerts[]`, `warnings[]`, or per-host `status` fields; retry unreachable hosts if needed. |
+| Operational, configuration, missing credential (`missing_credential`), policy, publication, history, state conflict, delivery, or total collection failure (`ok: false`) | 1 | Read `error.code` and `error.message`; verify config permissions (`0600`), set the named token env var, or fix destination path and re-run. |
+| Invalid flags/mode conflict (`invalid_usage`), bad selector (`invalid_selector`), invalid env var name (`invalid_token_name`), or unsafe bind (`unsafe_bind`) | 64 | Run `glassbox sysinfo --help`, fix selector syntax or variable name, or switch `--bind` to loopback / `unix:` / verified tailnet. |
+
+### `sysinfo` platform support tiers
+
+| Platform | Native telemetry & build status | Known limits |
+| --- | --- | --- |
+| Linux x86-64 and ARM64 | Verified in default and `--no-default-features` builds (including live GB10 ARM64 UMA/NVML validation). | Full native procfs/sysfs, D3cold-gated hwmon/NVML, cgroup v2, RDMA, ControlMaster watch, and `0700`/`0600` private publication. |
+| macOS (Apple Silicon) | Native Mach, `sysctl`, IOKit, Metal recommended working set, IOReport deltas, and bounded SMC paths implemented. | Hardware verification requires manual Apple Silicon runs; private SMC/IOReport channels degrade per field when restricted. |
+| Windows | Compiles locally in both default and lean builds with Win32, DXGI, WDDM, and native network category probes. | Private `0700`/`0600` publication (`--output-dir`, `--alert-dir`, `--record`, `--state-file`) returns `Unsupported`, and Unix socket/ControlMaster reuse are unavailable. Full Windows CI remains tracked under `IDEA-016`. |
+
 ## Exit statuses
 
 | Outcome | Downstream exit |
@@ -280,6 +366,8 @@ Only boundary or pre-copy admission failures where a trustworthy report cannot b
 See [Reports](reports.md#downstream-exit-codes-inspect-and-extract) and [`glassbox-wasm`](../crates/litx-wasm/README.md#return-types-and-error-boundary).
 `glassbox calc modelfit` uses exit codes `0` (valid), `1` (invalid flags or registries), and `2` (target or geometry error).
 See [`calc modelfit` exit codes](#calc-modelfit-exit-codes-and-recovery).
+`glassbox sysinfo` uses exit codes `0` (healthy), `2` (degraded, active alerts, or partial fleet/export), `1` (operational, config, credential, policy, history, state, publication, or delivery error), and `64` (invalid usage, selector, token variable name, or unsafe bind).
+See [`sysinfo` exit codes](#sysinfo-exit-codes-and-recovery).
 `glassbox parse` keeps upstream exit codes.
 Batch runs aggregate by severity: invalid requests (64) beat failures (1), which beat partial results (2), which beat complete (0).
 Reports print to stdout; diagnostics print to stderr or inside report JSON.

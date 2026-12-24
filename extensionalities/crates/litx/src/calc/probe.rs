@@ -2,8 +2,28 @@
 //! File: calc/probe.rs.
 //! Responsibility: Detect local RAM, unified or discrete GPU memory, bandwidth, and free disk space without probing inference binaries on PATH.
 
-use glassbox_calc::{ComputeCeilings, GpuRank, HardwareProfile, MemoryTopology, ProbeConfidence};
+use crate::hardware::classify::{
+    is_apple_silicon_host, is_linux_gb10_facts, is_linux_gb10_uma, normalize_pci_slot,
+};
+use crate::hardware::facts::{Facts, GpuClass, PoolKindFact};
+#[cfg(any(target_os = "windows", test))]
+use crate::hardware::windows::MemoryStatusEx;
+#[cfg(any(target_os = "linux", test))]
+#[allow(unused_imports)]
+pub(crate) use crate::hardware::{
+    CgroupMount, CgroupMountKind, parse_cgroup_mounts_from_mountinfo,
+    resolve_linux_cgroup_memory_limit_with_mountinfo,
+};
+#[allow(unused_imports)]
+pub use crate::hardware::{
+    ProbeSnapshot, parse_cgroup_limit, parse_nvidia_smi_csv, parse_proc_meminfo,
+};
+use glassbox_calc::{
+    ComputeCeilings, GpuRank, HardwareProfile, HardwareProfileRegistry, MemoryTopology,
+    ProbeConfidence, REGISTRY_SCHEMA_VERSION, validate_hardware_profiles,
+};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::Path;
 
 /// One mebibyte in bytes (`1,048,576`).
@@ -16,10 +36,6 @@ const MIN_DISCRETE_VRAM_BYTES: u64 = 512 * MIB;
 #[cfg(target_os = "linux")]
 /// NVIDIA PCI vendor identifier (`0x10de`).
 const PCI_VENDOR_NVIDIA: u16 = 0x10de;
-/// NVIDIA PCI vendor identifier used by the pure UMA classifier (`0x10de`).
-const UMA_VENDOR_NVIDIA: u16 = 0x10de;
-/// NVIDIA Grace-Blackwell DGX Spark GB10 PCI device identifier (`0x2e12`).
-const UMA_DEVICE_GB10: u16 = 0x2e12;
 #[cfg(target_os = "linux")]
 /// AMD PCI vendor identifier (`0x1002`).
 const PCI_VENDOR_AMD: u16 = 0x1002;
@@ -41,42 +57,30 @@ const PROC_SELF_CGROUP_MAX_BYTES: usize = 16 * 1024;
 #[cfg(target_os = "linux")]
 /// Maximum bytes read from `/proc/self/mountinfo` to bound memory use.
 const PROC_SELF_MOUNTINFO_MAX_BYTES: usize = 64 * 1024;
-#[cfg(any(target_os = "linux", test))]
-/// Maximum directory depth permitted when traversing a Linux cgroup relative path.
-const MAX_CGROUP_PATH_DEPTH: usize = 64;
-#[cfg(any(target_os = "linux", test))]
-/// Maximum cgroup mount entries collected from `/proc/self/mountinfo`.
-const MAX_CGROUP_MOUNTS: usize = 256;
 
 /// Actionable hint appended whenever GPU model or bandwidth cannot be identified automatically.
 const UNKNOWN_HW_HINT: &str = "GPU model or memory bandwidth could not be identified automatically. Use --host <PROFILE>, --vram / --ram, or --unified to specify target hardware.";
 
-/// Raw read-only host telemetry snapshot consumed by [`classify_hardware_from_snapshot`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProbeSnapshot {
-    /// Operating system identifier (for example, `"linux"`, `"macos"`, `"windows"`).
-    pub os: String,
-    /// CPU architecture identifier (for example, `"aarch64"`, `"x86_64"`).
-    pub arch: String,
-    /// Total installed physical RAM in bytes (`0` when unavailable).
-    pub total_ram_bytes: u64,
-    /// Currently available physical RAM in bytes, when reported by the OS.
-    pub available_ram_bytes: Option<u64>,
-    /// Finite cgroup memory cap in bytes when running inside a constrained Linux container.
-    pub cgroup_mem_limit_bytes: Option<u64>,
-    /// System DMI product name (for example, `"DGX Spark GX10"`), when readable.
-    pub dmi_product_name: Option<String>,
-    /// Enumerated PCI display/accelerator devices as `(vendor_id, device_id, pci_slot)`.
-    pub pci_devices: Vec<(u16, u16, String)>,
-    /// Discrete AMD GPU VRAM sizes read from sysfs as `(pci_slot, vram_total_bytes)`.
-    pub amd_vram_bytes: Vec<(String, u64)>,
-    /// Optional `nvidia-smi` GPU rows as `(gpu_name, pci_bus_id, vram_total_bytes)`.
-    pub nvidia_smi_gpus: Vec<(String, String, u64)>,
-    /// Apple Silicon CPU brand string (`machdep.cpu.brand_string`), when available.
-    pub apple_chip_brand: Option<String>,
-    /// Free disk space on the target filesystem in bytes, when probed.
-    pub free_disk_bytes: Option<u64>,
+/// Structured error returned by [`profile`] when telemetry facts cannot produce a valid [`HardwareProfile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct ProfileError {
+    /// Stable machine-readable error code.
+    pub code: &'static str,
+    /// Sanitized operator-facing error detail.
+    pub message: String,
 }
+
+impl fmt::Display for ProfileError {
+    /// Formats the [`ProfileError`] message for operator diagnostics.
+    ///
+    /// Accepts `&self` and formatter `f`. Returns `fmt::Result`. Cannot panic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ProfileError {}
 
 /// Known Apple Silicon memory bandwidth and compute specifications.
 struct AppleChipSpec {
@@ -408,30 +412,522 @@ fn resolve_effective_ram_bytes(snapshot: &ProbeSnapshot) -> u64 {
     }
 }
 
-/// Checks whether a Linux [`ProbeSnapshot`] matches the NVIDIA Grace-Blackwell GB10/GX10 UMA allowlist.
+/// Sanitizes an observed hostname into a deterministic, registry-safe `profile_id`.
 ///
-/// Accepts `snapshot`. Matches when DMI product contains `"gx10"`, `"gb10"`, or `"dgx spark"`,
-/// PCI enumeration reports `0x10de:0x2e12`, or `nvidia-smi` reports a `"gb10"` device name.
-/// Returns `true` on allowlist match, otherwise `false`. Performs no I/O and cannot fail.
-fn is_linux_gb10_uma(snapshot: &ProbeSnapshot) -> bool {
-    let dmi_matches = snapshot.dmi_product_name.as_deref().is_some_and(|name| {
-        let lower = name.to_ascii_lowercase();
-        lower.contains("gx10") || lower.contains("gb10") || lower.contains("dgx spark")
-    });
-    if dmi_matches {
-        return true;
+/// Accepts `hostname: Option<&str>`. Keeps ASCII alphanumerics and `._-`, replaces whitespace and
+/// slashes with `-`, trims edge punctuation, and truncates to 63 bytes; falls back to
+/// `"local-probed"` when empty. Performs no I/O and cannot fail.
+#[allow(dead_code)]
+fn sanitize_profile_id(hostname: Option<&str>) -> String {
+    let Some(raw) = hostname.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "local-probed".to_string();
+    };
+    let mut out = String::with_capacity(raw.len().min(63));
+    for ch in raw.chars() {
+        if out.len() >= 63 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else if ch.is_ascii_whitespace() || ch == '/' || ch == '\\' || ch == ':' {
+            out.push('-');
+        }
     }
-    let pci_matches = snapshot
-        .pci_devices
-        .iter()
-        .any(|&(vendor, device, _)| vendor == UMA_VENDOR_NVIDIA && device == UMA_DEVICE_GB10);
-    if pci_matches {
-        return true;
+    let cleaned = out.trim_matches(|c| c == '-' || c == '.');
+    if cleaned.is_empty() {
+        "local-probed".to_string()
+    } else {
+        cleaned.to_string()
     }
-    snapshot
-        .nvidia_smi_gpus
+}
+
+/// Converts passive [`Facts`] into a validated [`HardwareProfile`] suitable for `hardware_profiles.json` export.
+///
+/// Accepts `facts: &Facts`. Preserves static physical capacities (never substituting live
+/// `available_bytes` into `total_bytes` or `gpu_working_set_bytes`), applies exact Metal
+/// `recommendedMaxWorkingSetSize` capped at effective total when observed, labels all heuristic
+/// working-set/reserve estimates in `notes`, encodes `rank.N.compute_capability=<major.minor>`,
+/// sets `pcie_bw_gb_s` from the slowest complete discrete PCIe link only when every discrete rank
+/// has a complete link, sets `interconnect_bw_gb_s` from the fastest active RDMA port divided by
+/// eight as a labeled link ceiling, and withholds desktop-only quant assumptions for mobile GPUs.
+/// Returns `Ok(HardwareProfile)` validated by [`validate_hardware_profiles`], or
+/// `Err(ProfileError)` when required static memory capacity is unknown or invalid.
+#[allow(dead_code)]
+pub fn profile(facts: &Facts) -> Result<HardwareProfile, ProfileError> {
+    let profile_id = sanitize_profile_id(facts.host.hostname.value().map(String::as_str));
+
+    // Static host memory total only — NEVER substitute live `available_bytes`!
+    let static_total_ram = facts
+        .memory
+        .effective_total_bytes
+        .value()
+        .copied()
+        .filter(|&b| b > 0)
+        .or_else(|| {
+            facts
+                .memory
+                .os_visible_total_bytes
+                .value()
+                .copied()
+                .filter(|&b| b > 0)
+        })
+        .or_else(|| {
+            facts
+                .memory
+                .installed_bytes
+                .value()
+                .copied()
+                .filter(|&b| b > 0)
+        });
+
+    let free_disk_bytes = facts
+        .disks
         .iter()
-        .any(|(name, _, _)| name.to_ascii_lowercase().contains("gb10"))
+        .find(|d| d.mount_point == "/" || d.mount_point.eq_ignore_ascii_case("c:\\"))
+        .and_then(|d| d.available_bytes.value().copied())
+        .or_else(|| {
+            facts
+                .disks
+                .iter()
+                .find_map(|d| d.available_bytes.value().copied())
+        });
+
+    let mut notes = Vec::new();
+
+    // Fastest ACTIVE RDMA port link ceiling in GB/s (`rate_gbps / 8.0`), labeled as link ceiling.
+    let interconnect_bw_gb_s = facts
+        .rdma_ports
+        .iter()
+        .filter(|p| p.active)
+        .filter_map(|p| p.rate_gbps.value().copied())
+        .filter(|&gbps| gbps.is_finite() && gbps > 0.0)
+        .fold(None::<f64>, |acc, gbps| {
+            let gbs = gbps / 8.0;
+            Some(acc.map_or(gbs, |cur| cur.max(gbs)))
+        });
+    if let Some(bw) = interconnect_bw_gb_s {
+        notes.push(format!(
+            "Interconnect bandwidth ({bw:.2} GB/s) derived from fastest active RDMA link ceiling (Gb/s / 8); link ceiling, not measured throughput."
+        ));
+    }
+
+    let unified_pool = facts.pools.iter().find(|p| p.kind == PoolKindFact::Unified);
+    let apu_pool = facts
+        .pools
+        .iter()
+        .find(|p| p.kind == PoolKindFact::ApuCarveout);
+    let is_gb10 = is_linux_gb10_facts(&facts.host, &facts.gpus);
+    let is_apple = is_apple_silicon_host(&facts.host);
+    let discrete_gpus: Vec<&crate::hardware::facts::GpuDeviceFact> = facts
+        .gpus
+        .iter()
+        .filter(|g| {
+            g.class == GpuClass::Discrete
+                && g.vram_total_bytes.value().copied().is_some_and(|v| v > 0)
+        })
+        .collect();
+
+    let built = if unified_pool.is_some() || is_gb10 || is_apple {
+        let Some(total_bytes) = static_total_ram else {
+            return Err(ProfileError {
+                code: "unknown_total_memory",
+                message: "Cannot export unified hardware profile because total physical/effective memory is unknown.".to_string(),
+            });
+        };
+
+        // Unified topologies expose a single rank (`rank.0`), so attach the primary unified GPU's
+        // compute capability to `rank.0` per ADR-006.
+        if let Some(cc) = facts
+            .gpus
+            .iter()
+            .filter_map(|g| g.compute_capability.value())
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+        {
+            notes.push(format!("rank.0.compute_capability={cc}"));
+        }
+
+        let metal_reading = unified_pool
+            .filter(|p| p.metal_recommended_max_bytes.is_available())
+            .map(|p| &p.metal_recommended_max_bytes)
+            .or_else(|| {
+                facts
+                    .gpus
+                    .iter()
+                    .find(|g| g.metal_recommended_max_bytes.is_available())
+                    .map(|g| &g.metal_recommended_max_bytes)
+            });
+
+        let working_set = if let Some(metal_r) = metal_reading
+            && let Some(&metal_bytes) = metal_r.value()
+            && metal_bytes > 0
+        {
+            let capped = metal_bytes.min(total_bytes).max(1);
+            notes.push(format!(
+                "Metal recommendedMaxWorkingSetSize observed ({metal_bytes} bytes, provider={}); capped at effective memory total ({total_bytes} bytes).",
+                metal_r.provenance().provider
+            ));
+            capped
+        } else if is_gb10 {
+            let ws = if total_bytes > 8 * GIB {
+                scale_percent_u64(total_bytes, 94).min(total_bytes.saturating_sub(4 * GIB))
+            } else {
+                scale_percent_u64(total_bytes, 75)
+            }
+            .max(1);
+            notes.push(
+                "GB10 unified GPU working set uses modeled heuristic (94% capped at total - 4 GiB)."
+                    .to_string(),
+            );
+            ws
+        } else if is_apple {
+            let pct = if total_bytes > 32 * GIB { 78 } else { 75 };
+            notes.push(format!(
+                "Metal recommendedMaxWorkingSetSize unavailable; modeled Apple Silicon GPU working set heuristic at {pct}% of unified RAM."
+            ));
+            scale_percent_u64(total_bytes, pct).max(1)
+        } else {
+            notes.push(
+                "Unified GPU working set modeled conservatively at 75% heuristic of unified RAM."
+                    .to_string(),
+            );
+            scale_percent_u64(total_bytes, 75).max(1)
+        };
+
+        if facts.memory.cgroup_limit_bytes.is_available() {
+            notes.push(
+                "Unified memory total was bounded by the active Linux cgroup memory limit."
+                    .to_string(),
+            );
+        }
+
+        let gib_total = total_bytes as f64 / (GIB as f64);
+        let (
+            display_name,
+            sustained_bw,
+            peak_bw,
+            compute_ceilings,
+            supported_hw_quants,
+            confidence,
+        ) = if is_gb10 {
+            (
+                format!("NVIDIA DGX Spark GB10 ({gib_total:.0} GiB Unified)"),
+                Some(230.0),
+                Some(273.0),
+                ComputeCeilings {
+                    fp16_bf16_tflops: Some(125.0),
+                    fp8_tflops: Some(250.0),
+                    fp4_tflops: Some(500.0),
+                    int8_dp4a_tflops: Some(250.0),
+                },
+                vec!["FP8".to_string(), "NVFP4".to_string()],
+                ProbeConfidence::Exact,
+            )
+        } else if is_apple {
+            let brand = facts
+                .host
+                .apple_chip_brand
+                .value()
+                .map(String::as_str)
+                .or_else(|| facts.cpu.model.value().map(String::as_str));
+            if let Some(spec) = brand.and_then(lookup_apple_chip_spec) {
+                (
+                    format!("{} ({gib_total:.0} GiB Unified)", spec.display_label),
+                    Some(spec.sustained_bw_gb_s),
+                    Some(spec.peak_bw_gb_s),
+                    ComputeCeilings {
+                        fp16_bf16_tflops: Some(spec.fp16_tflops),
+                        fp8_tflops: None,
+                        fp4_tflops: None,
+                        int8_dp4a_tflops: None,
+                    },
+                    Vec::new(),
+                    ProbeConfidence::Exact,
+                )
+            } else {
+                notes.push(UNKNOWN_HW_HINT.to_string());
+                let label = brand
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Apple Silicon");
+                (
+                    format!("{label} ({gib_total:.0} GiB Unified)"),
+                    None,
+                    None,
+                    ComputeCeilings::default(),
+                    Vec::new(),
+                    ProbeConfidence::Partial,
+                )
+            }
+        } else {
+            notes.push(UNKNOWN_HW_HINT.to_string());
+            let label = facts
+                .gpus
+                .first()
+                .and_then(|g| g.name.value().map(String::as_str))
+                .unwrap_or("Unified Memory Host");
+            (
+                format!("{label} ({gib_total:.0} GiB Unified)"),
+                None,
+                None,
+                ComputeCeilings::default(),
+                Vec::new(),
+                ProbeConfidence::Partial,
+            )
+        };
+
+        HardwareProfile {
+            profile_id,
+            display_name,
+            memory_topology: MemoryTopology::Unified {
+                total_bytes,
+                gpu_working_set_bytes: working_set,
+                sustained_bw_gb_s: sustained_bw,
+                peak_bw_gb_s: peak_bw,
+            },
+            interconnect_bw_gb_s,
+            interconnect_latency_us: None,
+            nvme_read_gb_s: None,
+            compute_ceilings,
+            supported_hw_quants,
+            free_disk_bytes,
+            probe_confidence: confidence,
+            notes,
+        }
+    } else if let Some(apu) = apu_pool
+        && discrete_gpus.is_empty()
+    {
+        let recovered = facts
+            .memory
+            .amd_apu_recovered_ram_bytes
+            .value()
+            .copied()
+            .filter(|&b| b > 0)
+            .or(static_total_ram);
+        let Some(total_bytes) = recovered else {
+            return Err(ProfileError {
+                code: "unknown_total_memory",
+                message: "Cannot export AMD APU hardware profile because host memory capacity is unknown.".to_string(),
+            });
+        };
+        if let Some(cc) = facts
+            .gpus
+            .iter()
+            .filter_map(|g| g.compute_capability.value())
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+        {
+            notes.push(format!("rank.0.compute_capability={cc}"));
+        }
+        let working_set = apu
+            .modeled_working_set_bytes
+            .value()
+            .copied()
+            .filter(|&b| b > 0)
+            .map(|b| b.min(total_bytes))
+            .unwrap_or_else(|| scale_percent_u64(total_bytes, 75))
+            .max(1);
+        notes.push(
+            "AMD integrated APU pool modeled from BIOS carveout and GTT capacity bounded by recovered physical RAM."
+                .to_string(),
+        );
+        notes.push(UNKNOWN_HW_HINT.to_string());
+        let gib_total = total_bytes as f64 / (GIB as f64);
+
+        HardwareProfile {
+            profile_id,
+            display_name: format!("AMD Integrated APU ({gib_total:.0} GiB Unified)"),
+            memory_topology: MemoryTopology::Unified {
+                total_bytes,
+                gpu_working_set_bytes: working_set,
+                sustained_bw_gb_s: None,
+                peak_bw_gb_s: None,
+            },
+            interconnect_bw_gb_s,
+            interconnect_latency_us: None,
+            nvme_read_gb_s: None,
+            compute_ceilings: ComputeCeilings::default(),
+            supported_hw_quants: Vec::new(),
+            free_disk_bytes,
+            probe_confidence: ProbeConfidence::Partial,
+            notes,
+        }
+    } else if !discrete_gpus.is_empty() {
+        let mut gpu_ranks = Vec::with_capacity(discrete_gpus.len());
+        let mut any_mobile = false;
+
+        for (idx, gpu) in discrete_gpus.iter().enumerate() {
+            let vram_total = gpu.vram_total_bytes.value().copied().unwrap_or(0);
+            let name = gpu
+                .name
+                .value()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let vram_gib = vram_total as f64 / (GIB as f64);
+                    format!("{} Discrete GPU ({vram_gib:.0} GiB VRAM)", gpu.vendor_name)
+                });
+            if gpu.is_mobile {
+                any_mobile = true;
+            }
+            // Never apply desktop catalog specs to mobile GPUs or infer ceilings from compute capability alone.
+            let spec = if gpu.is_mobile {
+                None
+            } else {
+                lookup_discrete_gpu_spec(&name)
+            };
+            let rank_index = u32::try_from(idx).unwrap_or(u32::MAX);
+            if let Some(cc) = gpu.compute_capability.value() {
+                let trimmed = cc.trim();
+                if !trimmed.is_empty() {
+                    notes.push(format!("rank.{rank_index}.compute_capability={trimmed}"));
+                }
+            }
+            gpu_ranks.push(GpuRank {
+                rank_index,
+                name,
+                vram_total_bytes: vram_total,
+                vram_usable_bytes: scale_percent_u64(vram_total, 90).max(1),
+                sustained_bw_gb_s: spec.map(|s| s.sustained_bw_gb_s),
+                peak_bw_gb_s: spec.map(|s| s.peak_bw_gb_s),
+            });
+        }
+
+        // Set `pcie_bw_gb_s` ONLY if EVERY discrete rank has a complete link with positive bandwidth.
+        let all_links_complete = discrete_gpus.iter().all(|g| {
+            g.pcie_link.value().is_some_and(|l| {
+                l.is_complete
+                    && l.bandwidth_gb_s
+                        .is_some_and(|bw| bw.is_finite() && bw > 0.0)
+            })
+        });
+        let pcie_bw_gb_s = if all_links_complete {
+            discrete_gpus
+                .iter()
+                .filter_map(|g| g.pcie_link.value().and_then(|l| l.bandwidth_gb_s))
+                .fold(None::<f64>, |acc, bw| {
+                    Some(acc.map_or(bw, |cur| cur.min(bw)))
+                })
+        } else {
+            None
+        };
+
+        let host_ram_total = static_total_ram.unwrap_or(0);
+        let host_ram_usable = scale_percent_u64(host_ram_total, 75);
+        notes.push(
+            "Discrete GPU usable VRAM modeled at 90% static reserve and host RAM usable at 75% static reserve."
+                .to_string(),
+        );
+        if any_mobile {
+            notes.push(
+                "Mobile GPU variant detected; desktop-only hardware quantization and bandwidth catalog assumptions withheld."
+                    .to_string(),
+            );
+        }
+
+        let compute_ceilings = if any_mobile {
+            ComputeCeilings::default()
+        } else {
+            intersect_discrete_gpu_compute_ceilings(&gpu_ranks)
+        };
+        let supported_hw_quants = if any_mobile {
+            Vec::new()
+        } else {
+            intersect_discrete_gpu_hw_quants(&gpu_ranks)
+        };
+        let all_bw_known = gpu_ranks
+            .iter()
+            .all(|r| r.peak_bw_gb_s.is_some() || r.sustained_bw_gb_s.is_some());
+        if !all_bw_known {
+            notes.push(UNKNOWN_HW_HINT.to_string());
+        }
+        let confidence = if all_bw_known && host_ram_total > 0 {
+            ProbeConfidence::Exact
+        } else {
+            ProbeConfidence::Partial
+        };
+
+        let display_name = if gpu_ranks.len() == 1 {
+            let r = &gpu_ranks[0];
+            let vram_gib = r.vram_total_bytes as f64 / (GIB as f64);
+            if host_ram_total > 0 {
+                let ram_gib = host_ram_total as f64 / (GIB as f64);
+                format!("{} ({vram_gib:.0} GiB VRAM + {ram_gib:.0} GiB RAM)", r.name)
+            } else {
+                format!("{} ({vram_gib:.0} GiB VRAM)", r.name)
+            }
+        } else {
+            let total_vram: u64 = gpu_ranks
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.vram_total_bytes));
+            let vram_gib = total_vram as f64 / (GIB as f64);
+            format!(
+                "{}x Discrete GPUs ({vram_gib:.0} GiB VRAM)",
+                gpu_ranks.len()
+            )
+        };
+
+        HardwareProfile {
+            profile_id,
+            display_name,
+            memory_topology: MemoryTopology::Discrete {
+                gpu_ranks,
+                host_ram_total_bytes: host_ram_total,
+                host_ram_usable_bytes: host_ram_usable,
+                host_ram_bw_gb_s: None,
+                pcie_bw_gb_s,
+            },
+            interconnect_bw_gb_s,
+            interconnect_latency_us: None,
+            nvme_read_gb_s: None,
+            compute_ceilings,
+            supported_hw_quants,
+            free_disk_bytes,
+            probe_confidence: confidence,
+            notes,
+        }
+    } else {
+        let Some(total_ram) = static_total_ram else {
+            return Err(ProfileError {
+                code: "unknown_total_memory",
+                message: "Cannot export hardware profile because neither discrete GPU VRAM nor host total RAM is known.".to_string(),
+            });
+        };
+        let ram_gib = total_ram as f64 / (GIB as f64);
+        notes.push("Host RAM usable capacity modeled at 75% static reserve heuristic.".to_string());
+        notes.push(UNKNOWN_HW_HINT.to_string());
+
+        HardwareProfile {
+            profile_id,
+            display_name: format!("Local Host ({ram_gib:.0} GiB RAM, GPU unprobed)"),
+            memory_topology: MemoryTopology::Discrete {
+                gpu_ranks: Vec::new(),
+                host_ram_total_bytes: total_ram,
+                host_ram_usable_bytes: scale_percent_u64(total_ram, 75).max(1),
+                host_ram_bw_gb_s: None,
+                pcie_bw_gb_s: None,
+            },
+            interconnect_bw_gb_s,
+            interconnect_latency_us: None,
+            nvme_read_gb_s: None,
+            compute_ceilings: ComputeCeilings::default(),
+            supported_hw_quants: Vec::new(),
+            free_disk_bytes,
+            probe_confidence: ProbeConfidence::Partial,
+            notes,
+        }
+    };
+
+    let registry = HardwareProfileRegistry {
+        schema_version: REGISTRY_SCHEMA_VERSION,
+        profiles: vec![built.clone()],
+    };
+    validate_hardware_profiles(&registry).map_err(|err| ProfileError {
+        code: "invalid_profile",
+        message: err.to_string(),
+    })?;
+
+    Ok(built)
 }
 
 /// Builds a single-pool [`HardwareProfile`] for a Linux NVIDIA Grace-Blackwell GB10 UMA host.
@@ -617,28 +1113,6 @@ fn lookup_discrete_gpu_spec(gpu_name: &str) -> Option<&'static DiscreteGpuSpec> 
     DISCRETE_GPU_SPECS
         .iter()
         .find(|spec| lower.contains(spec.pattern))
-}
-
-/// Canonicalizes a PCI bus/slot string so `00000000:01:00.0` and `0000:01:00.0` deduplicate cleanly.
-///
-/// Accepts a raw `slot` string. Returns a lowercase normalized `domain:bus:dev.fn` key with
-/// leading zero padding trimmed from the domain segment. Performs no I/O and cannot fail.
-fn normalize_pci_slot(slot: &str) -> String {
-    let trimmed = slot.trim().to_ascii_lowercase();
-    let mut parts = trimmed.split(':');
-    let Some(first) = parts.next() else {
-        return trimmed;
-    };
-    let Some(second) = parts.next() else {
-        return trimmed;
-    };
-    if let Some(third) = parts.next() {
-        let domain = first.trim_start_matches('0');
-        let domain = if domain.is_empty() { "0" } else { domain };
-        format!("{domain}:{second}:{third}")
-    } else {
-        format!("0:{first}:{second}")
-    }
 }
 
 /// Deduplicates and normalizes discrete NVIDIA and AMD GPU ranks from `snapshot`.
@@ -868,94 +1342,6 @@ fn classify_partial_fallback(
     }
 }
 
-/// Parses Linux `/proc/meminfo` text to extract `(MemTotal, MemAvailable)` in bytes.
-///
-/// Accepts raw `/proc/meminfo` contents. Converts KiB values into bytes with checked arithmetic.
-/// Returns `(total_bytes, available_bytes)` where missing fields yield `0` / `None`.
-/// Performs no I/O and cannot fail.
-#[cfg(any(target_os = "linux", test))]
-pub fn parse_proc_meminfo(content: &str) -> (u64, Option<u64>) {
-    let mut total_bytes = 0_u64;
-    let mut avail_bytes = None;
-
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kib) = parse_leading_u64(rest) {
-                total_bytes = kib.saturating_mul(1024);
-            }
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:")
-            && let Some(kib) = parse_leading_u64(rest)
-        {
-            avail_bytes = Some(kib.saturating_mul(1024));
-        }
-    }
-
-    (total_bytes, avail_bytes)
-}
-
-/// Parses a Linux cgroup v1 or v2 memory limit file (`memory.max` or `memory.limit_in_bytes`).
-///
-/// Accepts raw file text. Ignores `"max"` and sentinel values (`>= 1 << 60`) indicating unlimited
-/// memory. Returns `Some(limit_bytes)` when a positive finite cap is present, otherwise `None`.
-/// Performs no I/O and cannot fail.
-#[cfg(any(target_os = "linux", test))]
-pub fn parse_cgroup_limit(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
-        return None;
-    }
-    let val = trimmed.parse::<u64>().ok()?;
-    if val == 0 || val >= (1_u64 << 60) {
-        return None;
-    }
-    Some(val)
-}
-
-/// Parses `nvidia-smi --query-gpu=name,pci.bus_id,memory.total --format=csv,noheader,nounits` output.
-///
-/// Accepts raw CSV stdout text. Converts `memory.total` from MiB to bytes via checked arithmetic
-/// and ignores malformed or empty rows (including `[N/A]` UMA rows). Returns
-/// `Vec<(name, pci_bus_id, vram_bytes)>`. Performs no I/O and cannot fail.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-pub fn parse_nvidia_smi_csv(output: &str) -> Vec<(String, String, u64)> {
-    let mut rows = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.splitn(3, ',');
-        let Some(name) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let Some(pci_bus_id) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let Some(mem_mib_str) = parts.next().map(str::trim) else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        if let Ok(mem_mib) = mem_mib_str.parse::<u64>()
-            && let Some(bytes) = mem_mib.checked_mul(MIB)
-            && bytes > 0
-        {
-            rows.push((name.to_string(), pci_bus_id.to_string(), bytes));
-        }
-    }
-    rows
-}
-
-/// Parses the first ASCII whitespace-separated `u64` token from `text`.
-///
-/// Accepts a string slice. Returns `Some(u64)` when the leading token parses cleanly, else `None`.
-/// Performs no I/O and cannot fail.
-#[cfg(any(target_os = "linux", test))]
-fn parse_leading_u64(text: &str) -> Option<u64> {
-    text.split_whitespace().next()?.parse::<u64>().ok()
-}
-
 /// Collects a read-only [`ProbeSnapshot`] from the live host operating system.
 ///
 /// Accepts optional `disk_probe_path` for free-disk queries. Uses only read-only OS interfaces
@@ -1073,23 +1459,6 @@ fn probe_free_disk_bytes(_disk_probe_path: Option<&Path>) -> Option<u64> {
     None
 }
 
-/// Win32 `MEMORYSTATUSEX` ABI layout consumed by `kernel32::GlobalMemoryStatusEx`.
-#[cfg(any(target_os = "windows", test))]
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(dead_code)]
-struct MemoryStatusEx {
-    dw_length: u32,
-    dw_memory_load: u32,
-    ull_total_phys: u64,
-    ull_avail_phys: u64,
-    ull_total_page_file: u64,
-    ull_avail_page_file: u64,
-    ull_total_virtual: u64,
-    ull_avail_virtual: u64,
-    ull_avail_extended_virtual: u64,
-}
-
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -1139,312 +1508,6 @@ fn collect_windows_telemetry(snapshot: &mut ProbeSnapshot) {
     snapshot.nvidia_smi_gpus = probe_nvidia_smi_bounded();
 }
 
-/// Reads a bounded UTF-8 text file (up to `max_bytes`) for read-only Linux procfs/sysfs queries.
-///
-/// Accepts filesystem `path` and byte cap `max_bytes`. Returns `Some(String)` on success or
-/// `None` if the file is missing, unreadable, or invalid UTF-8.
-#[cfg(any(target_os = "linux", test))]
-fn read_bounded_sys_text(path: &Path, max_bytes: usize) -> Option<String> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).ok()?;
-    let mut limited = file.take(u64::try_from(max_bytes).unwrap_or(u64::MAX));
-    let mut buf = Vec::new();
-    limited.read_to_end(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
-}
-
-/// Validates and splits a Linux cgroup relative path extracted from `/proc/self/cgroup`.
-///
-/// Accepts `raw_path` (which must begin with `'/'` and contain no NUL bytes, backslashes, empty
-/// interior segments, `.` or `..` components, and at most [`MAX_CGROUP_PATH_DEPTH`] components).
-/// Returns `Some(components)` (empty for `"/"`) when safe, or `None` when the path is malformed,
-/// exceeds depth bounds, or attempts directory traversal. Performs no I/O and cannot panic.
-#[cfg(any(target_os = "linux", test))]
-fn parse_cgroup_rel_components(raw_path: &str) -> Option<Vec<&str>> {
-    if !raw_path.starts_with('/') || raw_path.contains('\0') {
-        return None;
-    }
-    let trimmed = raw_path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut parts = Vec::new();
-    for segment in trimmed[1..].split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\') {
-            return None;
-        }
-        if parts.len() >= MAX_CGROUP_PATH_DEPTH {
-            return None;
-        }
-        parts.push(segment);
-    }
-    Some(parts)
-}
-
-/// Walks a Linux cgroup directory chain from leaf to `base_dir` and returns the minimum finite cap.
-///
-/// Accepts `base_dir` (such as `/sys/fs/cgroup` or `/sys/fs/cgroup/memory`), validated path
-/// `components`, and the memory limit filename (`"memory.max"` or `"memory.limit_in_bytes"`).
-/// Reads each directory's limit file (bounded to 128 bytes) from leaf up to `base_dir` and returns
-/// `Some(min_bytes)` for the tightest finite positive limit found, or `None` when all files are
-/// unlimited, missing, or unreadable. Never fails or propagates I/O errors.
-#[cfg(any(target_os = "linux", test))]
-fn min_cgroup_chain_limit(base_dir: &Path, components: &[&str], limit_file: &str) -> Option<u64> {
-    let mut min_limit: Option<u64> = None;
-    for depth in (0..=components.len()).rev() {
-        let mut dir = base_dir.to_path_buf();
-        for &part in &components[..depth] {
-            dir.push(part);
-        }
-        if let Some(limit) =
-            read_bounded_sys_text(&dir.join(limit_file), 128).and_then(|s| parse_cgroup_limit(&s))
-        {
-            min_limit = Some(min_limit.map_or(limit, |cur| cur.min(limit)));
-        }
-    }
-    min_limit
-}
-
-/// Linux cgroup mount filesystem kind discovered from `/proc/self/mountinfo`.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CgroupMountKind {
-    /// Unified cgroup v2 (`cgroup2`) hierarchy reading `memory.max`.
-    V2,
-    /// Legacy cgroup v1 (`cgroup`) hierarchy with the `memory` controller reading
-    /// `memory.limit_in_bytes`.
-    V1Memory,
-}
-
-/// Parsed Linux cgroup mount entry extracted from `/proc/self/mountinfo`.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CgroupMount {
-    /// Cgroup filesystem version and controller kind.
-    pub(crate) kind: CgroupMountKind,
-    /// Root path within the cgroup hierarchy mounted at `mount_point` (field 4, unescaped).
-    pub(crate) mount_root: String,
-    /// Filesystem path where the cgroup hierarchy root is mounted (field 5, unescaped).
-    pub(crate) mount_point: String,
-}
-
-/// Unescapes Linux `/proc/self/mountinfo` 3-digit octal escape sequences (such as `\040`, `\011`,
-/// `\012`, and `\134`) into a UTF-8 string.
-///
-/// Accepts a raw whitespace-delimited mountinfo field `raw`. Decodes valid `\ooo` octal byte
-/// sequences (`0o001..=0o377`) while leaving incomplete or out-of-range backslash sequences
-/// intact. Returns `Some(String)` on valid UTF-8 free of NUL bytes, or `None` if decoding yields
-/// a NUL byte or invalid UTF-8. Performs no I/O and cannot panic.
-#[cfg(any(target_os = "linux", test))]
-fn unescape_mountinfo_field(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && (b'0'..=b'7').contains(&bytes[i + 1])
-            && (b'0'..=b'7').contains(&bytes[i + 2])
-            && (b'0'..=b'7').contains(&bytes[i + 3])
-        {
-            let val = u16::from(bytes[i + 1] - b'0') * 64
-                + u16::from(bytes[i + 2] - b'0') * 8
-                + u16::from(bytes[i + 3] - b'0');
-            if let Ok(byte) = u8::try_from(val) {
-                if byte == 0 {
-                    return None;
-                }
-                out.push(byte);
-                i += 4;
-                continue;
-            }
-        }
-        if bytes[i] == 0 {
-            return None;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-
-    String::from_utf8(out).ok()
-}
-
-/// Parses Linux cgroup v2 (`cgroup2`) and cgroup v1 `memory` controller mounts from
-/// `/proc/self/mountinfo` text.
-///
-/// Accepts raw `/proc/self/mountinfo` contents `mountinfo`. Splits each line on the `" - "`
-/// separator, extracts unescaped `mount_root` (left field `[3]`), `mount_point` (left field `[4]`),
-/// `fs_type` (right field `[0]`), and `super_options` (right field `[2]`), and retains entries
-/// whose `fs_type` is `"cgroup2"` or `"cgroup"` with `"memory"` in its comma-separated super
-/// options. Rejects malformed lines, non-absolute or parent-traversing mount points, invalid
-/// `mount_root` paths, and caps collected entries at [`MAX_CGROUP_MOUNTS`]. Returns
-/// `Vec<CgroupMount>`. Performs no I/O and cannot panic.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_cgroup_mounts_from_mountinfo(mountinfo: &str) -> Vec<CgroupMount> {
-    use std::path::Component;
-
-    let mut mounts = Vec::new();
-    for line in mountinfo.lines() {
-        if mounts.len() >= MAX_CGROUP_MOUNTS {
-            break;
-        }
-        let Some((left, right)) = line.split_once(" - ") else {
-            continue;
-        };
-
-        let mut left_fields = left.split_ascii_whitespace();
-        let Some(raw_mount_root) = left_fields.nth(3) else {
-            continue;
-        };
-        let Some(raw_mount_point) = left_fields.next() else {
-            continue;
-        };
-
-        let mut right_fields = right.split_ascii_whitespace();
-        let Some(fs_type) = right_fields.next() else {
-            continue;
-        };
-        let _mount_source = right_fields.next();
-        let super_options = right_fields.next();
-
-        let kind = if fs_type == "cgroup2" {
-            CgroupMountKind::V2
-        } else if fs_type == "cgroup"
-            && super_options.is_some_and(|opts| opts.split(',').any(|opt| opt == "memory"))
-        {
-            CgroupMountKind::V1Memory
-        } else {
-            continue;
-        };
-
-        let Some(mount_root) = unescape_mountinfo_field(raw_mount_root) else {
-            continue;
-        };
-        if parse_cgroup_rel_components(&mount_root).is_none() {
-            continue;
-        }
-
-        let Some(mount_point) = unescape_mountinfo_field(raw_mount_point) else {
-            continue;
-        };
-        let mount_path = Path::new(&mount_point);
-        if mount_point.is_empty()
-            || (!mount_point.starts_with('/') && !mount_path.is_absolute())
-            || mount_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            continue;
-        }
-
-        mounts.push(CgroupMount {
-            kind,
-            mount_root,
-            mount_point,
-        });
-    }
-
-    mounts
-}
-
-/// Resolves the tightest active Linux cgroup v2 or v1 memory limit using `/proc/self/mountinfo`
-/// mount discovery with fallback to `fallback_cgroup_root`.
-///
-/// Accepts `fallback_cgroup_root` (typically `/sys/fs/cgroup`), optional raw `/proc/self/cgroup`
-/// text `proc_self_cgroup`, and optional raw `/proc/self/mountinfo` text `proc_self_mountinfo`.
-/// Extracts the process's validated cgroup v2 (`0::/<path>`) and cgroup v1 `memory` controller
-/// paths. When `proc_self_mountinfo` yields matching cgroup mounts, adjusts each process cgroup
-/// path relative to the mount's `mount_root` on a strict path-component boundary (skipping mounts
-/// whose `mount_root` is not an ancestor of the process cgroup path) and walks upward from leaf to
-/// `mount_point`, returning the minimum finite positive limit across all matched mounts. When
-/// `proc_self_mountinfo` is `None` or yields zero cgroup mounts, falls back to walking
-/// `fallback_cgroup_root` (`memory.max`) and `fallback_cgroup_root/memory`
-/// (`memory.limit_in_bytes`). Returns `None` if no finite cap applies; never propagates I/O errors.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn resolve_linux_cgroup_memory_limit_with_mountinfo(
-    fallback_cgroup_root: &Path,
-    proc_self_cgroup: Option<&str>,
-    proc_self_mountinfo: Option<&str>,
-) -> Option<u64> {
-    let mut v2_components: Option<Vec<&str>> = None;
-    let mut v1_mem_components: Option<Vec<&str>> = None;
-
-    if let Some(text) = proc_self_cgroup {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut fields = trimmed.splitn(3, ':');
-            let Some(hierarchy_id) = fields.next() else {
-                continue;
-            };
-            let Some(controllers) = fields.next() else {
-                continue;
-            };
-            let Some(raw_path) = fields.next() else {
-                continue;
-            };
-
-            if hierarchy_id == "0" && controllers.is_empty() {
-                if v2_components.is_none()
-                    && let Some(parts) = parse_cgroup_rel_components(raw_path)
-                {
-                    v2_components = Some(parts);
-                }
-            } else if controllers.split(',').any(|c| c == "memory")
-                && v1_mem_components.is_none()
-                && let Some(parts) = parse_cgroup_rel_components(raw_path)
-            {
-                v1_mem_components = Some(parts);
-            }
-        }
-    }
-
-    let v2_parts = v2_components.as_deref().unwrap_or(&[]);
-    let v1_parts = v1_mem_components.as_deref().unwrap_or(&[]);
-
-    if let Some(mountinfo) = proc_self_mountinfo {
-        let mounts = parse_cgroup_mounts_from_mountinfo(mountinfo);
-        if !mounts.is_empty() {
-            let mut min_limit: Option<u64> = None;
-            for mount in &mounts {
-                let Some(root_parts) = parse_cgroup_rel_components(&mount.mount_root) else {
-                    continue;
-                };
-                let (proc_parts, limit_file) = match mount.kind {
-                    CgroupMountKind::V2 => (v2_parts, "memory.max"),
-                    CgroupMountKind::V1Memory => (v1_parts, "memory.limit_in_bytes"),
-                };
-                let Some(rel_parts) = proc_parts.strip_prefix(root_parts.as_slice()) else {
-                    continue;
-                };
-                if let Some(limit) =
-                    min_cgroup_chain_limit(Path::new(&mount.mount_point), rel_parts, limit_file)
-                {
-                    min_limit = Some(min_limit.map_or(limit, |cur| cur.min(limit)));
-                }
-            }
-            return min_limit;
-        }
-    }
-
-    let v2_limit = min_cgroup_chain_limit(fallback_cgroup_root, v2_parts, "memory.max");
-    let v1_limit = min_cgroup_chain_limit(
-        &fallback_cgroup_root.join("memory"),
-        v1_parts,
-        "memory.limit_in_bytes",
-    );
-
-    match (v2_limit, v1_limit) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
-}
-
 /// Resolves the tightest active Linux cgroup v2 or v1 memory limit using a fixed `cgroup_root`.
 ///
 /// Accepts `cgroup_root` (typically `/sys/fs/cgroup`) and optional raw `/proc/self/cgroup` text
@@ -1459,34 +1522,6 @@ pub(crate) fn resolve_linux_cgroup_memory_limit(
     resolve_linux_cgroup_memory_limit_with_mountinfo(cgroup_root, proc_self_cgroup, None)
 }
 
-/// Parses a `0x`-prefixed hexadecimal `u16` PCI vendor or device identifier from sysfs text.
-///
-/// Accepts raw sysfs string `text`. Returns `Some(u16)` on valid hex, or `None` otherwise.
-/// Performs no I/O and cannot fail.
-#[cfg(target_os = "linux")]
-fn parse_hex_u16(text: &str) -> Option<u16> {
-    let trimmed = text.trim();
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    u16::from_str_radix(hex, 16).ok()
-}
-
-/// Parses a `0x`-prefixed hexadecimal `u32` PCI class code from sysfs text.
-///
-/// Accepts raw sysfs string `text`. Returns `Some(u32)` on valid hex, or `None` otherwise.
-/// Performs no I/O and cannot fail.
-#[cfg(target_os = "linux")]
-fn parse_hex_u32(text: &str) -> Option<u32> {
-    let trimmed = text.trim();
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    u32::from_str_radix(hex, 16).ok()
-}
-
 /// Populates Linux `/proc/meminfo`, cgroup limits, DMI, sysfs PCI/DRM devices, and optional `nvidia-smi`.
 ///
 /// Accepts mutable `snapshot`. Skips `nvidia-smi` automatically when the Linux UMA allowlist
@@ -1494,28 +1529,32 @@ fn parse_hex_u32(text: &str) -> Option<u32> {
 /// reap on `nvidia-smi`. Never panics or propagates probe errors.
 #[cfg(target_os = "linux")]
 fn collect_linux_telemetry(snapshot: &mut ProbeSnapshot) {
-    if let Some(meminfo) = read_bounded_sys_text(Path::new("/proc/meminfo"), 64 * 1024) {
+    use crate::hardware::linux::gpu::{parse_hex_u16, parse_hex_u32};
+    use crate::hardware::linux::read_bounded_text;
+
+    if let Ok(meminfo) = read_bounded_text(Path::new("/proc/meminfo"), 64 * 1024) {
         let (total, avail) = parse_proc_meminfo(&meminfo);
         snapshot.total_ram_bytes = total;
         snapshot.available_ram_bytes = avail;
     }
 
     let proc_self_cgroup =
-        read_bounded_sys_text(Path::new("/proc/self/cgroup"), PROC_SELF_CGROUP_MAX_BYTES);
-    let proc_self_mountinfo = read_bounded_sys_text(
+        read_bounded_text(Path::new("/proc/self/cgroup"), PROC_SELF_CGROUP_MAX_BYTES).ok();
+    let proc_self_mountinfo = read_bounded_text(
         Path::new("/proc/self/mountinfo"),
         PROC_SELF_MOUNTINFO_MAX_BYTES,
-    );
+    )
+    .ok();
     snapshot.cgroup_mem_limit_bytes = resolve_linux_cgroup_memory_limit_with_mountinfo(
         Path::new("/sys/fs/cgroup"),
         proc_self_cgroup.as_deref(),
         proc_self_mountinfo.as_deref(),
     );
 
-    snapshot.dmi_product_name =
-        read_bounded_sys_text(Path::new("/sys/class/dmi/id/product_name"), 256)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    snapshot.dmi_product_name = read_bounded_text(Path::new("/sys/class/dmi/id/product_name"), 256)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut seen_pci_slots = BTreeSet::new();
 
@@ -1530,13 +1569,15 @@ fn collect_linux_telemetry(snapshot: &mut ProbeSnapshot) {
                 continue;
             }
             let dev_dir = entry.path().join("device");
-            let Some(vendor) =
-                read_bounded_sys_text(&dev_dir.join("vendor"), 32).and_then(|s| parse_hex_u16(&s))
+            let Some(vendor) = read_bounded_text(&dev_dir.join("vendor"), 32)
+                .ok()
+                .and_then(|s| parse_hex_u16(&s))
             else {
                 continue;
             };
-            let Some(device) =
-                read_bounded_sys_text(&dev_dir.join("device"), 32).and_then(|s| parse_hex_u16(&s))
+            let Some(device) = read_bounded_text(&dev_dir.join("device"), 32)
+                .ok()
+                .and_then(|s| parse_hex_u16(&s))
             else {
                 continue;
             };
@@ -1552,7 +1593,8 @@ fn collect_linux_telemetry(snapshot: &mut ProbeSnapshot) {
 
             if vendor == PCI_VENDOR_AMD
                 && let Some(vram_bytes) =
-                    read_bounded_sys_text(&dev_dir.join("mem_info_vram_total"), 64)
+                    read_bounded_text(&dev_dir.join("mem_info_vram_total"), 64)
+                        .ok()
                         .and_then(|s| s.trim().parse::<u64>().ok())
             {
                 snapshot.amd_vram_bytes.push((slot, vram_bytes));
@@ -1564,21 +1606,24 @@ fn collect_linux_telemetry(snapshot: &mut ProbeSnapshot) {
     if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
         for entry in entries.take(MAX_SYSFS_DEVICES).flatten() {
             let dev_dir = entry.path();
-            let Some(class_code) =
-                read_bounded_sys_text(&dev_dir.join("class"), 32).and_then(|s| parse_hex_u32(&s))
+            let Some(class_code) = read_bounded_text(&dev_dir.join("class"), 32)
+                .ok()
+                .and_then(|s| parse_hex_u32(&s))
             else {
                 continue;
             };
             if (class_code >> 16) != 0x03 {
                 continue;
             }
-            let Some(vendor) =
-                read_bounded_sys_text(&dev_dir.join("vendor"), 32).and_then(|s| parse_hex_u16(&s))
+            let Some(vendor) = read_bounded_text(&dev_dir.join("vendor"), 32)
+                .ok()
+                .and_then(|s| parse_hex_u16(&s))
             else {
                 continue;
             };
-            let Some(device) =
-                read_bounded_sys_text(&dev_dir.join("device"), 32).and_then(|s| parse_hex_u16(&s))
+            let Some(device) = read_bounded_text(&dev_dir.join("device"), 32)
+                .ok()
+                .and_then(|s| parse_hex_u16(&s))
             else {
                 continue;
             };
@@ -1966,6 +2011,7 @@ fn collect_macos_telemetry(snapshot: &mut ProbeSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::linux::{MAX_CGROUP_PATH_DEPTH, parse_cgroup_rel_components};
 
     /// Verifies Linux Grace-Blackwell GB10/GX10 is classified as a single Unified pool without double-counting.
     ///
@@ -2777,5 +2823,394 @@ done"#;
                 panic!("Windows RTX 4090 host must classify as Discrete")
             }
         }
+    }
+
+    /// Verifies `SI-V-05`: `profile(&facts)` converts GB10, Apple Silicon exact Metal, multi-GPU PCIe, mobile withholding, and unknown-RAM rejection, and round-trips through `parse_hardware_profiles_json`.
+    ///
+    /// Accepts no arguments. Returns `()` after validating all profile bridge invariants and JSON
+    /// registry round-trips. Panics on assertion mismatch.
+    #[test]
+    fn si_v05_profile_bridge_roundtrips_gb10_metal_discrete_and_rejects_unknown_ram() {
+        use crate::hardware::classify::compute_pcie_link;
+        use crate::hardware::facts::{
+            DiskMountFact, GpuDeviceFact, MemoryPoolFact, PoolId, Provenance, RdmaPortFact,
+            Reading, Reason,
+        };
+        use crate::hardware::macos::{
+            MacosMetalInput, MacosSysctlInput, build_macos_facts_from_inputs,
+        };
+        use glassbox_calc::parse_hardware_profiles_json;
+
+        let prov = Provenance::observed("test:fixture", 1_700_000_000_000);
+
+        // 1. GB10 unified host with 200GbE active RoCE RDMA + compute capability 12.1 + low live avail RAM
+        let mut gb10_facts = Facts::empty(
+            1_700_000_000_000,
+            "linux",
+            "aarch64",
+            Reason::NotPresent,
+            &prov,
+        );
+        gb10_facts.host.hostname = Reading::available("glytchbot-1".to_string(), prov.clone());
+        gb10_facts.host.dmi_product_name =
+            Reading::available("DGX Spark GX10".to_string(), prov.clone());
+        gb10_facts.memory.os_visible_total_bytes = Reading::available(128 * GIB, prov.clone());
+        gb10_facts.memory.effective_total_bytes = Reading::available(128 * GIB, prov.clone());
+        // Low live available RAM (12 GiB) MUST NOT be substituted into static profile totals!
+        gb10_facts.memory.available_bytes = Reading::available(12 * GIB, prov.clone());
+        gb10_facts.pools.push(MemoryPoolFact {
+            pool_id: PoolId("unified".to_string()),
+            kind: PoolKindFact::Unified,
+            installed_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            os_visible_total_bytes: Reading::available(128 * GIB, prov.clone()),
+            effective_limit_bytes: Reading::available(128 * GIB, prov.clone()),
+            available_bytes: Reading::available(12 * GIB, prov.clone()),
+            used_bytes: Reading::available(116 * GIB, prov.clone()),
+            metal_recommended_max_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),
+            gtt_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            carveout_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            modeled_working_set_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+        });
+        gb10_facts.gpus.push(GpuDeviceFact {
+            entity_id: "gpu:0".to_string(),
+            dedup_key: "0:01:00.0".to_string(),
+            pci_slot: Some("0:01:00.0".to_string()),
+            vendor_id: Some(0x10de),
+            device_id: Some(0x2e12),
+            vendor_name: "NVIDIA".to_string(),
+            name: Reading::available("NVIDIA GB10".to_string(), prov.clone()),
+            class: GpuClass::Unified,
+            pool_id: PoolId("unified".to_string()),
+            driver: Reading::available("nvidia".to_string(), prov.clone()),
+            runtime_status: Reading::available("active".to_string(), prov.clone()),
+            sleeping: false,
+            pci_sleeping: false,
+            vram_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            vram_used_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            vram_free_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            gtt_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            metal_recommended_max_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),
+            compute_capability: Reading::available("12.1".to_string(), prov.clone()),
+            utilization_pct: Reading::available(0.0, prov.clone()),
+            clock_mhz: Reading::available(1500.0, prov.clone()),
+            mem_clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            temp_c: Reading::available(40.0, prov.clone()),
+            fan_rpm: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            power_w: Reading::available(25.0, prov.clone()),
+            pcie_link: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            is_mobile: false,
+        });
+        gb10_facts.rdma_ports.push(RdmaPortFact {
+            entity_id: "rdma:rocep1s0f0:1".to_string(),
+            device: "rocep1s0f0".to_string(),
+            port: 1,
+            state: "ACTIVE".to_string(),
+            active: true,
+            link_layer: "Ethernet".to_string(),
+            rate_gbps: Reading::available(200.0, prov.clone()),
+        });
+        gb10_facts.disks.push(DiskMountFact {
+            entity_id: "disk:0".to_string(),
+            mount_point: "/".to_string(),
+            device: "/dev/nvme0n1p2".to_string(),
+            fs_type: "ext4".to_string(),
+            total_bytes: Reading::available(4000 * GIB, prov.clone()),
+            available_bytes: Reading::available(1800 * GIB, prov.clone()),
+            used_bytes: Reading::available(2200 * GIB, prov.clone()),
+            read_bytes_total: Reading::available(0, prov.clone()),
+            write_bytes_total: Reading::available(0, prov.clone()),
+            read_bytes_per_sec: Reading::unavailable(Reason::InsufficientSamples, prov.clone()),
+            write_bytes_per_sec: Reading::unavailable(Reason::InsufficientSamples, prov.clone()),
+        });
+
+        let gb10_profile = profile(&gb10_facts).expect("GB10 facts must yield valid profile");
+        assert_eq!(gb10_profile.profile_id, "glytchbot-1");
+        assert_eq!(gb10_profile.interconnect_bw_gb_s, Some(25.0));
+        assert_eq!(gb10_profile.free_disk_bytes, Some(1800 * GIB));
+        assert!(
+            gb10_profile
+                .notes
+                .iter()
+                .any(|n| n == "rank.0.compute_capability=12.1")
+        );
+        assert!(
+            gb10_profile
+                .notes
+                .iter()
+                .any(|n| n.contains("link ceiling"))
+        );
+        match gb10_profile.memory_topology {
+            MemoryTopology::Unified {
+                total_bytes,
+                gpu_working_set_bytes,
+                ..
+            } => {
+                assert_eq!(total_bytes, 128 * GIB);
+                assert!((119 * GIB..=122 * GIB).contains(&gpu_working_set_bytes));
+            }
+            MemoryTopology::Discrete { .. } => panic!("GB10 profile must be Unified"),
+        }
+
+        // Round-trip through glassbox_calc::parse_hardware_profiles_json!
+        let registry_json = serde_json::to_string(&HardwareProfileRegistry {
+            schema_version: REGISTRY_SCHEMA_VERSION,
+            profiles: vec![gb10_profile.clone()],
+        })
+        .expect("serialize registry");
+        let parsed_reg =
+            parse_hardware_profiles_json(&registry_json).expect("registry must round-trip cleanly");
+        assert_eq!(parsed_reg.profiles.len(), 1);
+        assert_eq!(parsed_reg.profiles[0].profile_id, "glytchbot-1");
+
+        // 2. Apple Silicon exact Metal recommendedMaxWorkingSetSize (36 GiB on 48 GiB M4 Pro)
+        let mac_facts = build_macos_facts_from_inputs(
+            &MacosSysctlInput {
+                hostname: Some("psychedervish".to_string()),
+                arch: "aarch64".to_string(),
+                cpu_brand: Some("Apple M4 Pro".to_string()),
+                memsize_bytes: Some(48 * GIB),
+                available_ram_bytes: Some(10 * GIB),
+                ..MacosSysctlInput::default()
+            },
+            Some(&MacosMetalInput {
+                device_name: Some("Apple M4 Pro".to_string()),
+                registry_id: Some(42),
+                has_unified_memory: true,
+                recommended_max_working_set_bytes: Some(36 * GIB),
+                current_allocated_bytes: Some(2 * GIB),
+            }),
+            None,
+            &[],
+            Vec::new(),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        let mac_profile = profile(&mac_facts).expect("macOS Metal profile must succeed");
+        match mac_profile.memory_topology {
+            MemoryTopology::Unified {
+                total_bytes,
+                gpu_working_set_bytes,
+                peak_bw_gb_s,
+                ..
+            } => {
+                assert_eq!(total_bytes, 48 * GIB);
+                assert_eq!(gpu_working_set_bytes, 36 * GIB);
+                assert_eq!(peak_bw_gb_s, Some(273.0));
+            }
+            MemoryTopology::Discrete { .. } => panic!("Apple Silicon must be Unified"),
+        }
+        assert!(
+            mac_profile
+                .notes
+                .iter()
+                .any(|n| n.contains("recommendedMaxWorkingSetSize"))
+        );
+
+        // 3. Multi-GPU discrete with complete vs incomplete PCIe links + mobile withholding
+        let mut discrete_facts = Facts::empty(
+            1_700_000_000_000,
+            "linux",
+            "x86_64",
+            Reason::NotPresent,
+            &prov,
+        );
+        discrete_facts.host.hostname = Reading::available("dual-rig".to_string(), prov.clone());
+        discrete_facts.memory.effective_total_bytes = Reading::available(64 * GIB, prov.clone());
+        let link_g4_x16 = compute_pcie_link(Some(4), Some(4), Some(16), Some(16), None, None);
+        let link_g4_x8 = compute_pcie_link(Some(4), Some(4), Some(8), Some(16), None, None);
+        let make_gpu = |idx: usize, name: &str, link: Reading<_>, mobile: bool| GpuDeviceFact {
+            entity_id: format!("gpu:{idx}"),
+            dedup_key: format!("0:0{}:00.0", idx + 1),
+            pci_slot: Some(format!("0:0{}:00.0", idx + 1)),
+            vendor_id: Some(0x10de),
+            device_id: Some(0x2684),
+            vendor_name: "NVIDIA".to_string(),
+            name: Reading::available(name.to_string(), prov.clone()),
+            class: GpuClass::Discrete,
+            pool_id: PoolId(format!("gpu:{idx}")),
+            driver: Reading::available("nvidia".to_string(), prov.clone()),
+            runtime_status: Reading::available("active".to_string(), prov.clone()),
+            sleeping: false,
+            pci_sleeping: false,
+            vram_total_bytes: Reading::available(24 * GIB, prov.clone()),
+            vram_used_bytes: Reading::available(20 * GIB, prov.clone()),
+            vram_free_bytes: Reading::available(4 * GIB, prov.clone()),
+            gtt_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            metal_recommended_max_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),
+            compute_capability: Reading::available("8.9".to_string(), prov.clone()),
+            utilization_pct: Reading::available(0.0, prov.clone()),
+            clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            mem_clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            temp_c: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            fan_rpm: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            power_w: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            pcie_link: link,
+            is_mobile: mobile,
+        };
+
+        discrete_facts.gpus = vec![
+            make_gpu(
+                0,
+                "NVIDIA GeForce RTX 4090",
+                Reading::available(link_g4_x16.clone(), prov.clone()),
+                false,
+            ),
+            make_gpu(
+                1,
+                "NVIDIA GeForce RTX 4090",
+                Reading::available(link_g4_x8.clone(), prov.clone()),
+                false,
+            ),
+        ];
+        let complete_profile = profile(&discrete_facts).expect("complete discrete profile valid");
+        match complete_profile.memory_topology {
+            MemoryTopology::Discrete { pcie_bw_gb_s, .. } => {
+                let bw = pcie_bw_gb_s.expect("slowest complete PCIe link expected");
+                assert!((bw - link_g4_x8.bandwidth_gb_s.expect("x8 bw")).abs() < 1e-6);
+            }
+            MemoryTopology::Unified { .. } => panic!("expected Discrete"),
+        }
+
+        // Remove PCIe link from rank 1 -> pcie_bw_gb_s must become None!
+        discrete_facts.gpus[1].pcie_link = Reading::unavailable(Reason::NotPresent, prov.clone());
+        let incomplete_profile =
+            profile(&discrete_facts).expect("incomplete PCIe discrete profile valid");
+        match incomplete_profile.memory_topology {
+            MemoryTopology::Discrete { pcie_bw_gb_s, .. } => {
+                assert_eq!(pcie_bw_gb_s, None);
+            }
+            MemoryTopology::Unified { .. } => panic!("expected Discrete"),
+        }
+
+        // Mobile RTX 4090 Laptop GPU must withhold desktop-only FP8 quant catalog assumptions!
+        discrete_facts.gpus = vec![make_gpu(
+            0,
+            "NVIDIA GeForce RTX 4090 Laptop GPU",
+            Reading::available(link_g4_x16, prov.clone()),
+            true,
+        )];
+        let mobile_profile = profile(&discrete_facts).expect("mobile GPU profile valid");
+        assert!(mobile_profile.supported_hw_quants.is_empty());
+        assert_eq!(mobile_profile.compute_ceilings, ComputeCeilings::default());
+
+        // 4. Unknown total RAM must return Err(ProfileError), never fabricate 0-byte profile!
+        let empty_facts = Facts::empty(
+            1_700_000_000_000,
+            "linux",
+            "x86_64",
+            Reason::NotPresent,
+            &prov,
+        );
+        let err = profile(&empty_facts).expect_err("unknown RAM must return Err(ProfileError)");
+        assert_eq!(err.code, "unknown_total_memory");
+    }
+
+    /// Verifies `profile()` aligns `rank.N.compute_capability` with filtered discrete `GpuRank::rank_index` on mixed iGPU + dGPU hosts.
+    ///
+    /// Accepts no arguments. Constructs a host with an integrated GPU at `facts.gpus[0]` and a
+    /// discrete NVIDIA RTX 4090 (`compute_capability="8.9"`) at `facts.gpus[1]`, then asserts
+    /// `gpu_ranks[0].rank_index == 0`, `notes` contains `rank.0.compute_capability=8.9`, and
+    /// `rank.1.compute_capability` is absent. Panics on assertion mismatch.
+    #[test]
+    fn profile_aligns_compute_capability_note_with_filtered_discrete_rank_index() {
+        use crate::hardware::facts::{
+            GpuClass, GpuDeviceFact, PoolId, Provenance, Reading, Reason,
+        };
+
+        let prov = Provenance::observed("test", 1_700_000_000_000);
+        let mut facts = Facts::empty(
+            1_700_000_000_000,
+            "linux",
+            "x86_64",
+            Reason::NotPresent,
+            &prov,
+        );
+        facts.host.hostname = Reading::available("mixed-igpu-dgpu".to_string(), prov.clone());
+        facts.memory.effective_total_bytes = Reading::available(64 * GIB, prov.clone());
+
+        let igpu = GpuDeviceFact {
+            entity_id: "gpu:0".to_string(),
+            dedup_key: "0:00:02.0".to_string(),
+            pci_slot: Some("0:00:02.0".to_string()),
+            vendor_id: Some(0x8086),
+            device_id: Some(0x9a49),
+            vendor_name: "Intel".to_string(),
+            name: Reading::available("Intel Iris Xe Graphics".to_string(), prov.clone()),
+            class: GpuClass::Integrated,
+            pool_id: PoolId("host_ram".to_string()),
+            driver: Reading::available("i915".to_string(), prov.clone()),
+            runtime_status: Reading::available("active".to_string(), prov.clone()),
+            sleeping: false,
+            pci_sleeping: false,
+            vram_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            vram_used_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            vram_free_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            gtt_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            metal_recommended_max_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),
+            compute_capability: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            utilization_pct: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            mem_clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            temp_c: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            fan_rpm: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            power_w: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            pcie_link: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            is_mobile: false,
+        };
+        let dgpu = GpuDeviceFact {
+            entity_id: "gpu:1".to_string(),
+            dedup_key: "0:01:00.0".to_string(),
+            pci_slot: Some("0:01:00.0".to_string()),
+            vendor_id: Some(0x10de),
+            device_id: Some(0x2684),
+            vendor_name: "NVIDIA".to_string(),
+            name: Reading::available("NVIDIA GeForce RTX 4090".to_string(), prov.clone()),
+            class: GpuClass::Discrete,
+            pool_id: PoolId("gpu:0".to_string()),
+            driver: Reading::available("nvidia".to_string(), prov.clone()),
+            runtime_status: Reading::available("active".to_string(), prov.clone()),
+            sleeping: false,
+            pci_sleeping: false,
+            vram_total_bytes: Reading::available(24 * GIB, prov.clone()),
+            vram_used_bytes: Reading::available(2 * GIB, prov.clone()),
+            vram_free_bytes: Reading::available(22 * GIB, prov.clone()),
+            gtt_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            metal_recommended_max_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),
+            compute_capability: Reading::available("8.9".to_string(), prov.clone()),
+            utilization_pct: Reading::available(0.0, prov.clone()),
+            clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            mem_clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            temp_c: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            fan_rpm: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            power_w: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            pcie_link: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            is_mobile: false,
+        };
+        facts.gpus = vec![igpu, dgpu];
+
+        let built = profile(&facts).expect("mixed iGPU + dGPU profile must succeed");
+        match &built.memory_topology {
+            MemoryTopology::Discrete { gpu_ranks, .. } => {
+                assert_eq!(gpu_ranks.len(), 1);
+                assert_eq!(gpu_ranks[0].rank_index, 0);
+            }
+            MemoryTopology::Unified { .. } => panic!("mixed iGPU + dGPU must classify as Discrete"),
+        }
+        assert!(
+            built
+                .notes
+                .iter()
+                .any(|n| n == "rank.0.compute_capability=8.9"),
+            "expected rank.0.compute_capability=8.9 in notes: {:?}",
+            built.notes
+        );
+        assert!(
+            !built
+                .notes
+                .iter()
+                .any(|n| n.starts_with("rank.1.compute_capability=")),
+            "must not emit rank.1 note for a 1-rank discrete topology: {:?}",
+            built.notes
+        );
     }
 }

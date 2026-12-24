@@ -2,11 +2,18 @@
 //! File: calc/hf.rs.
 //! Responsibility: Resolve Hugging Face repository metadata, config, README frontmatter, and bounded GGUF headers under a strict 4 MiB security-hardened budget.
 
+#[cfg(test)]
+use crate::calc::net_policy::filter_policy_validated_addrs;
+pub use crate::calc::net_policy::is_public_ip;
+use crate::calc::net_policy::{
+    BlockedDestinationIpError, DnsLookupFailedError, PolicyValidatingResolver,
+};
 use glassbox_calc::RawFileEntry;
 use glassbox_calc::variants::select_primary_gguf_shard_one;
 use glassbox_inspect::models::{GgufGeometryRead, GgufReadMode, GgufScanCoverage};
 use reqwest::StatusCode;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+#[cfg(test)]
+use reqwest::dns::{Name, Resolve};
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap,
     HeaderValue, LOCATION, RANGE, USER_AGENT,
@@ -16,7 +23,9 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visi
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -524,71 +533,6 @@ fn is_valid_hf_segment(seg: &str) -> bool {
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Reports whether an [`IpAddr`] is globally routable (rejecting loopback, private, link-local, CGNAT, and ULA).
-///
-/// Accepts `ip: IpAddr`. Unwraps IPv4-mapped IPv6 addresses before checking IPv4 ranges.
-/// Returns `true` strictly for public routable addresses, `false` otherwise. Performs no I/O and cannot fail.
-pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-/// Checks whether an IPv4 address is globally routable.
-///
-/// Accepts `v4: Ipv4Addr`. Rejects loopback, RFC1918 private, link-local, CGNAT (`100.64.0.0/10`),
-/// unspecified/this-network (`0.0.0.0/8`), broadcast, multicast, documentation, benchmarking,
-/// IETF protocol assignments, and reserved (`240.0.0.0/4`) ranges. Returns `bool`. Cannot fail.
-fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    let oct = v4.octets();
-    let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
-    let is_this_network = oct[0] == 0;
-    let is_benchmark = oct[0] == 198 && (oct[1] & 0xfe) == 18;
-    let is_ietf_protocol = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
-    let is_reserved = oct[0] >= 240;
-
-    !(v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_documentation()
-        || is_cgnat
-        || is_this_network
-        || is_benchmark
-        || is_ietf_protocol
-        || is_reserved)
-}
-
-/// Checks whether an IPv6 address is globally routable.
-///
-/// Accepts `v6: Ipv6Addr`. Unwraps IPv4-mapped addresses, and rejects loopback, unspecified,
-/// multicast, ULA (`fc00::/7`), link-local (`fe80::/10`), deprecated site-local (`fec0::/10`),
-/// documentation (`2001:db8::/32`), and NAT64 well-known prefix (`64:ff9b::/96`). Returns `bool`.
-/// Cannot fail.
-fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    let segs = v6.segments();
-    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
-
-    !(v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || is_ula
-        || is_link_local
-        || is_site_local
-        || is_documentation
-        || is_nat64_well_known)
 }
 
 /// Fetches bounded model metadata from Hugging Face using one shared byte budget and strict transport security.
@@ -1100,95 +1044,6 @@ async fn fetch_gguf_header_prefix(
     })?;
 
     Ok(retry_read)
-}
-
-/// Marker error returned by [`PolicyValidatingResolver`] when any resolved IP violates egress policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlockedDestinationIpError;
-
-impl fmt::Display for BlockedDestinationIpError {
-    /// Formats the content-free marker message for a blocked destination IP error.
-    ///
-    /// Accepts `&self` and formatter `f`. Returns `fmt::Result`. Fails only on formatter I/O error.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("blocked non-public destination IP address")
-    }
-}
-
-impl std::error::Error for BlockedDestinationIpError {}
-
-/// Marker error returned by [`PolicyValidatingResolver`] when hostname lookup fails or returns zero addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DnsLookupFailedError;
-
-impl fmt::Display for DnsLookupFailedError {
-    /// Formats the content-free marker message for a DNS lookup failure.
-    ///
-    /// Accepts `&self` and formatter `f`. Returns `fmt::Result`. Fails only on formatter I/O error.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("hostname DNS lookup failed")
-    }
-}
-
-impl std::error::Error for DnsLookupFailedError {}
-
-/// Custom `reqwest` DNS resolver enforcing the public-IP egress policy inside the HTTP connector.
-///
-/// Resolves each hostname once via `tokio::net::lookup_host` and validates every returned
-/// [`SocketAddr`] before handing the validated addresses directly to `hyper`, preventing
-/// pre-flight DNS-rebinding TOCTOU windows.
-#[derive(Debug, Clone, Copy)]
-struct PolicyValidatingResolver {
-    allow_loopback_for_tests: bool,
-}
-
-impl Resolve for PolicyValidatingResolver {
-    /// Resolves `name` once and enforces destination IP policy before `hyper` initiates any TCP connect.
-    ///
-    /// Accepts `name: reqwest::dns::Name`. Returns a pinned future resolving to policy-validated
-    /// [`Addrs`] or failing with [`BlockedDestinationIpError`] (when any resolved IP is non-public
-    /// and not permitted by `allow_loopback_for_tests`) or [`DnsLookupFailedError`].
-    fn resolve(&self, name: Name) -> Resolving {
-        let allow_loopback = self.allow_loopback_for_tests;
-        let host = name
-            .as_str()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(DnsLookupFailedError)
-                })?
-                .collect();
-            let validated = filter_policy_validated_addrs(addrs, allow_loopback)?;
-            Ok(Box::new(validated.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// Validates every resolved [`SocketAddr`] against the public-IP (or test-loopback) egress policy.
-///
-/// Accepts `addrs: Vec<SocketAddr>` and `allow_loopback_for_tests: bool`. Rejects empty results
-/// with [`DnsLookupFailedError`] and rejects the entire set with [`BlockedDestinationIpError`] if
-/// any resolved IP is non-public (unless loopback is enabled for test harnesses). Returns the
-/// validated `Vec<SocketAddr>` for direct connector use.
-fn filter_policy_validated_addrs(
-    addrs: Vec<SocketAddr>,
-    allow_loopback_for_tests: bool,
-) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
-    if addrs.is_empty() {
-        return Err(Box::new(DnsLookupFailedError));
-    }
-    for addr in &addrs {
-        let ip = addr.ip();
-        if is_public_ip(ip) || (allow_loopback_for_tests && ip.is_loopback()) {
-            continue;
-        }
-        return Err(Box::new(BlockedDestinationIpError));
-    }
-    Ok(addrs)
 }
 
 /// Maps a [`reqwest::Error`] from `send()` to a content-free [`CalcIoError`], preserving connector IP-policy blocks.
