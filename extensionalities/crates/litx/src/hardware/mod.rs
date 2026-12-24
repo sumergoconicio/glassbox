@@ -24,12 +24,14 @@ pub use linux::{
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Acquisition mode governing whether only passive instant probes or legacy calc behavior applies.
+/// Acquisition mode governing whether only passive instant probes, paired sampled probes, or legacy calc behavior applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum CollectMode {
     /// Passive instant snapshot: zero sleeps, zero subprocesses, zero remote stats, zero GPU wakeups.
     Instant,
+    /// Paired or watched sampling session allowing bounded opt-in probes and raw process retention for delta joins.
+    Sampled,
     /// Legacy calculator probe mode preserving explicit disk probe path targeting.
     LegacyCalc {
         /// Optional filesystem path whose free space should be checked.
@@ -65,12 +67,20 @@ pub struct FamilyMask {
     pub power: bool,
     /// Collect local battery telemetry.
     pub battery: bool,
+    /// Opt-in top-N process inventory (`--top 1..=100`); `None` on plain passive runs.
+    pub top_processes: Option<usize>,
+    /// Opt-in listening TCP and bound unconnected UDP socket walk (`--ports`); `false` on plain runs.
+    pub ports: bool,
+    /// Opt-in read-only local firewall posture without `sudo` (`--firewall`); `false` on plain runs.
+    pub firewall: bool,
+    /// Opt-in public external IP lookup (`--external-ip`); `false` on plain runs.
+    pub external_ip: bool,
 }
 
 impl FamilyMask {
-    /// Returns a [`FamilyMask`] enabling all passive instant hardware families.
+    /// Returns a [`FamilyMask`] enabling all passive instant hardware families with every opt-in probe disabled.
     ///
-    /// Accepts no arguments. Returns a [`FamilyMask`] with every field set to `true`.
+    /// Accepts no arguments. Returns a [`FamilyMask`] with passive families `true` and all opt-in probes off.
     /// Performs no I/O and cannot fail.
     #[allow(dead_code)]
     pub fn all_instant() -> Self {
@@ -87,12 +97,16 @@ impl FamilyMask {
             fan: true,
             power: true,
             battery: true,
+            top_processes: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
         }
     }
 
     /// Returns a [`FamilyMask`] with every hardware family disabled.
     ///
-    /// Accepts no arguments. Returns a [`FamilyMask`] with every field set to `false`.
+    /// Accepts no arguments. Returns a [`FamilyMask`] with every field set to `false`/`None`.
     /// Performs no I/O and cannot fail.
     #[allow(dead_code)]
     pub fn empty() -> Self {
@@ -109,6 +123,10 @@ impl FamilyMask {
             fan: false,
             power: false,
             battery: false,
+            top_processes: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
         }
     }
 }
@@ -117,7 +135,7 @@ impl FamilyMask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct Request {
-    /// Collection mode (`Instant` or `LegacyCalc`).
+    /// Collection mode (`Instant`, `Sampled`, or `LegacyCalc`).
     pub mode: CollectMode,
     /// Capability family mask restricting which OS providers run.
     pub families: FamilyMask,
@@ -134,6 +152,19 @@ impl Request {
     pub fn instant(families: FamilyMask) -> Self {
         Self {
             mode: CollectMode::Instant,
+            families,
+            disk_probe_path: None,
+        }
+    }
+
+    /// Builds an [`CollectMode::Sampled`] request for the specified `families` mask.
+    ///
+    /// Accepts `families: FamilyMask`. Returns a [`Request`] with `mode = CollectMode::Sampled`.
+    /// Performs no I/O and cannot fail.
+    #[allow(dead_code)]
+    pub fn sampled(families: FamilyMask) -> Self {
+        Self {
+            mode: CollectMode::Sampled,
             families,
             disk_probe_path: None,
         }
@@ -191,22 +222,16 @@ pub fn collect(request: &Request, deadline: Instant) -> Facts {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        linux::collect_linux(request, deadline, start, at_unix_ms)
-    }
+    let mut facts = linux::collect_linux(request, deadline, start, at_unix_ms);
 
     #[cfg(target_os = "macos")]
-    {
-        macos::collect_macos(request, deadline, start, at_unix_ms)
-    }
+    let mut facts = macos::collect_macos(request, deadline, start, at_unix_ms);
 
     #[cfg(target_os = "windows")]
-    {
-        windows::collect_windows(request, deadline, start, at_unix_ms)
-    }
+    let mut facts = windows::collect_windows(request, deadline, start, at_unix_ms);
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
+    let mut facts = {
         let prov = Provenance::observed("hardware:unsupported", at_unix_ms);
         let mut facts = Facts::empty(
             at_unix_ms,
@@ -217,7 +242,38 @@ pub fn collect(request: &Request, deadline: Instant) -> Facts {
         );
         facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         facts
+    };
+
+    // Opt-in public external IP lookup runs strictly when `--external-ip` was requested.
+    if request.families.external_ip {
+        let ext_prov = Provenance::observed("net_policy:api.ipify.org", at_unix_ms);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            facts.external_ip = Some(Reading::unavailable(Reason::InstantBudgetSkipped, ext_prov));
+        } else {
+            match crate::calc::net_policy::fetch_external_ip_sync(remaining) {
+                Ok(ip) => {
+                    facts.external_ip = Some(Reading::available(ip, ext_prov));
+                }
+                Err(policy_err) => {
+                    let reason = match policy_err.code {
+                        "timeout" => Reason::SensorTimeout,
+                        "policy_denied" | "response_too_large" | "invalid_response" => {
+                            Reason::InvalidData
+                        }
+                        _ => Reason::NotPresent,
+                    };
+                    facts
+                        .warnings
+                        .push((policy_err.code.to_string(), policy_err.message.to_string()));
+                    facts.external_ip = Some(Reading::unavailable(reason, ext_prov));
+                }
+            }
+        }
+        facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
+
+    facts
 }
 
 #[cfg(test)]

@@ -13,6 +13,21 @@ pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 256;
 /// Maximum supported duration in milliseconds (`365d`).
 const MAX_DURATION_MS: u64 = 365 * 86_400 * 1_000;
 
+/// Minimum accepted `--sample` duration (`100ms`).
+const MIN_SAMPLE_MS: u64 = 100;
+
+/// Maximum accepted `--sample` duration (`60s`).
+const MAX_SAMPLE_MS: u64 = 60_000;
+
+/// Default local watch interval (`5s`).
+pub const DEFAULT_LOCAL_WATCH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default watch retention window (`5m`).
+pub const DEFAULT_WATCH_WINDOW: Duration = Duration::from_secs(300);
+
+/// Default bounded ring arena cap in MiB (`32 MiB`).
+pub const DEFAULT_MAX_RING_MB: usize = 32;
+
 /// Output format selector for `glassbox sysinfo --format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum FormatArg {
@@ -22,12 +37,15 @@ pub enum FormatArg {
     /// Single structured `glassbox.sysinfo/v1` JSON document.
     #[value(name = "json")]
     Json,
+    /// Compact newline-delimited `glassbox.sysinfo/v1` JSON frames (one per round).
+    #[value(name = "jsonl")]
+    Jsonl,
 }
 
-/// CLI arguments for `glassbox sysinfo` (Slice 1A).
+/// CLI arguments for `glassbox sysinfo` (Slices 1A–1B).
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct Args {
-    /// Explicit output format (`text` or `json`).
+    /// Explicit output format (`text`, `json`, or `jsonl`).
     #[arg(long, value_enum)]
     pub format: Option<FormatArg>,
 
@@ -35,13 +53,49 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub json: bool,
 
-    /// Pretty-print a single JSON document (invalid with text output).
+    /// Pretty-print a single JSON document (invalid with text or jsonl output).
     #[arg(long, default_value_t = false)]
     pub pretty: bool,
 
     /// Comma-separated HwRAM selector globs (`hw:<fleet>:<layer>:<noun>:<host>[:<entity>[:<sub_plane>]]`).
     #[arg(long)]
     pub select: Option<String>,
+
+    /// Take one local paired delta sample over `<DUR>` (`100ms..=60s`).
+    #[arg(long)]
+    pub sample: Option<String>,
+
+    /// Opt-in top-N process inventory (`1..=100`, short names only, no cmdline/env).
+    #[arg(long)]
+    pub top: Option<u32>,
+
+    /// Opt-in local listening TCP and bound unconnected UDP socket inventory (capped at 4096).
+    #[arg(long, default_value_t = false)]
+    pub ports: bool,
+
+    /// Opt-in read-only local firewall posture without privilege escalation (`sudo`).
+    #[arg(long, default_value_t = false)]
+    pub firewall: bool,
+
+    /// Opt-in public external IP lookup against `https://api.ipify.org` (2s, 128 bytes max).
+    #[arg(long, default_value_t = false)]
+    pub external_ip: bool,
+
+    /// Stream bounded periodic rounds (`text` or `jsonl`) until `q`, `SIGINT`, or `SIGTERM`.
+    #[arg(long, default_value_t = false)]
+    pub watch: bool,
+
+    /// Watch tick cadence (default `5s` local; warns below `1s`).
+    #[arg(long)]
+    pub interval: Option<String>,
+
+    /// Watch ring retention window (default `5m`; must be `>= interval`).
+    #[arg(long)]
+    pub window: Option<String>,
+
+    /// Hard ring arena cap in MiB (`1..=1024`, default `32`).
+    #[arg(long)]
+    pub max_ring_mb: Option<u32>,
 
     /// Emit a bare `HardwareProfileRegistry` v1 JSON document for `glassbox calc modelfit`.
     #[arg(long, default_value_t = false)]
@@ -147,15 +201,32 @@ pub enum ResolvedFormat {
     Text,
     /// Structured JSON (`glassbox.sysinfo/v1` or bare `HardwareProfileRegistry` v1).
     Json,
+    /// Compact newline-delimited `glassbox.sysinfo/v1` JSON frames.
+    Jsonl,
 }
 
-/// Validated execution mode for Slice 1A `glassbox sysinfo`.
+/// Validated execution mode for `glassbox sysinfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     /// Local instant hardware snapshot.
     Snapshot,
+    /// Local paired delta sample over `100ms..=60s`.
+    Sample,
+    /// Bounded continuous watch loop (`text` or `jsonl`).
+    Watch,
     /// Bare `HardwareProfileRegistry` v1 export.
     ExportProfile,
+}
+
+/// Validated configuration for `--watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchConfig {
+    /// Absolute scheduling period (default `5s`).
+    pub interval: Duration,
+    /// Ring retention window (default `5m`, always `>= interval`).
+    pub window: Duration,
+    /// Hard ring arena memory ceiling in MiB (`1..=1024`, default `32`).
+    pub max_ring_mb: usize,
 }
 
 /// Validated CLI arguments ready for HwRAM planning and execution.
@@ -171,61 +242,192 @@ pub struct ValidatedArgs {
     pub select: Option<String>,
     /// Optional private publication directory.
     pub output_dir: Option<PathBuf>,
+    /// Validated `--sample` window (`100ms..=60s`), when in [`RunMode::Sample`].
+    pub sample: Option<Duration>,
+    /// Opt-in `--top` process count (`1..=100`).
+    pub top: Option<usize>,
+    /// Opt-in `--ports` listening socket inventory.
+    pub ports: bool,
+    /// Opt-in `--firewall` read-only firewall posture.
+    pub firewall: bool,
+    /// Opt-in `--external-ip` public IP lookup.
+    pub external_ip: bool,
+    /// Validated watch configuration when `--watch` is active.
+    pub watch: Option<WatchConfig>,
 }
 
 impl Args {
-    /// Reports whether these arguments request machine-readable JSON output.
+    /// Reports whether these arguments request machine-readable JSON/JSONL output.
     ///
     /// Accepts `&self`.
-    /// Returns `true` when `--json`, `--format json`, `--export-profile`, or `--output-dir`
-    /// (without explicit `--format text`) is set; otherwise `false`.
+    /// Returns `true` when `--json`, `--format json`, `--format jsonl`, `--export-profile`, or
+    /// `--output-dir` (without explicit `--format text`) is set; otherwise `false`.
     /// Performs no I/O and cannot fail.
     pub fn wants_machine_output(&self) -> bool {
-        if self.json || self.format == Some(FormatArg::Json) || self.export_profile {
+        if self.json
+            || matches!(self.format, Some(FormatArg::Json | FormatArg::Jsonl))
+            || self.export_profile
+        {
             return true;
         }
         self.output_dir.is_some() && self.format != Some(FormatArg::Text)
     }
 
-    /// Validates flag combinations and resolves effective mode and output format.
+    /// Validates flag combinations, duration/integer bounds, and resolves effective mode and output format.
     ///
     /// Accepts `&self`.
     /// Returns [`ValidatedArgs`] on success.
-    /// Returns [`UsageError`] with code `"invalid_usage"` on conflicting formats, invalid
-    /// `--pretty` with text output, `--export-profile` with `--select` or `--format text`,
-    /// or `--output-dir` with `--format text` or an empty path.
+    /// Returns [`UsageError`] with code `"invalid_usage"` on any conflict or out-of-range parameter.
     pub fn validate(&self) -> Result<ValidatedArgs, UsageError> {
-        if self.json && self.format == Some(FormatArg::Text) {
+        if self.json && matches!(self.format, Some(FormatArg::Text | FormatArg::Jsonl)) {
             return Err(UsageError::new(
                 "invalid_usage",
-                "Conflicting output formats: --json cannot be combined with --format text.",
+                "Conflicting output formats: --json cannot be combined with --format text or --format jsonl.",
             )
             .with_hint("Remove --json or pass --format json."));
         }
 
-        if self.export_profile && self.format == Some(FormatArg::Text) {
+        if let Some(top_n) = self.top
+            && !(1..=100).contains(&top_n)
+        {
             return Err(UsageError::new(
                 "invalid_usage",
-                "--export-profile emits JSON only and cannot be combined with --format text.",
+                "--top must be an integer between 1 and 100.",
             )
-            .with_hint("Remove --format text."));
+            .with_hint("Example: --top 10"));
         }
 
-        if self.export_profile && self.select.is_some() {
-            return Err(UsageError::new(
-                "invalid_usage",
-                "--export-profile cannot be combined with --select.",
-            )
-            .with_hint("Remove --select to export a complete HardwareProfileRegistry v1 JSON."));
-        }
-
-        if let Some(dir) = &self.output_dir {
-            if self.format == Some(FormatArg::Text) {
+        let sample_dur = if let Some(raw) = &self.sample {
+            let dur = parse_duration(raw)?;
+            let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+            if !(MIN_SAMPLE_MS..=MAX_SAMPLE_MS).contains(&ms) {
                 return Err(UsageError::new(
                     "invalid_usage",
-                    "--output-dir only supports JSON snapshots or profile exports.",
+                    "--sample duration must be between 100ms and 60s.",
                 )
-                .with_hint("Remove --format text or omit --output-dir."));
+                .with_hint("Example: --sample 200ms"));
+            }
+            Some(dur)
+        } else {
+            None
+        };
+
+        if self.export_profile {
+            if matches!(self.format, Some(FormatArg::Text | FormatArg::Jsonl)) {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--export-profile emits single JSON only and cannot be combined with --format text or jsonl.",
+                )
+                .with_hint("Remove --format text/jsonl."));
+            }
+            if self.select.is_some() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--export-profile cannot be combined with --select.",
+                )
+                .with_hint(
+                    "Remove --select to export a complete HardwareProfileRegistry v1 JSON.",
+                ));
+            }
+            if self.watch
+                || sample_dur.is_some()
+                || self.top.is_some()
+                || self.ports
+                || self.firewall
+                || self.external_ip
+                || self.interval.is_some()
+                || self.window.is_some()
+                || self.max_ring_mb.is_some()
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--export-profile cannot be combined with --watch, --sample, or posture flags.",
+                ));
+            }
+        }
+
+        if self.watch && sample_dur.is_some() {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--watch cannot be combined with --sample.",
+            )
+            .with_hint("Use --interval with --watch for periodic delta sampling."));
+        }
+
+        if !self.watch
+            && (self.interval.is_some() || self.window.is_some() || self.max_ring_mb.is_some())
+        {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--interval, --window, and --max-ring-mb require --watch.",
+            )
+            .with_hint("Add --watch to start periodic bounded streaming."));
+        }
+
+        if self.watch {
+            if self.json || self.format == Some(FormatArg::Json) {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--watch supports text or --format jsonl only; single --format json is not allowed.",
+                )
+                .with_hint("Use --format jsonl for machine-readable watch streams."));
+            }
+            if self.output_dir.is_some() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--watch cannot be combined with --output-dir.",
+                ));
+            }
+            if self.pretty {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--pretty is only valid for single JSON documents and cannot be used with --watch.",
+                ));
+            }
+        }
+
+        let watch_cfg = if self.watch {
+            let interval = match &self.interval {
+                Some(raw) => parse_duration(raw)?,
+                None => DEFAULT_LOCAL_WATCH_INTERVAL,
+            };
+            let window = match &self.window {
+                Some(raw) => parse_duration(raw)?,
+                None => DEFAULT_WATCH_WINDOW,
+            };
+            if window < interval {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--window must be greater than or equal to --interval.",
+                )
+                .with_hint("Increase --window or decrease --interval."));
+            }
+            let max_ring_mb = match self.max_ring_mb {
+                Some(n) if (1..=1024).contains(&n) => n as usize,
+                Some(_) => {
+                    return Err(UsageError::new(
+                        "invalid_usage",
+                        "--max-ring-mb must be an integer between 1 and 1024.",
+                    ));
+                }
+                None => DEFAULT_MAX_RING_MB,
+            };
+            Some(WatchConfig {
+                interval,
+                window,
+                max_ring_mb,
+            })
+        } else {
+            None
+        };
+
+        if let Some(dir) = &self.output_dir {
+            if matches!(self.format, Some(FormatArg::Text | FormatArg::Jsonl)) {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--output-dir only supports single JSON snapshots or profile exports.",
+                )
+                .with_hint("Remove --format text/jsonl or omit --output-dir."));
             }
             if dir.as_os_str().is_empty() {
                 return Err(UsageError::new(
@@ -235,7 +437,9 @@ impl Args {
             }
         }
 
-        let format = if self.json
+        let format = if self.format == Some(FormatArg::Jsonl) {
+            ResolvedFormat::Jsonl
+        } else if self.json
             || self.format == Some(FormatArg::Json)
             || self.export_profile
             || self.output_dir.is_some()
@@ -245,15 +449,20 @@ impl Args {
             ResolvedFormat::Text
         };
 
-        if self.pretty && format == ResolvedFormat::Text {
-            return Err(
-                UsageError::new("invalid_usage", "--pretty requires JSON output.")
-                    .with_hint("Pass --json or --format json alongside --pretty."),
-            );
+        if self.pretty && format != ResolvedFormat::Json {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--pretty requires single JSON output (not text or jsonl).",
+            )
+            .with_hint("Pass --json or --format json alongside --pretty."));
         }
 
         let mode = if self.export_profile {
             RunMode::ExportProfile
+        } else if self.watch {
+            RunMode::Watch
+        } else if sample_dur.is_some() {
+            RunMode::Sample
         } else {
             RunMode::Snapshot
         };
@@ -264,6 +473,12 @@ impl Args {
             pretty: self.pretty,
             select: self.select.clone(),
             output_dir: self.output_dir.clone(),
+            sample: sample_dur,
+            top: self.top.map(|n| n as usize),
+            ports: self.ports,
+            firewall: self.firewall,
+            external_ip: self.external_ip,
+            watch: watch_cfg,
         })
     }
 }
@@ -403,7 +618,7 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
                         idx += 1;
                     }
                 }
-                "--select" => {
+                "--select" | "--sample" | "--top" | "--interval" | "--window" | "--max-ring-mb" => {
                     if let Some(next) = argv.get(idx + 1)
                         && !next.as_encoded_bytes().starts_with(b"-")
                     {

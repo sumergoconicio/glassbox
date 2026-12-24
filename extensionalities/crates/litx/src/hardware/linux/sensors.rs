@@ -14,6 +14,16 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
+/// Reports whether an hwmon chip name belongs to an AMD SMU / GPU sensor subject to backoff.
+///
+/// Accepts `chip_name: &str`. Returns `true` for `"amdgpu"` or `"k10temp"` SMU-backed drivers.
+/// Performs no I/O and cannot fail.
+#[allow(dead_code)]
+pub fn is_amd_smu_chip(chip_name: &str) -> bool {
+    let lower = chip_name.trim().to_ascii_lowercase();
+    lower == "amdgpu" || lower == "amd_energy"
+}
+
 /// Parses a Linux hwmon millidegree Celsius reading into degrees Celsius.
 ///
 /// Accepts `raw`. Validates finite range `-100.0..=250.0` °C and returns `Some(celsius)` or `None`

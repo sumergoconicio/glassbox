@@ -381,6 +381,9 @@ pub struct CpuFacts {
     pub total_ticks: Reading<u64>,
     /// Cumulative busy CPU ticks (idle and iowait subtracted once).
     pub busy_ticks: Reading<u64>,
+    /// Per-core cumulative `(core_id, total_ticks, busy_ticks)` counters for paired deltas.
+    #[serde(default)]
+    pub per_core_ticks: Vec<(u32, u64, u64)>,
     /// 1-minute OS load average.
     pub load_avg_1m: Reading<f64>,
 }
@@ -737,6 +740,119 @@ pub struct BatteryFact {
     pub cycle_count: Reading<u64>,
 }
 
+/// Opt-in top-process observation keyed by `(pid, start_time)` without command-line arguments or environment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSampleFact {
+    /// Stable entity identifier (for example `"proc:1234"`).
+    pub entity_id: String,
+    /// Numeric process identifier.
+    pub pid: u32,
+    /// Kernel process start timestamp (jiffies / ticks) used to prevent PID reuse aliasing.
+    pub start_time: u64,
+    /// Sanitized short process name (`comm` only; never `cmdline`, `args`, or `environ`).
+    pub name: String,
+    /// Resident set size in bytes.
+    pub rss_bytes: Reading<u64>,
+    /// Observed GPU memory footprint in bytes when available.
+    pub gpu_mem_bytes: Reading<u64>,
+    /// Cumulative user + kernel CPU ticks for paired delta computation.
+    pub cpu_ticks: Reading<u64>,
+    /// Derived CPU utilization percentage across a matching `(pid, start_time)` pair.
+    pub cpu_pct: Reading<f64>,
+}
+
+/// Opt-in local listening TCP or bound unconnected UDP socket observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListeningPortFact {
+    /// Stable entity identifier (for example `"port:tcp:127.0.0.1:7420"`).
+    pub entity_id: String,
+    /// Transport protocol (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`).
+    pub proto: String,
+    /// Socket state (`"listen"` for TCP LISTEN, `"bound_unconnected"` for UDP unconnected).
+    pub state: String,
+    /// Canonical local bound IP address.
+    pub local_addr: String,
+    /// Local bound port number.
+    pub local_port: u16,
+    /// Bind scope (`"loopback"`, `"lan"`, `"tailnet"`, `"all"`, or unavailable when ambiguous).
+    pub bind_scope: Reading<String>,
+    /// Accessible owning process ID, or `PermissionDenied` / `NotPresent` when inaccessible.
+    pub pid: Reading<u32>,
+    /// Accessible short owning process name (`comm` only; never arguments), or unavailable.
+    pub owner: Reading<String>,
+}
+
+/// Opt-in local firewall posture collected strictly without privilege escalation (`sudo`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FirewallFacts {
+    /// Whether the detected firewall backend is actively enabled (never guessed false when denied).
+    pub enabled: Reading<bool>,
+    /// Firewall backend name (`"nftables"`, `"ufw"`, `"iptables"`, `"alf"`, `"pf"`, `"windows_firewall"`).
+    pub backend: Reading<String>,
+    /// Total observed rule count (never reported as `0` on permission denial or complex opaque chains).
+    pub rule_count: Reading<u64>,
+    /// Comma-joined sorted allowed port specifications when unambiguously readable.
+    pub allowed_ports: Reading<String>,
+    /// Comma-joined sorted denied port specifications when unambiguously readable.
+    pub denied_ports: Reading<String>,
+}
+
+impl FirewallFacts {
+    /// Constructs a [`FirewallFacts`] where every field is unavailable for `reason`.
+    ///
+    /// Accepts `reason: Reason` and `prov: &Provenance`.
+    /// Returns [`FirewallFacts`] preserving honest unavailability across all five fields.
+    /// Performs no I/O and cannot fail.
+    pub fn unavailable(reason: Reason, prov: &Provenance) -> Self {
+        Self {
+            enabled: Reading::unavailable(reason, prov.clone()),
+            backend: Reading::unavailable(reason, prov.clone()),
+            rule_count: Reading::unavailable(reason, prov.clone()),
+            allowed_ports: Reading::unavailable(reason, prov.clone()),
+            denied_ports: Reading::unavailable(reason, prov.clone()),
+        }
+    }
+}
+
+/// Derived L4 memory depletion slope (`oom_slope`, positive for depletion in GiB/min).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OomSlopeFact {
+    /// Negative OLS slope of effective available GiB over actual elapsed minutes (`+` = depletion).
+    pub slope_gib_per_min: Reading<f64>,
+    /// Number of contiguous same-boot points included in the OLS fit.
+    pub sample_count: u32,
+    /// Actual elapsed span covered by the contiguous run in seconds.
+    pub span_secs: f64,
+    /// Provider identifier for the slope calculation (for example `"ring:ols"`).
+    pub provider: String,
+}
+
+/// Bounded L5 memory ring arena summary (never exposes raw ring contents).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingSummaryFact {
+    /// Number of currently occupied fixed slots in the ring arena.
+    pub slots_used: u64,
+    /// Maximum fixed slot capacity strictly below `--max-ring-mb * 2^20`.
+    pub slots_capacity: u64,
+    /// Total precharged arena and bookkeeping bytes strictly below `--max-ring-mb * 2^20`.
+    pub memory_bytes: u64,
+    /// Total points evicted due to arena capacity limits.
+    pub evicted_total: u64,
+    /// True when the arena cap shortened retention below `--window`.
+    pub retention_shortened: bool,
+}
+
+/// Bounded L5 supervised helper / SMU backoff lease summary (never exposes handles).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseSummaryFact {
+    /// Active un-reaped supervised helper leases.
+    pub active_leases: u64,
+    /// Cumulative helper timeouts observed in this session.
+    pub timed_out_total: u64,
+    /// True when any AMD SMU backoff timer is currently active.
+    pub smu_backoff_active: bool,
+}
+
 /// Complete passive hardware telemetry snapshot collected by [`crate::hardware::collect`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Facts {
@@ -772,6 +888,33 @@ pub struct Facts {
     pub power_meters: Vec<PowerMeterFact>,
     /// Local battery telemetry.
     pub batteries: Vec<BatteryFact>,
+    /// Opt-in top-N processes (`--top 1..=100`, empty when disabled).
+    #[serde(default)]
+    pub processes: Vec<ProcessSampleFact>,
+    /// Active top-N ranking limit when `--top` was enabled.
+    #[serde(default)]
+    pub top_limit: Option<usize>,
+    /// Opt-in listening TCP and bound unconnected UDP sockets (`--ports`, empty when disabled).
+    #[serde(default)]
+    pub ports: Vec<ListeningPortFact>,
+    /// Opt-in read-only local firewall posture (`--firewall`, `None` when disabled).
+    #[serde(default)]
+    pub firewall: Option<FirewallFacts>,
+    /// Opt-in public external IP lookup (`--external-ip`, `None` when disabled).
+    #[serde(default)]
+    pub external_ip: Option<Reading<String>>,
+    /// Actual monotonic elapsed interval in milliseconds when derived from a sample pair.
+    #[serde(default)]
+    pub sampled_elapsed_ms: Option<u64>,
+    /// Derived L4 memory depletion slope (`oom_slope`) in watch sessions.
+    #[serde(default)]
+    pub oom_slope: Option<OomSlopeFact>,
+    /// Bounded L5 ring arena summary in watch sessions.
+    #[serde(default)]
+    pub ring_summary: Option<RingSummaryFact>,
+    /// Bounded L5 helper lease and SMU backoff summary.
+    #[serde(default)]
+    pub lease_summary: Option<LeaseSummaryFact>,
     /// Non-fatal `(code, message)` collection warnings.
     pub warnings: Vec<(String, String)>,
     /// Family names whose device discovery hit the 256-entry bound.
@@ -816,6 +959,7 @@ impl CpuFacts {
             per_core_busy_pct: Vec::new(),
             total_ticks: Reading::unavailable(reason, prov.clone()),
             busy_ticks: Reading::unavailable(reason, prov.clone()),
+            per_core_ticks: Vec::new(),
             load_avg_1m: Reading::unavailable(reason, prov.clone()),
         }
     }
@@ -881,6 +1025,15 @@ impl Facts {
             fans: Vec::new(),
             power_meters: Vec::new(),
             batteries: Vec::new(),
+            processes: Vec::new(),
+            top_limit: None,
+            ports: Vec::new(),
+            firewall: None,
+            external_ip: None,
+            sampled_elapsed_ms: None,
+            oom_slope: None,
+            ring_summary: None,
+            lease_summary: None,
             warnings: Vec::new(),
             truncated_families: Vec::new(),
         }

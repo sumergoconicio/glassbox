@@ -7,8 +7,8 @@ use crate::hardware::classify::{
     is_mobile_gpu_name,
 };
 use crate::hardware::facts::{
-    BatteryFact, CpuFacts, DiskMountFact, Facts, GpuClass, GpuDeviceFact, HostIdentityFacts,
-    MemoryFacts, NetInterfaceFact, PoolId, Provenance, Reading, Reason,
+    BatteryFact, CpuFacts, DiskMountFact, Facts, FirewallFacts, GpuClass, GpuDeviceFact,
+    HostIdentityFacts, MemoryFacts, NetInterfaceFact, PoolId, Provenance, Reading, Reason,
 };
 
 /// Minimum valid WDDM registry VRAM size (`64 MiB`); smaller values are rejected as suspect/truncated.
@@ -439,8 +439,44 @@ pub fn build_windows_facts_from_inputs(
         fans: Vec::new(),
         power_meters: Vec::new(),
         batteries,
+        processes: Vec::new(),
+        top_limit: None,
+        ports: Vec::new(),
+        firewall: None,
+        external_ip: None,
+        sampled_elapsed_ms: None,
+        oom_slope: None,
+        ring_summary: None,
+        lease_summary: None,
         warnings: Vec::new(),
         truncated_families: Vec::new(),
+    }
+}
+
+/// Converts optional Windows Firewall COM profile states into honest [`FirewallFacts`].
+///
+/// Accepts `any_profile_enabled: Option<bool>`, `rule_count: Option<u64>`, and `at_unix_ms: u64`.
+/// Never fabricates `enabled=false` or `rule_count=0` when COM access is denied.
+/// Returns [`FirewallFacts`]. Performs no I/O.
+#[allow(dead_code)]
+pub fn parse_windows_firewall_state(
+    any_profile_enabled: Option<bool>,
+    rule_count: Option<u64>,
+    at_unix_ms: u64,
+) -> FirewallFacts {
+    let prov = Provenance::observed("win32:netfw_com", at_unix_ms);
+    FirewallFacts {
+        enabled: match any_profile_enabled {
+            Some(v) => Reading::available(v, prov.clone()),
+            None => Reading::unavailable(Reason::PermissionDenied, prov.clone()),
+        },
+        backend: Reading::available("windows_firewall".to_string(), prov.clone()),
+        rule_count: match rule_count {
+            Some(c) => Reading::available(c, prov.clone()),
+            None => Reading::unavailable(Reason::PermissionDenied, prov.clone()),
+        },
+        allowed_ports: Reading::unavailable(Reason::NotPresent, prov.clone()),
+        denied_ports: Reading::unavailable(Reason::NotPresent, prov),
     }
 }
 
@@ -624,6 +660,10 @@ mod live {
             batteries,
             at_unix_ms,
         );
+        if request.families.firewall {
+            let fw_prov = Provenance::observed("win32:netfw_com", at_unix_ms);
+            facts.firewall = Some(FirewallFacts::unavailable(Reason::UnsupportedOs, &fw_prov));
+        }
         facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         facts
     }

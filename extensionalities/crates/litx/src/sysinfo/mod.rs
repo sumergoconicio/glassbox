@@ -6,6 +6,8 @@ pub mod args;
 pub mod frame;
 pub mod plan;
 pub mod render;
+pub mod sample;
+pub mod watch;
 
 pub use args::{Args, preflight_machine_output};
 
@@ -152,9 +154,29 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
         Err(usage_err) => return emit_usage_error(&usage_err, machine_out, out),
     };
 
-    let deadline = Instant::now() + Duration::from_millis(INSTANT_BUDGET_MS);
-    let request = match validated.mode {
+    match validated.mode {
+        args::RunMode::Watch => {
+            let watch_cfg = validated
+                .watch
+                .expect("validated watch mode always carries WatchConfig");
+            watch::run_watch(&validated, &compiled_plan, watch_cfg, out)
+        }
+        args::RunMode::Sample => {
+            let sample_dur = validated
+                .sample
+                .expect("validated sample mode always carries sample duration");
+            let (derived_facts, sampled_frame) =
+                sample::collect_sample_pair(&compiled_plan, sample_dur);
+            emit_snapshot_or_sample(
+                &validated,
+                &compiled_plan,
+                &derived_facts,
+                &sampled_frame,
+                out,
+            )
+        }
         args::RunMode::ExportProfile => {
+            let deadline = Instant::now() + Duration::from_millis(INSTANT_BUDGET_MS);
             let mut families = crate::hardware::FamilyMask::empty();
             families.host = true;
             families.cpu = true;
@@ -163,15 +185,26 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             families.gpu_sleep_check = true;
             families.disk = true;
             families.rdma = true;
-            crate::hardware::Request::instant(families)
+            let request = crate::hardware::Request::instant(families);
+            let facts = crate::hardware::collect(&request, deadline);
+            run_export_profile(&validated, &facts, out)
         }
-        args::RunMode::Snapshot => compiled_plan.hardware_request(),
-    };
-    let facts = crate::hardware::collect(&request, deadline);
-
-    match validated.mode {
-        args::RunMode::ExportProfile => run_export_profile(&validated, &facts, out),
-        args::RunMode::Snapshot => run_snapshot(&validated, &compiled_plan, &facts, out),
+        args::RunMode::Snapshot => {
+            let has_opt_in_posture = validated.top.is_some()
+                || validated.ports
+                || validated.firewall
+                || validated.external_ip;
+            let budget = if has_opt_in_posture {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(INSTANT_BUDGET_MS)
+            };
+            let deadline = Instant::now() + budget;
+            let request = compiled_plan.hardware_request();
+            let facts = crate::hardware::collect(&request, deadline);
+            let snapshot_frame = frame::Frame::from_local_facts(&facts, &compiled_plan);
+            emit_snapshot_or_sample(&validated, &compiled_plan, &facts, &snapshot_frame, out)
+        }
     }
 }
 
@@ -248,22 +281,20 @@ fn run_export_profile(
     0
 }
 
-/// Projects, optionally publishes, and renders a local `glassbox.sysinfo/v1` hardware snapshot.
+/// Publishes (when `--output-dir` is set) and renders a local `glassbox.sysinfo/v1` snapshot or paired sample.
 ///
-/// Accepts validated CLI args `validated`, compiled HwRAM `compiled_plan`, collected `facts`, and
-/// output writer `out`. Publishes `sysinfo.json` privately when `--output-dir` is set while always
-/// emitting the rendered payload to `out`. Returns `frame.exit_code()` (`0` or `2`) on success, or
-/// `1` if JSON encoding, artifact publication, or writing fails.
-fn run_snapshot(
+/// Accepts validated CLI args `validated`, compiled HwRAM `compiled_plan`, `facts`, prebuilt
+/// `snapshot_frame`, and output writer `out`. Returns `snapshot_frame.exit_code()` (`0` or `2`)
+/// on success, or `1` if JSON encoding, artifact publication, or writing fails.
+fn emit_snapshot_or_sample(
     validated: &args::ValidatedArgs,
     compiled_plan: &plan::Plan,
     facts: &crate::hardware::Facts,
+    snapshot_frame: &frame::Frame,
     out: &mut dyn Write,
 ) -> i32 {
-    let snapshot_frame = frame::Frame::from_local_facts(facts, compiled_plan);
-
     if let Some(dir) = validated.output_dir.as_deref() {
-        let bytes = match render::encode_json(&snapshot_frame, validated.pretty) {
+        let bytes = match render::encode_json(snapshot_frame, validated.pretty) {
             Ok(bytes) => bytes,
             Err(_) => {
                 emit_error_frame(
@@ -291,9 +322,10 @@ fn run_snapshot(
     }
 
     let write_res = match validated.format {
-        args::ResolvedFormat::Json => render::render_json(&snapshot_frame, validated.pretty, out),
+        args::ResolvedFormat::Json => render::render_json(snapshot_frame, validated.pretty, out),
+        args::ResolvedFormat::Jsonl => render::render_jsonl(snapshot_frame, out),
         args::ResolvedFormat::Text => render::render_text(
-            &snapshot_frame,
+            snapshot_frame,
             Some(facts),
             compiled_plan.is_filtered(),
             out,

@@ -8,7 +8,7 @@ pub mod gpu;
 pub mod net;
 pub mod sensors;
 
-use crate::hardware::facts::{MemoryFacts, Provenance, Reading, Reason};
+use crate::hardware::facts::{MemoryFacts, ProcessSampleFact, Provenance, Reading, Reason};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path};
@@ -17,6 +17,8 @@ use std::path::{Component, Path};
 pub const MAX_TEXT_READ_BYTES: usize = 64 * 1024;
 /// Maximum device or mount entries processed per hardware family.
 pub const MAX_DEVICES_PER_FAMILY: usize = 256;
+/// Hard cap on walked `/proc/<pid>` entries per host for opt-in `--top` (`SI-V-06`).
+pub const MAX_PROCESS_WALK: usize = 4096;
 /// Maximum directory depth permitted when traversing a Linux cgroup relative path.
 pub(crate) const MAX_CGROUP_PATH_DEPTH: usize = 64;
 /// Maximum cgroup mount entries collected from `/proc/self/mountinfo`.
@@ -552,6 +554,108 @@ fn parse_proc_stat_cpu_line(cols: &[&str]) -> Option<(u64, u64)> {
     let idle_total = vals[3].saturating_add(vals[4]);
     let busy = total.saturating_sub(idle_total);
     Some((total, busy))
+}
+
+/// Parsed subset of Linux `/proc/<pid>/stat` fields without reading `cmdline` or `environ`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcPidStat {
+    /// Numeric process identifier.
+    pub pid: u32,
+    /// Short kernel process name (`comm` inside parentheses; never command-line arguments).
+    pub comm: String,
+    /// Cumulative user + kernel CPU ticks (`utime + stime`).
+    pub cpu_ticks: u64,
+    /// Process start time in kernel clock ticks since boot (prevents PID reuse aliasing).
+    pub start_time: u64,
+    /// Resident set size in OS memory pages.
+    pub rss_pages: u64,
+}
+
+/// Parses one Linux `/proc/<pid>/stat` line safely even when `comm` contains spaces or parentheses.
+///
+/// Accepts raw `/proc/<pid>/stat` text. Extracts only PID, short `comm`, `utime + stime`,
+/// `starttime`, and `rss` pages; never accesses `cmdline` or `environ`. Returns `Some(ProcPidStat)`
+/// on valid input or `None` when malformed. Performs no I/O and cannot panic.
+pub fn parse_proc_pid_stat(content: &str) -> Option<ProcPidStat> {
+    let trimmed = content.trim();
+    let open = trimmed.find('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid = trimmed[..open].trim().parse::<u32>().ok()?;
+    let raw_comm = &trimmed[open + 1..close];
+    let comm: String = raw_comm
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if comm.is_empty() {
+        return None;
+    }
+
+    let rest = trimmed[close + 1..].trim();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // Fields after ')': 0=state(3), 11=utime(14), 12=stime(15), 19=starttime(22), 21=rss(24).
+    if fields.len() <= 21 {
+        return None;
+    }
+    let utime = fields[11].parse::<u64>().ok()?;
+    let stime = fields[12].parse::<u64>().ok()?;
+    let start_time = fields[19].parse::<u64>().ok()?;
+    let rss_pages = fields[21].parse::<i64>().ok()?.max(0) as u64;
+
+    Some(ProcPidStat {
+        pid,
+        comm,
+        cpu_ticks: utime.saturating_add(stime),
+        start_time,
+        rss_pages,
+    })
+}
+
+/// Ranks bounded process observations and retains at most `top_n` entries.
+///
+/// Accepts `mut entries: Vec<ProcessSampleFact>`, `top_n: usize`, and `rank_by_cpu: bool`.
+/// When `rank_by_cpu` is `true` (paired samples), sorts by descending `cpu_pct` first, then
+/// descending resident+GPU memory bytes, then ascending PID. On instant snapshots (`rank_by_cpu == false`),
+/// sorts strictly by descending resident+GPU memory bytes, then ascending PID.
+/// Returns at most `top_n` entries. Performs no I/O.
+pub fn rank_top_processes(
+    mut entries: Vec<ProcessSampleFact>,
+    top_n: usize,
+    rank_by_cpu: bool,
+) -> Vec<ProcessSampleFact> {
+    let mem_score = |p: &ProcessSampleFact| -> u64 {
+        let rss = p.rss_bytes.value().copied().unwrap_or(0);
+        let gpu = p.gpu_mem_bytes.value().copied().unwrap_or(0);
+        rss.saturating_add(gpu)
+    };
+
+    entries.sort_by(|a, b| {
+        if rank_by_cpu {
+            let ca = a.cpu_pct.value().copied().filter(|v| v.is_finite());
+            let cb = b.cpu_pct.value().copied().filter(|v| v.is_finite());
+            match (cb, ca) {
+                (Some(vb), Some(va)) => {
+                    let ord = vb.total_cmp(&va);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (None, None) => {}
+            }
+        }
+        mem_score(b)
+            .cmp(&mem_score(a))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    entries.truncate(top_n);
+    entries
 }
 
 /// Parses aggregate and per-core cumulative CPU ticks from Linux `/proc/stat`.
@@ -1541,14 +1645,16 @@ mod live {
             Reading::unavailable(Reason::NotPresent, freq_prov)
         };
 
-        let (total_ticks, busy_ticks) = match stat {
+        let (total_ticks, busy_ticks, per_core_ticks) = match stat {
             Some(s) => (
                 Reading::available(s.total_ticks, stat_prov.clone()),
                 Reading::available(s.busy_ticks, stat_prov.clone()),
+                s.per_core,
             ),
             None => (
                 Reading::unavailable(Reason::NotPresent, stat_prov.clone()),
                 Reading::unavailable(Reason::NotPresent, stat_prov.clone()),
+                Vec::new(),
             ),
         };
 
@@ -1566,6 +1672,7 @@ mod live {
             per_core_busy_pct: Vec::new(),
             total_ticks,
             busy_ticks,
+            per_core_ticks,
             load_avg_1m,
         }
     }
@@ -1713,6 +1820,76 @@ mod live {
         }
 
         (disks, truncated)
+    }
+
+    /// Walks `/proc/<pid>/stat` up to [`MAX_PROCESS_WALK`] (4096) entries without touching `cmdline` or `environ`.
+    ///
+    /// Accepts `top_n`, `retain_all_for_delta`, `at_unix_ms`, and `deadline`. Returns
+    /// `(Vec<ProcessSampleFact>, truncated)`. Never reads command-line arguments or environment variables.
+    fn collect_processes(
+        top_n: usize,
+        retain_all_for_delta: bool,
+        at_unix_ms: u64,
+        deadline: Instant,
+    ) -> (Vec<ProcessSampleFact>, bool) {
+        let prov = Provenance::observed("procfs:/proc/pid/stat", at_unix_ms);
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query returning positive page size.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_bytes = if page_size > 0 {
+            page_size as u64
+        } else {
+            4096
+        };
+
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return (Vec::new(), false);
+        };
+
+        let mut walked = 0usize;
+        let mut truncated = false;
+        let mut out = Vec::new();
+
+        for entry in entries.flatten() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !fname.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if walked >= MAX_PROCESS_WALK {
+                truncated = true;
+                break;
+            }
+            walked += 1;
+
+            let stat_path = entry.path().join("stat");
+            let Ok(raw) = read_bounded_text(&stat_path, 4096) else {
+                continue;
+            };
+            let Some(parsed) = parse_proc_pid_stat(&raw) else {
+                continue;
+            };
+            let rss_bytes = parsed.rss_pages.saturating_mul(page_bytes);
+            out.push(ProcessSampleFact {
+                entity_id: format!("proc:{}", parsed.pid),
+                pid: parsed.pid,
+                start_time: parsed.start_time,
+                name: parsed.comm,
+                rss_bytes: Reading::available(rss_bytes, prov.clone()),
+                gpu_mem_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                cpu_ticks: Reading::available(parsed.cpu_ticks, prov.clone()),
+                cpu_pct: Reading::unavailable(Reason::InsufficientSamples, prov.clone()),
+            });
+        }
+
+        if retain_all_for_delta {
+            (out, truncated)
+        } else {
+            (rank_top_processes(out, top_n, false), truncated)
+        }
     }
 
     /// Collects a full passive Linux [`Facts`] snapshot honoring `request.families` and `deadline`.
@@ -1949,6 +2126,52 @@ mod live {
         if request.families.memory || request.families.gpu {
             facts.pools =
                 classify_pools(&facts.host, &mut facts.memory, &mut facts.gpus, at_unix_ms);
+        }
+
+        // Opt-in process walk (`--top 1..=100`): NEVER runs unless explicitly enabled!
+        if let Some(top_n) = request.families.top_processes {
+            facts.top_limit = Some(top_n);
+            if Instant::now() >= deadline {
+                facts.warnings.push((
+                    "instant_budget_skipped".to_string(),
+                    "Process walk skipped because collection budget elapsed.".to_string(),
+                ));
+            } else {
+                let retain_all = matches!(request.mode, crate::hardware::CollectMode::Sampled);
+                let (procs, trunc) = collect_processes(top_n, retain_all, at_unix_ms, deadline);
+                facts.processes = procs;
+                if trunc {
+                    facts.warnings.push((
+                        "process_walk_truncated".to_string(),
+                        "Process walk reached the 4096-entry cap; results are partial.".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // Opt-in socket walk (`--ports`): NEVER runs unless explicitly enabled!
+        if request.families.ports {
+            if Instant::now() >= deadline {
+                facts.warnings.push((
+                    "instant_budget_skipped".to_string(),
+                    "Listening port walk skipped because collection budget elapsed.".to_string(),
+                ));
+            } else {
+                let (ports, trunc) =
+                    net::collect_linux_ports(&facts.interfaces, at_unix_ms, deadline);
+                facts.ports = ports;
+                if trunc {
+                    facts.warnings.push((
+                        "socket_walk_truncated".to_string(),
+                        "Socket walk reached the 4096-entry cap; results are partial.".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // Opt-in read-only firewall posture (`--firewall`, no sudo): NEVER runs unless explicitly enabled!
+        if request.families.firewall {
+            facts.firewall = Some(net::collect_linux_firewall(at_unix_ms, deadline));
         }
 
         facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);

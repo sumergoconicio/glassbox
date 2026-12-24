@@ -6,6 +6,7 @@ pub(crate) mod format_json;
 pub(crate) mod format_text;
 pub(crate) mod hf;
 pub(crate) mod local;
+pub(crate) mod net_policy;
 pub(crate) mod probe;
 
 use clap::{Args, Subcommand, ValueEnum};

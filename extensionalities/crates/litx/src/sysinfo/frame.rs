@@ -1724,6 +1724,185 @@ impl Frame {
                     &bat.cycle_count,
                 );
             }
+
+            // Opt-in top processes (`--top 1..=100`, short name only, never cmdline/env).
+            let proc_cap = facts.top_limit.unwrap_or(facts.processes.len());
+            for proc_entry in facts.processes.iter().take(proc_cap) {
+                let entity = proc_entry.entity_id.as_str();
+                builder.push_value_u64(
+                    "L2",
+                    "proc",
+                    entity,
+                    "val",
+                    "pid",
+                    "count",
+                    u64::from(proc_entry.pid),
+                    &default_prov,
+                );
+                builder.push_value_text(
+                    "L2",
+                    "proc",
+                    entity,
+                    "val",
+                    "name",
+                    "text",
+                    &proc_entry.name,
+                    &default_prov,
+                );
+                builder.push_reading_u64(
+                    "L2",
+                    "proc",
+                    entity,
+                    "val",
+                    "rss_bytes",
+                    "bytes",
+                    &proc_entry.rss_bytes,
+                );
+                builder.push_reading_u64(
+                    "L2",
+                    "proc",
+                    entity,
+                    "val",
+                    "gpu_mem_bytes",
+                    "bytes",
+                    &proc_entry.gpu_mem_bytes,
+                );
+                builder.push_reading_f64(
+                    "L2",
+                    "proc",
+                    entity,
+                    "val",
+                    "cpu_pct",
+                    "percent",
+                    &proc_entry.cpu_pct,
+                );
+            }
+
+            // Opt-in listening TCP and bound unconnected UDP sockets (`--ports`).
+            for port in &facts.ports {
+                let entity = port.entity_id.as_str();
+                builder.push_value_text(
+                    "L2",
+                    "net",
+                    entity,
+                    "ports",
+                    "proto",
+                    "text",
+                    &port.proto,
+                    &default_prov,
+                );
+                builder.push_value_text(
+                    "L2",
+                    "net",
+                    entity,
+                    "ports",
+                    "state",
+                    "text",
+                    &port.state,
+                    &default_prov,
+                );
+                builder.push_value_text(
+                    "L2",
+                    "net",
+                    entity,
+                    "ports",
+                    "local_addr",
+                    "text",
+                    &port.local_addr,
+                    &default_prov,
+                );
+                builder.push_value_u64(
+                    "L2",
+                    "net",
+                    entity,
+                    "ports",
+                    "local_port",
+                    "count",
+                    u64::from(port.local_port),
+                    &default_prov,
+                );
+                builder.push_reading_str(
+                    "L2",
+                    "net",
+                    entity,
+                    "ports",
+                    "bind_scope",
+                    "text",
+                    &port.bind_scope,
+                );
+                builder.push_reading_u32("L2", "net", entity, "ports", "pid", "count", &port.pid);
+                builder.push_reading_str(
+                    "L2",
+                    "net",
+                    entity,
+                    "ports",
+                    "owner",
+                    "text",
+                    &port.owner,
+                );
+            }
+
+            // Opt-in read-only local firewall posture (`--firewall`, no sudo).
+            if let Some(fw) = &facts.firewall {
+                builder.push_reading_bool(
+                    "L2",
+                    "net",
+                    AGG_ENTITY,
+                    "firewall",
+                    "enabled",
+                    "bool",
+                    &fw.enabled,
+                );
+                builder.push_reading_str(
+                    "L2",
+                    "net",
+                    AGG_ENTITY,
+                    "firewall",
+                    "backend",
+                    "text",
+                    &fw.backend,
+                );
+                builder.push_reading_u64(
+                    "L2",
+                    "net",
+                    AGG_ENTITY,
+                    "firewall",
+                    "rule_count",
+                    "count",
+                    &fw.rule_count,
+                );
+                builder.push_reading_str(
+                    "L2",
+                    "net",
+                    AGG_ENTITY,
+                    "firewall",
+                    "allowed_ports",
+                    "text",
+                    &fw.allowed_ports,
+                );
+                builder.push_reading_str(
+                    "L2",
+                    "net",
+                    AGG_ENTITY,
+                    "firewall",
+                    "denied_ports",
+                    "text",
+                    &fw.denied_ports,
+                );
+            }
+
+            // Opt-in public external IP lookup (`--external-ip`).
+            if let Some(ext_ip) = &facts.external_ip {
+                builder.push_reading_str(
+                    "L2",
+                    "net",
+                    AGG_ENTITY,
+                    "external_ip",
+                    "external_ip",
+                    "text",
+                    ext_ip,
+                );
+            }
         }
 
         // Determine health before emitting L4/health/status so the L4 metric reflects final health.
@@ -1763,38 +1942,160 @@ impl Frame {
                 0,
                 &derived_prov,
             );
-            builder.push_unavailable(
-                "L4",
-                "mem",
-                AGG_ENTITY,
-                "oom_slope",
-                "oom_slope",
-                "gib_per_min",
-                Reason::InsufficientSamples,
-                &derived_prov,
-            );
+            if let Some(slope) = &facts.oom_slope {
+                let mut slope_meta_prov =
+                    Provenance::derived(&slope.provider, facts.collected_at_unix_ms);
+                slope_meta_prov.sample_count = slope.sample_count;
+                builder.push_reading_f64(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "oom_slope",
+                    "gib_per_min",
+                    &slope.slope_gib_per_min,
+                );
+                builder.push_value_u64(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "sample_count",
+                    "count",
+                    u64::from(slope.sample_count),
+                    &slope_meta_prov,
+                );
+                builder.push_value_f64(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "span_secs",
+                    "seconds",
+                    slope.span_secs,
+                    &slope_meta_prov,
+                );
+            } else {
+                builder.push_unavailable(
+                    "L4",
+                    "mem",
+                    AGG_ENTITY,
+                    "oom_slope",
+                    "oom_slope",
+                    "gib_per_min",
+                    Reason::InsufficientSamples,
+                    &derived_prov,
+                );
+            }
 
             // L5: bounded internal summaries only (never raw ring/lease handles).
-            builder.push_value_u64(
-                "L5",
-                "mem",
-                AGG_ENTITY,
-                "ring",
-                "slots_used",
-                "count",
-                0,
-                &default_prov,
-            );
-            builder.push_value_u64(
-                "L5",
-                "poll",
-                AGG_ENTITY,
-                "lease",
-                "active_leases",
-                "count",
-                0,
-                &default_prov,
-            );
+            if let Some(ring) = &facts.ring_summary {
+                builder.push_value_u64(
+                    "L5",
+                    "mem",
+                    AGG_ENTITY,
+                    "ring",
+                    "slots_used",
+                    "count",
+                    ring.slots_used,
+                    &default_prov,
+                );
+                builder.push_value_u64(
+                    "L5",
+                    "mem",
+                    AGG_ENTITY,
+                    "ring",
+                    "slots_capacity",
+                    "count",
+                    ring.slots_capacity,
+                    &default_prov,
+                );
+                builder.push_value_u64(
+                    "L5",
+                    "mem",
+                    AGG_ENTITY,
+                    "ring",
+                    "memory_bytes",
+                    "bytes",
+                    ring.memory_bytes,
+                    &default_prov,
+                );
+                builder.push_value_u64(
+                    "L5",
+                    "mem",
+                    AGG_ENTITY,
+                    "ring",
+                    "evicted_total",
+                    "count",
+                    ring.evicted_total,
+                    &default_prov,
+                );
+                builder.push_value_bool(
+                    "L5",
+                    "mem",
+                    AGG_ENTITY,
+                    "ring",
+                    "retention_shortened",
+                    "bool",
+                    ring.retention_shortened,
+                    &default_prov,
+                );
+            } else {
+                builder.push_value_u64(
+                    "L5",
+                    "mem",
+                    AGG_ENTITY,
+                    "ring",
+                    "slots_used",
+                    "count",
+                    0,
+                    &default_prov,
+                );
+            }
+
+            if let Some(lease) = &facts.lease_summary {
+                builder.push_value_u64(
+                    "L5",
+                    "poll",
+                    AGG_ENTITY,
+                    "lease",
+                    "active_leases",
+                    "count",
+                    lease.active_leases,
+                    &default_prov,
+                );
+                builder.push_value_u64(
+                    "L5",
+                    "poll",
+                    AGG_ENTITY,
+                    "lease",
+                    "timed_out_total",
+                    "count",
+                    lease.timed_out_total,
+                    &default_prov,
+                );
+                builder.push_value_bool(
+                    "L5",
+                    "poll",
+                    AGG_ENTITY,
+                    "lease",
+                    "smu_backoff_active",
+                    "bool",
+                    lease.smu_backoff_active,
+                    &default_prov,
+                );
+            } else {
+                builder.push_value_u64(
+                    "L5",
+                    "poll",
+                    AGG_ENTITY,
+                    "lease",
+                    "active_leases",
+                    "count",
+                    0,
+                    &default_prov,
+                );
+            }
 
             // Explicitly requested disabled opt-in leaves emit excluded_by_select without running probes.
             for leaf in plan.disabled_leaves() {
@@ -1859,7 +2160,9 @@ impl Frame {
                 status: host_status,
                 at: frame_at,
                 boot_id,
-                elapsed_ms: facts.monotonic_elapsed_ms,
+                elapsed_ms: facts
+                    .sampled_elapsed_ms
+                    .unwrap_or(facts.monotonic_elapsed_ms),
                 metrics,
                 error: None,
             }],
@@ -2360,6 +2663,12 @@ mod tests {
             pretty: false,
             select: select.map(ToString::to_string),
             output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: None,
         })
         .expect("test selector valid")
     }
@@ -2515,6 +2824,12 @@ mod tests {
                     pretty: false,
                     select: Some(m.address.clone()),
                     output_dir: None,
+                    sample: None,
+                    top: None,
+                    ports: false,
+                    firewall: false,
+                    external_ip: false,
+                    watch: None,
                 })
                 .is_ok(),
                 "emitted address failed selector round-trip: {}",

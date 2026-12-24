@@ -32,6 +32,15 @@ pub fn encode_json(frame: &Frame, pretty: bool) -> Result<Vec<u8>, serde_json::E
     Ok(bytes)
 }
 
+/// Renders a [`Frame`] as compact single-line JSONL plus trailing LF to `out`.
+///
+/// Accepts `frame: &Frame` and `out: &mut dyn Write`.
+/// Returns `Ok(())` after writing exactly one compact JSON line ending in `\n`.
+/// Propagates serialization or writer I/O errors.
+pub fn render_jsonl(frame: &Frame, out: &mut dyn Write) -> io::Result<()> {
+    render_json(frame, false, out)
+}
+
 /// Renders a [`Frame`] as compact or pretty-printed JSON plus trailing LF to `out`.
 ///
 /// Accepts `frame: &Frame`, `pretty: bool`, and a mutable writer `out: &mut dyn Write`.
@@ -499,6 +508,81 @@ fn render_full_facts_sections(facts: &Facts, out: &mut dyn Write) -> io::Result<
         }
     }
 
+    // Opt-in Top Processes
+    if !facts.processes.is_empty() {
+        writeln!(out, "\n[Processes]")?;
+        let cap = facts.top_limit.unwrap_or(facts.processes.len());
+        for proc_entry in facts.processes.iter().take(cap) {
+            writeln!(
+                out,
+                "  PID {} ({}): rss {}  gpu {}  cpu {}",
+                proc_entry.pid,
+                sanitize_message(&proc_entry.name),
+                format_reading_bytes(&proc_entry.rss_bytes),
+                format_reading_bytes(&proc_entry.gpu_mem_bytes),
+                format_reading_f64(&proc_entry.cpu_pct, "%", 1)
+            )?;
+        }
+    }
+
+    // Opt-in Listening Ports
+    if !facts.ports.is_empty() {
+        writeln!(out, "\n[Listening Ports]")?;
+        for port in &facts.ports {
+            writeln!(
+                out,
+                "  {} {} {}:{}  scope {}  owner {} (pid {})",
+                sanitize_message(&port.proto),
+                sanitize_message(&port.state),
+                sanitize_message(&port.local_addr),
+                port.local_port,
+                format_reading_str(&port.bind_scope),
+                format_reading_str(&port.owner),
+                format_reading_u32(&port.pid)
+            )?;
+        }
+    }
+
+    // Opt-in Firewall Posture
+    if let Some(fw) = &facts.firewall {
+        writeln!(out, "\n[Firewall]")?;
+        writeln!(
+            out,
+            "  Backend: {}  Enabled: {}  Rules: {}",
+            format_reading_str(&fw.backend),
+            match &fw.enabled {
+                Reading::Available(b, _) => b.to_string(),
+                Reading::Unavailable(r, _) => format!("unavailable ({})", r.as_str()),
+            },
+            format_reading_u64(&fw.rule_count, "")
+        )?;
+        writeln!(
+            out,
+            "  Allowed Ports: {}  Denied Ports: {}",
+            format_reading_str(&fw.allowed_ports),
+            format_reading_str(&fw.denied_ports)
+        )?;
+    }
+
+    // Opt-in External IP
+    if let Some(ext_ip) = &facts.external_ip {
+        writeln!(out, "\n[External IP]")?;
+        writeln!(out, "  Address: {}", format_reading_str(ext_ip))?;
+    }
+
+    // L4 Memory Slope (watch mode)
+    if let Some(slope) = &facts.oom_slope {
+        writeln!(out, "\n[Memory Slope]")?;
+        writeln!(
+            out,
+            "  OOM Slope: {}  Samples: {}  Span: {:.1}s  Provider: {}",
+            format_reading_f64(&slope.slope_gib_per_min, "GiB/min", 3),
+            slope.sample_count,
+            slope.span_secs,
+            sanitize_message(&slope.provider)
+        )?;
+    }
+
     Ok(())
 }
 
@@ -931,6 +1015,12 @@ mod tests {
             pretty: false,
             select: Some("hw:local:L2:power:*".to_string()),
             output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: None,
         })
         .expect("selector valid");
         let frame = Frame::from_local_facts(&facts, &plan);
@@ -993,6 +1083,12 @@ mod tests {
             pretty: false,
             select: None,
             output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: None,
         })
         .expect("unfiltered plan");
         let frame = Frame::from_local_facts(&facts, &plan);
@@ -1038,6 +1134,12 @@ mod tests {
             pretty: false,
             select: Some("hw:local:L2:power:*".to_string()),
             output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: None,
         })
         .expect("power plan");
         let frame = Frame::from_local_facts(&facts, &plan);

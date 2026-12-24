@@ -53,6 +53,7 @@ impl Capabilities {
     /// Accepts no arguments.
     /// Returns [`Capabilities`] with `passive_local = true` and all opt-in probes `false`.
     /// Performs no I/O and cannot fail.
+    #[allow(dead_code)]
     pub const fn slice_1a_passive() -> Self {
         Self {
             passive_local: true,
@@ -469,18 +470,23 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Builds the hardware collection [`Request`] required to satisfy this plan.
+    /// Builds the passive instant hardware collection [`Request`] required to satisfy this plan.
     ///
     /// Accepts `&self`.
-    /// Returns [`Request::all_instant`] when unfiltered, or [`Request::instant`] with the
-    /// closed dependency [`FamilyMask`] when filtered.
+    /// Returns [`Request::instant`] with the exact planned [`FamilyMask`] (never enabling opt-in
+    /// posture probes unless explicitly requested by CLI flags).
     /// Performs no I/O and cannot fail.
     pub fn hardware_request(&self) -> Request {
-        if !self.filtered {
-            Request::all_instant()
-        } else {
-            Request::instant(self.families)
-        }
+        Request::instant(self.families)
+    }
+
+    /// Builds a [`CollectMode::Sampled`](crate::hardware::CollectMode::Sampled) [`Request`] for paired `--sample` or `--watch` runs.
+    ///
+    /// Accepts `&self`.
+    /// Returns [`Request::sampled`] with the exact planned [`FamilyMask`].
+    /// Performs no I/O and cannot fail.
+    pub fn hardware_request_sampled(&self) -> Request {
+        Request::sampled(self.families)
     }
 
     /// Returns the planned [`FamilyMask`] for inspection and testing.
@@ -595,10 +601,17 @@ pub fn encode_segment(raw: &str) -> String {
 /// L3, namespace, wildcard, or registry error before any hardware probes are admitted.
 #[allow(dead_code)]
 pub fn compile(args: &ValidatedArgs, _rules: &[Rule]) -> Result<Plan, UsageError> {
-    compile_with_capabilities(args, Capabilities::slice_1a_passive())
+    let caps = Capabilities {
+        passive_local: true,
+        top_processes: args.top.is_some(),
+        net_ports: args.ports,
+        net_firewall: args.firewall,
+        net_external_ip: args.external_ip,
+    };
+    compile_with_capabilities(args, caps)
 }
 
-/// Convenience wrapper compiling validated CLI arguments for local Slice 1A execution with no rules.
+/// Convenience wrapper compiling validated CLI arguments for local Slice 1A/1B execution with no rules.
 ///
 /// Accepts `args: &ValidatedArgs`.
 /// Returns a [`Plan`] on success or [`UsageError`] on invalid `--select`.
@@ -618,11 +631,18 @@ fn compile_with_capabilities(
     capabilities: Capabilities,
 ) -> Result<Plan, UsageError> {
     let Some(raw_select) = &args.select else {
+        let mut families = FamilyMask::all_instant();
+        if capabilities.top_processes {
+            families.top_processes = args.top;
+        }
+        families.ports = capabilities.net_ports;
+        families.firewall = capabilities.net_firewall;
+        families.external_ip = capabilities.net_external_ip;
         return Ok(Plan {
             capabilities,
             filtered: false,
             matches_local_host: true,
-            families: FamilyMask::all_instant(),
+            families,
             globs: Vec::new(),
             disabled_leaves: Vec::new(),
         });
@@ -644,7 +664,7 @@ fn compile_with_capabilities(
                 continue;
             }
             if leaf.is_enabled(capabilities) {
-                expand_leaf_dependencies(leaf, &mut families);
+                expand_leaf_dependencies(leaf, args.top, &mut families);
             } else if glob.explicitly_requests_disabled_leaf(leaf) {
                 disabled_set.insert(DisabledLeaf {
                     layer: leaf.layer,
@@ -667,10 +687,10 @@ fn compile_with_capabilities(
 
 /// Applies one static acyclic dependency expansion step for an active registry leaf.
 ///
-/// Accepts `leaf: RegistryLeaf` and `mask: &mut FamilyMask`.
+/// Accepts `leaf: RegistryLeaf`, `top_limit: Option<usize>`, and `mask: &mut FamilyMask`.
 /// Returns nothing; enables only the hardware families required to compute `leaf`.
 /// Cannot fail.
-fn expand_leaf_dependencies(leaf: RegistryLeaf, mask: &mut FamilyMask) {
+fn expand_leaf_dependencies(leaf: RegistryLeaf, top_limit: Option<usize>, mask: &mut FamilyMask) {
     match (leaf.layer, leaf.noun, leaf.sub_plane) {
         ("L1" | "L2", "host", _) => {
             mask.host = true;
@@ -692,6 +712,20 @@ fn expand_leaf_dependencies(leaf: RegistryLeaf, mask: &mut FamilyMask) {
             mask.net = true;
             mask.rdma = true;
         }
+        ("L2", "net", "ports") => {
+            mask.ports = true;
+            mask.net = true;
+        }
+        ("L2", "net", "firewall") => {
+            mask.firewall = true;
+        }
+        ("L2", "net", "external_ip") => {
+            mask.external_ip = true;
+        }
+        ("L2", "proc", "val") => {
+            mask.top_processes = top_limit;
+            mask.cpu = true;
+        }
         ("L1" | "L2", "temp", _) => {
             mask.temp = true;
             mask.gpu_sleep_check = true;
@@ -709,6 +743,7 @@ fn expand_leaf_dependencies(leaf: RegistryLeaf, mask: &mut FamilyMask) {
         }
         ("L4", "mem", "oom_slope") => {
             mask.memory = true;
+            mask.host = true;
         }
         ("L4", "health" | "alert", "status") => {
             mask.host = true;
@@ -1145,6 +1180,12 @@ mod tests {
             pretty: false,
             select: select.map(ToString::to_string),
             output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: None,
         }
     }
 

@@ -4,9 +4,9 @@
 
 use crate::hardware::classify::{classify_pools, deduplicate_gpus};
 use crate::hardware::facts::{
-    BatteryFact, CpuFacts, DiskMountFact, Facts, FanSensorFact, GpuClass, GpuDeviceFact,
-    HostIdentityFacts, MemoryFacts, NetInterfaceFact, PoolId, PowerMeterFact, Provenance, Reading,
-    Reason, TempSensorFact,
+    BatteryFact, CpuFacts, DiskMountFact, Facts, FanSensorFact, FirewallFacts, GpuClass,
+    GpuDeviceFact, HostIdentityFacts, MemoryFacts, NetInterfaceFact, PoolId, PowerMeterFact,
+    Provenance, Reading, Reason, TempSensorFact,
 };
 
 /// Pure input bundle representing macOS `sysctl` and load average values.
@@ -186,6 +186,7 @@ pub fn parse_macos_sysctl_hardware(
         per_core_busy_pct: Vec::new(),
         total_ticks: Reading::unavailable(Reason::NotPresent, prov.clone()),
         busy_ticks: Reading::unavailable(Reason::NotPresent, prov.clone()),
+        per_core_ticks: Vec::new(),
         load_avg_1m: input
             .load_avg_1m
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -582,8 +583,93 @@ pub fn build_macos_facts_from_inputs(
         fans,
         power_meters,
         batteries: battery_facts,
+        processes: Vec::new(),
+        top_limit: None,
+        ports: Vec::new(),
+        firewall: None,
+        external_ip: None,
+        sampled_elapsed_ms: None,
+        oom_slope: None,
+        ring_summary: None,
+        lease_summary: None,
         warnings: Vec::new(),
         truncated_families: Vec::new(),
+    }
+}
+
+/// Validates a macOS Application Layer Firewall (`ALF`) globalstate integer from a readable system plist.
+///
+/// Accepts `globalstate: Option<i64>` and `at_unix_ms: u64`. Maps `1` or `2` to `enabled = true`,
+/// `0` to `enabled = false`, and missing/masked values to `Unavailable(PermissionDenied)` so
+/// sandboxed views never falsely report firewall off. Returns [`FirewallFacts`]. Performs no I/O.
+#[allow(dead_code)]
+pub fn parse_macos_alf_globalstate(globalstate: Option<i64>, at_unix_ms: u64) -> FirewallFacts {
+    let prov = Provenance::observed("darwin:alf_plist", at_unix_ms);
+    let mut fw = FirewallFacts::unavailable(Reason::NotPresent, &prov);
+    fw.backend = Reading::available("alf".to_string(), prov.clone());
+    match globalstate {
+        Some(0) => fw.enabled = Reading::available(false, prov),
+        Some(1 | 2) => fw.enabled = Reading::available(true, prov),
+        Some(_) => fw.enabled = Reading::unavailable(Reason::InvalidData, prov),
+        None => fw.enabled = Reading::unavailable(Reason::PermissionDenied, prov),
+    }
+    fw
+}
+
+/// Pure macOS IOReport channel sample validated across a `>= 100 ms` paired delta window.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct MacosIoReportChannel {
+    /// Channel identifier (for example `"CPU Energy"` or `"GPU Energy"`).
+    pub name: String,
+    /// Unit string (`"nJ"`, `"uJ"`, `"mJ"`).
+    pub unit: String,
+    /// Cumulative energy counter value in `unit`.
+    pub energy_value: u64,
+    /// Frequency-residency state counts (must match length across paired snapshots).
+    pub residency_bins: Vec<u64>,
+}
+
+/// Computes validated watts from a pair of [`MacosIoReportChannel`] snapshots over `elapsed`.
+///
+/// Accepts `prev`, `now`, `elapsed: std::time::Duration`, and `at_unix_ms: u64`.
+/// Enforces `elapsed >= 100 ms`, matching channel names and units, equal frequency-residency bin
+/// counts, and non-decreasing counters. Returns [`Reading<f64>`] in watts. Performs no I/O.
+#[allow(dead_code)]
+pub fn parse_macos_ioreport_delta(
+    prev: &MacosIoReportChannel,
+    now: &MacosIoReportChannel,
+    elapsed: std::time::Duration,
+    at_unix_ms: u64,
+) -> Reading<f64> {
+    let prov = Provenance::derived("darwin:ioreport", at_unix_ms)
+        .with_elapsed_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    if elapsed < std::time::Duration::from_millis(100) {
+        return Reading::unavailable(Reason::InsufficientSamples, prov);
+    }
+    if prev.name != now.name
+        || prev.unit != now.unit
+        || prev.residency_bins.len() != now.residency_bins.len()
+    {
+        return Reading::unavailable(Reason::InvalidData, prov);
+    }
+    if now.energy_value < prev.energy_value {
+        return Reading::unavailable(Reason::CounterReset, prov);
+    }
+    let scale_to_joules = match now.unit.as_str() {
+        "nJ" => 1e-9,
+        "uJ" => 1e-6,
+        "mJ" => 1e-3,
+        _ => return Reading::unavailable(Reason::InvalidData, prov),
+    };
+    let delta_j = (now.energy_value - prev.energy_value) as f64 * scale_to_joules;
+    let watts = delta_j / elapsed.as_secs_f64();
+    if watts.is_finite() && watts >= 0.0 {
+        let mut p = prov;
+        p.sample_count = 2;
+        Reading::available(watts, p)
+    } else {
+        Reading::unavailable(Reason::InvalidData, prov)
     }
 }
 
@@ -1025,6 +1111,13 @@ mod live {
             interfaces,
             at_unix_ms,
         );
+        if request.families.firewall {
+            let fw_prov = Provenance::observed("darwin:firewall", at_unix_ms);
+            facts.firewall = Some(FirewallFacts::unavailable(
+                Reason::PermissionDenied,
+                &fw_prov,
+            ));
+        }
         facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         facts
     }

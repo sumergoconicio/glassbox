@@ -5,12 +5,24 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::hardware::classify::{classify_net_interface, validate_link_speed_mbps};
-use crate::hardware::facts::{NetInterfaceFact, Provenance, RdmaPortFact, Reading, Reason};
+use crate::hardware::facts::{
+    FirewallFacts, ListeningPortFact, NetInterfaceFact, NetKind, Provenance, RdmaPortFact, Reading,
+    Reason,
+};
 use crate::hardware::linux::gpu::SysfsReader;
-use std::collections::BTreeMap;
-use std::net::Ipv6Addr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Hard cap on walked socket entries across `/proc/net/{tcp,tcp6,udp,udp6}` per host (`SI-V-06`).
+pub const MAX_SOCKET_WALK: usize = 4096;
+
+/// Hard cap on stdout bytes read from a single read-only firewall inspection helper (`64 KiB`).
+const MAX_FIREWALL_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum per-command timeout for read-only firewall inspection (`1500 ms`).
+const FIREWALL_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Parses Linux `/proc/net/route` to find the lowest-metric default IPv4 gateway `(iface, ip)`.
 ///
@@ -510,4 +522,919 @@ pub fn query_local_interface_addrs() -> BTreeMap<String, (Vec<String>, Vec<Strin
     }
 
     result
+}
+
+/// Raw listening/bound socket entry parsed from Linux `/proc/net/{tcp,tcp6,udp,udp6}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawProcSocket {
+    /// Transport protocol (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`).
+    pub proto: String,
+    /// Socket state (`"listen"` for TCP LISTEN, `"bound_unconnected"` for UDP unconnected).
+    pub state: String,
+    /// Parsed local bound IP address.
+    pub local_ip: IpAddr,
+    /// Parsed local bound port number.
+    pub local_port: u16,
+    /// Kernel socket inode used for optional accessible PID join.
+    pub inode: u64,
+}
+
+/// Decodes a Linux `/proc/net/tcp` or `/proc/net/udp` little-endian hex IPv4 address.
+///
+/// Accepts `hex: &str` (8 hex digits). Returns `Some(Ipv4Addr)` or `None` if malformed.
+/// Performs no I/O and cannot fail.
+fn parse_proc_net_hex_ipv4(hex: &str) -> Option<Ipv4Addr> {
+    if hex.len() != 8 {
+        return None;
+    }
+    let raw = u32::from_str_radix(hex, 16).ok()?;
+    Some(Ipv4Addr::from(raw.to_le_bytes()))
+}
+
+/// Decodes a Linux `/proc/net/tcp6` or `/proc/net/udp6` 32-char hex IPv6 address (four LE u32 words).
+///
+/// Accepts `hex: &str` (32 hex digits). Returns `Some(Ipv6Addr)` or `None` if malformed.
+/// Performs no I/O and cannot fail.
+fn parse_proc_net_hex_ipv6(hex: &str) -> Option<Ipv6Addr> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for word_idx in 0..4 {
+        let start = word_idx * 8;
+        let word = u32::from_str_radix(&hex[start..start + 8], 16).ok()?;
+        let le = word.to_le_bytes();
+        bytes[word_idx * 4..word_idx * 4 + 4].copy_from_slice(&le);
+    }
+    Some(Ipv6Addr::from(bytes))
+}
+
+/// Parses Linux `/proc/net/{tcp,tcp6,udp,udp6}` for TCP LISTEN and bound unconnected UDP sockets.
+///
+/// Accepts `content: &str`, `proto: &str` (`"tcp"`, `"tcp6"`, `"udp"`, `"udp6"`), `is_v6: bool`,
+/// and remaining socket walk budget `max_remaining: usize`. Keeps only TCP state `0A` (`listen`)
+/// and UDP state `07` (`bound_unconnected` with non-zero local port and unspecified remote
+/// address/port). Returns `(entries, entries_walked, truncated)`. Performs no I/O.
+pub fn parse_proc_net_sockets(
+    content: &str,
+    proto: &str,
+    is_v6: bool,
+    max_remaining: usize,
+) -> (Vec<RawProcSocket>, usize, bool) {
+    let is_tcp = proto.starts_with("tcp");
+    let mut out = Vec::new();
+    let mut walked = 0usize;
+    let mut truncated = false;
+
+    for line in content.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if walked >= max_remaining {
+            truncated = true;
+            break;
+        }
+        walked += 1;
+
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let local_pair = cols[1];
+        let remote_pair = cols[2];
+        let state_hex = cols[3];
+        let inode = cols[9].parse::<u64>().unwrap_or(0);
+
+        let state_label = if is_tcp {
+            if !state_hex.eq_ignore_ascii_case("0A") {
+                continue;
+            }
+            "listen"
+        } else {
+            // Unconnected bound UDP socket: state 07 (TCP_CLOSE) and zero remote endpoint.
+            if !state_hex.eq_ignore_ascii_case("07") {
+                continue;
+            }
+            let Some((rem_ip_hex, rem_port_hex)) = remote_pair.split_once(':') else {
+                continue;
+            };
+            let rem_port = u16::from_str_radix(rem_port_hex, 16).unwrap_or(1);
+            let rem_zero = rem_port == 0 && rem_ip_hex.bytes().all(|b| b == b'0');
+            if !rem_zero {
+                continue;
+            }
+            "bound_unconnected"
+        };
+
+        let Some((loc_ip_hex, loc_port_hex)) = local_pair.split_once(':') else {
+            continue;
+        };
+        let Ok(local_port) = u16::from_str_radix(loc_port_hex, 16) else {
+            continue;
+        };
+        if local_port == 0 {
+            continue;
+        }
+
+        let local_ip = if is_v6 {
+            let Some(v6) = parse_proc_net_hex_ipv6(loc_ip_hex) else {
+                continue;
+            };
+            match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            }
+        } else {
+            let Some(v4) = parse_proc_net_hex_ipv4(loc_ip_hex) else {
+                continue;
+            };
+            IpAddr::V4(v4)
+        };
+
+        out.push(RawProcSocket {
+            proto: proto.to_string(),
+            state: state_label.to_string(),
+            local_ip,
+            local_port,
+            inode,
+        });
+    }
+
+    (out, walked, truncated)
+}
+
+/// Classifies a bound listening address into `"all"`, `"loopback"`, `"tailnet"`, or `"lan"`,
+/// marking ambiguous scopes [`Reason::InvalidData`] rather than guessing.
+///
+/// Accepts `ip: IpAddr`, local `interfaces: &[NetInterfaceFact]`, and `prov: &Provenance`.
+/// Normalizes IPv4-mapped IPv6 addresses. Requires corroboration with a local [`NetKind::Tailscale`]
+/// interface before labeling `"tailnet"`. Returns [`Reading<String>`]. Performs no I/O.
+pub fn classify_bind_scope(
+    ip: IpAddr,
+    interfaces: &[NetInterfaceFact],
+    prov: &Provenance,
+) -> Reading<String> {
+    let norm = crate::calc::net_policy::normalize_ip(ip);
+    if norm.is_unspecified() {
+        return Reading::available("all".to_string(), prov.clone());
+    }
+    if norm.is_loopback() {
+        return Reading::available("loopback".to_string(), prov.clone());
+    }
+
+    let ip_str = norm.to_string();
+    let on_tailscale_iface = interfaces.iter().any(|iface| {
+        iface.kind == NetKind::Tailscale
+            && (iface.ipv4.iter().any(|a| a == &ip_str) || iface.ipv6.iter().any(|a| a == &ip_str))
+    });
+    if on_tailscale_iface && crate::calc::net_policy::is_tailnet_range_ip(norm) {
+        return Reading::available("tailnet".to_string(), prov.clone());
+    }
+
+    let is_private_lan = match norm {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_ll = (segs[0] & 0xffc0) == 0xfe80;
+            (is_ula && !crate::calc::net_policy::is_tailnet_range_ip(norm)) || is_ll
+        }
+    };
+    let on_lan_iface = interfaces.iter().any(|iface| {
+        matches!(
+            iface.kind,
+            NetKind::Ethernet | NetKind::Wifi | NetKind::Bridge
+        ) && (iface.ipv4.iter().any(|a| a == &ip_str) || iface.ipv6.iter().any(|a| a == &ip_str))
+    });
+    if is_private_lan || on_lan_iface {
+        return Reading::available("lan".to_string(), prov.clone());
+    }
+
+    Reading::unavailable(Reason::InvalidData, prov.clone())
+}
+
+/// Joins parsed [`RawProcSocket`] rows with optional `(pid, short_comm)` inode owners into [`ListeningPortFact`] entries.
+///
+/// Accepts `sockets: &[RawProcSocket]`, `inode_owners: &BTreeMap<u64, (u32, String)>`,
+/// `interfaces: &[NetInterfaceFact]`, and `at_unix_ms: u64`. Produces deterministic sorted
+/// [`ListeningPortFact`] entries with inaccessible owners marked [`Reason::PermissionDenied`].
+/// Performs no I/O.
+pub fn build_listening_ports(
+    sockets: &[RawProcSocket],
+    inode_owners: &BTreeMap<u64, (u32, String)>,
+    interfaces: &[NetInterfaceFact],
+    at_unix_ms: u64,
+) -> Vec<ListeningPortFact> {
+    let prov = Provenance::observed("procfs:/proc/net", at_unix_ms);
+    let mut ports = Vec::with_capacity(sockets.len());
+
+    for sock in sockets {
+        let local_addr = sock.local_ip.to_string();
+        let bind_scope = classify_bind_scope(sock.local_ip, interfaces, &prov);
+        let (pid, owner) = if sock.inode > 0 {
+            match inode_owners.get(&sock.inode) {
+                Some((p, comm)) => (
+                    Reading::available(*p, prov.clone()),
+                    Reading::available(comm.clone(), prov.clone()),
+                ),
+                None => (
+                    Reading::unavailable(Reason::PermissionDenied, prov.clone()),
+                    Reading::unavailable(Reason::PermissionDenied, prov.clone()),
+                ),
+            }
+        } else {
+            (
+                Reading::unavailable(Reason::PermissionDenied, prov.clone()),
+                Reading::unavailable(Reason::PermissionDenied, prov.clone()),
+            )
+        };
+
+        ports.push(ListeningPortFact {
+            entity_id: format!("port:{}:{}:{}", sock.proto, local_addr, sock.local_port),
+            proto: sock.proto.clone(),
+            state: sock.state.clone(),
+            local_addr,
+            local_port: sock.local_port,
+            bind_scope,
+            pid,
+            owner,
+        });
+    }
+
+    ports.sort_by(|a, b| {
+        a.proto
+            .cmp(&b.proto)
+            .then_with(|| a.local_port.cmp(&b.local_port))
+            .then_with(|| a.local_addr.cmp(&b.local_addr))
+    });
+    ports
+}
+
+/// Checks whether command error output indicates missing privileges (never treated as firewall off).
+///
+/// Accepts `stderr: &str` and `stdout: &str`. Returns `true` if permission/root denial text appears.
+/// Performs no I/O and cannot fail.
+fn looks_like_permission_denied(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("permission denied")
+        || combined.contains("operation not permitted")
+        || combined.contains("need to be root")
+        || combined.contains("must be root")
+        || combined.contains("root privileges")
+        || combined.contains("eperm")
+        || combined.contains("eacces")
+}
+
+/// Parses read-only `ufw status` output into honest [`FirewallFacts`].
+///
+/// Accepts `stdout`, `stderr`, `exit_code`, and `at_unix_ms`. Never invents `enabled=false` or
+/// `rule_count=0` when privileges are denied. Returns [`FirewallFacts`]. Performs no I/O.
+pub fn parse_ufw_status(
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    at_unix_ms: u64,
+) -> FirewallFacts {
+    let prov = Provenance::observed("firewall:ufw", at_unix_ms);
+    if exit_code != 0 || looks_like_permission_denied(stdout, stderr) {
+        let reason = if looks_like_permission_denied(stdout, stderr) {
+            Reason::PermissionDenied
+        } else {
+            Reason::InvalidData
+        };
+        let mut fw = FirewallFacts::unavailable(reason, &prov);
+        fw.backend = Reading::available("ufw".to_string(), prov);
+        return fw;
+    }
+
+    let mut enabled: Option<bool> = None;
+    let mut rule_count = 0u64;
+    let mut allowed = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+    let mut in_rules = false;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Status:") {
+            let val = rest.trim().to_ascii_lowercase();
+            if val == "active" {
+                enabled = Some(true);
+            } else if val == "inactive" {
+                enabled = Some(false);
+            }
+        } else if trimmed.starts_with("--") {
+            in_rules = true;
+        } else if in_rules && !trimmed.is_empty() {
+            rule_count = rule_count.saturating_add(1);
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 2 {
+                let target = cols[0];
+                let action = cols[1].to_ascii_uppercase();
+                if action == "ALLOW" || action == "LIMIT" {
+                    allowed.insert(target.to_string());
+                } else if action == "DENY" || action == "REJECT" {
+                    denied.insert(target.to_string());
+                }
+            }
+        }
+    }
+
+    let Some(is_enabled) = enabled else {
+        let mut fw = FirewallFacts::unavailable(Reason::InvalidData, &prov);
+        fw.backend = Reading::available("ufw".to_string(), prov);
+        return fw;
+    };
+
+    FirewallFacts {
+        enabled: Reading::available(is_enabled, prov.clone()),
+        backend: Reading::available("ufw".to_string(), prov.clone()),
+        rule_count: Reading::available(rule_count, prov.clone()),
+        allowed_ports: if is_enabled {
+            Reading::available(
+                allowed.into_iter().collect::<Vec<_>>().join(","),
+                prov.clone(),
+            )
+        } else {
+            Reading::unavailable(Reason::NotPresent, prov.clone())
+        },
+        denied_ports: if is_enabled {
+            Reading::available(denied.into_iter().collect::<Vec<_>>().join(","), prov)
+        } else {
+            Reading::unavailable(Reason::NotPresent, prov)
+        },
+    }
+}
+
+/// Detects a non-accept nftables base-chain default policy (`policy drop` or `policy reject`).
+///
+/// Accepts a trimmed ruleset line `line: &str` (such as `type filter hook input priority 0; policy drop;`
+/// or standalone `policy reject;`). Returns `true` when `policy drop` or `policy reject` appears.
+/// Performs no I/O and cannot fail.
+fn line_has_non_accept_nft_policy(line: &str) -> bool {
+    let tokens: Vec<&str> = line
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '{' | '}'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    tokens.windows(2).any(|w| {
+        w[0].eq_ignore_ascii_case("policy")
+            && (w[1].eq_ignore_ascii_case("drop") || w[1].eq_ignore_ascii_case("reject"))
+    })
+}
+
+/// Parses read-only `nft list ruleset` output into honest [`FirewallFacts`].
+///
+/// Accepts `stdout`, `stderr`, `exit_code`, and `at_unix_ms`. Preserves [`Reason::PermissionDenied`]
+/// on non-root permission errors, detects non-accept base-chain default policies (`policy drop` /
+/// `policy reject`) even with zero explicit rule lines, and marks port lists `partial` when opaque
+/// rules exist so complex chains never masquerade as an empty policy. Returns [`FirewallFacts`].
+/// Performs no I/O.
+pub fn parse_nft_ruleset(
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    at_unix_ms: u64,
+) -> FirewallFacts {
+    let prov = Provenance::observed("firewall:nftables", at_unix_ms);
+    if exit_code != 0 || looks_like_permission_denied(stdout, stderr) {
+        let reason = if looks_like_permission_denied(stdout, stderr) {
+            Reason::PermissionDenied
+        } else {
+            Reason::InvalidData
+        };
+        let mut fw = FirewallFacts::unavailable(reason, &prov);
+        fw.backend = Reading::available("nftables".to_string(), prov);
+        return fw;
+    }
+
+    let mut has_table_or_chain = false;
+    let mut has_non_accept_policy = false;
+    let mut rule_count = 0u64;
+    let mut allowed = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+    let mut complex_rules = false;
+
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t == "}" {
+            continue;
+        }
+        if t.starts_with("table ") || t.starts_with("chain ") {
+            has_table_or_chain = true;
+            if line_has_non_accept_nft_policy(t) {
+                has_non_accept_policy = true;
+            }
+            continue;
+        }
+        if t.starts_with("type ") || t.starts_with("policy ") {
+            if line_has_non_accept_nft_policy(t) {
+                has_non_accept_policy = true;
+            }
+            continue;
+        }
+        if t.starts_with("set ") {
+            continue;
+        }
+        // Statement inside a chain body.
+        rule_count = rule_count.saturating_add(1);
+        let tokens: Vec<&str> = t.split_whitespace().collect();
+        let mut extracted_port = false;
+        for (i, tok) in tokens.iter().enumerate() {
+            if *tok == "dport"
+                && let Some(port_tok) = tokens.get(i + 1)
+            {
+                let clean = port_tok.trim_matches(|c| c == '{' || c == '}' || c == ',');
+                if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                    if tokens.contains(&"accept") {
+                        allowed.insert(clean.to_string());
+                        extracted_port = true;
+                    } else if tokens.contains(&"drop") || tokens.contains(&"reject") {
+                        denied.insert(clean.to_string());
+                        extracted_port = true;
+                    }
+                }
+            }
+        }
+        if !extracted_port {
+            complex_rules = true;
+        }
+    }
+
+    let port_prov = if complex_rules {
+        prov.clone().with_partial(true)
+    } else {
+        prov.clone()
+    };
+
+    FirewallFacts {
+        enabled: Reading::available(
+            has_table_or_chain && (rule_count > 0 || has_non_accept_policy),
+            prov.clone(),
+        ),
+        backend: Reading::available("nftables".to_string(), prov.clone()),
+        rule_count: Reading::available(rule_count, prov.clone()),
+        allowed_ports: if complex_rules && allowed.is_empty() {
+            Reading::unavailable(Reason::InvalidData, port_prov.clone())
+        } else {
+            Reading::available(
+                allowed.into_iter().collect::<Vec<_>>().join(","),
+                port_prov.clone(),
+            )
+        },
+        denied_ports: if complex_rules && denied.is_empty() {
+            Reading::unavailable(Reason::InvalidData, port_prov)
+        } else {
+            Reading::available(denied.into_iter().collect::<Vec<_>>().join(","), port_prov)
+        },
+    }
+}
+
+/// Parses read-only `iptables-save` output into honest [`FirewallFacts`].
+///
+/// Accepts `stdout`, `stderr`, `exit_code`, and `at_unix_ms`. Never implies an empty policy on
+/// permission denial or complex jump chains. Returns [`FirewallFacts`]. Performs no I/O.
+pub fn parse_iptables_save(
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    at_unix_ms: u64,
+) -> FirewallFacts {
+    let prov = Provenance::observed("firewall:iptables", at_unix_ms);
+    if exit_code != 0 || looks_like_permission_denied(stdout, stderr) {
+        let reason = if looks_like_permission_denied(stdout, stderr) {
+            Reason::PermissionDenied
+        } else {
+            Reason::InvalidData
+        };
+        let mut fw = FirewallFacts::unavailable(reason, &prov);
+        fw.backend = Reading::available("iptables".to_string(), prov);
+        return fw;
+    }
+
+    let mut rule_count = 0u64;
+    let mut non_accept_policy = false;
+    let mut allowed = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+    let mut complex_rules = false;
+
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.starts_with(':') {
+            let cols: Vec<&str> = t.split_whitespace().collect();
+            if cols.get(1).is_some_and(|p| *p == "DROP" || *p == "REJECT") {
+                non_accept_policy = true;
+            }
+            continue;
+        }
+        if !t.starts_with("-A ") {
+            continue;
+        }
+        rule_count = rule_count.saturating_add(1);
+        let tokens: Vec<&str> = t.split_whitespace().collect();
+        let dport = tokens
+            .windows(2)
+            .find(|w| w[0] == "--dport")
+            .map(|w| w[1].to_string());
+        let jump = tokens
+            .windows(2)
+            .find(|w| w[0] == "-j")
+            .map(|w| w[1].to_string());
+        match (dport, jump.as_deref()) {
+            (Some(p), Some("ACCEPT")) => {
+                allowed.insert(p);
+            }
+            (Some(p), Some("DROP" | "REJECT")) => {
+                denied.insert(p);
+            }
+            _ => {
+                complex_rules = true;
+            }
+        }
+    }
+
+    let enabled = rule_count > 0 || non_accept_policy;
+    let port_prov = if complex_rules {
+        prov.clone().with_partial(true)
+    } else {
+        prov.clone()
+    };
+
+    FirewallFacts {
+        enabled: Reading::available(enabled, prov.clone()),
+        backend: Reading::available("iptables".to_string(), prov.clone()),
+        rule_count: Reading::available(rule_count, prov.clone()),
+        allowed_ports: if complex_rules && allowed.is_empty() {
+            Reading::unavailable(Reason::InvalidData, port_prov.clone())
+        } else {
+            Reading::available(
+                allowed.into_iter().collect::<Vec<_>>().join(","),
+                port_prov.clone(),
+            )
+        },
+        denied_ports: if complex_rules && denied.is_empty() {
+            Reading::unavailable(Reason::InvalidData, port_prov)
+        } else {
+            Reading::available(denied.into_iter().collect::<Vec<_>>().join(","), port_prov)
+        },
+    }
+}
+
+/// Runs a fixed read-only command directly (no shell, no `sudo`) with bounded output and timeout.
+///
+/// Accepts `program`, `args`, `max_bytes`, and `timeout`. Kills and reaps the child if `timeout`
+/// elapses. Returns `Ok((exit_code, stdout, stderr))`, `Err(NotFound)` if absent, or other I/O error.
+#[cfg(target_os = "linux")]
+fn run_readonly_firewall_cmd(
+    program: &str,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::io::Result<(i32, String, String)> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and ensures clean group kill on timeout.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(max_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(8192).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                // SAFETY: `pid` is the leader of our isolated child process group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "firewall query timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let code = status.code().unwrap_or(1);
+    Ok((
+        code,
+        String::from_utf8_lossy(&out_bytes).into_owned(),
+        String::from_utf8_lossy(&err_bytes).into_owned(),
+    ))
+}
+
+/// Collects opt-in Linux listening ports (`--ports`) with a 4096-entry socket walk cap and accessible PID join.
+///
+/// Accepts `interfaces: &[NetInterfaceFact]`, `at_unix_ms: u64`, and `deadline: Instant`.
+/// Never reads process `cmdline` or `environ` (short `/proc/<pid>/comm` only).
+/// Returns `(Vec<ListeningPortFact>, truncated)`.
+#[cfg(target_os = "linux")]
+pub fn collect_linux_ports(
+    interfaces: &[NetInterfaceFact],
+    at_unix_ms: u64,
+    deadline: Instant,
+) -> (Vec<ListeningPortFact>, bool) {
+    let sources = [
+        ("/proc/net/tcp", "tcp", false),
+        ("/proc/net/tcp6", "tcp6", true),
+        ("/proc/net/udp", "udp", false),
+        ("/proc/net/udp6", "udp6", true),
+    ];
+
+    let mut raw_sockets = Vec::new();
+    let mut total_walked = 0usize;
+    let mut truncated = false;
+
+    for (path, proto, is_v6) in sources {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let remaining = MAX_SOCKET_WALK.saturating_sub(total_walked);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        // Read up to 1 MiB to cover 4096 proc/net rows (~150 bytes/row).
+        let Ok(content) = crate::hardware::linux::read_bounded_text(Path::new(path), 1024 * 1024)
+        else {
+            continue;
+        };
+        let (rows, walked, file_trunc) = parse_proc_net_sockets(&content, proto, is_v6, remaining);
+        total_walked = total_walked.saturating_add(walked);
+        truncated |= file_trunc;
+        raw_sockets.extend(rows);
+    }
+
+    // Collect needed inodes and scan accessible `/proc/<pid>/fd` (capped at 4096 PIDs).
+    let needed_inodes: BTreeSet<u64> = raw_sockets
+        .iter()
+        .map(|s| s.inode)
+        .filter(|&i| i > 0)
+        .collect();
+    let mut inode_owners: BTreeMap<u64, (u32, String)> = BTreeMap::new();
+
+    if !needed_inodes.is_empty()
+        && Instant::now() < deadline
+        && let Ok(proc_entries) = std::fs::read_dir("/proc")
+    {
+        let mut pids_walked = 0usize;
+        for entry in proc_entries.flatten() {
+            if Instant::now() >= deadline || pids_walked >= 4096 {
+                break;
+            }
+            let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<u32>() else {
+                continue;
+            };
+            pids_walked += 1;
+            let pid_dir = entry.path();
+            let Ok(fd_entries) = std::fs::read_dir(pid_dir.join("fd")) else {
+                continue;
+            };
+            let mut matched_inodes = Vec::new();
+            for fd_entry in fd_entries.flatten().take(256) {
+                if let Ok(target) = std::fs::read_link(fd_entry.path())
+                    && let Some(t) = target.to_str()
+                    && let Some(rest) = t.strip_prefix("socket:[")
+                    && let Some(num_str) = rest.strip_suffix(']')
+                    && let Ok(inode) = num_str.parse::<u64>()
+                    && needed_inodes.contains(&inode)
+                {
+                    matched_inodes.push(inode);
+                }
+            }
+            if !matched_inodes.is_empty() {
+                let comm = crate::hardware::linux::read_bounded_text(&pid_dir.join("comm"), 256)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                for inode in matched_inodes {
+                    inode_owners
+                        .entry(inode)
+                        .or_insert_with(|| (pid, comm.clone()));
+                }
+            }
+        }
+    }
+
+    (
+        build_listening_ports(&raw_sockets, &inode_owners, interfaces, at_unix_ms),
+        truncated,
+    )
+}
+
+/// Collects opt-in Linux read-only firewall posture (`--firewall`) strictly without `sudo`.
+///
+/// Accepts `at_unix_ms: u64` and `deadline: Instant`. Queries fixed read-only binaries (`nft`,
+/// `ufw`, `iptables-save`) in order without ever invoking privilege escalation. Preserves honest
+/// `PermissionDenied` or `ToolMissing` unavailability rather than fabricating `"off"` or `0`.
+/// Returns [`FirewallFacts`].
+#[cfg(target_os = "linux")]
+pub fn collect_linux_firewall(at_unix_ms: u64, deadline: Instant) -> FirewallFacts {
+    let base_prov = Provenance::observed("firewall:linux", at_unix_ms);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return FirewallFacts::unavailable(Reason::InstantBudgetSkipped, &base_prov);
+    }
+
+    let per_cmd = remaining.min(FIREWALL_CMD_TIMEOUT);
+    let mut denied_fallback: Option<FirewallFacts> = None;
+
+    // 1. nft list ruleset (fixed argv, no shell, no sudo)
+    for prog in ["/usr/sbin/nft", "/sbin/nft", "nft"] {
+        match run_readonly_firewall_cmd(
+            prog,
+            &["list", "ruleset"],
+            MAX_FIREWALL_OUTPUT_BYTES,
+            per_cmd,
+        ) {
+            Ok((code, stdout, stderr)) => {
+                let fw = parse_nft_ruleset(&stdout, &stderr, code, at_unix_ms);
+                if fw.enabled.is_available() {
+                    return fw;
+                }
+                if fw.enabled.reason() == Some(Reason::PermissionDenied)
+                    && denied_fallback.is_none()
+                {
+                    denied_fallback = Some(fw);
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return FirewallFacts::unavailable(Reason::SensorTimeout, &base_prov);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut fw = FirewallFacts::unavailable(Reason::PermissionDenied, &base_prov);
+                fw.backend = Reading::available("nftables".to_string(), base_prov.clone());
+                denied_fallback = Some(fw);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    // 2. ufw status (fixed argv, no shell, no sudo)
+    for prog in ["/usr/sbin/ufw", "/sbin/ufw", "ufw"] {
+        match run_readonly_firewall_cmd(prog, &["status"], MAX_FIREWALL_OUTPUT_BYTES, per_cmd) {
+            Ok((code, stdout, stderr)) => {
+                let fw = parse_ufw_status(&stdout, &stderr, code, at_unix_ms);
+                if fw.enabled.is_available() {
+                    return fw;
+                }
+                if fw.enabled.reason() == Some(Reason::PermissionDenied)
+                    && denied_fallback.is_none()
+                {
+                    denied_fallback = Some(fw);
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return FirewallFacts::unavailable(Reason::SensorTimeout, &base_prov);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut fw = FirewallFacts::unavailable(Reason::PermissionDenied, &base_prov);
+                fw.backend = Reading::available("ufw".to_string(), base_prov.clone());
+                if denied_fallback.is_none() {
+                    denied_fallback = Some(fw);
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    // 3. iptables-save (fixed argv, no shell, no sudo)
+    for prog in [
+        "/usr/sbin/iptables-save",
+        "/sbin/iptables-save",
+        "iptables-save",
+    ] {
+        match run_readonly_firewall_cmd(prog, &[], MAX_FIREWALL_OUTPUT_BYTES, per_cmd) {
+            Ok((code, stdout, stderr)) => {
+                let fw = parse_iptables_save(&stdout, &stderr, code, at_unix_ms);
+                if fw.enabled.is_available() {
+                    return fw;
+                }
+                if fw.enabled.reason() == Some(Reason::PermissionDenied)
+                    && denied_fallback.is_none()
+                {
+                    denied_fallback = Some(fw);
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return FirewallFacts::unavailable(Reason::SensorTimeout, &base_prov);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut fw = FirewallFacts::unavailable(Reason::PermissionDenied, &base_prov);
+                fw.backend = Reading::available("iptables".to_string(), base_prov.clone());
+                if denied_fallback.is_none() {
+                    denied_fallback = Some(fw);
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if let Some(denied) = denied_fallback {
+        denied
+    } else {
+        FirewallFacts::unavailable(Reason::ToolMissing, &base_prov)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that an nftables base chain with `policy drop` / `policy reject` and zero explicit
+    /// rule lines reports `enabled == Some(true)` rather than falsely reporting disabled.
+    ///
+    /// Accepts no arguments. Panics on assertion failure.
+    #[test]
+    fn parse_nft_ruleset_detects_default_drop_and_reject_policies_with_zero_rules() {
+        let default_drop = concat!(
+            "table inet filter {\n",
+            "    chain input {\n",
+            "        type filter hook input priority 0; policy drop;\n",
+            "    }\n",
+            "}\n",
+        );
+        let fw_drop = parse_nft_ruleset(default_drop, "", 0, 1_798_118_400_000);
+        assert_eq!(fw_drop.enabled.value(), Some(&true));
+        assert_eq!(fw_drop.rule_count.value(), Some(&0));
+        assert_eq!(
+            fw_drop.backend.value().map(String::as_str),
+            Some("nftables")
+        );
+
+        let standalone_reject = concat!(
+            "table inet filter {\n",
+            "    chain input {\n",
+            "        type filter hook input priority filter;\n",
+            "        policy reject;\n",
+            "    }\n",
+            "}\n",
+        );
+        let fw_reject = parse_nft_ruleset(standalone_reject, "", 0, 1_798_118_400_000);
+        assert_eq!(fw_reject.enabled.value(), Some(&true));
+        assert_eq!(fw_reject.rule_count.value(), Some(&0));
+
+        // Empty base chain with policy accept and zero rules stays disabled.
+        let default_accept = concat!(
+            "table inet filter {\n",
+            "    chain input {\n",
+            "        type filter hook input priority 0; policy accept;\n",
+            "    }\n",
+            "}\n",
+        );
+        let fw_accept = parse_nft_ruleset(default_accept, "", 0, 1_798_118_400_000);
+        assert_eq!(fw_accept.enabled.value(), Some(&false));
+        assert_eq!(fw_accept.rule_count.value(), Some(&0));
+    }
 }
