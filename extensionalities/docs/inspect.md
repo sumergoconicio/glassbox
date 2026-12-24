@@ -286,7 +286,7 @@ These checks do not create an immutable snapshot against concurrent writes.
 
 Readiness (`readiness.extractable`) stays separate from operation `status` and CLI exit code.
 Identification-only formats report `readiness.extractable: "identification_only"`.
-This group covers generic ZIP, CBZ, Parquet, Arrow IPC, Feather v1, GGUF, Safetensors, ONNX, SQLite, JSONL, NDJSON, YAML, and TOML.
+This group covers archives (generic ZIP, CBZ, RAR, TAR, GZIP, 7z), structured and columnar containers (Parquet, Arrow IPC, Feather v1, SQLite, JSONL, NDJSON, YAML, TOML), AI models (GGUF, Safetensors, ONNX), WordPerfect (`.wpd`, `.wp`, `.wp5`, `.wp6`), geospatial containers (`.shp`, `.shz`, `.geojson`, `.kml`, `.kmz`, `.gpx`, `.gml`, `.gpkg`, `.gpkx`), CAD (`.ifc`, `.step`, `.stp`, `.igs`, `.iges`, `.dxf`), and legacy spreadsheet variants (`.dbf`, `.xlt`, `.xla`, `.xlam`).
 Exit codes follow final operation status: `complete` exits 0, `partial` or `unsupported` exits 2, and `failed` exits 1.
 Metadata readers or finalization can set `partial` status.
 Fatal errors return `failed` (exit 1), including fatal cap errors such as `metadata_cap_exceeded`.
