@@ -8,11 +8,13 @@ pub mod fit;
 pub mod fleet;
 pub mod frame;
 pub mod history;
+pub mod http;
 pub mod plan;
 pub mod render;
 pub mod report;
 pub mod rules;
 pub mod sample;
+pub mod serve;
 pub mod sinks;
 pub mod ssh;
 pub mod state;
@@ -357,26 +359,27 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
     }
 
     // SI-AC-01: NEVER read sysinfo.json, fleet.json, or models.json unless explicitly activated.
-    let (compiled_rules, webhook_token_env) = if let Some(rules_src) = &invocation.alerts.rules {
-        let cfg_path = match rules_src {
-            args::RulesSource::DefaultConfig => match config::resolve_sysinfo_config_path() {
-                Ok(path) => path,
+    let (compiled_rules, webhook_token_env, preloaded_serve_cfg) =
+        if let Some(rules_src) = &invocation.alerts.rules {
+            let cfg_path = match rules_src {
+                args::RulesSource::DefaultConfig => match config::resolve_sysinfo_config_path() {
+                    Ok(path) => path,
+                    Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+                },
+                args::RulesSource::ExplicitPath(path) => path.clone(),
+            };
+            let sysinfo_cfg = match config::load_sysinfo_config(&cfg_path) {
+                Ok(cfg) => cfg,
                 Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
-            },
-            args::RulesSource::ExplicitPath(path) => path.clone(),
+            };
+            let compiled = match rules::compile_rules(&sysinfo_cfg.rules) {
+                Ok(rules_vec) => rules_vec,
+                Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+            };
+            (compiled, sysinfo_cfg.webhook_token_env, sysinfo_cfg.serve)
+        } else {
+            (Vec::new(), None, None)
         };
-        let sysinfo_cfg = match config::load_sysinfo_config(&cfg_path) {
-            Ok(cfg) => cfg,
-            Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
-        };
-        let compiled = match rules::compile_rules(&sysinfo_cfg.rules) {
-            Ok(rules_vec) => rules_vec,
-            Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
-        };
-        (compiled, sysinfo_cfg.webhook_token_env)
-    } else {
-        (Vec::new(), None)
-    };
 
     let compiled_plan = match plan::compile(&validated, &compiled_rules) {
         Ok(compiled_plan) => compiled_plan,
@@ -416,6 +419,27 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
 
     match validated.mode {
         args::RunMode::Report | args::RunMode::FleetInit => unreachable!("handled above"),
+        args::RunMode::Serve => {
+            let serve_args = invocation
+                .serve
+                .expect("validated serve mode always carries ValidatedServeArgs");
+            match serve::run_serve(
+                &serve_args,
+                compiled_plan,
+                compiled_rules,
+                preloaded_serve_cfg,
+            ) {
+                Ok(()) => 0,
+                Err(err) => {
+                    if machine_out {
+                        emit_error_frame(err.code, &err.message, out);
+                    } else {
+                        eprintln!("error[{}]: {}", err.code, err.message);
+                    }
+                    err.exit_code
+                }
+            }
+        }
         args::RunMode::Fit => {
             let fit_args = invocation
                 .fit

@@ -3,8 +3,8 @@
 > What's in the box?!
 
 Glassbox parses, inspects, and extracts documents locally.
-It also estimates local LLM memory fit, chat length, and speed before you download weights.
-It reports file identity and structure without cloud services.
+It also estimates local LLM memory fit, inspects host and fleet hardware telemetry offline, and compares live placement headroom before you download weights.
+It reports file identity, structure, and system posture without cloud services.
 It builds on [LiteParse](https://github.com/run-llama/liteparse) and adds a local triage layer.
 
 This directory holds the isolated downstream workspace inside the Glassbox fork.
@@ -40,13 +40,13 @@ It contains no body text.
 ### Prerequisites
 
 Read [Installation](docs/installation.md) for toolchain, OCR data, platform coverage, and verification steps.
-Choose the [build without LiteParse](docs/installation.md#build-the-cli-without-liteparse) for inspection, extraction, model configuration, and memory estimates without native OCR or PDF rendering.
+Choose the [build without LiteParse](docs/installation.md#build-the-cli-without-liteparse) for inspection, extraction, model configuration, memory estimates, and hardware/fleet telemetry (`sysinfo`) without native OCR or PDF rendering.
 Use [the optional-dependencies guide](DEPENDENCIES.md) to preview and install 14 opt-in helpers, OCR language packs, and saved `--run` environments.
 Read [Local build cleanup](docs/automation.md#local-build-cleanup) for disposable test and build trees.
 
 ## Usage
 
-Glassbox handles four tasks:
+Glassbox handles five tasks:
 
 | Task | Command | Output |
 | --- | --- | --- |
@@ -54,6 +54,7 @@ Glassbox handles four tasks:
 | Triage a file without reading content | `glassbox inspect PATH` | Pure-Rust schema v3 identity, SHA-256 or sampled fingerprint, 25 format types, metadata, structure blocks (`pdf`, `office`, `geospatial`, `audio`, `archive`, `exif`, `shape`, `model`), and readiness (zero PDFium, FFmpeg, or OCR). |
 | Extract document content | `glassbox extract PATH [--pages ...]` | Pure-Rust offline extraction (zero PDFium, Tesseract, or LibreOffice) as rich GFM `bodymatter:v1` Markdown, plain text, v3 JSON, or full RFC 4180 CSV (`--format csv`). Reports exact PDF `pages_needing_ocr` slots and routes OCR recovery to `glassbox parse` or external OCR. |
 | Estimate local LLM fit | `glassbox calc modelfit TARGET` | 6-column memory fit, chat length, and speed table (or schema v1 JSON) for Hugging Face or local models. Requires no local inference runtime. |
+| Inspect hardware, fleets, and live LLM fit | `glassbox sysinfo [OPTIONS]` | Offline passive hardware telemetry (`glassbox.sysinfo/v1`), bounded watch/history/alerts, zero-install SSH/HTTP fleet polling, `HardwareProfileRegistry` v1 export, paired static/live `--fleet --fit`, and lazy read-only `--serve`. |
 
 Pass a directory to `glassbox inspect` for an ordered JSONL inventory.
 Pass `--batch` to `inspect` or `extract` to read JSONL requests from stdin.
@@ -85,6 +86,22 @@ If a gated repository fails with exit 2, set `HF_TOKEN` or pass a local path wit
 If a command exits 1, fix the conflicting flag or invalid host profile reported on stderr.
 Read the [CLI reference](docs/cli.md#inference-calculator-calc-modelfit) and [Reports](docs/reports.md#inference-calculator-reports-calc-modelfit) for flags and schemas.
 
+### Inspect local hardware and fleets
+
+Run `glassbox sysinfo` for an offline passive snapshot with zero config reads, zero disk writes, zero network egress, and zero GPU wakeups.
+Add opt-in flags for paired rate sampling, bounded watch streams, append-only history rollups, declarative alerts, zero-install SSH/HTTP fleet checks, live placement fit, or lazy read-only serving.
+
+```sh
+"$GLASSBOX" sysinfo
+"$GLASSBOX" sysinfo --sample 200ms --format json
+"$GLASSBOX" sysinfo --export-profile --output-dir ./out
+"$GLASSBOX" sysinfo --fleet --fit /path/to/local-model-dir
+"$GLASSBOX" sysinfo --serve --bind 127.0.0.1:7420 --token-env GLASSBOX_SYSINFO_TOKEN
+```
+
+Exit `0` means healthy (including ordinary absent optional hardware), `2` means degraded health, active alerts, or usable partial fleet/export results, `1` means an operational/config/credential/publication error, and `64` means invalid flags, selector syntax, token variable name, or unsafe bind address.
+Read the [CLI reference](docs/cli.md#system-telemetry-and-fleet-inspection-sysinfo) for every flag, selector, security boundary, and recovery action.
+
 These older README sections live in the user guides:
 
 - [<a id="inspect-before-extracting"></a>Inspect before extracting](docs/inspect.md)
@@ -111,9 +128,10 @@ Format identification never implies extraction support.
 
 - **Offline `anydoc` custody**: Glassbox vendors a byte-identical pinned MIT core of [`anydoc`](../firecrawl/anydoc/LICENSE) under `firecrawl/anydoc/` with its receipt in [`UPSTREAM.json`](UPSTREAM.json). Verify all tracked paths and SHA-256 digests offline with `python3 -B extensionalities/scripts/sync_anydoc.py --check`.
 - **Platform coverage**:
-  - **Linux ARM64**: verified locally on `glytchbot-1` across the release verification and dogfood suites.
+  - **Linux ARM64**: verified locally on `glytchbot-1` across the default and lean release verification, `sysinfo` hardware/fleet/serve suites, and dogfood checks.
   - **Linux x86-64**: covered by the blocking GitHub Actions CI matrix (`.github/workflows/glassbox-ci.yml`, verified when CI runs on the branch).
-  - **macOS and Windows**: non-blocking and `UNTESTED` for the offline Office extraction release gates.
+  - **macOS (Apple Silicon)**: native `sysinfo` providers (Mach, `sysctl`, IOKit, Metal working set, IOReport) implemented; requires manual hardware verification and remains non-blocking for offline Office extraction gates.
+  - **Windows**: `sysinfo` compiles locally in default and lean modes with per-field degradation and `Unsupported` private publication (`--output-dir`, `--record`, `--state-file`, `--alert-dir`); full Windows CI remains tracked under `IDEA-016`.
 
 ### Development checks
 

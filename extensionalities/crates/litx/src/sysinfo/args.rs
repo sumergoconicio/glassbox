@@ -40,6 +40,12 @@ pub const DEFAULT_WATCH_WINDOW: Duration = Duration::from_secs(300);
 /// Default bounded ring arena cap in MiB (`32 MiB`).
 pub const DEFAULT_MAX_RING_MB: usize = 32;
 
+/// Default local bind address for `--serve` (`127.0.0.1:7420`).
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:7420";
+
+/// Default idle sleep timeout for `--serve --ring` (`15m`).
+pub const DEFAULT_SERVE_IDLE_SLEEP: Duration = Duration::from_secs(15 * 60);
+
 /// Output format selector for `glassbox sysinfo --format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum FormatArg {
@@ -147,6 +153,26 @@ pub struct FleetAndSinkArgs {
     /// Optional KV cache quantization override for `--fleet --fit` (`f16`, `fp8`, `q8_0`, `q4_0`, `mlx-4bit`).
     #[arg(long, value_enum)]
     pub kv_quant: Option<crate::calc::CalcKvQuantArg>,
+
+    /// Run exclusive lazy read-only HTTP/1 or Unix socket telemetry server (`GET /v1/sysinfo`).
+    #[arg(long, default_value_t = false)]
+    pub serve: bool,
+
+    /// Server bind address (`127.0.0.1:7420` default, concrete tailnet IP:port, or `unix:<abs-path>`; requires `--serve`).
+    #[arg(long)]
+    pub bind: Option<String>,
+
+    /// Environment variable name holding the Bearer auth token for `--serve` (never a raw token; requires `--serve`).
+    #[arg(long)]
+    pub token_env: Option<String>,
+
+    /// Optional lazy idle-sleeping ring retention duration for `--serve` (`1ms..=365d`; requires `--serve`).
+    #[arg(long)]
+    pub ring: Option<String>,
+
+    /// Idle sleep timeout for `--serve --ring` before stopping background polling (default `15m`; requires `--ring`).
+    #[arg(long)]
+    pub idle_sleep: Option<String>,
 }
 
 /// CLI arguments for `glassbox sysinfo` (Slices 1A–2).
@@ -196,7 +222,7 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub watch: bool,
 
-    /// Watch tick cadence (default `5s` local; warns below `1s`).
+    /// Sampling cadence for `--watch` or `--serve --ring` (default `5s` local, `10s` fleet; warns below `1s`).
     #[arg(long)]
     pub interval: Option<String>,
 
@@ -359,6 +385,32 @@ pub enum RunMode {
     FleetInit,
     /// Paired static + live headroom model placement across configured fleet (`--fleet --fit`).
     Fit,
+    /// Exclusive lazy read-only HTTP/1 or Unix socket server (`--serve`).
+    Serve,
+}
+
+/// Validated idle-sleeping ring options for `--serve --ring`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeRingConfig {
+    /// Ring retention duration (`--ring`).
+    pub ring_duration: Duration,
+    /// Sampler tick interval (`--interval`, default `5s`, always `<= ring_duration`).
+    pub interval: Duration,
+    /// Hard ring arena memory ceiling in MiB (`1..=1024`, default `32`).
+    pub max_ring_mb: usize,
+    /// Idle timeout before stopping sampling and clearing baselines/rule continuity (default `15m`).
+    pub idle_sleep: Duration,
+}
+
+/// Validated options for `glassbox sysinfo --serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedServeArgs {
+    /// Explicit CLI `--bind` string (`None` defaults to `sysinfo.json` `serve.bind` or `127.0.0.1:7420`).
+    pub bind: Option<String>,
+    /// Explicit CLI `--token-env` variable name (validated via `validate_env_var_name`).
+    pub token_env: Option<String>,
+    /// Optional idle-sleeping ring configuration when `--ring` is active.
+    pub ring: Option<ServeRingConfig>,
 }
 
 /// Source of fleet hosts when `--hosts` or `--fleet` is active.
@@ -462,6 +514,8 @@ pub struct ValidatedInvocation {
     pub fleet_init: Option<ValidatedFleetInitArgs>,
     /// Validated `--fleet --fit` options when `core.mode == RunMode::Fit`.
     pub fit: Option<ValidatedFitArgs>,
+    /// Validated `--serve` options when `core.mode == RunMode::Serve`.
+    pub serve: Option<ValidatedServeArgs>,
 }
 
 /// Validated configuration for `--watch`.
@@ -566,6 +620,11 @@ impl Args {
                 || self.ext.chats.is_some()
                 || self.ext.engine.is_some()
                 || self.ext.kv_quant.is_some()
+                || self.ext.serve
+                || self.ext.bind.is_some()
+                || self.ext.token_env.is_some()
+                || self.ext.ring.is_some()
+                || self.ext.idle_sleep.is_some()
                 || self.export_profile
                 || self.output_dir.is_some()
             {
@@ -620,6 +679,7 @@ impl Args {
                     force: init_args.force,
                 }),
                 fit: None,
+                serve: None,
             });
         }
 
@@ -649,6 +709,11 @@ impl Args {
                 || self.ext.chats.is_some()
                 || self.ext.engine.is_some()
                 || self.ext.kv_quant.is_some()
+                || self.ext.serve
+                || self.ext.bind.is_some()
+                || self.ext.token_env.is_some()
+                || self.ext.ring.is_some()
+                || self.ext.idle_sleep.is_some()
                 || self.export_profile
             {
                 return Err(UsageError::new(
@@ -715,6 +780,179 @@ impl Args {
                 fleet: None,
                 fleet_init: None,
                 fit: None,
+                serve: None,
+            });
+        }
+
+        // Validate exclusive `--serve` mode and its sub-options before other modes.
+        if !self.ext.serve
+            && (self.ext.bind.is_some()
+                || self.ext.token_env.is_some()
+                || self.ext.ring.is_some()
+                || self.ext.idle_sleep.is_some())
+        {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--bind, --token-env, --ring, and --idle-sleep require --serve.",
+            )
+            .with_hint("Pass --serve to start the lazy read-only HTTP/Unix telemetry server."));
+        }
+
+        if self.ext.serve {
+            if self.ext.fleet
+                || self.ext.hosts.is_some()
+                || self.ext.timeout.is_some()
+                || self.ext.fit.is_some()
+                || self.ext.ctx.is_some()
+                || self.ext.chats.is_some()
+                || self.ext.engine.is_some()
+                || self.ext.kv_quant.is_some()
+                || self.export_profile
+                || self.record.is_some()
+                || self.max_file_mb.is_some()
+                || self.state_file.is_some()
+                || self.alert_dir.is_some()
+                || self.ext.on_alert.is_some()
+                || self.ext.webhook_url.is_some()
+                || self.top.is_some()
+                || self.ports
+                || self.firewall
+                || self.external_ip
+                || self.sample.is_some()
+                || self.watch
+                || self.window.is_some()
+                || self.output_dir.is_some()
+                || self.format.is_some()
+                || self.json
+                || self.pretty
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--serve is an exclusive read-only server mode and cannot be combined with fleet, fit, export, recording, state, alert sink, posture, sample, watch, output-dir, or format flags.",
+                )
+                .with_hint(
+                    "Allowed with --serve: --bind, --token-env, --select, --rules, --ring, --interval, --max-ring-mb, and --idle-sleep.",
+                ));
+            }
+
+            if let Some(bind) = self.ext.bind.as_deref()
+                && bind.trim().is_empty()
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--bind must specify a non-empty socket address or unix:<absolute-path>.",
+                ));
+            }
+
+            let token_env = if let Some(raw_env) = self.ext.token_env.as_deref() {
+                crate::models::validate_env_var_name(raw_env).map_err(|_| {
+                    UsageError::new(
+                        "invalid_token_name",
+                        "--token-env must name a valid environment variable matching ^[A-Za-z_][A-Za-z0-9_]*$ (never a raw credential).",
+                    )
+                })?;
+                Some(raw_env.to_string())
+            } else {
+                None
+            };
+
+            if self.ext.idle_sleep.is_some() && self.ext.ring.is_none() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--idle-sleep requires --ring <DUR>.",
+                )
+                .with_hint("Example: --serve --ring 5m --idle-sleep 15m"));
+            }
+
+            if (self.interval.is_some() || self.max_ring_mb.is_some()) && self.ext.ring.is_none() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--interval and --max-ring-mb with --serve require --ring <DUR>.",
+                )
+                .with_hint("Pass --ring <DUR> to enable the idle-sleeping ring sampler."));
+            }
+
+            let ring_cfg = if let Some(raw_ring) = self.ext.ring.as_deref() {
+                let ring_duration = parse_duration(raw_ring)?;
+                let interval = match self.interval.as_deref() {
+                    Some(raw) => parse_duration(raw)?,
+                    None => DEFAULT_LOCAL_WATCH_INTERVAL,
+                };
+                if ring_duration < interval {
+                    return Err(UsageError::new(
+                        "invalid_usage",
+                        "--ring duration must be greater than or equal to --interval.",
+                    )
+                    .with_hint("Increase --ring or decrease --interval."));
+                }
+                let max_ring_mb = match self.max_ring_mb {
+                    Some(n) if (1..=1024).contains(&n) => n as usize,
+                    Some(_) => {
+                        return Err(UsageError::new(
+                            "invalid_usage",
+                            "--max-ring-mb must be an integer between 1 and 1024.",
+                        ));
+                    }
+                    None => DEFAULT_MAX_RING_MB,
+                };
+                let idle_sleep = match self.ext.idle_sleep.as_deref() {
+                    Some(raw) => parse_duration(raw)?,
+                    None => DEFAULT_SERVE_IDLE_SLEEP,
+                };
+                Some(ServeRingConfig {
+                    ring_duration,
+                    interval,
+                    max_ring_mb,
+                    idle_sleep,
+                })
+            } else {
+                None
+            };
+
+            let rules_source = match self.rules.as_deref() {
+                None => None,
+                Some(RULES_DEFAULT_SENTINEL) => Some(RulesSource::DefaultConfig),
+                Some("") => {
+                    return Err(UsageError::new(
+                        "invalid_usage",
+                        "--rules path must not be empty.",
+                    )
+                    .with_hint("Pass --rules for default sysinfo.json or --rules=<PATH>."));
+                }
+                Some(path) => Some(RulesSource::ExplicitPath(PathBuf::from(path))),
+            };
+
+            return Ok(ValidatedInvocation {
+                core: ValidatedArgs {
+                    mode: RunMode::Serve,
+                    format: ResolvedFormat::Json,
+                    pretty: false,
+                    select: self.select.clone(),
+                    output_dir: None,
+                    sample: None,
+                    top: None,
+                    ports: false,
+                    firewall: false,
+                    external_ip: false,
+                    watch: None,
+                },
+                record: None,
+                report: None,
+                alerts: AlertConfig {
+                    rules: rules_source,
+                    state_file: None,
+                    alert_dir: None,
+                    on_alert: None,
+                    webhook_url: None,
+                },
+                fleet: None,
+                fleet_init: None,
+                fit: None,
+                serve: Some(ValidatedServeArgs {
+                    bind: self.ext.bind.clone(),
+                    token_env,
+                    ring: ring_cfg,
+                }),
             });
         }
 
@@ -1187,6 +1425,7 @@ impl Args {
             fleet: validated_fleet,
             fleet_init: None,
             fit: validated_fit,
+            serve: None,
         })
     }
 
@@ -1390,7 +1629,8 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
                 "--select" | "--sample" | "--top" | "--interval" | "--window" | "--max-ring-mb"
                 | "--record" | "--max-file-mb" | "--from" | "--since" | "--state-file"
                 | "--alert-dir" | "--on-alert" | "--webhook-url" | "--hosts" | "--timeout"
-                | "--fit" | "--ctx" | "--chats" | "--engine" | "--kv-quant" => {
+                | "--fit" | "--ctx" | "--chats" | "--engine" | "--kv-quant" | "--bind"
+                | "--token-env" | "--ring" | "--idle-sleep" => {
                     if let Some(next) = argv.get(idx + 1)
                         && !next.as_encoded_bytes().starts_with(b"-")
                     {

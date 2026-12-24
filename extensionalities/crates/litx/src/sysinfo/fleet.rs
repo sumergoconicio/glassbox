@@ -268,27 +268,18 @@ pub async fn poll_with_options(
                 warnings: outcome.warnings,
             }
         }
-        HostTransportSpec::Http { .. } => HostResult {
-            host_id: host.id.clone(),
-            frame: HostFrame {
-                id: host.id.clone(),
-                collector: CollectorKind::Http,
-                status: HostStatus::Error,
-                at: format_utc_rfc3339(now_utc_unix_ms()),
-                boot_id: None,
-                elapsed_ms: 0,
-                metrics: Vec::new(),
-                error: Some(FrameError {
-                    code: "unsupported_transport".to_string(),
-                    message: "HTTP fleet transport is not yet enabled in this slice.".to_string(),
-                    hint: None,
-                    span: None,
-                    did_you_mean: None,
-                }),
-            },
-            facts: None,
-            warnings: Vec::new(),
-        },
+        HostTransportSpec::Http { url, token_env } => {
+            crate::sysinfo::http::poll_http_host(
+                &host.fleet,
+                &host.id,
+                url,
+                token_env.as_deref(),
+                plan,
+                deadline,
+                total_timeout,
+            )
+            .await
+        }
     }
 }
 

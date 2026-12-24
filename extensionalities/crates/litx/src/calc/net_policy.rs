@@ -495,7 +495,7 @@ pub fn validate(
         ));
     }
 
-    let allow_query = !matches!(role, Role::ExternalIp);
+    let allow_query = matches!(role, Role::Webhook { .. });
     validate_url_hygiene(url, allow_query)?;
     let (scheme, host, port) = canonical_origin(url)?;
 
@@ -672,6 +672,9 @@ impl Resolve for PinnedTargetResolver {
     }
 }
 
+/// Maximum timeout permitted for [`Role::FleetHttp`] overrides (`60s`).
+pub const FLEET_HTTP_MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Builds a strict `reqwest::Client` pinned to `target` with proxies and redirects disabled.
 ///
 /// Accepts `target: &ApprovedTarget` and optional `timeout_override: Option<Duration>`.
@@ -683,8 +686,13 @@ pub fn build_pinned_client(
     target: &ApprovedTarget,
     timeout_override: Option<Duration>,
 ) -> Result<reqwest::Client, PolicyError> {
+    let max_cap = if target.max_response_bytes == FLEET_HTTP_MAX_BYTES {
+        FLEET_HTTP_MAX_TIMEOUT
+    } else {
+        target.timeout
+    };
     let effective_timeout = timeout_override
-        .map(|d| d.min(target.timeout))
+        .map(|d| d.min(max_cap))
         .unwrap_or(target.timeout)
         .max(Duration::from_millis(50));
     let resolver = Arc::new(PinnedTargetResolver::from_target(target));
