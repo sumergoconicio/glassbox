@@ -203,6 +203,7 @@ fn emit_config_error(cfg_err: &config::ConfigError, machine_out: bool, out: &mut
 fn evaluate_and_deliver_oneshot(
     compiled_plan: &plan::Plan,
     facts: Option<&crate::hardware::Facts>,
+    eval_frame_override: Option<&frame::Frame>,
     out_frame: &mut frame::Frame,
     compiled_rules: &[rules::Rule],
     checkpoint_and_state: Option<(state::StateCheckpoint, rules::RuleState)>,
@@ -215,7 +216,9 @@ fn evaluate_and_deliver_oneshot(
         None => (None, rules::RuleState::stateless()),
     };
 
-    let transitions = if compiled_plan.is_filtered()
+    let transitions = if let Some(eval_frame) = eval_frame_override {
+        rules::evaluate_and_apply(eval_frame, out_frame, compiled_rules, &mut rule_state)
+    } else if compiled_plan.is_filtered()
         && !compiled_rules.is_empty()
         && let Some(local_facts) = facts
     {
@@ -526,6 +529,7 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let delivery_override = match evaluate_and_deliver_oneshot(
                 &compiled_plan,
                 Some(&derived_facts),
+                None,
                 &mut sampled_frame,
                 &compiled_rules,
                 checkpoint_and_state,
@@ -566,14 +570,7 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
         }
         args::RunMode::ExportProfile => {
             if let Some((hosts, timeout)) = resolved_fleet_hosts {
-                return run_fleet_export_profile(
-                    &validated,
-                    &compiled_plan,
-                    &hosts,
-                    timeout,
-                    invocation.record.as_ref(),
-                    out,
-                );
+                return run_fleet_export_profile(&validated, &compiled_plan, &hosts, timeout, out);
             }
             let deadline = Instant::now() + Duration::from_millis(INSTANT_BUDGET_MS);
             let mut families = crate::hardware::FamilyMask::empty();
@@ -622,6 +619,7 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let delivery_override = match evaluate_and_deliver_oneshot(
                 &compiled_plan,
                 Some(&facts),
+                None,
                 &mut snapshot_frame,
                 &compiled_rules,
                 checkpoint_and_state,
@@ -717,9 +715,13 @@ fn run_fleet_oneshot(
         ssh::SshInvokeOptions::default(),
     );
     let mut host_frames = Vec::with_capacity(results.len());
+    let mut eval_host_frames = Vec::with_capacity(results.len());
     let mut warnings = Vec::new();
     for r in results {
         warnings.extend(r.warnings);
+        let mut eval_hf = r.frame.clone();
+        eval_hf.metrics = r.eval_metrics;
+        eval_host_frames.push(eval_hf);
         host_frames.push(r.frame);
     }
     if compiled_plan.is_filtered() && host_frames.is_empty() {
@@ -731,10 +733,12 @@ fn run_fleet_oneshot(
     }
 
     let mut fleet_frame = frame::Frame::from_fleet_hosts(host_frames, warnings, None);
+    let eval_fleet_frame = frame::Frame::from_fleet_hosts(eval_host_frames, Vec::new(), None);
 
     let delivery_override = match evaluate_and_deliver_oneshot(
         compiled_plan,
         None,
+        Some(&eval_fleet_frame),
         &mut fleet_frame,
         compiled_rules,
         checkpoint_and_state,
@@ -773,7 +777,6 @@ fn run_fleet_export_profile(
     compiled_plan: &plan::Plan,
     hosts: &[fleet::Host],
     timeout: Duration,
-    record: Option<&args::RecordConfig>,
     out: &mut dyn Write,
 ) -> i32 {
     let results = fleet::poll_fleet_once(
@@ -782,21 +785,6 @@ fn run_fleet_export_profile(
         timeout,
         ssh::SshInvokeOptions::default(),
     );
-
-    if let Some(rec) = record {
-        let host_frames: Vec<frame::HostFrame> = results.iter().map(|r| r.frame.clone()).collect();
-        let raw_frame = frame::Frame::from_fleet_hosts(host_frames, Vec::new(), None);
-        let mut recorder =
-            history::HistoryRecorder::new(rec.path.clone(), rec.max_file_bytes, None);
-        if let Err(io_err) = recorder.record_frame(&raw_frame) {
-            emit_error_frame(
-                frame::ERR_HISTORY_INVALID,
-                &sanitize_history_io_error(&io_err),
-                out,
-            );
-            return 1;
-        }
-    }
 
     let (json_bytes, skipped, _count) =
         match fleet::build_fleet_profile_registry_json(&results, validated.pretty) {

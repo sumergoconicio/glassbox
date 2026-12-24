@@ -1316,4 +1316,290 @@ mod tests {
         assert!(!net_col.interfaces[0].link_speed_mbps.is_available());
         assert_eq!(net_col.interfaces[0].rx_bytes_total.value(), Some(&0));
     }
+
+    /// Regression test for `final-nvml-partial-pci-sleep-gate`: truncated PCI inventory or
+    /// unreadable/unknown NVIDIA `runtime_status` / `power_state` must skip global NVML init.
+    #[test]
+    fn final_nvml_partial_pci_and_unreadable_power_state_block_nvml_init() {
+        use crate::hardware::linux::gpu::is_device_confirmed_awake;
+
+        assert!(is_device_confirmed_awake(Some("active"), Some("D0")));
+        assert!(is_device_confirmed_awake(Some("active"), None));
+        assert!(is_device_confirmed_awake(None, Some("D0")));
+        assert!(!is_device_confirmed_awake(None, None));
+        assert!(!is_device_confirmed_awake(Some("unknown"), None));
+        assert!(!is_device_confirmed_awake(Some("active"), Some("unknown")));
+        assert!(!is_device_confirmed_awake(Some("suspended"), Some("D0")));
+
+        let prov = Provenance::observed("test", 1_700_000_000_000);
+        let host = HostIdentityFacts::unavailable("linux", "x86_64", Reason::NotPresent, &prov);
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // Case 1: NVIDIA device with unreadable runtime_status and power_state blocks NVML.
+        let mut unreadable_reader = MockSysfsReader::new();
+        unreadable_reader
+            .dir("/sys/class/drm", &[])
+            .dir("/sys/bus/pci/devices", &["0000:01:00.0"])
+            .file("/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/device", "0x2684\n");
+
+        let nvml_unreadable = MockNvmlBackend {
+            init_calls: AtomicUsize::new(0),
+            result: Ok(Vec::new()),
+        };
+        let col_unreadable = collect_linux_gpus_with_reader(
+            &unreadable_reader,
+            Some(&nvml_unreadable),
+            false,
+            &host,
+            1_700_000_000_000,
+            deadline,
+        );
+        assert_eq!(
+            nvml_unreadable.init_calls.load(Ordering::SeqCst),
+            0,
+            "unreadable NVIDIA power state must skip global NVML init"
+        );
+        assert_eq!(col_unreadable.gpus.len(), 1);
+        assert_eq!(
+            col_unreadable.gpus[0].temp_c.reason(),
+            Some(Reason::GpuSleeping)
+        );
+        assert!(col_unreadable.sleeping_pci_slots.contains("0:01:00.0"));
+
+        // Case 2: Truncated PCI inventory (>256 PCI devices) blocks NVML even when visible NVIDIA peer is active/D0.
+        let mut trunc_reader = MockSysfsReader::new();
+        let mut many_slots: Vec<String> = Vec::with_capacity(linux::MAX_DEVICES_PER_FAMILY + 5);
+        many_slots.push("0000:01:00.0".to_string());
+        for i in 1..=(linux::MAX_DEVICES_PER_FAMILY + 4) {
+            many_slots.push(format!("0000:{:02x}:{:02x}.0", (i / 32) + 2, i % 32));
+        }
+        let slot_refs: Vec<&str> = many_slots.iter().map(String::as_str).collect();
+        trunc_reader
+            .dir("/sys/class/drm", &[])
+            .dir("/sys/bus/pci/devices", &slot_refs)
+            .file("/sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n")
+            .file("/sys/bus/pci/devices/0000:01:00.0/device", "0x2684\n")
+            .file(
+                "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+                "active\n",
+            )
+            .file("/sys/bus/pci/devices/0000:01:00.0/power_state", "D0\n");
+
+        let nvml_trunc = MockNvmlBackend {
+            init_calls: AtomicUsize::new(0),
+            result: Ok(Vec::new()),
+        };
+        let col_trunc = collect_linux_gpus_with_reader(
+            &trunc_reader,
+            Some(&nvml_trunc),
+            false,
+            &host,
+            1_700_000_000_000,
+            deadline,
+        );
+        assert!(col_trunc.truncated);
+        assert_eq!(
+            nvml_trunc.init_calls.load(Ordering::SeqCst),
+            0,
+            "truncated PCI inventory must skip global NVML init"
+        );
+        assert_eq!(col_trunc.gpus.len(), 1);
+        assert_eq!(col_trunc.gpus[0].temp_c.reason(), Some(Reason::GpuSleeping));
+        assert!(
+            col_trunc
+                .warnings
+                .iter()
+                .any(|(code, _)| code == "nvml_skipped_sleeping_peer")
+        );
+    }
+
+    /// Regression test for `final-linux-remote-block-mounts-probed`: ext4 on remote block devices
+    /// (`/dev/rbd0`, `/dev/nbd0`, etc.) and sysfs remote transports (`iscsi`, `rbd`, `ceph`, `nbd`,
+    /// `drbd`, `aoe`, `fcoe`) are rejected BEFORE any mount `open`/`fstatvfs`.
+    #[test]
+    fn final_linux_remote_block_mounts_filtered_before_probe() {
+        use crate::hardware::linux::{is_remote_block_source, is_remote_sysfs_block_device_at};
+
+        assert!(is_remote_block_source("/dev/rbd0"));
+        assert!(is_remote_block_source("/dev/nbd0p1"));
+        assert!(is_remote_block_source("/dev/drbd0"));
+        assert!(is_remote_block_source("/dev/aoe0"));
+        assert!(is_remote_block_source("/dev/iscsi0"));
+        assert!(is_remote_block_source(
+            "/dev/disk/by-path/ip-10.0.0.5:3260-iscsi-iqn.2020-lun-0"
+        ));
+        assert!(!is_remote_block_source("/dev/nvme0n1p2"));
+        assert!(!is_remote_block_source("/dev/sda1"));
+
+        let (mounts, _) = parse_mountinfo_local_mounts(
+            "20 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n\
+             21 20 252:0 / /mnt/ceph rw - ext4 /dev/rbd0 rw\n\
+             22 20 43:0 / /mnt/nbd rw - ext4 /dev/nbd0 rw\n\
+             23 20 147:0 / /mnt/drbd rw - xfs /dev/drbd0 rw\n\
+             24 20 152:0 / /mnt/aoe rw - ext4 /dev/aoe0 rw\n\
+             25 20 8:16 / /mnt/iscsi rw - ext4 /dev/iscsi0 rw\n",
+        );
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mount_point, "/");
+
+        // Sysfs transport check catches a local-looking `/dev/sda1` backed by an iSCSI driver/subsystem.
+        let tmp_sys = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tests/hardware-remote-blk")
+            .join(format!("{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_sys);
+        let iscsi_dev = tmp_sys.join("devices/platform/host3/session1/target3:0:0/block/sda");
+        std::fs::create_dir_all(iscsi_dev.join("device")).expect("create iscsi sysfs dir");
+        std::fs::write(
+            iscsi_dev.join("device/uevent"),
+            "DRIVER=sd\nSUBSYSTEM=scsi\nTRANSPORT=iscsi\n",
+        )
+        .expect("write iscsi uevent");
+        let dev_block_dir = tmp_sys.join("dev/block");
+        std::fs::create_dir_all(&dev_block_dir).expect("create dev/block");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&iscsi_dev, dev_block_dir.join("8:0")).expect("symlink 8:0");
+        }
+        assert!(
+            is_remote_sysfs_block_device_at(&tmp_sys, "/dev/sda", "8:0"),
+            "sysfs iSCSI backing must be rejected before open/fstatvfs"
+        );
+
+        let local_dev = tmp_sys.join("devices/pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1");
+        std::fs::create_dir_all(local_dev.join("device")).expect("create local nvme sysfs dir");
+        std::fs::write(
+            local_dev.join("device/uevent"),
+            "DRIVER=nvme\nSUBSYSTEM=pci\n",
+        )
+        .expect("write nvme uevent");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&local_dev, dev_block_dir.join("259:0"))
+                .expect("symlink 259:0");
+        }
+        assert!(
+            !is_remote_sysfs_block_device_at(&tmp_sys, "/dev/nvme0n1", "259:0"),
+            "local NVMe block backing must be accepted"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_sys);
+    }
+
+    /// Regression test for `final-mixed-apu-carveout-unmodeled`: one confirmed AMD integrated APU
+    /// alongside a discrete GPU still models the APU carveout once and keeps discrete VRAM strictly
+    /// excluded from recovered host RAM.
+    #[test]
+    fn final_mixed_amd_apu_plus_discrete_gpu_models_carveout_once() {
+        let prov = Provenance::observed("sysfs:test", 1_700_000_000_000);
+        let host = HostIdentityFacts::unavailable("linux", "x86_64", Reason::NotPresent, &prov);
+        let meminfo = parse_meminfo_full(
+            "MemTotal: 33030144 kB\nMemAvailable: 26214400 kB\n", // 31.5 GiB OS-visible
+        );
+        let mut memory = build_linux_memory_facts(
+            &meminfo,
+            &linux::CgroupMemoryState::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000_000,
+        );
+        let orig_vis = memory.os_visible_total_bytes.value().copied().expect("vis");
+
+        let apu = GpuDeviceFact {
+            entity_id: "gpu:0".to_string(),
+            dedup_key: "0:c4:00.0".to_string(),
+            pci_slot: Some("0:c4:00.0".to_string()),
+            vendor_id: Some(0x1002),
+            device_id: Some(0x15bf),
+            vendor_name: "AMD".to_string(),
+            name: Reading::available("AMD Radeon 780M".to_string(), prov.clone()),
+            class: GpuClass::IntegratedApu,
+            pool_id: PoolId("host_ram".to_string()),
+            driver: Reading::available("amdgpu".to_string(), prov.clone()),
+            runtime_status: Reading::available("active".to_string(), prov.clone()),
+            sleeping: false,
+            vram_total_bytes: Reading::available(512 * MIB, prov.clone()),
+            vram_used_bytes: Reading::available(64 * MIB, prov.clone()),
+            vram_free_bytes: Reading::available(448 * MIB, prov.clone()),
+            gtt_total_bytes: Reading::available(16 * GIB, prov.clone()),
+            metal_recommended_max_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),
+            compute_capability: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            utilization_pct: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            mem_clock_mhz: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            temp_c: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            fan_rpm: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            power_w: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            pcie_link: Reading::unavailable(Reason::NotPresent, prov.clone()),
+            is_mobile: false,
+        };
+        let mut discrete = apu.clone();
+        discrete.entity_id = "gpu:1".to_string();
+        discrete.dedup_key = "0:01:00.0".to_string();
+        discrete.pci_slot = Some("0:01:00.0".to_string());
+        discrete.vendor_id = Some(0x10de);
+        discrete.device_id = Some(0x2684);
+        discrete.vendor_name = "NVIDIA".to_string();
+        discrete.name = Reading::available("NVIDIA GeForce RTX 4090".to_string(), prov.clone());
+        discrete.class = GpuClass::Discrete;
+        discrete.driver = Reading::available("nvidia".to_string(), prov.clone());
+        discrete.vram_total_bytes = Reading::available(24 * GIB, prov.clone());
+        discrete.vram_used_bytes = Reading::available(2 * GIB, prov.clone());
+        discrete.vram_free_bytes = Reading::available(22 * GIB, prov.clone());
+        discrete.gtt_total_bytes = Reading::unavailable(Reason::NotPresent, prov);
+
+        let mut gpus = vec![apu, discrete];
+        let pools = classify_pools(&host, &mut memory, &mut gpus, 1_700_000_000_000);
+
+        // Recovered host RAM adds ONLY the 512 MiB APU carveout — never the 24 GiB discrete VRAM!
+        assert_eq!(memory.amd_apu_carveout_bytes.value(), Some(&(512 * MIB)));
+        assert_eq!(
+            memory.amd_apu_recovered_ram_bytes.value(),
+            Some(&(orig_vis + 512 * MIB))
+        );
+        assert_eq!(memory.os_visible_total_bytes.value(), Some(&orig_vis));
+        assert_eq!(pools.len(), 3, "host_ram + gpu:0 (APU) + gpu:1 (Discrete)");
+        assert_eq!(pools[0].kind, PoolKindFact::HostRam);
+        assert_eq!(pools[0].carveout_bytes.value(), Some(&(512 * MIB)));
+        assert_eq!(pools[1].kind, PoolKindFact::ApuCarveout);
+        assert_eq!(pools[1].pool_id, PoolId("gpu:0".to_string()));
+        assert_eq!(
+            pools[1].modeled_working_set_bytes.value(),
+            Some(&(16 * GIB + 512 * MIB))
+        );
+        assert_eq!(pools[2].kind, PoolKindFact::DiscreteVram);
+        assert_eq!(pools[2].pool_id, PoolId("gpu:1".to_string()));
+        assert_eq!(pools[2].installed_bytes.value(), Some(&(24 * GIB)));
+        assert_eq!(gpus[0].pool_id, PoolId("gpu:0".to_string()));
+        assert_eq!(gpus[1].pool_id, PoolId("gpu:1".to_string()));
+    }
+
+    /// Regression test for `final-macos-native-vitals-unwired`: verifies portable SMC fourcc and value decoding.
+    #[test]
+    fn final_macos_smc_fourcc_and_value_decoders() {
+        use crate::hardware::macos::{decode_smc_value, smc_fourcc};
+
+        assert_eq!(smc_fourcc(b"Tp09"), 0x5470_3039);
+        assert_eq!(smc_fourcc(b"PSTR"), 0x5053_5452);
+
+        let mut flt_bytes = [0u8; 32];
+        flt_bytes[..4].copy_from_slice(&47.5_f32.to_le_bytes());
+        assert_eq!(decode_smc_value(*b"flt ", 4, &flt_bytes), Some(47.5));
+
+        let mut sp78_bytes = [0u8; 32];
+        sp78_bytes[..2].copy_from_slice(&(52i16 * 256 + 128).to_be_bytes());
+        assert_eq!(decode_smc_value(*b"sp78", 2, &sp78_bytes), Some(52.5));
+
+        let mut fpe2_bytes = [0u8; 32];
+        fpe2_bytes[..2].copy_from_slice(&(1200u16 * 4).to_be_bytes());
+        assert_eq!(decode_smc_value(*b"fpe2", 2, &fpe2_bytes), Some(1200.0));
+
+        let mut ui16_bytes = [0u8; 32];
+        ui16_bytes[..2].copy_from_slice(&2u16.to_be_bytes());
+        assert_eq!(decode_smc_value(*b"ui16", 2, &ui16_bytes), Some(2.0));
+    }
 }

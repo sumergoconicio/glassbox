@@ -9,7 +9,7 @@ use crate::sysinfo::history::HistoryRecorder;
 use crate::sysinfo::plan::Plan;
 use crate::sysinfo::render::{encode_json, render_text};
 use crate::sysinfo::rules::{Rule, RuleState, evaluate_and_apply};
-use crate::sysinfo::sample::{HelperSupervisor, derive_facts};
+use crate::sysinfo::sample::{HelperError, HelperSupervisor, derive_facts};
 use crate::sysinfo::sinks::{AlertSinks, DeliveryWorker, deliver_transition};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -574,7 +574,7 @@ extern "C" fn watch_signal_handler(_sig: libc::c_int) {
 
 /// RAII guard installing `SIGINT`/`SIGTERM` handlers for `--watch` and restoring prior actions on drop.
 #[cfg(unix)]
-struct SignalGuard {
+pub(crate) struct SignalGuard {
     prev_int: libc::sigaction,
     prev_term: libc::sigaction,
     installed: bool,
@@ -585,7 +585,7 @@ impl SignalGuard {
     /// Installs `SIGINT` and `SIGTERM` cancellation handlers without `SA_RESTART`.
     ///
     /// Accepts no arguments. Returns [`SignalGuard`] restoring previous signal handlers on drop.
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         SIGNAL_CANCELLED.store(false, Ordering::SeqCst);
         let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
         let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -626,7 +626,7 @@ impl Drop for SignalGuard {
 /// RAII guard placing an interactive TTY `stdin` into non-canonical no-echo mode for `q` quit,
 /// and unconditionally restoring original `termios` on drop.
 #[cfg(unix)]
-struct TerminalGuard {
+pub(crate) struct TerminalGuard {
     saved: Option<libc::termios>,
 }
 
@@ -635,7 +635,7 @@ impl TerminalGuard {
     /// Enables non-canonical raw-ish key polling only when `STDIN_FILENO` is an interactive TTY.
     ///
     /// Accepts no arguments. Returns [`TerminalGuard`] that restores `termios` on drop.
-    fn acquire_if_tty() -> Self {
+    pub(crate) fn acquire_if_tty() -> Self {
         // SAFETY: `isatty` and `tcgetattr`/`tcsetattr` operate on standard input FD 0.
         unsafe {
             if libc::isatty(libc::STDIN_FILENO) != 1 {
@@ -659,7 +659,7 @@ impl TerminalGuard {
     /// Non-blockingly polls interactive TTY `stdin` for `'q'`, `'Q'`, or Ctrl-C (`0x03`).
     ///
     /// Accepts `&self`. Returns `true` if the user requested quit, `false` otherwise.
-    fn poll_quit_key(&self) -> bool {
+    pub(crate) fn poll_quit_key(&self) -> bool {
         if self.saved.is_none() {
             return false;
         }
@@ -703,7 +703,7 @@ impl Drop for TerminalGuard {
 ///
 /// Accepts `cancel: &AtomicBool` and optional terminal guard check `tty_quit: bool`.
 /// Returns `true` if cancellation is active. Performs no blocking I/O.
-fn is_cancelled(cancel: &AtomicBool, tty_quit: bool) -> bool {
+pub(crate) fn is_cancelled(cancel: &AtomicBool, tty_quit: bool) -> bool {
     if cancel.load(Ordering::SeqCst) || tty_quit {
         cancel.store(true, Ordering::SeqCst);
         return true;
@@ -745,7 +745,7 @@ const WATCH_WRITE_CHUNK_BYTES: usize = 4096;
 
 /// Outcome of one cancellable chunked watch frame write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteOutcome {
+pub(crate) enum WriteOutcome {
     /// Complete frame written and flushed cleanly.
     Completed,
     /// Aborted cleanly because cancellation (`SIGINT`/`SIGTERM`/`q`) became active.
@@ -756,7 +756,7 @@ enum WriteOutcome {
 
 /// Readiness result before issuing a bounded chunk write on Unix stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WritableWait {
+pub(crate) enum WritableWait {
     /// Output descriptor is ready (or errored/hangup so `write` will return immediately).
     Ready,
     /// Cancellation became active before the descriptor became writable.
@@ -771,7 +771,7 @@ enum WritableWait {
 /// `SIGINT`/`SIGTERM`), returns [`WritableWait::Cancelled`] immediately without blocking.
 /// Accepts `cancel: &AtomicBool`. Returns [`WritableWait`].
 #[cfg(unix)]
-fn wait_stdout_writable(cancel: &AtomicBool) -> WritableWait {
+pub(crate) fn wait_stdout_writable(cancel: &AtomicBool) -> WritableWait {
     let mut pfd = libc::pollfd {
         fd: libc::STDOUT_FILENO,
         events: libc::POLLOUT,
@@ -814,7 +814,7 @@ fn wait_stdout_writable(cancel: &AtomicBool) -> WritableWait {
 /// Accepts `out: &mut dyn Write`, `bytes: &[u8]`, `cancel: &AtomicBool`, and `wait_ready`.
 /// Flushes `out` cleanly when all bytes were written and cancellation did not interrupt the flush.
 /// Returns [`WriteOutcome`]. Never panics.
-fn write_cancellable<W>(
+pub(crate) fn write_cancellable<W>(
     out: &mut dyn Write,
     bytes: &[u8],
     cancel: &AtomicBool,
@@ -900,6 +900,168 @@ pub fn run_watch_with_record(
     )
 }
 
+/// Collects one local `--watch` hardware snapshot while supervising Linux hwmon/SMU sensor chips
+/// through [`HelperSupervisor`] (`<= 2s` per device, exponential `2s..120s` backoff on stalled or
+/// timed-out SMU/hwmon chips) so a wedged sensor device cannot stall watch ticks or shutdown.
+fn collect_watch_supervised(
+    req: &crate::hardware::Request,
+    deadline: Instant,
+    supervisor: &mut HelperSupervisor,
+) -> Facts {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::hardware::facts::{FanSensorFact, PowerMeterFact, TempSensorFact};
+        use crate::hardware::linux::gpu::{RealSysfsReader, SysfsReader};
+        use crate::hardware::linux::sensors::{
+            LinuxSensorCollection, collect_linux_hwmon_chip_with_reader, collect_powercap_meters,
+            is_hwmon_backing_device_sleeping,
+        };
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let need_hwmon = req.families.temp || req.families.fan || req.families.power;
+        if !need_hwmon {
+            return crate::hardware::collect(req, deadline);
+        }
+
+        let mut base_req = req.clone();
+        base_req.families.temp = false;
+        base_req.families.fan = false;
+        base_req.families.power = false;
+        base_req.families.gpu_sleep_check = true;
+        let mut facts = crate::hardware::collect(&base_req, deadline);
+
+        if Instant::now() >= deadline {
+            return facts;
+        }
+
+        let mut sleeping_pci_slots = BTreeSet::new();
+        for gpu in &facts.gpus {
+            if (gpu.sleeping || gpu.temp_c.reason() == Some(Reason::GpuSleeping))
+                && let Some(slot) = &gpu.pci_slot
+            {
+                sleeping_pci_slots.insert(slot.clone());
+            }
+        }
+
+        let reader = RealSysfsReader;
+        let at_unix_ms = facts.collected_at_unix_ms;
+        let (chips, trunc) = reader.read_dir_names(Path::new("/sys/class/hwmon"));
+        if trunc {
+            facts.truncated_families.push("hwmon".to_string());
+        }
+
+        let prov = Provenance::observed("sysfs:hwmon:supervised", at_unix_ms);
+        for chip_dir_name in chips {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let chip_path = Path::new("/sys/class/hwmon").join(&chip_dir_name);
+            if is_hwmon_backing_device_sleeping(&reader, &chip_path, &sleeping_pci_slots) {
+                let sleeping_col = collect_linux_hwmon_chip_with_reader(
+                    &reader,
+                    &chip_dir_name,
+                    &sleeping_pci_slots,
+                    &req.families,
+                    at_unix_ms,
+                    deadline,
+                );
+                facts.temps.extend(sleeping_col.temps);
+                facts.fans.extend(sleeping_col.fans);
+                facts.power_meters.extend(sleeping_col.power_meters);
+                continue;
+            }
+
+            let device_key = format!("hwmon:{chip_dir_name}");
+            let chip_owned = chip_dir_name.clone();
+            let sleeping_owned = sleeping_pci_slots.clone();
+            let families_copy = req.families;
+            match supervisor.run_supervised_read(&device_key, deadline, true, move || {
+                let local_reader = RealSysfsReader;
+                collect_linux_hwmon_chip_with_reader(
+                    &local_reader,
+                    &chip_owned,
+                    &sleeping_owned,
+                    &families_copy,
+                    at_unix_ms,
+                    deadline,
+                )
+            }) {
+                Ok(chip_col) => {
+                    facts.temps.extend(chip_col.temps);
+                    facts.fans.extend(chip_col.fans);
+                    facts.power_meters.extend(chip_col.power_meters);
+                }
+                Err(err) => {
+                    let (warn_code, warn_msg) = match err {
+                        HelperError::BackedOff => (
+                            "smu_backoff_active",
+                            format!(
+                                "Skipped hwmon/SMU device '{chip_dir_name}' during active exponential backoff."
+                            ),
+                        ),
+                        HelperError::TimedOut => (
+                            "sensor_timeout",
+                            format!(
+                                "Supervised hwmon/SMU read for '{chip_dir_name}' timed out and entered backoff."
+                            ),
+                        ),
+                        _ => (
+                            "sensor_timeout",
+                            format!(
+                                "Supervised hwmon/SMU read for '{chip_dir_name}' was skipped due to lease saturation."
+                            ),
+                        ),
+                    };
+                    facts.warnings.push((warn_code.to_string(), warn_msg));
+                    if req.families.temp {
+                        facts.temps.push(TempSensorFact {
+                            entity_id: format!("temp:{chip_dir_name}"),
+                            label: chip_dir_name.clone(),
+                            chip: chip_dir_name.clone(),
+                            temp_c: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                        });
+                    }
+                    if req.families.fan {
+                        facts.fans.push(FanSensorFact {
+                            entity_id: format!("fan:{chip_dir_name}"),
+                            label: chip_dir_name.clone(),
+                            chip: chip_dir_name.clone(),
+                            rpm: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                        });
+                    }
+                    if req.families.power {
+                        facts.power_meters.push(PowerMeterFact {
+                            entity_id: format!("power:{chip_dir_name}"),
+                            label: chip_dir_name.clone(),
+                            scope: "device".to_string(),
+                            nested: true,
+                            watts: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                            energy_uj: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                            max_energy_range_uj: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if req.families.power && Instant::now() < deadline {
+            let mut pc_out = LinuxSensorCollection::default();
+            collect_powercap_meters(&reader, at_unix_ms, deadline, &mut pc_out);
+            facts.power_meters.extend(pc_out.power_meters);
+            facts.truncated_families.extend(pc_out.truncated_families);
+        }
+
+        facts
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = supervisor;
+        crate::hardware::collect(req, deadline)
+    }
+}
+
 /// Executes the live `--watch` loop with optional `--record`, explicit `--rules`, and `--alert-dir` sinks.
 ///
 /// Retains monotonic [`RuleState`] in memory across ticks without writing state to disk. Active
@@ -963,7 +1125,7 @@ pub fn run_watch_with_options(
         None,
         poll_quit,
         wait_ready,
-        move |deadline| crate::hardware::collect(&req, deadline),
+        move |deadline, supervisor| collect_watch_supervised(&req, deadline, supervisor),
     )
 }
 
@@ -983,7 +1145,7 @@ pub fn run_watch_with_collector<F, Q>(
     out: &mut dyn Write,
     max_rounds: Option<u64>,
     poll_quit: Q,
-    collector: F,
+    mut collector: F,
 ) -> i32
 where
     F: FnMut(Instant) -> Facts + Send,
@@ -1001,7 +1163,7 @@ where
         max_rounds,
         poll_quit,
         |_| WritableWait::Ready,
-        collector,
+        move |deadline, _supervisor| collector(deadline),
     )
 }
 
@@ -1022,7 +1184,7 @@ fn run_watch_internal<F, Q, W>(
     mut collector: F,
 ) -> i32
 where
-    F: FnMut(Instant) -> Facts + Send,
+    F: FnMut(Instant, &mut HelperSupervisor) -> Facts + Send,
     Q: Fn() -> bool + Send + Sync,
     W: FnMut(&AtomicBool) -> WritableWait,
 {
@@ -1045,7 +1207,7 @@ where
             }
 
             let mut ring = Ring::new(cfg.max_ring_mb, cfg.window);
-            let supervisor = HelperSupervisor::new();
+            let mut supervisor = HelperSupervisor::new();
             let interval_ms = u64::try_from(cfg.interval.as_millis()).ok();
             let mut rule_state = RuleState::watch(interval_ms.unwrap_or(5_000));
             let eval_plan = plan.for_rule_evaluation();
@@ -1094,7 +1256,7 @@ where
 
                 let tick_start = Instant::now();
                 let collect_budget = cfg.interval.min(WATCH_COLLECT_CAP).max(Duration::from_millis(40));
-                let raw_facts = collector(tick_start + collect_budget);
+                let raw_facts = collector(tick_start + collect_budget, &mut supervisor);
                 let mono_ms = u64::try_from(tick_start.saturating_duration_since(start).as_millis())
                     .unwrap_or(u64::MAX);
 
@@ -1557,6 +1719,127 @@ mod tests {
         assert_eq!(
             writer.calls, 2,
             "write_cancellable must stop immediately after EINTR with cancel set"
+        );
+    }
+
+    /// Regression test for `final-smu-supervision-unwired`: a simulated slow/wedged SMU sensor
+    /// times out inside `run_watch_internal`'s `HelperSupervisor`, enters exponential backoff, and
+    /// subsequent watch ticks skip the backed-off device immediately without stalling.
+    #[test]
+    fn final_watch_wedged_smu_sensor_triggers_backoff_and_keeps_ticks_moving() {
+        let args = ValidatedArgs {
+            mode: RunMode::Watch,
+            format: ResolvedFormat::Jsonl,
+            pretty: false,
+            select: None,
+            output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: Some(WatchConfig {
+                interval: Duration::from_millis(50),
+                window: Duration::from_secs(10),
+                max_ring_mb: 1,
+            }),
+        };
+        let plan = compile(&args, &[]).expect("compile plan");
+        let cfg = args.watch.unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut out = Vec::new();
+        let probe_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_attempts_clone = Arc::clone(&probe_attempts);
+        let backoff_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backoff_hits_clone = Arc::clone(&backoff_hits);
+        let started = Instant::now();
+
+        let exit_code = run_watch_internal(
+            ResolvedFormat::Jsonl,
+            &plan,
+            cfg,
+            None,
+            Vec::new(),
+            AlertSinks::default(),
+            cancel,
+            &mut out,
+            Some(3),
+            || false,
+            |_| WritableWait::Ready,
+            move |deadline, supervisor| {
+                let prov = Provenance::observed("test:smu", 1_798_118_400_000);
+                let mut f = Facts::empty(
+                    1_798_118_400_000,
+                    "linux",
+                    "x86_64",
+                    Reason::NotPresent,
+                    &prov,
+                );
+                f.memory.available_bytes = Reading::available(8 * 1024 * 1024 * 1024, prov.clone());
+
+                let attempts_ref = Arc::clone(&probe_attempts_clone);
+                match supervisor.run_supervised_read("hwmon:amdgpu0", deadline, true, move || {
+                    attempts_ref.fetch_add(1, Ordering::SeqCst);
+                    // Simulate a wedged SMU kernel read exceeding the 50ms tick deadline.
+                    std::thread::sleep(Duration::from_millis(250));
+                    42.0_f64
+                }) {
+                    Ok(_) => {}
+                    Err(HelperError::BackedOff) => {
+                        backoff_hits_clone.fetch_add(1, Ordering::SeqCst);
+                        f.warnings.push((
+                            "smu_backoff_active".to_string(),
+                            "Skipped wedged SMU device during backoff.".to_string(),
+                        ));
+                    }
+                    Err(HelperError::TimedOut) => {
+                        f.warnings.push((
+                            "sensor_timeout".to_string(),
+                            "SMU sensor timed out and entered backoff.".to_string(),
+                        ));
+                    }
+                    Err(_) => {}
+                }
+                f
+            },
+        );
+
+        assert!(
+            matches!(exit_code, 0 | 2),
+            "watch loop must finish cleanly (0 or degraded 2), got {exit_code}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "watch loop must finish 3 rounds cleanly without stalling on wedged SMU"
+        );
+        assert_eq!(
+            probe_attempts.load(Ordering::SeqCst),
+            1,
+            "wedged SMU sensor must only be invoked once before entering 2s..120s backoff"
+        );
+        assert_eq!(
+            backoff_hits.load(Ordering::SeqCst),
+            2,
+            "rounds 2 and 3 must immediately hit HelperError::BackedOff"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let r1: serde_json::Value = serde_json::from_str(lines[0]).expect("r1 json");
+        let r2: serde_json::Value = serde_json::from_str(lines[1]).expect("r2 json");
+        assert!(
+            r1["warnings"]
+                .as_array()
+                .expect("r1 warnings")
+                .iter()
+                .any(|w| w["code"] == "sensor_timeout")
+        );
+        assert!(
+            r2["warnings"]
+                .as_array()
+                .expect("r2 warnings")
+                .iter()
+                .any(|w| w["code"] == "smu_backoff_active")
         );
     }
 }

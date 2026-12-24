@@ -673,14 +673,662 @@ pub fn parse_macos_ioreport_delta(
     }
 }
 
+/// Encodes a 4-byte AppleSMC ASCII key (for example `*b"Tp09"` or `*b"PSTR"`) into its big-endian `u32` fourcc.
+///
+/// Accepts `key: &[u8; 4]`. Returns the packed big-endian `u32`. Performs no I/O and cannot fail.
+#[allow(dead_code)]
+pub fn smc_fourcc(key: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*key)
+}
+
+/// Decodes raw AppleSMC key bytes according to their 4-byte SMC `data_type` tag (`flt `, `sp78`, `fpe2`, `ui16`, `ui32`, `ui8 `).
+///
+/// Accepts `data_type: [u8; 4]`, `data_size: u32`, and `bytes: &[u8; 32]`.
+/// Returns `Some(f64)` for valid finite decoded values, else `None`. Performs no I/O and cannot fail.
+#[allow(dead_code)]
+pub fn decode_smc_value(data_type: [u8; 4], data_size: u32, bytes: &[u8; 32]) -> Option<f64> {
+    let val = match &data_type {
+        b"flt " if data_size >= 4 => {
+            f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        b"sp78" if data_size >= 2 => f64::from(i16::from_be_bytes([bytes[0], bytes[1]])) / 256.0,
+        b"fpe2" if data_size >= 2 => f64::from(u16::from_be_bytes([bytes[0], bytes[1]])) / 4.0,
+        b"ui8 " if data_size >= 1 => f64::from(bytes[0]),
+        b"ui16" if data_size >= 2 => f64::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+        b"ui32" if data_size >= 4 => {
+            f64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        _ => return None,
+    };
+    val.is_finite().then_some(val)
+}
+
 #[cfg(target_os = "macos")]
 mod live {
     use super::*;
-    use crate::hardware::Request;
     use crate::hardware::classify::classify_net_interface;
     use crate::hardware::linux::net::query_local_interface_addrs;
-    use std::ffi::{CStr, c_char, c_void};
+    use crate::hardware::{FamilyMask, Request};
+    use std::ffi::{CStr, c_char, c_int, c_void};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    /// RAII guard unloading a dynamically opened macOS framework or dylib handle.
+    struct DlGuard(*mut c_void);
+    impl Drop for DlGuard {
+        /// Unloads the dynamically opened macOS framework handle.
+        ///
+        /// Accepts `&mut self`. Returns `()`. Never panics.
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened via `libc::dlopen`.
+                unsafe { libc::dlclose(self.0) };
+            }
+        }
+    }
+
+    /// ABI layout matching Darwin `<mach/vm_statistics.h>` `vm_statistics64_data_t`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn mach_task_self() -> u32;
+        fn host_page_size(host: u32, out_page_size: *mut usize) -> c_int;
+        fn host_statistics64(
+            host: u32,
+            flavor: c_int,
+            host_info_out: *mut c_int,
+            host_info_out_cnt: *mut u32,
+        ) -> c_int;
+        fn mach_port_deallocate(task: u32, name: u32) -> c_int;
+    }
+
+    /// Queries macOS available host memory via Mach `host_statistics64(HOST_VM_INFO64)`.
+    ///
+    /// Accepts no arguments. Computes `(free_count + inactive_count) * page_size` and deallocates
+    /// the host Mach send right cleanly. Returns `Some(bytes)` on success or `None` on failure.
+    fn query_mach_available_ram_bytes() -> Option<u64> {
+        const HOST_VM_INFO64: c_int = 4;
+        const KERN_SUCCESS: c_int = 0;
+
+        struct MachHostGuard(u32);
+        impl Drop for MachHostGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    // SAFETY: `self.0` is an owned send right returned by `mach_host_self`.
+                    unsafe {
+                        let _ = mach_port_deallocate(mach_task_self(), self.0);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: standard libSystem Mach host send-right lookup.
+        let host = unsafe { mach_host_self() };
+        if host == 0 {
+            return None;
+        }
+        let _host_guard = MachHostGuard(host);
+
+        let mut page_size: usize = 0;
+        let ps_rc = unsafe { host_page_size(host, &mut page_size) };
+        let page_bytes = if ps_rc == KERN_SUCCESS && page_size > 0 {
+            page_size as u64
+        } else {
+            sysctl_u64(c"hw.pagesize").filter(|&p| p > 0)?
+        };
+
+        let mut vm = VmStatistics64::default();
+        let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `vm` matches Darwin `vm_statistics64_data_t` and `count` is in `natural_t` units.
+        let rc = unsafe {
+            host_statistics64(
+                host,
+                HOST_VM_INFO64,
+                (&mut vm as *mut VmStatistics64).cast::<c_int>(),
+                &mut count,
+            )
+        };
+        if rc != KERN_SUCCESS {
+            return None;
+        }
+        let avail_pages = u64::from(vm.free_count).saturating_add(u64::from(vm.inactive_count));
+        Some(avail_pages.saturating_mul(page_bytes))
+    }
+
+    /// Queries macOS `AppleSmartBattery` devices via dynamically loaded IOKit & CoreFoundation.
+    ///
+    /// Accepts `deadline: Instant`. Releases every IOKit object and CF dictionary via RAII guards.
+    /// Returns `Vec<MacosPowerSourceInput>` (empty when no battery exists or on sandbox failure).
+    fn query_iokit_batteries(deadline: Instant) -> Vec<MacosPowerSourceInput> {
+        if Instant::now() >= deadline {
+            return Vec::new();
+        }
+        // SAFETY: trusted macOS system framework paths with local symbol scope.
+        let iokit = unsafe {
+            libc::dlopen(
+                c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if iokit.is_null() {
+            return Vec::new();
+        }
+        let _iokit_guard = DlGuard(iokit);
+
+        let cf = unsafe {
+            libc::dlopen(
+                c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if cf.is_null() {
+            return Vec::new();
+        }
+        let _cf_guard = DlGuard(cf);
+
+        type FnIoServiceMatching = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type FnIoGetMatchingServices = unsafe extern "C" fn(u32, *mut c_void, *mut u32) -> c_int;
+        type FnIoIteratorNext = unsafe extern "C" fn(u32) -> u32;
+        type FnIoCreateProps =
+            unsafe extern "C" fn(u32, *mut *mut c_void, *const c_void, u32) -> c_int;
+        type FnIoObjectRelease = unsafe extern "C" fn(u32) -> c_int;
+        type FnCfRelease = unsafe extern "C" fn(*const c_void);
+        type FnCfStrCreate =
+            unsafe extern "C" fn(*const c_void, *const c_char, u32) -> *const c_void;
+        type FnCfDictGet = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
+        type FnCfGetTypeId = unsafe extern "C" fn(*const c_void) -> usize;
+        type FnCfTypeId = unsafe extern "C" fn() -> usize;
+        type FnCfNumGetVal = unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> bool;
+        type FnCfBoolGetVal = unsafe extern "C" fn(*const c_void) -> bool;
+
+        macro_rules! load_sym {
+            ($lib:expr, $name:literal, $ty:ty) => {{
+                let ptr = unsafe { libc::dlsym($lib, $name.as_ptr()) };
+                if ptr.is_null() {
+                    return Vec::new();
+                }
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
+        }
+
+        let io_matching = load_sym!(iokit, c"IOServiceMatching", FnIoServiceMatching);
+        let io_get_services = load_sym!(
+            iokit,
+            c"IOServiceGetMatchingServices",
+            FnIoGetMatchingServices
+        );
+        let io_iter_next = load_sym!(iokit, c"IOIteratorNext", FnIoIteratorNext);
+        let io_create_props =
+            load_sym!(iokit, c"IORegistryEntryCreateCFProperties", FnIoCreateProps);
+        let io_release = load_sym!(iokit, c"IOObjectRelease", FnIoObjectRelease);
+
+        let cf_release = load_sym!(cf, c"CFRelease", FnCfRelease);
+        let cf_str_create = load_sym!(cf, c"CFStringCreateWithCString", FnCfStrCreate);
+        let cf_dict_get = load_sym!(cf, c"CFDictionaryGetValue", FnCfDictGet);
+        let cf_get_type_id = load_sym!(cf, c"CFGetTypeID", FnCfGetTypeId);
+        let cf_num_type_id = load_sym!(cf, c"CFNumberGetTypeID", FnCfTypeId);
+        let cf_bool_type_id = load_sym!(cf, c"CFBooleanGetTypeID", FnCfTypeId);
+        let cf_num_get_val = load_sym!(cf, c"CFNumberGetValue", FnCfNumGetVal);
+        let cf_bool_get_val = load_sym!(cf, c"CFBooleanGetValue", FnCfBoolGetVal);
+
+        struct IoObjGuard {
+            obj: u32,
+            release: FnIoObjectRelease,
+        }
+        impl Drop for IoObjGuard {
+            fn drop(&mut self) {
+                if self.obj != 0 {
+                    unsafe {
+                        let _ = (self.release)(self.obj);
+                    }
+                }
+            }
+        }
+
+        struct CfGuard {
+            ptr: *const c_void,
+            release: FnCfRelease,
+        }
+        impl Drop for CfGuard {
+            fn drop(&mut self) {
+                if !self.ptr.is_null() {
+                    unsafe { (self.release)(self.ptr) };
+                }
+            }
+        }
+
+        let matching = unsafe { io_matching(c"AppleSmartBattery".as_ptr()) };
+        if matching.is_null() {
+            return Vec::new();
+        }
+        let mut iter: u32 = 0;
+        // `IOServiceGetMatchingServices` consumes one reference to `matching`.
+        let rc = unsafe { io_get_services(0, matching, &mut iter) };
+        if rc != 0 || iter == 0 {
+            return Vec::new();
+        }
+        let _iter_guard = IoObjGuard {
+            obj: iter,
+            release: io_release,
+        };
+
+        const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const CF_NUMBER_SINT64_TYPE: isize = 4;
+        let num_tid = unsafe { cf_num_type_id() };
+        let bool_tid = unsafe { cf_bool_type_id() };
+
+        let read_cf_i64 = |dict: *const c_void, key_c: &CStr| -> Option<i64> {
+            let cf_key =
+                unsafe { cf_str_create(std::ptr::null(), key_c.as_ptr(), CF_STRING_ENCODING_UTF8) };
+            if cf_key.is_null() {
+                return None;
+            }
+            let _k = CfGuard {
+                ptr: cf_key,
+                release: cf_release,
+            };
+            let val = unsafe { cf_dict_get(dict, cf_key) };
+            if val.is_null() || unsafe { cf_get_type_id(val) } != num_tid {
+                return None;
+            }
+            let mut out: i64 = 0;
+            let ok = unsafe {
+                cf_num_get_val(
+                    val,
+                    CF_NUMBER_SINT64_TYPE,
+                    (&mut out as *mut i64).cast::<c_void>(),
+                )
+            };
+            ok.then_some(out)
+        };
+
+        let read_cf_bool = |dict: *const c_void, key_c: &CStr| -> Option<bool> {
+            let cf_key =
+                unsafe { cf_str_create(std::ptr::null(), key_c.as_ptr(), CF_STRING_ENCODING_UTF8) };
+            if cf_key.is_null() {
+                return None;
+            }
+            let _k = CfGuard {
+                ptr: cf_key,
+                release: cf_release,
+            };
+            let val = unsafe { cf_dict_get(dict, cf_key) };
+            if val.is_null() || unsafe { cf_get_type_id(val) } != bool_tid {
+                return None;
+            }
+            Some(unsafe { cf_bool_get_val(val) })
+        };
+
+        let mut batteries = Vec::new();
+        for idx in 0..8usize {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let service = unsafe { io_iter_next(iter) };
+            if service == 0 {
+                break;
+            }
+            let _svc_guard = IoObjGuard {
+                obj: service,
+                release: io_release,
+            };
+
+            let mut props_ptr: *mut c_void = std::ptr::null_mut();
+            let prc = unsafe { io_create_props(service, &mut props_ptr, std::ptr::null(), 0) };
+            if prc != 0 || props_ptr.is_null() {
+                continue;
+            }
+            let _props_guard = CfGuard {
+                ptr: props_ptr.cast_const(),
+                release: cf_release,
+            };
+
+            let dict = props_ptr.cast_const();
+            let cur_cap = read_cf_i64(dict, c"CurrentCapacity");
+            let max_cap = read_cf_i64(dict, c"MaxCapacity");
+            let raw_max_cap = read_cf_i64(dict, c"AppleRawMaxCapacity");
+            let design_cap = read_cf_i64(dict, c"DesignCapacity");
+            let cycles = read_cf_i64(dict, c"CycleCount");
+            let is_charging = read_cf_bool(dict, c"IsCharging");
+            let fully_charged = read_cf_bool(dict, c"FullyCharged");
+            let external_connected = read_cf_bool(dict, c"ExternalConnected");
+            let voltage_mv = read_cf_i64(dict, c"Voltage");
+            let amperage_ma =
+                read_cf_i64(dict, c"InstantAmperage").or_else(|| read_cf_i64(dict, c"Amperage"));
+
+            let capacity_pct = match (cur_cap, max_cap) {
+                (Some(c), Some(100)) if (0..=100).contains(&c) => Some(c as f64),
+                (Some(c), Some(m)) if c >= 0 && m > 0 => {
+                    Some(((c as f64 / m as f64) * 100.0).clamp(0.0, 100.0))
+                }
+                _ => None,
+            };
+            let status = if is_charging == Some(true) {
+                Some("Charging".to_string())
+            } else if fully_charged == Some(true) {
+                Some("Charged".to_string())
+            } else if external_connected == Some(false) {
+                Some("Discharging".to_string())
+            } else if external_connected == Some(true) {
+                Some("Not Charging".to_string())
+            } else {
+                None
+            };
+            let power_w = match (voltage_mv, amperage_ma) {
+                (Some(mv), Some(ma)) if mv > 0 => Some((mv as f64 * ma as f64) / 1_000_000.0),
+                _ => None,
+            };
+            let health_max = raw_max_cap
+                .filter(|&v| v > 0)
+                .or_else(|| max_cap.filter(|&v| v > 100))
+                .and_then(|v| u64::try_from(v).ok());
+            let health_design = design_cap
+                .filter(|&v| v > 0)
+                .and_then(|v| u64::try_from(v).ok());
+
+            batteries.push(MacosPowerSourceInput {
+                name: format!("InternalBattery-{idx}"),
+                capacity_pct,
+                status,
+                power_w,
+                max_capacity: health_max,
+                design_capacity: health_design,
+                cycle_count: cycles.and_then(|c| u64::try_from(c).ok()),
+            });
+        }
+        batteries
+    }
+
+    /// ABI layout matching Darwin `AppleSMC` `SMCKeyData_t` (`80` bytes).
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct SmcVersion {
+        major: u8,
+        minor: u8,
+        build: u8,
+        reserved: u8,
+        release: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct SmcPLimitData {
+        version: u16,
+        length: u16,
+        cpu_p_limit: u32,
+        gpu_p_limit: u32,
+        mem_p_limit: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Copy, Clone)]
+    struct SmcKeyInfoData {
+        data_size: u32,
+        data_type: u32,
+        data_attributes: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct SmcKeyData {
+        key: u32,
+        vers: SmcVersion,
+        p_limit_data: SmcPLimitData,
+        key_info: SmcKeyInfoData,
+        result: u8,
+        status: u8,
+        data8: u8,
+        data32: u32,
+        bytes: [u8; 32],
+    }
+
+    impl Default for SmcKeyData {
+        fn default() -> Self {
+            Self {
+                key: 0,
+                vers: SmcVersion::default(),
+                p_limit_data: SmcPLimitData::default(),
+                key_info: SmcKeyInfoData::default(),
+                result: 0,
+                status: 0,
+                data8: 0,
+                data32: 0,
+                bytes: [0u8; 32],
+            }
+        }
+    }
+
+    /// Queries bounded AppleSMC temperature, fan, and system power keys via dynamically loaded IOKit.
+    ///
+    /// Accepts `families: &FamilyMask` and `deadline: Instant`. Gracefully returns `None` when
+    /// AppleSMC cannot be opened (e.g., sandboxed/headless) and releases all IOKit handles on Drop.
+    fn query_apple_smc(families: &FamilyMask, deadline: Instant) -> Option<MacosSmcInput> {
+        if !(families.temp || families.fan || families.power) || Instant::now() >= deadline {
+            return None;
+        }
+        // SAFETY: trusted macOS system framework path with local symbol scope.
+        let iokit = unsafe {
+            libc::dlopen(
+                c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if iokit.is_null() {
+            return None;
+        }
+        let _iokit_guard = DlGuard(iokit);
+
+        type FnIoServiceMatching = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type FnIoGetMatchingService = unsafe extern "C" fn(u32, *mut c_void) -> u32;
+        type FnIoServiceOpen = unsafe extern "C" fn(u32, u32, u32, *mut u32) -> c_int;
+        type FnIoServiceClose = unsafe extern "C" fn(u32) -> c_int;
+        type FnIoObjectRelease = unsafe extern "C" fn(u32) -> c_int;
+        type FnIoCallStruct =
+            unsafe extern "C" fn(u32, u32, *const c_void, usize, *mut c_void, *mut usize) -> c_int;
+
+        macro_rules! load_smc_sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = unsafe { libc::dlsym(iokit, $name.as_ptr()) };
+                if ptr.is_null() {
+                    return None;
+                }
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
+        }
+
+        let io_matching = load_smc_sym!(c"IOServiceMatching", FnIoServiceMatching);
+        let io_get_service = load_smc_sym!(c"IOServiceGetMatchingService", FnIoGetMatchingService);
+        let io_open = load_smc_sym!(c"IOServiceOpen", FnIoServiceOpen);
+        let io_close = load_smc_sym!(c"IOServiceClose", FnIoServiceClose);
+        let io_release = load_smc_sym!(c"IOObjectRelease", FnIoObjectRelease);
+        let io_call_struct = load_smc_sym!(c"IOConnectCallStructMethod", FnIoCallStruct);
+
+        struct IoObjGuard {
+            obj: u32,
+            release: FnIoObjectRelease,
+        }
+        impl Drop for IoObjGuard {
+            fn drop(&mut self) {
+                if self.obj != 0 {
+                    unsafe {
+                        let _ = (self.release)(self.obj);
+                    }
+                }
+            }
+        }
+
+        struct IoConnGuard {
+            conn: u32,
+            close: FnIoServiceClose,
+        }
+        impl Drop for IoConnGuard {
+            fn drop(&mut self) {
+                if self.conn != 0 {
+                    unsafe {
+                        let _ = (self.close)(self.conn);
+                    }
+                }
+            }
+        }
+
+        let matching = unsafe { io_matching(c"AppleSMC".as_ptr()) };
+        if matching.is_null() {
+            return None;
+        }
+        let service = unsafe { io_get_service(0, matching) };
+        if service == 0 {
+            return None;
+        }
+        let _svc_guard = IoObjGuard {
+            obj: service,
+            release: io_release,
+        };
+
+        let mut conn: u32 = 0;
+        let open_rc = unsafe { io_open(service, mach_task_self(), 0, &mut conn) };
+        if open_rc != 0 || conn == 0 {
+            return None;
+        }
+        let _conn_guard = IoConnGuard {
+            conn,
+            close: io_close,
+        };
+
+        const KERNEL_INDEX_SMC: u32 = 2;
+        const SMC_CMD_READ_KEYINFO: u8 = 9;
+        const SMC_CMD_READ_BYTES: u8 = 5;
+
+        let read_smc_key = |key: &[u8; 4]| -> Option<f64> {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let key_u32 = smc_fourcc(key);
+            let mut input = SmcKeyData {
+                key: key_u32,
+                data8: SMC_CMD_READ_KEYINFO,
+                ..SmcKeyData::default()
+            };
+            let mut output = SmcKeyData::default();
+            let mut out_len = std::mem::size_of::<SmcKeyData>();
+            let rc = unsafe {
+                io_call_struct(
+                    conn,
+                    KERNEL_INDEX_SMC,
+                    (&input as *const SmcKeyData).cast::<c_void>(),
+                    std::mem::size_of::<SmcKeyData>(),
+                    (&mut output as *mut SmcKeyData).cast::<c_void>(),
+                    &mut out_len,
+                )
+            };
+            if rc != 0 || output.result != 0 || output.key_info.data_size == 0 {
+                return None;
+            }
+
+            let data_size = output.key_info.data_size;
+            let data_type = output.key_info.data_type.to_be_bytes();
+            input.key_info.data_size = data_size;
+            input.data8 = SMC_CMD_READ_BYTES;
+            output = SmcKeyData::default();
+            out_len = std::mem::size_of::<SmcKeyData>();
+            let rc2 = unsafe {
+                io_call_struct(
+                    conn,
+                    KERNEL_INDEX_SMC,
+                    (&input as *const SmcKeyData).cast::<c_void>(),
+                    std::mem::size_of::<SmcKeyData>(),
+                    (&mut output as *mut SmcKeyData).cast::<c_void>(),
+                    &mut out_len,
+                )
+            };
+            if rc2 != 0 || output.result != 0 {
+                return None;
+            }
+            decode_smc_value(data_type, data_size, &output.bytes)
+        };
+
+        let mut smc = MacosSmcInput::default();
+        if families.temp {
+            for key in [b"Tp09", b"Tp01", b"Tp05", b"TC0P", b"TC0D", b"TC0E"] {
+                if let Some(c) = read_smc_key(key)
+                    && (0.0..=150.0).contains(&c)
+                {
+                    smc.cpu_temp_c = Some(c);
+                    break;
+                }
+            }
+            for key in [b"Tg05", b"Tg0D", b"Tg0L", b"Tg0T", b"TG0P", b"TG0D"] {
+                if let Some(c) = read_smc_key(key)
+                    && (0.0..=150.0).contains(&c)
+                {
+                    smc.gpu_temp_c = Some(c);
+                    break;
+                }
+            }
+        }
+        if families.fan {
+            let fan_count = read_smc_key(b"FNum")
+                .map(|v| (v.round() as usize).min(4))
+                .unwrap_or(2);
+            let actual_keys: [&[u8; 4]; 4] = [b"F0Ac", b"F1Ac", b"F2Ac", b"F3Ac"];
+            let max_keys: [&[u8; 4]; 4] = [b"F0Mx", b"F1Mx", b"F2Mx", b"F3Mx"];
+            for idx in 0..fan_count {
+                if let Some(rpm) = read_smc_key(actual_keys[idx])
+                    && rpm >= 0.0
+                {
+                    // Probe F*Mx as a bounded sanity check when available without discarding 0 RPM.
+                    let _ = read_smc_key(max_keys[idx]);
+                    smc.fans_rpm.push((format!("Fan {idx}"), rpm));
+                }
+            }
+        }
+        if families.power {
+            for key in [b"PSTR", b"PD0R", b"PDTR"] {
+                if let Some(w) = read_smc_key(key)
+                    && w >= 0.0
+                {
+                    smc.system_power_w = Some(w);
+                    break;
+                }
+            }
+        }
+
+        if smc.cpu_temp_c.is_none()
+            && smc.gpu_temp_c.is_none()
+            && smc.fans_rpm.is_empty()
+            && smc.system_power_w.is_none()
+        {
+            None
+        } else {
+            Some(smc)
+        }
+    }
 
     /// Reads a NUL-terminated UTF-8 string from macOS `sysctlbyname`.
     ///
@@ -803,19 +1451,6 @@ mod live {
     /// `hasUnifiedMemory`, and `registryID`, and releases the Objective-C device + handles on Drop.
     /// Returns `Some(MacosMetalInput)` on success or `None` if Metal is absent.
     fn query_metal_dynamic() -> Option<MacosMetalInput> {
-        struct DlGuard(*mut c_void);
-        impl Drop for DlGuard {
-            /// Unloads the dynamically opened macOS framework handle.
-            ///
-            /// Accepts `&mut self`. Returns `()`. Never panics.
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: `self.0` was opened via `dlopen`.
-                    unsafe { libc::dlclose(self.0) };
-                }
-            }
-        }
-
         // SAFETY: trusted system framework paths with local symbol scope.
         let metal_lib = unsafe {
             libc::dlopen(
@@ -1028,6 +1663,11 @@ mod live {
         } else {
             None
         };
+        let available_ram_bytes = if request.families.memory && Instant::now() < deadline {
+            query_mach_available_ram_bytes()
+        } else {
+            None
+        };
         let swap = sysctl_swapusage();
         let sysctl = MacosSysctlInput {
             hostname: sysctl_string(c"kern.hostname"),
@@ -1038,7 +1678,7 @@ mod live {
             physical_cpu: sysctl_u32(c"hw.physicalcpu"),
             logical_cpu: sysctl_u32(c"hw.logicalcpu"),
             memsize_bytes: sysctl_u64(c"hw.memsize"),
-            available_ram_bytes: None,
+            available_ram_bytes,
             boot_time_unix_secs: sysctl_boottime_secs(),
             now_unix_secs: now_secs,
             swap_total_bytes: swap.map(|(t, _)| t),
@@ -1051,6 +1691,18 @@ mod live {
             query_metal_dynamic()
         } else {
             None
+        };
+        let smc = if (request.families.temp || request.families.fan || request.families.power)
+            && Instant::now() < deadline
+        {
+            query_apple_smc(&request.families, deadline)
+        } else {
+            None
+        };
+        let batteries = if request.families.battery && Instant::now() < deadline {
+            query_iokit_batteries(deadline)
+        } else {
+            Vec::new()
         };
         let disks = if request.families.disk && Instant::now() < deadline {
             collect_local_disks(at_unix_ms)
@@ -1105,8 +1757,8 @@ mod live {
         let mut facts = build_macos_facts_from_inputs(
             &sysctl,
             metal.as_ref(),
-            None,
-            &[],
+            smc.as_ref(),
+            &batteries,
             disks,
             interfaces,
             at_unix_ms,

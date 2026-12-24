@@ -603,6 +603,7 @@ fn make_http_host_error(
                 did_you_mean: None,
             }),
         },
+        eval_metrics: Vec::new(),
         facts: None,
         warnings: Vec::new(),
     }
@@ -947,6 +948,7 @@ pub async fn poll_http_host(
             HostResult {
                 host_id: host_id.to_string(),
                 frame: outcome.host_frame,
+                eval_metrics: outcome.eval_metrics,
                 facts: outcome.facts,
                 warnings: outcome.warnings,
             }

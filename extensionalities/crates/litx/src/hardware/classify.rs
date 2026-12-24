@@ -430,19 +430,32 @@ pub fn classify_pools(
         return vec![pool];
     }
 
-    // Confirmed lone AMD integrated APU with excluded BIOS carveout + shared GTT.
-    if gpus.len() == 1
-        && gpus[0].vendor_id == Some(PCI_VENDOR_AMD)
-        && gpus[0].class == GpuClass::IntegratedApu
-        && let Some(&carveout) = gpus[0].vram_total_bytes.value()
-        && let Some(&gtt) = gpus[0].gtt_total_bytes.value()
-        && carveout > 0
-        && gtt > 0
-    {
-        let host_pool_id = PoolId("host_ram".to_string());
-        let apu_pool_id = PoolId("gpu:0".to_string());
-        gpus[0].pool_id = apu_pool_id.clone();
+    // Check for exactly ONE confirmed AMD integrated APU with excluded BIOS carveout + shared GTT
+    // (works for both APU-only hosts and mixed APU + discrete GPU hosts without ever folding
+    // discrete GPU VRAM into recovered host RAM).
+    let amd_apu_indices: Vec<usize> = gpus
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, gpu)| {
+            if gpu.vendor_id == Some(PCI_VENDOR_AMD)
+                && gpu.class == GpuClass::IntegratedApu
+                && gpu.vram_total_bytes.value().copied().is_some_and(|v| v > 0)
+                && gpu.gtt_total_bytes.value().copied().is_some_and(|g| g > 0)
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
 
+    let confirmed_apu_idx = (amd_apu_indices.len() == 1).then(|| amd_apu_indices[0]);
+    let mut apu_modeled_working_set: Option<Reading<u64>> = None;
+
+    if let Some(apu_idx) = confirmed_apu_idx
+        && let Some(&carveout) = gpus[apu_idx].vram_total_bytes.value()
+        && let Some(&gtt) = gpus[apu_idx].gtt_total_bytes.value()
+    {
         let os_visible = memory.os_visible_total_bytes.value().copied();
         let installed = memory.installed_bytes.value().copied();
         let effective_cap = memory.effective_total_bytes.value().copied().or(os_visible);
@@ -455,8 +468,10 @@ pub fn classify_pools(
             _ => None,
         };
 
-        memory.amd_apu_carveout_bytes =
-            Reading::available(carveout, gpus[0].vram_total_bytes.provenance().clone());
+        memory.amd_apu_carveout_bytes = Reading::available(
+            carveout,
+            gpus[apu_idx].vram_total_bytes.provenance().clone(),
+        );
         if let Some(rec) = recovered_ram {
             memory.amd_apu_recovered_ram_bytes = Reading::available(
                 rec,
@@ -464,7 +479,7 @@ pub fn classify_pools(
             );
         }
 
-        let modeled_working_set = match (recovered_ram, effective_cap) {
+        apu_modeled_working_set = Some(match (recovered_ram, effective_cap) {
             (Some(rec), Some(eff)) => {
                 let cap_bound = if memory.cgroup_limit_bytes.is_available() {
                     eff
@@ -483,40 +498,10 @@ pub fn classify_pools(
                 Provenance::modeled("classify:amd_apu_pool", at_unix_ms).with_scope("apu_carveout"),
             ),
             _ => Reading::unavailable(Reason::InvalidData, na_prov.clone()),
-        };
-
-        let host_pool = MemoryPoolFact {
-            pool_id: host_pool_id,
-            kind: PoolKindFact::HostRam,
-            installed_bytes: memory.installed_bytes.clone(),
-            os_visible_total_bytes: memory.os_visible_total_bytes.clone(),
-            effective_limit_bytes: memory.effective_total_bytes.clone(),
-            available_bytes: memory.available_bytes.clone(),
-            used_bytes: memory.used_bytes.clone(),
-            metal_recommended_max_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-            gtt_total_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-            carveout_bytes: memory.amd_apu_carveout_bytes.clone(),
-            modeled_working_set_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-        };
-
-        let apu_pool = MemoryPoolFact {
-            pool_id: apu_pool_id,
-            kind: PoolKindFact::ApuCarveout,
-            installed_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-            os_visible_total_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-            effective_limit_bytes: memory.effective_total_bytes.clone(),
-            available_bytes: gpus[0].vram_free_bytes.clone(),
-            used_bytes: gpus[0].vram_used_bytes.clone(),
-            metal_recommended_max_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-            gtt_total_bytes: gpus[0].gtt_total_bytes.clone(),
-            carveout_bytes: gpus[0].vram_total_bytes.clone(),
-            modeled_working_set_bytes: modeled_working_set,
-        };
-
-        return vec![host_pool, apu_pool];
+        });
     }
 
-    // Default discrete / mixed / CPU-only topology.
+    // Default discrete / mixed / APU+discrete / CPU-only topology.
     let host_pool_id = PoolId("host_ram".to_string());
     let mut pools = vec![MemoryPoolFact {
         pool_id: host_pool_id.clone(),
@@ -528,12 +513,37 @@ pub fn classify_pools(
         used_bytes: memory.used_bytes.clone(),
         metal_recommended_max_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
         gtt_total_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
-        carveout_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
+        carveout_bytes: if confirmed_apu_idx.is_some() {
+            memory.amd_apu_carveout_bytes.clone()
+        } else {
+            Reading::unavailable(Reason::NotPresent, na_prov.clone())
+        },
         modeled_working_set_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
     }];
 
     for (idx, gpu) in gpus.iter_mut().enumerate() {
-        if gpu.class == GpuClass::Discrete {
+        if confirmed_apu_idx == Some(idx) {
+            let apu_pool_id = PoolId(format!("gpu:{idx}"));
+            gpu.pool_id = apu_pool_id.clone();
+            pools.push(MemoryPoolFact {
+                pool_id: apu_pool_id,
+                kind: PoolKindFact::ApuCarveout,
+                installed_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
+                os_visible_total_bytes: Reading::unavailable(Reason::NotPresent, na_prov.clone()),
+                effective_limit_bytes: memory.effective_total_bytes.clone(),
+                available_bytes: gpu.vram_free_bytes.clone(),
+                used_bytes: gpu.vram_used_bytes.clone(),
+                metal_recommended_max_bytes: Reading::unavailable(
+                    Reason::NotPresent,
+                    na_prov.clone(),
+                ),
+                gtt_total_bytes: gpu.gtt_total_bytes.clone(),
+                carveout_bytes: gpu.vram_total_bytes.clone(),
+                modeled_working_set_bytes: apu_modeled_working_set
+                    .clone()
+                    .unwrap_or_else(|| Reading::unavailable(Reason::InvalidData, na_prov.clone())),
+            });
+        } else if gpu.class == GpuClass::Discrete {
             let gpu_pool_id = PoolId(format!("gpu:{idx}"));
             gpu.pool_id = gpu_pool_id.clone();
             pools.push(MemoryPoolFact {

@@ -2,12 +2,12 @@
 //! File: sysinfo/fleet.rs.
 //! Responsibility: Dispatch `async fn poll(host, plan, deadline)` over a closed transport enum (`Ssh` in Wave 5, `Http` stub ready for Wave 6), enforce 8-permit bounded concurrency and `<= 64` input-ordered slots, manage Unix foreground `ssh -MN` ControlMaster lifecycles with verified owned socket cleanup, rotate fairly and skip in-flight slow hosts in `--fleet --watch`, and export multi-host `HardwareProfileRegistry` v1 registries.
 
-use crate::hardware::facts::Facts;
+use crate::hardware::facts::{Facts, OomSlopeFact, Provenance};
 use crate::sysinfo::args::{RecordConfig, ResolvedFormat, ValidatedArgs, WatchConfig};
 use crate::sysinfo::config::{FleetConfig, HostTransport, MAX_FLEET_HOSTS};
 use crate::sysinfo::frame::{
     CollectorKind, ERR_COLLECTION_FAILED, Frame, FrameError, FrameWarning, HostFrame, HostStatus,
-    format_utc_rfc3339, now_utc_unix_ms, sanitize_message,
+    MetricEntry, MetricSource, MetricValue, format_utc_rfc3339, now_utc_unix_ms, sanitize_message,
 };
 use crate::sysinfo::history::HistoryRecorder;
 use crate::sysinfo::plan::Plan;
@@ -18,8 +18,11 @@ use crate::sysinfo::ssh::{
     SshInvokeOptions, SshPollOutcome, poll_ssh_host, terminate_and_reap_child,
 };
 use crate::sysinfo::watch::{
-    BoundedRenderSlot, RenderSubmitError, Ring, advance_absolute_deadline, point_from_facts,
+    BoundedRenderSlot, RenderSubmitError, Ring, WritableWait, WriteOutcome,
+    advance_absolute_deadline, is_cancelled, point_from_facts, write_cancellable,
 };
+#[cfg(unix)]
+use crate::sysinfo::watch::{SignalGuard, TerminalGuard, wait_stdout_writable};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Write};
@@ -114,8 +117,10 @@ impl Host {
 pub struct HostResult {
     /// Host identifier matching input [`Host::id`].
     pub host_id: String,
-    /// Normalized `glassbox.sysinfo/v1` host frame.
+    /// Normalized `glassbox.sysinfo/v1` host frame carrying `--select`-visible display metrics.
     pub frame: HostFrame,
+    /// Full normalized, rebased metrics (including hidden rule-required leaves) for rule evaluation.
+    pub eval_metrics: Vec<MetricEntry>,
     /// Optional typed [`Facts`] for `--export-profile` and `--fleet --fit`.
     pub facts: Option<Facts>,
     /// Non-fatal host-scoped warnings.
@@ -257,6 +262,7 @@ pub async fn poll_with_options(
                         did_you_mean: None,
                     }),
                 },
+                eval_metrics: Vec::new(),
                 facts: None,
                 warnings: Vec::new(),
             });
@@ -264,6 +270,7 @@ pub async fn poll_with_options(
             HostResult {
                 host_id: host.id.clone(),
                 frame: outcome.host_frame,
+                eval_metrics: outcome.eval_metrics,
                 facts: outcome.facts,
                 warnings: outcome.warnings,
             }
@@ -333,6 +340,7 @@ pub fn poll_fleet_once(
                             did_you_mean: None,
                         }),
                     },
+                    eval_metrics: Vec::new(),
                     facts: None,
                     warnings: Vec::new(),
                 })
@@ -836,9 +844,134 @@ impl WatchSlotTable {
     }
 }
 
+/// Builds `hw:<fleet>:L4:mem:<host_id>:agg:oom_slope` metric entries from a fleet watch [`Ring`]
+/// [`OomSlopeFact`], matching local `watch.rs` / `frame.rs` schema byte-for-byte.
+fn build_fleet_oom_slope_entries(
+    fleet: &str,
+    host_id: &str,
+    slope: &OomSlopeFact,
+    at_unix_ms: u64,
+) -> Vec<MetricEntry> {
+    let address = format!("hw:{fleet}:L4:mem:{host_id}:agg:oom_slope");
+    let source_from_prov = |p: &Provenance| MetricSource {
+        provider: p.provider.clone(),
+        class: p.class.as_str().to_string(),
+        scope: p.scope.clone(),
+        at: format_utc_rfc3339(p.at_unix_ms),
+        elapsed_ms: p.elapsed_ms,
+        sample_count: p.sample_count,
+        estimated: p.estimated,
+        partial: p.partial,
+    };
+
+    let (slope_val, slope_unavail) = match slope.slope_gib_per_min.value() {
+        Some(&v) if v.is_finite() => (Some(MetricValue::Float(v)), None),
+        Some(_) => (None, Some("invalid_data".to_string())),
+        None => (
+            None,
+            Some(
+                slope
+                    .slope_gib_per_min
+                    .reason()
+                    .map_or("not_present", |r| r.as_str())
+                    .to_string(),
+            ),
+        ),
+    };
+    let mut meta_prov = Provenance::derived(&slope.provider, at_unix_ms);
+    meta_prov.sample_count = slope.sample_count;
+    let meta_src = source_from_prov(&meta_prov);
+
+    vec![
+        MetricEntry {
+            address: address.clone(),
+            field: "oom_slope".to_string(),
+            value: slope_val,
+            unit: "gib_per_min".to_string(),
+            unavailable: slope_unavail,
+            source: source_from_prov(slope.slope_gib_per_min.provenance()),
+        },
+        MetricEntry {
+            address: address.clone(),
+            field: "sample_count".to_string(),
+            value: Some(MetricValue::Uint(u64::from(slope.sample_count))),
+            unit: "count".to_string(),
+            unavailable: None,
+            source: meta_src.clone(),
+        },
+        MetricEntry {
+            address,
+            field: "span_secs".to_string(),
+            value: Some(MetricValue::Float(slope.span_secs)),
+            unit: "seconds".to_string(),
+            unavailable: None,
+            source: meta_src,
+        },
+    ]
+}
+
+/// Replaces any existing `oom_slope` entries for the target address and keeps `metrics` sorted.
+fn inject_host_oom_slope(metrics: &mut Vec<MetricEntry>, slope_entries: &[MetricEntry]) {
+    if let Some(target_addr) = slope_entries.first().map(|e| e.address.as_str()) {
+        metrics.retain(|m| m.address != target_addr);
+    }
+    metrics.extend(slope_entries.iter().cloned());
+    metrics.sort_by(|a, b| {
+        a.address
+            .cmp(&b.address)
+            .then_with(|| a.field.cmp(&b.field))
+    });
+}
+
+/// Builds a skipped [`HostFrame`] retaining the prior stale `at` timestamp and `boot_id` while
+/// leaving `metrics` empty (used for rule evaluation and history recording so skipped rounds
+/// never reuse carried-forward numeric observations).
+fn make_empty_skipped_host_frame(admitted_host: &Host, prev: Option<&HostFrame>) -> HostFrame {
+    match prev {
+        Some(p) => HostFrame {
+            id: p.id.clone(),
+            collector: p.collector,
+            status: HostStatus::Skipped,
+            at: p.at.clone(),
+            boot_id: p.boot_id.clone(),
+            elapsed_ms: 0,
+            metrics: Vec::new(),
+            error: None,
+        },
+        None => HostFrame {
+            id: admitted_host.id.clone(),
+            collector: match admitted_host.transport {
+                HostTransportSpec::Ssh { .. } => CollectorKind::Glassbox,
+                HostTransportSpec::Http { .. } => CollectorKind::Http,
+            },
+            status: HostStatus::Skipped,
+            at: format_utc_rfc3339(now_utc_unix_ms()),
+            boot_id: None,
+            elapsed_ms: 0,
+            metrics: Vec::new(),
+            error: None,
+        },
+    }
+}
+
+/// Injectable async host poller signature for deterministic fleet watch unit tests.
+type FleetPollerFn = Arc<
+    dyn Fn(
+            Host,
+            Plan,
+            Instant,
+            Duration,
+            SshInvokeOptions,
+        ) -> Pin<Box<dyn Future<Output = HostResult> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Runs bounded `--fleet --watch` (or `--hosts --watch`) with fair rotation, in-flight skip,
-/// stale timestamp preservation, owned Unix `ControlMasterPool`, optional `--record`, `--rules`,
-/// and external alert sinks (`DeliveryWorker`).
+/// stale timestamp preservation, live `L4 oom_slope` ring derivation, dual eval/display rule
+/// gating, owned Unix `ControlMasterPool`, optional `--record`, `--rules`, external alert sinks
+/// (`DeliveryWorker`), interactive `q` / `SIGINT` / `SIGTERM` cancellation, cancellable chunked
+/// output, and bounded active-task reaping on teardown.
 #[allow(clippy::too_many_arguments)]
 pub fn run_fleet_watch(
     hosts: Vec<Host>,
@@ -851,6 +984,77 @@ pub fn run_fleet_watch(
     sinks: AlertSinks,
     out: &mut dyn Write,
 ) -> i32 {
+    #[cfg(unix)]
+    let _sig_guard = SignalGuard::install();
+    #[cfg(unix)]
+    let term_guard = TerminalGuard::acquire_if_tty();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let poll_quit = || {
+        #[cfg(unix)]
+        {
+            term_guard.poll_quit_key()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    let wait_ready = |c: &AtomicBool| {
+        #[cfg(unix)]
+        {
+            wait_stdout_writable(c)
+        }
+        #[cfg(not(unix))]
+        {
+            if is_cancelled(c, false) {
+                WritableWait::Cancelled
+            } else {
+                WritableWait::Ready
+            }
+        }
+    };
+
+    run_fleet_watch_internal(
+        hosts,
+        validated.format,
+        plan,
+        cfg,
+        timeout,
+        record,
+        rules,
+        sinks,
+        cancel,
+        None,
+        out,
+        poll_quit,
+        wait_ready,
+        None,
+    )
+}
+
+/// Core testable fleet watch driver used by both production `run_fleet_watch` and deterministic tests.
+#[allow(clippy::too_many_arguments)]
+fn run_fleet_watch_internal<Q, W>(
+    hosts: Vec<Host>,
+    format: ResolvedFormat,
+    plan: &Plan,
+    cfg: WatchConfig,
+    timeout: Duration,
+    record: Option<RecordConfig>,
+    rules: Vec<Rule>,
+    sinks: AlertSinks,
+    cancel: Arc<AtomicBool>,
+    max_rounds: Option<u64>,
+    out: &mut dyn Write,
+    poll_quit: Q,
+    mut wait_ready: W,
+    custom_poller: Option<FleetPollerFn>,
+) -> i32
+where
+    Q: Fn() -> bool + Send + Sync,
+    W: FnMut(&AtomicBool) -> WritableWait,
+{
     let admitted: Vec<Host> = hosts
         .into_iter()
         .take(MAX_FLEET_HOSTS)
@@ -866,7 +1070,7 @@ pub fn run_fleet_watch(
             }],
             None,
         );
-        if validated.format == ResolvedFormat::Text {
+        if format == ResolvedFormat::Text {
             let _ = render_text(&frame, None, true, out);
         } else if let Ok(b) = encode_json(&frame, false) {
             let _ = out.write_all(&b);
@@ -875,10 +1079,6 @@ pub fn run_fleet_watch(
         return 0;
     }
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    let _sig = FleetSignalGuard::install(Arc::clone(&cancel));
-
     let slot = Arc::new(BoundedRenderSlot::new());
     let slot_prod = Arc::clone(&slot);
     let cancel_prod = Arc::clone(&cancel);
@@ -886,6 +1086,17 @@ pub fn run_fleet_watch(
 
     let last_status = std::thread::scope(|scope| {
         let producer = scope.spawn(move || -> i32 {
+            // Mask SIGINT/SIGTERM on the producer thread so POSIX routes process signals directly
+            // to the main/writer thread, interrupting blocking stdout writes with EINTR.
+            #[cfg(unix)]
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGINT);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+
             let host_count = admitted.len();
             let mut ring = Ring::new(cfg.max_ring_mb, cfg.window);
             let interval_ms = u64::try_from(cfg.interval.as_millis()).ok();
@@ -898,7 +1109,11 @@ pub fn run_fleet_watch(
                 None
             };
 
-            let mut master_pool = ControlMasterPool::new(PathBuf::from("ssh"), host_count).ok();
+            let mut master_pool = if custom_poller.is_none() {
+                ControlMasterPool::new(PathBuf::from("ssh"), host_count).ok()
+            } else {
+                None
+            };
             let mut last_host_frames: Vec<Option<HostFrame>> =
                 (0..host_count).map(|_| None).collect();
             let slot_table = WatchSlotTable::new(host_count);
@@ -915,6 +1130,7 @@ pub fn run_fleet_watch(
                 }
             };
             let permit_pool = AsyncPermitPool::new(MAX_FLEET_CONCURRENCY);
+            let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
             let start = Instant::now();
             let mut next_tick = start;
@@ -922,21 +1138,58 @@ pub fn run_fleet_watch(
             let mut last_completed_exit: i32 = 0;
             let mut delivery_failed = false;
 
+            let drain_and_teardown = |cancel_flag: &AtomicBool,
+                                      tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+                                      rt: tokio::runtime::Runtime,
+                                      master_pool: Option<ControlMasterPool>,
+                                      delivery_worker: Option<DeliveryWorker>,
+                                      slot_ref: &BoundedRenderSlot|
+             -> bool {
+                cancel_flag.store(true, Ordering::SeqCst);
+                slot_ref.close();
+                rt.block_on(async {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        for handle in tasks.drain(..) {
+                            let _ = handle.await;
+                        }
+                    })
+                    .await;
+                });
+                if let Some(mut pool) = master_pool {
+                    pool.shutdown();
+                }
+                let del_failed = if let Some(worker) = delivery_worker {
+                    worker.shutdown()
+                } else {
+                    false
+                };
+                rt.shutdown_timeout(Duration::from_millis(100));
+                del_failed
+            };
+
             loop {
-                if cancel_prod.load(Ordering::SeqCst) || slot_prod.has_fatal_io() {
+                if is_cancelled(&cancel_prod, poll_quit()) || slot_prod.has_fatal_io() {
+                    break;
+                }
+                if let Some(limit) = max_rounds
+                    && round_idx >= limit
+                {
                     break;
                 }
                 let mut now = Instant::now();
                 while now < next_tick {
-                    if cancel_prod.load(Ordering::SeqCst) || slot_prod.has_fatal_io() {
+                    if is_cancelled(&cancel_prod, poll_quit()) || slot_prod.has_fatal_io() {
                         break;
                     }
                     std::thread::sleep((next_tick - now).min(Duration::from_millis(20)));
                     now = Instant::now();
                 }
-                if cancel_prod.load(Ordering::SeqCst) || slot_prod.has_fatal_io() {
+                if is_cancelled(&cancel_prod, poll_quit()) || slot_prod.has_fatal_io() {
                     break;
                 }
+
+                // Prune completed worker handles so active_tasks remains strictly bounded.
+                active_tasks.retain(|h| !h.is_finished());
 
                 let tick_start = Instant::now();
                 let rotate_offset = (round_idx as usize) % host_count;
@@ -979,24 +1232,33 @@ pub fn run_fleet_watch(
                     let opts = SshInvokeOptions {
                         ssh_bin: PathBuf::from("ssh"),
                         control_path,
+                        cancel: Some(Arc::clone(&cancel_prod)),
                     };
                     let plan_clone = plan.clone();
                     let permits = permit_pool.clone();
                     let slots_ref = slot_table.clone();
+                    let poller_clone = custom_poller.clone();
 
-                    rt.spawn(async move {
+                    let handle = rt.spawn(async move {
                         let _permit = permits.acquire().await;
                         let deadline = Instant::now() + timeout;
-                        let res =
-                            poll_with_options(&host, &plan_clone, deadline, timeout, opts).await;
+                        let res = match poller_clone {
+                            Some(poller) => {
+                                poller(host, plan_clone, deadline, timeout, opts).await
+                            }
+                            None => {
+                                poll_with_options(&host, &plan_clone, deadline, timeout, opts).await
+                            }
+                        };
                         slots_ref.complete(idx, generation, res);
                     });
+                    active_tasks.push(handle);
                 }
 
                 // Wait up to min(timeout, interval) for this tick's admitted hosts to complete without exceeding cadence.
                 let drain_until = tick_start + timeout.min(cfg.interval);
                 while Instant::now() < drain_until {
-                    if cancel_prod.load(Ordering::SeqCst) {
+                    if is_cancelled(&cancel_prod, poll_quit()) {
                         break;
                     }
                     if slot_table.all_non_skipped_done(&skipped_mask) {
@@ -1005,51 +1267,81 @@ pub fn run_fleet_watch(
                     std::thread::sleep(Duration::from_millis(15));
                 }
 
+                if is_cancelled(&cancel_prod, poll_quit()) {
+                    break;
+                }
+
                 // Atomically drain completed results and snapshot `in_flight` under ONE lock so
                 // no host slot can ever be dropped between worker completion and round assembly.
                 let mono_ms = u64::try_from(tick_start.saturating_duration_since(start).as_millis())
                     .unwrap_or(u64::MAX);
-                let mut host_frames = Vec::with_capacity(host_count);
+                let mut display_host_frames = Vec::with_capacity(host_count);
+                let mut eval_host_frames = Vec::with_capacity(host_count);
+                let mut record_host_frames = Vec::with_capacity(host_count);
                 let drained_slots = slot_table.drain_round();
 
                 for (idx, drained) in drained_slots.into_iter().enumerate() {
-                    if let Some(res) = drained.completed {
+                    if let Some(mut res) = drained.completed {
                         round_warnings.extend(res.warnings);
                         if let Some(facts) = &res.facts {
                             ring.push(point_from_facts(idx as u16, facts, mono_ms));
+                            let slope = ring.oom_slope_for_host(
+                                idx as u16,
+                                cfg.interval,
+                                facts.collected_at_unix_ms,
+                                "ring:ols",
+                            );
+                            let slope_entries = build_fleet_oom_slope_entries(
+                                &admitted[idx].fleet,
+                                &admitted[idx].id,
+                                &slope,
+                                facts.collected_at_unix_ms,
+                            );
+                            inject_host_oom_slope(&mut res.eval_metrics, &slope_entries);
+                            if plan.matches_metric(
+                                &admitted[idx].fleet,
+                                "L4",
+                                "mem",
+                                &admitted[idx].id,
+                                "agg",
+                                "oom_slope",
+                            ) {
+                                inject_host_oom_slope(&mut res.frame.metrics, &slope_entries);
+                            }
                         }
+                        let mut eval_hf = res.frame.clone();
+                        eval_hf.metrics = res.eval_metrics;
                         last_host_frames[idx] = Some(res.frame.clone());
-                        host_frames.push(res.frame);
+                        display_host_frames.push(res.frame.clone());
+                        eval_host_frames.push(eval_hf);
+                        record_host_frames.push(res.frame);
                     } else if skipped_mask[idx] || drained.in_flight {
-                        // Preserve prior collected timestamp and metrics as stale with HostStatus::Skipped!
-                        let skipped_frame = match &last_host_frames[idx] {
+                        // Display preserves prior stale timestamp and readings with HostStatus::Skipped,
+                        // while rule evaluation and JSONL history receive empty metrics so skipped rounds
+                        // NEVER advance sustained `for:` rules or double-count carried-forward samples!
+                        let empty_skipped = make_empty_skipped_host_frame(
+                            &admitted[idx],
+                            last_host_frames[idx].as_ref(),
+                        );
+                        let display_skipped = match &last_host_frames[idx] {
                             Some(prev) => {
                                 let mut stale = prev.clone();
                                 stale.status = HostStatus::Skipped;
                                 stale
                             }
-                            None => HostFrame {
-                                id: admitted[idx].id.clone(),
-                                collector: match admitted[idx].transport {
-                                    HostTransportSpec::Ssh { .. } => CollectorKind::Glassbox,
-                                    HostTransportSpec::Http { .. } => CollectorKind::Http,
-                                },
-                                status: HostStatus::Skipped,
-                                at: format_utc_rfc3339(now_utc_unix_ms()),
-                                boot_id: None,
-                                elapsed_ms: 0,
-                                metrics: Vec::new(),
-                                error: None,
-                            },
+                            None => empty_skipped.clone(),
                         };
-                        host_frames.push(skipped_frame);
+                        display_host_frames.push(display_skipped);
+                        eval_host_frames.push(empty_skipped.clone());
+                        record_host_frames.push(empty_skipped);
                     }
                 }
 
-                let mut frame = Frame::from_fleet_hosts(host_frames, round_warnings, None);
+                let mut frame = Frame::from_fleet_hosts(display_host_frames, round_warnings, None);
+                let eval_frame = Frame::from_fleet_hosts(eval_host_frames, Vec::new(), None);
                 rule_state.set_monotonic_ms(mono_ms);
-                let eval_snap = frame.clone();
-                let transitions = evaluate_and_apply(&eval_snap, &mut frame, &rules, &mut rule_state);
+                let transitions =
+                    evaluate_and_apply(&eval_frame, &mut frame, &rules, &mut rule_state);
 
                 if let Some(worker) = delivery_worker.as_ref() {
                     for tr in transitions {
@@ -1071,27 +1363,34 @@ pub fn run_fleet_watch(
                 }
 
                 if let Some(rec) = recorder.as_mut() {
-                    match rec.record_frame(&frame) {
+                    let mut record_frame = Frame::from_fleet_hosts(
+                        record_host_frames,
+                        frame.warnings.clone(),
+                        None,
+                    );
+                    record_frame.health = frame.health;
+                    record_frame.alerts = frame.alerts.clone();
+                    match rec.record_frame(&record_frame) {
                         Ok(rep) => frame.warnings.extend(rep.warnings),
                         Err(err) => {
                             eprintln!(
                                 "error[history_invalid]: {}",
                                 sanitize_message(&err.to_string())
                             );
-                            slot_prod.close();
-                            if let Some(mut pool) = master_pool {
-                                pool.shutdown();
-                            }
-                            if let Some(worker) = delivery_worker {
-                                let _ = worker.shutdown();
-                            }
-                            rt.shutdown_background();
+                            let _ = drain_and_teardown(
+                                &cancel_prod,
+                                &mut active_tasks,
+                                rt,
+                                master_pool,
+                                delivery_worker,
+                                &slot_prod,
+                            );
                             return 1;
                         }
                     }
                 }
 
-                let encoded = match validated.format {
+                let encoded = match format {
                     ResolvedFormat::Jsonl | ResolvedFormat::Json => encode_json(&frame, false).ok(),
                     ResolvedFormat::Text => {
                         let mut buf = Vec::with_capacity(2048);
@@ -1124,17 +1423,18 @@ pub fn run_fleet_watch(
                 next_tick = next_dl;
             }
 
-            // Deterministic teardown: stop admissions, close ControlMasters, drain/stop delivery worker, stop runtime.
-            slot_prod.close();
-            if let Some(mut pool) = master_pool {
-                pool.shutdown();
-            }
-            if let Some(worker) = delivery_worker
-                && worker.shutdown()
-            {
+            // Deterministic teardown: cancel in-flight SSH probes, join active tasks within 500ms,
+            // close ControlMasters, drain/stop delivery worker, and shut down runtime cleanly.
+            if drain_and_teardown(
+                &cancel_prod,
+                &mut active_tasks,
+                rt,
+                master_pool,
+                delivery_worker,
+                &slot_prod,
+            ) {
                 delivery_failed = true;
             }
-            rt.shutdown_background();
             if delivery_failed {
                 1
             } else {
@@ -1143,10 +1443,18 @@ pub fn run_fleet_watch(
         });
 
         while let Some(bytes) = slot.take_next_cancellable(&cancel) {
-            if out.write_all(&bytes).is_err() || out.flush().is_err() {
-                slot.mark_fatal_io();
-                cancel.store(true, Ordering::SeqCst);
-                break;
+            match write_cancellable(out, &bytes, &cancel, &mut wait_ready) {
+                WriteOutcome::Completed => {}
+                WriteOutcome::Cancelled => {
+                    cancel.store(true, Ordering::SeqCst);
+                    slot.close();
+                    break;
+                }
+                WriteOutcome::FatalIo => {
+                    slot.mark_fatal_io();
+                    cancel.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
         }
 
@@ -1154,75 +1462,6 @@ pub fn run_fleet_watch(
     });
 
     if slot.has_fatal_io() { 1 } else { last_status }
-}
-
-/// Signal guard for `--fleet --watch` setting an `AtomicBool` on `SIGINT`/`SIGTERM`.
-#[cfg(unix)]
-static FLEET_SIGNAL_FLAG: AtomicBool = AtomicBool::new(false);
-
-#[cfg(unix)]
-extern "C" fn fleet_signal_handler(_sig: libc::c_int) {
-    FLEET_SIGNAL_FLAG.store(true, Ordering::SeqCst);
-}
-
-#[cfg(unix)]
-struct FleetSignalGuard {
-    prev_int: libc::sigaction,
-    prev_term: libc::sigaction,
-    installed: bool,
-    stop_poll: Arc<AtomicBool>,
-    poller: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl FleetSignalGuard {
-    fn install(cancel: Arc<AtomicBool>) -> Self {
-        FLEET_SIGNAL_FLAG.store(false, Ordering::SeqCst);
-        let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
-        let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
-        let mut new_act: libc::sigaction = unsafe { std::mem::zeroed() };
-        new_act.sa_sigaction = fleet_signal_handler as *const () as usize;
-        new_act.sa_flags = 0;
-        let installed = unsafe {
-            libc::sigemptyset(&mut new_act.sa_mask);
-            libc::sigaction(libc::SIGINT, &new_act, &mut prev_int) == 0
-                && libc::sigaction(libc::SIGTERM, &new_act, &mut prev_term) == 0
-        };
-        let stop_poll = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_poll);
-        let poller = std::thread::spawn(move || {
-            while !stop_clone.load(Ordering::SeqCst) {
-                if FLEET_SIGNAL_FLAG.load(Ordering::SeqCst) {
-                    cancel.store(true, Ordering::SeqCst);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        });
-        Self {
-            prev_int,
-            prev_term,
-            installed,
-            stop_poll,
-            poller: Some(poller),
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FleetSignalGuard {
-    fn drop(&mut self) {
-        self.stop_poll.store(true, Ordering::SeqCst);
-        if let Some(h) = self.poller.take() {
-            let _ = h.join();
-        }
-        if self.installed {
-            unsafe {
-                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
-                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1290,6 +1529,7 @@ mod tests {
                 metrics: Vec::new(),
                 error: None,
             },
+            eval_metrics: Vec::new(),
             facts: None,
             warnings: Vec::new(),
         }
@@ -1352,5 +1592,501 @@ mod tests {
                 assert!(!snap2[0].in_flight);
             }
         }
+    }
+
+    /// Regression test for `final-fleet-watch-skips-reuse-observations`: skipped fleet watch
+    /// rounds preserve stale timestamp for display, NEVER advance sustained `for:` rules, and
+    /// NEVER duplicate carried-forward numeric observations into `--record` JSONL / `report`.
+    #[test]
+    fn final_fleet_watch_skips_do_not_advance_rules_or_duplicate_history() {
+        use crate::sysinfo::args::RunMode;
+        use crate::sysinfo::config::{RuleConfig, RuleKind, RuleOp};
+        use crate::sysinfo::history::open_for_report;
+        use crate::sysinfo::plan::compile;
+        use crate::sysinfo::report::rollup;
+        use crate::sysinfo::rules::compile_rules;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sandbox")
+            .join(format!("fleet-watch-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let hist_path = dir.join("fleet.jsonl");
+
+        let args = ValidatedArgs {
+            mode: RunMode::Watch,
+            format: ResolvedFormat::Jsonl,
+            pretty: false,
+            select: None,
+            output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: Some(WatchConfig {
+                interval: Duration::from_millis(60),
+                window: Duration::from_secs(30),
+                max_ring_mb: 1,
+            }),
+        };
+        let plan = compile(&args, &[]).expect("plan");
+        let rules = compile_rules(&[RuleConfig {
+            id: "hot-cpu".to_string(),
+            name: "Sustained hot CPU".to_string(),
+            select: "hw:prod:L2:temp:node1:*:val".to_string(),
+            field: "temp_c".to_string(),
+            kind: RuleKind::Threshold,
+            op: RuleOp::Ge,
+            value: serde_json::json!(80.0),
+            unit: "celsius".to_string(),
+            immediate: Some(false),
+            for_duration: Some("80ms".to_string()),
+            cooldown: None,
+            max_gap: Some("5s".to_string()),
+        }])
+        .expect("rules");
+
+        let host = Host {
+            fleet: "prod".to_string(),
+            id: "node1".to_string(),
+            tags: Vec::new(),
+            transport: HostTransportSpec::Ssh {
+                alias: "node1".to_string(),
+            },
+        };
+
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let poller: FleetPollerFn = Arc::new(move |h, _plan, _dl, _to, _opts| {
+            let n = call_num.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 1 {
+                    // Second admission stalls long enough that rounds 2 and 3 observe Skipped!
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                }
+                let at = format_utc_rfc3339(now_utc_unix_ms());
+                let m = MetricEntry {
+                    address: format!("hw:{}:L2:temp:{}:t0:val", h.fleet, h.id),
+                    field: "temp_c".to_string(),
+                    value: Some(MetricValue::Float(92.0)),
+                    unit: "celsius".to_string(),
+                    unavailable: None,
+                    source: MetricSource {
+                        provider: "test".to_string(),
+                        class: "observed".to_string(),
+                        scope: None,
+                        at: at.clone(),
+                        elapsed_ms: Some(1),
+                        sample_count: 1,
+                        estimated: false,
+                        partial: false,
+                    },
+                };
+                HostResult {
+                    host_id: h.id.clone(),
+                    frame: HostFrame {
+                        id: h.id,
+                        collector: CollectorKind::Glassbox,
+                        status: HostStatus::Ok,
+                        at,
+                        boot_id: Some("boot-skip".to_string()),
+                        elapsed_ms: 1,
+                        metrics: vec![m.clone()],
+                        error: None,
+                    },
+                    eval_metrics: vec![m],
+                    facts: None,
+                    warnings: Vec::new(),
+                }
+            })
+        });
+
+        let mut out = Vec::new();
+        let exit = run_fleet_watch_internal(
+            vec![host],
+            ResolvedFormat::Jsonl,
+            &plan,
+            args.watch.unwrap(),
+            Duration::from_millis(45),
+            Some(RecordConfig {
+                path: hist_path.clone(),
+                max_file_bytes: None,
+            }),
+            rules,
+            AlertSinks::default(),
+            Arc::new(AtomicBool::new(false)),
+            Some(3),
+            &mut out,
+            || false,
+            |_| WritableWait::Ready,
+            Some(poller),
+        );
+        assert!(
+            matches!(exit, 0 | 2),
+            "fleet watch with skipped rounds must finish cleanly (0 or 2), got {exit}"
+        );
+
+        let out_str = String::from_utf8(out).expect("utf8");
+        let lines: Vec<serde_json::Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["hosts"][0]["status"], "ok");
+        assert_eq!(lines[1]["hosts"][0]["status"], "skipped");
+        assert_eq!(lines[2]["hosts"][0]["status"], "skipped");
+        for l in &lines {
+            assert!(
+                l["alerts"].as_array().expect("alerts").is_empty(),
+                "skipped ticks must never advance sustained rules: {l}"
+            );
+        }
+
+        // Report over recorded JSONL must count ONLY the 1 fresh numeric observation, NOT 3!
+        let reader = open_for_report(&hist_path).expect("open history for report");
+        let summary = rollup(reader, 0).expect("generate report");
+        let report_frame = summary.into_frame();
+        let report = report_frame.report.expect("report payload");
+        let temp_series = report
+            .series
+            .iter()
+            .find(|s| s.field == "temp_c")
+            .expect("temp_c series present");
+        assert_eq!(
+            temp_series.count, 1,
+            "skipped fleet watch rounds must not duplicate carried-forward numeric readings in report"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression tests for `final-fleet-watch-ring-unused` and `final-fleet-select-drops-rule-inputs`:
+    /// verifies fleet watch emits `hw:<fleet>:L4:mem:<host>:agg:oom_slope` after 3 depleting host
+    /// samples AND evaluates a rule whose input metric is hidden by `--select` without leaking it!
+    #[test]
+    fn final_fleet_watch_emits_oom_slope_and_evaluates_hidden_rule_inputs() {
+        use crate::hardware::facts::{Reading, Reason};
+        use crate::sysinfo::args::RunMode;
+        use crate::sysinfo::config::{RuleConfig, RuleKind, RuleOp};
+        use crate::sysinfo::plan::compile;
+        use crate::sysinfo::rules::compile_rules;
+        use std::sync::atomic::AtomicUsize;
+
+        let rules = compile_rules(&[RuleConfig {
+            id: "fleet-slope".to_string(),
+            name: "Fleet OOM slope".to_string(),
+            select: "hw:prod:L4:mem:node1:agg:oom_slope".to_string(),
+            field: "oom_slope".to_string(),
+            kind: RuleKind::Slope,
+            op: RuleOp::Ge,
+            value: serde_json::json!(0.5),
+            unit: "GiB/min".to_string(),
+            immediate: Some(true),
+            for_duration: None,
+            cooldown: None,
+            max_gap: Some("5m".to_string()),
+        }])
+        .expect("slope rule");
+
+        // Case 1: Unfiltered fleet watch emits `hw:prod:L4:mem:node1:agg:oom_slope` after 3 depleting samples.
+        let args = ValidatedArgs {
+            mode: RunMode::Watch,
+            format: ResolvedFormat::Jsonl,
+            pretty: false,
+            select: None,
+            output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: Some(WatchConfig {
+                interval: Duration::from_millis(60),
+                window: Duration::from_secs(30),
+                max_ring_mb: 1,
+            }),
+        };
+        let plan = compile(&args, &rules).expect("plan");
+        let host = Host {
+            fleet: "prod".to_string(),
+            id: "node1".to_string(),
+            tags: Vec::new(),
+            transport: HostTransportSpec::Ssh {
+                alias: "node1".to_string(),
+            },
+        };
+
+        let seq = Arc::new(AtomicUsize::new(0));
+        let gib = 1024u64 * 1024 * 1024;
+        let poller: FleetPollerFn = Arc::new(move |h, _plan, _dl, _to, _opts| {
+            let step = seq.fetch_add(1, Ordering::SeqCst) as u64;
+            Box::pin(async move {
+                let now_ms = now_utc_unix_ms();
+                let at = format_utc_rfc3339(now_ms);
+                let prov = Provenance::observed("test:fleet", now_ms);
+                let mut facts = Facts::empty(now_ms, "linux", "x86_64", Reason::NotPresent, &prov);
+                facts.host.boot_id = Reading::available("boot-slope".to_string(), prov.clone());
+                // Drop 2 GiB per 60ms tick -> huge positive depletion slope (>> 0.5 GiB/min)!
+                let avail = 10u64.saturating_sub(step.saturating_mul(2)) * gib;
+                facts.memory.available_bytes = Reading::available(avail, prov);
+                HostResult {
+                    host_id: h.id.clone(),
+                    frame: HostFrame {
+                        id: h.id,
+                        collector: CollectorKind::Glassbox,
+                        status: HostStatus::Ok,
+                        at,
+                        boot_id: Some("boot-slope".to_string()),
+                        elapsed_ms: 1,
+                        metrics: Vec::new(),
+                        error: None,
+                    },
+                    eval_metrics: Vec::new(),
+                    facts: Some(facts),
+                    warnings: Vec::new(),
+                }
+            })
+        });
+
+        let mut out = Vec::new();
+        let exit = run_fleet_watch_internal(
+            vec![host.clone()],
+            ResolvedFormat::Jsonl,
+            &plan,
+            args.watch.unwrap(),
+            Duration::from_millis(500),
+            None,
+            rules.clone(),
+            AlertSinks::default(),
+            Arc::new(AtomicBool::new(false)),
+            Some(3),
+            &mut out,
+            || false,
+            |_| WritableWait::Ready,
+            Some(poller),
+        );
+        assert_eq!(
+            exit, 2,
+            "3 depleting samples must fire slope rule -> exit 2"
+        );
+        let lines: Vec<serde_json::Value> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        let third_metrics = lines[2]["hosts"][0]["metrics"]
+            .as_array()
+            .expect("third metrics");
+        let slope_entry = third_metrics
+            .iter()
+            .find(|m| {
+                m["address"] == "hw:prod:L4:mem:node1:agg:oom_slope" && m["field"] == "oom_slope"
+            })
+            .expect("fleet watch must emit L4 oom_slope metric");
+        assert!(
+            slope_entry["value"].as_f64().unwrap_or(0.0) > 0.5,
+            "expected positive depletion slope: {slope_entry}"
+        );
+        assert!(
+            lines[2]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .any(|a| a["rule_id"] == "fleet-slope" && a["state"] == "firing")
+        );
+
+        // Case 2: `--select` hides `L4:mem:*:oom_slope` (selects only `L1:host`), yet the slope rule STILL fires!
+        let mut filtered_args = args;
+        filtered_args.select = Some("hw:prod:L1:host:node1:*".to_string());
+        let filtered_plan = compile(&filtered_args, &rules).expect("filtered plan");
+        let seq2 = Arc::new(AtomicUsize::new(0));
+        let poller2: FleetPollerFn = Arc::new(move |h, _plan, _dl, _to, _opts| {
+            let step = seq2.fetch_add(1, Ordering::SeqCst) as u64;
+            Box::pin(async move {
+                let now_ms = now_utc_unix_ms();
+                let at = format_utc_rfc3339(now_ms);
+                let prov = Provenance::observed("test:fleet", now_ms);
+                let mut facts = Facts::empty(now_ms, "linux", "x86_64", Reason::NotPresent, &prov);
+                facts.host.boot_id = Reading::available("boot-slope".to_string(), prov.clone());
+                let avail = 10u64.saturating_sub(step.saturating_mul(2)) * gib;
+                facts.memory.available_bytes = Reading::available(avail, prov);
+                HostResult {
+                    host_id: h.id.clone(),
+                    frame: HostFrame {
+                        id: h.id,
+                        collector: CollectorKind::Glassbox,
+                        status: HostStatus::Ok,
+                        at,
+                        boot_id: Some("boot-slope".to_string()),
+                        elapsed_ms: 1,
+                        metrics: Vec::new(),
+                        error: None,
+                    },
+                    eval_metrics: Vec::new(),
+                    facts: Some(facts),
+                    warnings: Vec::new(),
+                }
+            })
+        });
+        let mut out2 = Vec::new();
+        let exit2 = run_fleet_watch_internal(
+            vec![host],
+            ResolvedFormat::Jsonl,
+            &filtered_plan,
+            filtered_args.watch.unwrap(),
+            Duration::from_millis(500),
+            None,
+            rules,
+            AlertSinks::default(),
+            Arc::new(AtomicBool::new(false)),
+            Some(3),
+            &mut out2,
+            || false,
+            |_| WritableWait::Ready,
+            Some(poller2),
+        );
+        assert_eq!(exit2, 2, "hidden slope rule must still fire under --select");
+        let lines2: Vec<serde_json::Value> = String::from_utf8(out2)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        let third_vis = lines2[2]["hosts"][0]["metrics"]
+            .as_array()
+            .expect("vis metrics");
+        assert!(
+            !third_vis
+                .iter()
+                .any(|m| m["address"] == "hw:prod:L4:mem:node1:agg:oom_slope"),
+            "hidden oom_slope must NOT leak into stdout metrics when excluded by --select"
+        );
+        assert!(
+            lines2[2]["alerts"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .any(|a| a["rule_id"] == "fleet-slope" && a["state"] == "firing")
+        );
+    }
+
+    /// Regression tests for `final-fleet-watch-leaves-ssh-probes-running` and
+    /// `final-fleet-watch-output-blocks-cancellation`: verifies cooperative cancellation reaps
+    /// active SSH child probes promptly and interactive `q` + cancellable output exits cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn final_fleet_watch_cancellation_reaps_ssh_child_and_honors_quit_key() {
+        use crate::sysinfo::args::RunMode;
+        use crate::sysinfo::plan::compile;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sandbox")
+            .join(format!("fleet-cancel-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("child.pid");
+        let fake_ssh = dir.join("fake_ssh.sh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nsleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake ssh");
+
+        let args = ValidatedArgs {
+            mode: RunMode::Snapshot,
+            format: ResolvedFormat::Json,
+            pretty: false,
+            select: None,
+            output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: None,
+        };
+        let plan = compile(&args, &[]).expect("plan");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let pid_check = pid_file.clone();
+        let trigger = std::thread::spawn(move || {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !pid_check.exists() && Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let outcome = poll_ssh_host(
+            "adhoc",
+            "slow-box",
+            "slow-box",
+            &plan,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(10),
+            &SshInvokeOptions {
+                ssh_bin: fake_ssh,
+                control_path: None,
+                cancel: Some(Arc::clone(&cancel)),
+            },
+        );
+        trigger.join().expect("trigger join");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancelled poll_ssh_host must terminate immediately rather than waiting 10s"
+        );
+        assert_eq!(outcome.host_frame.status, HostStatus::Offline);
+        if let Ok(pid_txt) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_txt.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: signal 0 checks process liveness without disturbing anything.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(
+                !alive,
+                "cancelled SSH probe child pid {pid} must be terminated and reaped before return"
+            );
+        }
+
+        // Also verify `run_fleet_watch_internal` exits cleanly on `poll_quit() == true` and
+        // `WritableWait::Cancelled` without hanging!
+        let quit_flag = Arc::new(AtomicBool::new(true));
+        let quit_ref = Arc::clone(&quit_flag);
+        let mut out = Vec::new();
+        let exit = run_fleet_watch_internal(
+            vec![Host {
+                fleet: "prod".to_string(),
+                id: "n1".to_string(),
+                tags: Vec::new(),
+                transport: HostTransportSpec::Ssh {
+                    alias: "n1".to_string(),
+                },
+            }],
+            ResolvedFormat::Jsonl,
+            &plan,
+            WatchConfig {
+                interval: Duration::from_millis(50),
+                window: Duration::from_secs(10),
+                max_ring_mb: 1,
+            },
+            Duration::from_secs(1),
+            None,
+            Vec::new(),
+            AlertSinks::default(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            &mut out,
+            move || quit_ref.load(Ordering::SeqCst),
+            |_| WritableWait::Cancelled,
+            None,
+        );
+        assert_eq!(exit, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

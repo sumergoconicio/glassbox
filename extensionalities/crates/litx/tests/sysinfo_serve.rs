@@ -887,3 +887,85 @@ fn mixed_ssh_and_http_fleet_preserves_order_collectors_redaction_and_export() {
     let status = server.stop_and_wait();
     assert_eq!(status.code(), Some(0));
 }
+
+/// Regression test for `final-serve-bind-discards-configured-auth`: explicit loopback `--bind`
+/// without CLI `--token-env` MUST still honor `serve.token_env` from `sysinfo.json`.
+#[test]
+fn final_serve_explicit_loopback_bind_preserves_sysinfo_json_auth() {
+    let sb = SandboxDir::new("cfg-auth");
+    let cfg_dir = sb.path().join("cfg");
+    fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+    let token = "cfg-auth-secret-9988";
+
+    sb.write_private(
+        "cfg/sysinfo.json",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "serve": {
+                "token_env": "GB_CFG_SERVE_TOK"
+            }
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+
+    let mut cmd = Command::new(glassbox_bin());
+    cmd.args(["sysinfo", "--serve", "--bind", "127.0.0.1:0"])
+        .env("HOME", sb.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env("GLASSBOX_CONFIG_DIR", &cfg_dir)
+        .env("GB_CFG_SERVE_TOK", token)
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn --serve with sysinfo.json auth");
+    let stderr = child.stderr.take().expect("stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let mut bound: Option<SocketAddr> = None;
+    for _ in 0..20 {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read stderr line");
+        if n == 0 {
+            break;
+        }
+        if let Some(pos) = line.find("http://") {
+            let addr_str = line[pos + 7..].trim();
+            if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                bound = Some(addr);
+                break;
+            }
+        }
+    }
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = reader.read_to_string(&mut sink);
+    });
+    let server = ServerGuard { child };
+    let addr = bound.expect("server printed bound http://127.0.0.1:<port> address");
+
+    // 1. Unauthenticated GET MUST return 401!
+    let (code_unauth, headers_unauth, _) = raw_http_tcp(
+        addr,
+        b"GET /v1/sysinfo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(
+        code_unauth, 401,
+        "explicit --bind 127.0.0.1:0 must enforce sysinfo.json serve.token_env"
+    );
+    assert!(headers_unauth.contains("www-authenticate: bearer"));
+
+    // 2. Valid Bearer token returns 200 with valid sysinfo JSON!
+    let req_ok = format!(
+        "GET /v1/sysinfo HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let (code_ok, _, body_ok) = raw_http_tcp(addr, req_ok.as_bytes());
+    assert_eq!(code_ok, 200);
+    let parsed: Value = serde_json::from_slice(&body_ok).expect("valid sysinfo json");
+    assert_eq!(parsed["schema"], "glassbox.sysinfo/v1");
+    assert_eq!(parsed["ok"], true);
+
+    let status = server.stop_and_wait();
+    assert_eq!(status.code(), Some(0));
+}

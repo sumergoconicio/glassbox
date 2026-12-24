@@ -1215,15 +1215,29 @@ pub fn evaluate(frame: &Frame, rules: &[Rule], state: &mut RuleState) -> Vec<Tra
             }
         }
 
+        let frame_default_fleet = frame
+            .hosts
+            .iter()
+            .flat_map(|h| h.metrics.iter())
+            .find_map(|m| split_hw_address(&m.address).map(|p| p.fleet.to_string()))
+            .unwrap_or_else(|| DEFAULT_FLEET.to_string());
+
         for host in &frame.hosts {
             let host_unix_ms = parse_utc_rfc3339_ms(&host.at).unwrap_or(frame_unix_ms);
             let fleet = host
                 .metrics
                 .first()
                 .and_then(|m| split_hw_address(&m.address).map(|p| p.fleet.to_string()))
-                .unwrap_or_else(|| DEFAULT_FLEET.to_string());
+                .unwrap_or_else(|| frame_default_fleet.clone());
 
             if rule.kind == RuleKind::Slope {
+                // Honor the rule's fleet/host selector BEFORE reading or computing slope!
+                if !rule
+                    .glob
+                    .matches_metric(&fleet, "L4", "mem", &host.id, "agg", "oom_slope")
+                {
+                    continue;
+                }
                 // Prefer observed L4 oom_slope from watch Ring; otherwise compute from 3 persisted samples.
                 let slope_metric = host.metrics.iter().find(|m| {
                     let Some(parts) = split_hw_address(&m.address) else {
@@ -1233,6 +1247,7 @@ pub fn evaluate(frame: &Frame, rules: &[Rule], state: &mut RuleState) -> Vec<Tra
                         && parts.noun == "mem"
                         && parts.sub_plane == "oom_slope"
                         && m.field == "oom_slope"
+                        && metric_matches_rule_address(m, rule)
                 });
 
                 let address = slope_metric
@@ -2533,6 +2548,99 @@ mod tests {
             .and_then(metric_value_as_f64)
             .expect("slope observed");
         assert!((obs - 1.0).abs() < 1e-9);
+    }
+
+    /// Regression test for `final-slope-rule-ignores-host-selector`: a slope rule scoped strictly
+    /// to `host-a` must NEVER trigger on `host-b`'s memory depletion or persisted slope.
+    #[test]
+    fn final_slope_rule_honors_host_selector_across_multi_host_fleet() {
+        let rules = compile_rules(&[RuleConfig {
+            id: "host-a-slope".to_string(),
+            name: "Host A memory depletion".to_string(),
+            select: "hw:prod:L4:mem:host-a:agg:oom_slope".to_string(),
+            field: "oom_slope".to_string(),
+            kind: RuleKind::Slope,
+            op: RuleOp::Ge,
+            value: serde_json::json!(0.5),
+            unit: "GiB/min".to_string(),
+            immediate: Some(true),
+            for_duration: None,
+            cooldown: None,
+            max_gap: Some("30m".to_string()),
+        }])
+        .expect("host-scoped slope rule compiles");
+
+        let base = 1_798_118_400_000u64;
+        let gib = 1024u64 * 1024 * 1024;
+        let mk_fleet_frame = |mins: u64, a_gib: u64, b_gib: u64, b_slope: Option<f64>| {
+            let ts = base + mins * 60_000;
+            let at = format_utc_rfc3339(ts);
+            let mut b_metrics = vec![metric(
+                "hw:prod:L2:mem:host-b:agg:val",
+                "available_bytes",
+                Some(MetricValue::Uint(b_gib * gib)),
+                "bytes",
+                ts,
+            )];
+            if let Some(s) = b_slope {
+                b_metrics.push(metric(
+                    "hw:prod:L4:mem:host-b:agg:oom_slope",
+                    "oom_slope",
+                    Some(MetricValue::Float(s)),
+                    "gib_per_min",
+                    ts,
+                ));
+            }
+            Frame::from_fleet_hosts(
+                vec![
+                    HostFrame {
+                        id: "host-a".to_string(),
+                        collector: CollectorKind::Glassbox,
+                        status: HostStatus::Ok,
+                        at: at.clone(),
+                        boot_id: Some("boot-a".to_string()),
+                        elapsed_ms: 5,
+                        metrics: vec![metric(
+                            "hw:prod:L2:mem:host-a:agg:val",
+                            "available_bytes",
+                            Some(MetricValue::Uint(a_gib * gib)),
+                            "bytes",
+                            ts,
+                        )],
+                        error: None,
+                    },
+                    HostFrame {
+                        id: "host-b".to_string(),
+                        collector: CollectorKind::Glassbox,
+                        status: HostStatus::Ok,
+                        at,
+                        boot_id: Some("boot-b".to_string()),
+                        elapsed_ms: 5,
+                        metrics: b_metrics,
+                        error: None,
+                    },
+                ],
+                Vec::new(),
+                None,
+            )
+        };
+
+        // Host A stays completely flat (10 -> 10 -> 10 GiB), while Host B depletes rapidly (10 -> 8 -> 6 GiB, +2.0 GiB/min).
+        let mut state = RuleState::persistent();
+        assert!(evaluate(&mk_fleet_frame(0, 10, 10, None), &rules, &mut state).is_empty());
+        assert!(evaluate(&mk_fleet_frame(1, 10, 8, None), &rules, &mut state).is_empty());
+        let trs_b_only = evaluate(&mk_fleet_frame(2, 10, 6, Some(2.0)), &rules, &mut state);
+        assert!(
+            trs_b_only.is_empty(),
+            "slope rule scoped to host-a must NEVER fire on host-b depletion: {trs_b_only:?}"
+        );
+
+        // Now deplete Host A (10 -> 10 -> 10 -> 8 GiB, OLS slope +0.6 GiB/min >= 0.5) and verify
+        // Host A fires while Host B STILL does not!
+        let trs_a = evaluate(&mk_fleet_frame(3, 8, 4, Some(2.0)), &rules, &mut state);
+        assert_eq!(trs_a.len(), 1);
+        assert_eq!(trs_a[0].host, "host-a");
+        assert_eq!(trs_a[0].state, TransitionState::Firing);
     }
 
     /// Verifies FIPS 180-4 SHA-256 test vector (`"abc"`).

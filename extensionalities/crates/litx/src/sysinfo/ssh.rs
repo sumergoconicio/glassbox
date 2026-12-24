@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Maximum bytes read from `~/.ssh/config` during `fleet init` (`256 KiB`).
@@ -207,6 +209,8 @@ pub struct SshInvokeOptions {
     pub ssh_bin: PathBuf,
     /// Optional verified private `ControlPath` owned by the watch session's `ControlMasterPool`.
     pub control_path: Option<PathBuf>,
+    /// Optional cooperative cancellation flag checked during wait loops so shutdown kills and reaps SSH children promptly.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for SshInvokeOptions {
@@ -217,6 +221,7 @@ impl Default for SshInvokeOptions {
         Self {
             ssh_bin: PathBuf::from("ssh"),
             control_path: None,
+            cancel: None,
         }
     }
 }
@@ -224,8 +229,10 @@ impl Default for SshInvokeOptions {
 /// Result of polling a single remote host over SSH.
 #[derive(Debug, Clone)]
 pub struct SshPollOutcome {
-    /// Normalized, rebased [`HostFrame`] ready for the fleet envelope.
+    /// Normalized, rebased [`HostFrame`] carrying only `--select`-visible metrics for stdout.
     pub host_frame: HostFrame,
+    /// Full normalized, rebased metrics (including hidden rule-required leaves) for rule evaluation.
+    pub eval_metrics: Vec<MetricEntry>,
     /// Reconstructed or POSIX-derived [`Facts`] for `--export-profile` and `--fleet --fit`.
     pub facts: Option<Facts>,
     /// Non-fatal host-scoped warnings.
@@ -623,6 +630,21 @@ pub fn poll_ssh_host(
         );
     }
 
+    if opts
+        .cancel
+        .as_deref()
+        .is_some_and(|c| c.load(Ordering::SeqCst))
+    {
+        return make_host_error(
+            host_id,
+            HostStatus::Offline,
+            &now_rfc,
+            0,
+            "timeout",
+            "SSH host poll cancelled before spawn.",
+        );
+    }
+
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return make_host_error(
@@ -707,11 +729,20 @@ pub fn poll_ssh_host(
         }
     });
 
-    // Wait until child exits or `soft_deadline` is reached; reap strictly before returning.
+    // Wait until child exits, cancellation is signaled, or `soft_deadline` is reached; reap strictly before returning.
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
+                if opts
+                    .cancel
+                    .as_deref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    let kill_dl = Instant::now() + Duration::from_millis(200);
+                    terminate_and_reap_child(&mut child, kill_dl);
+                    break None;
+                }
                 let now = Instant::now();
                 if now >= soft_deadline {
                     terminate_and_reap_child(&mut child, deadline);
@@ -924,6 +955,7 @@ fn make_host_error(
                 did_you_mean: None,
             }),
         },
+        eval_metrics: Vec::new(),
         facts: None,
         warnings: Vec::new(),
     }
@@ -1081,6 +1113,11 @@ pub fn parse_remote_glassbox_json(
             .cmp(&b.address)
             .then_with(|| a.field.cmp(&b.field))
     });
+    all_rebased.sort_by(|a, b| {
+        a.address
+            .cmp(&b.address)
+            .then_with(|| a.field.cmp(&b.field))
+    });
 
     let status = if exit_code == 2
         || parsed.health == HealthStatus::Degraded
@@ -1116,6 +1153,7 @@ pub fn parse_remote_glassbox_json(
             metrics: visible_metrics,
             error: None,
         },
+        eval_metrics: all_rebased,
         facts: Some(reconstructed_facts),
         warnings: Vec::new(),
     })
@@ -1627,8 +1665,17 @@ pub fn parse_posix_v1_stream(
 
     let (host_frame, warnings) =
         Frame::host_from_facts(fleet, host_id, CollectorKind::Posix, &facts, plan);
+    let eval_metrics = if plan.is_filtered() {
+        let eval_plan = plan.for_rule_evaluation();
+        let (eval_host, _) =
+            Frame::host_from_facts(fleet, host_id, CollectorKind::Posix, &facts, &eval_plan);
+        eval_host.metrics
+    } else {
+        host_frame.metrics.clone()
+    };
     Ok(SshPollOutcome {
         host_frame,
+        eval_metrics,
         facts: Some(facts),
         warnings,
     })

@@ -64,7 +64,7 @@ pub fn parse_hwmon_power_microwatts(raw: &str) -> Option<f64> {
 /// canonical path, checks membership in `sleeping_pci_slots`, and inspects
 /// `device/power/runtime_status` and `device/power_state`. Returns `true` if the backing device is
 /// sleeping so callers skip opening `temp*_input`, `fan*_input`, and `power*` attributes.
-fn is_hwmon_backing_device_sleeping(
+pub fn is_hwmon_backing_device_sleeping(
     reader: &dyn SysfsReader,
     hwmon_dir: &Path,
     sleeping_pci_slots: &BTreeSet<String>,
@@ -154,6 +154,149 @@ pub fn collect_linux_sensors_with_reader(
     out
 }
 
+/// Collects sensor readings from ONE `/sys/class/hwmon/<chip_dir_name>` directory, honoring the
+/// anti-wake sleep gate before opening any attribute.
+///
+/// Used by both synchronous discovery and supervised `--watch` per-device reads so a wedged SMU
+/// or hwmon driver can be timed out and backed off without stalling other chips.
+pub fn collect_linux_hwmon_chip_with_reader(
+    reader: &dyn SysfsReader,
+    chip_dir_name: &str,
+    sleeping_pci_slots: &BTreeSet<String>,
+    families: &FamilyMask,
+    at_unix_ms: u64,
+    deadline: Instant,
+) -> LinuxSensorCollection {
+    let mut out = LinuxSensorCollection::default();
+    let prov = Provenance::observed("sysfs:hwmon", at_unix_ms);
+    let chip_path = Path::new("/sys/class/hwmon").join(chip_dir_name);
+
+    // ANTI-WAKE GATE: check backing PCI/DRM sleep state BEFORE listing or opening any hwmon files.
+    if is_hwmon_backing_device_sleeping(reader, &chip_path, sleeping_pci_slots) {
+        if families.temp {
+            out.temps.push(TempSensorFact {
+                entity_id: format!("temp:{chip_dir_name}"),
+                label: format!("{chip_dir_name} (sleeping GPU)"),
+                chip: chip_dir_name.to_string(),
+                temp_c: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+            });
+        }
+        if families.fan {
+            out.fans.push(FanSensorFact {
+                entity_id: format!("fan:{chip_dir_name}"),
+                label: format!("{chip_dir_name} (sleeping GPU)"),
+                chip: chip_dir_name.to_string(),
+                rpm: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+            });
+        }
+        if families.power {
+            out.power_meters.push(PowerMeterFact {
+                entity_id: format!("power:{chip_dir_name}"),
+                label: format!("{chip_dir_name} (sleeping GPU)"),
+                scope: "gpu".to_string(),
+                nested: true,
+                watts: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+                energy_uj: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+                max_energy_range_uj: None,
+            });
+        }
+        return out;
+    }
+
+    let chip_name = reader
+        .read_text(&chip_path.join("name"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| chip_dir_name.to_string());
+
+    let (attrs, _) = reader.read_dir_names(&chip_path);
+
+    for attr in &attrs {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if families.temp
+            && let Some(prefix) = attr.strip_suffix("_input")
+            && prefix.starts_with("temp")
+        {
+            let label = reader
+                .read_text(&chip_path.join(format!("{prefix}_label")))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{chip_name}:{prefix}"));
+            let reading = match reader.read_text(&chip_path.join(attr)) {
+                Some(raw) => match parse_hwmon_temp_millic(&raw) {
+                    Some(val) => Reading::available(val, prov.clone()),
+                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                },
+                None => Reading::unavailable(Reason::NotPresent, prov.clone()),
+            };
+            out.temps.push(TempSensorFact {
+                entity_id: format!("temp:{chip_dir_name}:{prefix}"),
+                label,
+                chip: chip_name.clone(),
+                temp_c: reading,
+            });
+        } else if families.fan
+            && let Some(prefix) = attr.strip_suffix("_input")
+            && prefix.starts_with("fan")
+        {
+            let label = reader
+                .read_text(&chip_path.join(format!("{prefix}_label")))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{chip_name}:{prefix}"));
+            let reading = match reader.read_text(&chip_path.join(attr)) {
+                Some(raw) => match parse_hwmon_fan_rpm(&raw) {
+                    Some(val) => Reading::available(val, prov.clone()),
+                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                },
+                None => Reading::unavailable(Reason::NotPresent, prov.clone()),
+            };
+            out.fans.push(FanSensorFact {
+                entity_id: format!("fan:{chip_dir_name}:{prefix}"),
+                label,
+                chip: chip_name.clone(),
+                rpm: reading,
+            });
+        } else if families.power
+            && let Some(prefix) = attr
+                .strip_suffix("_average")
+                .or_else(|| attr.strip_suffix("_input"))
+            && prefix.starts_with("power")
+        {
+            // Avoid emitting duplicate entries when both powerN_average and powerN_input exist.
+            let entity_id = format!("power:{chip_dir_name}:{prefix}");
+            if out.power_meters.iter().any(|m| m.entity_id == entity_id) {
+                continue;
+            }
+            let label = reader
+                .read_text(&chip_path.join(format!("{prefix}_label")))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{chip_name}:{prefix}"));
+            let watts = match reader.read_text(&chip_path.join(attr)) {
+                Some(raw) => match parse_hwmon_power_microwatts(&raw) {
+                    Some(val) => Reading::available(val, prov.clone()),
+                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                },
+                None => Reading::unavailable(Reason::NotPresent, prov.clone()),
+            };
+            out.power_meters.push(PowerMeterFact {
+                entity_id,
+                label,
+                scope: "device".to_string(),
+                nested: true,
+                watts,
+                energy_uj: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                max_energy_range_uj: None,
+            });
+        }
+    }
+
+    out
+}
+
 /// Scans `/sys/class/hwmon` with pre-open sleep gating for temperature, fan, and power attributes.
 ///
 /// Accepts `reader`, `sleeping_pci_slots`, `families`, `at_unix_ms`, `deadline`, and mutable `out`.
@@ -172,136 +315,21 @@ fn collect_hwmon_sensors(
         out.truncated_families.push("hwmon".to_string());
     }
 
-    let prov = Provenance::observed("sysfs:hwmon", at_unix_ms);
-
     for chip_dir_name in chips {
         if Instant::now() >= deadline {
             break;
         }
-        let chip_path = Path::new("/sys/class/hwmon").join(&chip_dir_name);
-
-        // ANTI-WAKE GATE: check backing PCI/DRM sleep state BEFORE listing or opening any hwmon files.
-        if is_hwmon_backing_device_sleeping(reader, &chip_path, sleeping_pci_slots) {
-            if families.temp {
-                out.temps.push(TempSensorFact {
-                    entity_id: format!("temp:{chip_dir_name}"),
-                    label: format!("{chip_dir_name} (sleeping GPU)"),
-                    chip: chip_dir_name.clone(),
-                    temp_c: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-                });
-            }
-            if families.fan {
-                out.fans.push(FanSensorFact {
-                    entity_id: format!("fan:{chip_dir_name}"),
-                    label: format!("{chip_dir_name} (sleeping GPU)"),
-                    chip: chip_dir_name.clone(),
-                    rpm: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-                });
-            }
-            if families.power {
-                out.power_meters.push(PowerMeterFact {
-                    entity_id: format!("power:{chip_dir_name}"),
-                    label: format!("{chip_dir_name} (sleeping GPU)"),
-                    scope: "gpu".to_string(),
-                    nested: true,
-                    watts: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-                    energy_uj: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-                    max_energy_range_uj: None,
-                });
-            }
-            continue;
-        }
-
-        let chip_name = reader
-            .read_text(&chip_path.join("name"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| chip_dir_name.clone());
-
-        let (attrs, _) = reader.read_dir_names(&chip_path);
-
-        for attr in &attrs {
-            if Instant::now() >= deadline {
-                break;
-            }
-            if families.temp
-                && let Some(prefix) = attr.strip_suffix("_input")
-                && prefix.starts_with("temp")
-            {
-                let label = reader
-                    .read_text(&chip_path.join(format!("{prefix}_label")))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{chip_name}:{prefix}"));
-                let reading = match reader.read_text(&chip_path.join(attr)) {
-                    Some(raw) => match parse_hwmon_temp_millic(&raw) {
-                        Some(val) => Reading::available(val, prov.clone()),
-                        None => Reading::unavailable(Reason::InvalidData, prov.clone()),
-                    },
-                    None => Reading::unavailable(Reason::NotPresent, prov.clone()),
-                };
-                out.temps.push(TempSensorFact {
-                    entity_id: format!("temp:{chip_dir_name}:{prefix}"),
-                    label,
-                    chip: chip_name.clone(),
-                    temp_c: reading,
-                });
-            } else if families.fan
-                && let Some(prefix) = attr.strip_suffix("_input")
-                && prefix.starts_with("fan")
-            {
-                let label = reader
-                    .read_text(&chip_path.join(format!("{prefix}_label")))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{chip_name}:{prefix}"));
-                let reading = match reader.read_text(&chip_path.join(attr)) {
-                    Some(raw) => match parse_hwmon_fan_rpm(&raw) {
-                        Some(val) => Reading::available(val, prov.clone()),
-                        None => Reading::unavailable(Reason::InvalidData, prov.clone()),
-                    },
-                    None => Reading::unavailable(Reason::NotPresent, prov.clone()),
-                };
-                out.fans.push(FanSensorFact {
-                    entity_id: format!("fan:{chip_dir_name}:{prefix}"),
-                    label,
-                    chip: chip_name.clone(),
-                    rpm: reading,
-                });
-            } else if families.power
-                && let Some(prefix) = attr
-                    .strip_suffix("_average")
-                    .or_else(|| attr.strip_suffix("_input"))
-                && prefix.starts_with("power")
-            {
-                // Avoid emitting duplicate entries when both powerN_average and powerN_input exist.
-                let entity_id = format!("power:{chip_dir_name}:{prefix}");
-                if out.power_meters.iter().any(|m| m.entity_id == entity_id) {
-                    continue;
-                }
-                let label = reader
-                    .read_text(&chip_path.join(format!("{prefix}_label")))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{chip_name}:{prefix}"));
-                let watts = match reader.read_text(&chip_path.join(attr)) {
-                    Some(raw) => match parse_hwmon_power_microwatts(&raw) {
-                        Some(val) => Reading::available(val, prov.clone()),
-                        None => Reading::unavailable(Reason::InvalidData, prov.clone()),
-                    },
-                    None => Reading::unavailable(Reason::NotPresent, prov.clone()),
-                };
-                out.power_meters.push(PowerMeterFact {
-                    entity_id,
-                    label,
-                    scope: "device".to_string(),
-                    nested: true,
-                    watts,
-                    energy_uj: Reading::unavailable(Reason::NotPresent, prov.clone()),
-                    max_energy_range_uj: None,
-                });
-            }
-        }
+        let chip_col = collect_linux_hwmon_chip_with_reader(
+            reader,
+            &chip_dir_name,
+            sleeping_pci_slots,
+            families,
+            at_unix_ms,
+            deadline,
+        );
+        out.temps.extend(chip_col.temps);
+        out.fans.extend(chip_col.fans);
+        out.power_meters.extend(chip_col.power_meters);
     }
 }
 
@@ -310,7 +338,7 @@ fn collect_hwmon_sensors(
 /// Accepts `reader`, `at_unix_ms`, `deadline`, and mutable `out`.
 /// Marks subdomains (`intel-rapl:N:M`) as `nested = true` and marks package meters as `nested = true`
 /// whenever a whole-system `psys` meter is present so top-level power sums never double-count.
-fn collect_powercap_meters(
+pub fn collect_powercap_meters(
     reader: &dyn SysfsReader,
     at_unix_ms: u64,
     deadline: Instant,

@@ -358,13 +358,40 @@ fn split_lexical_path(path: &Path) -> io::Result<(PathBuf, std::ffi::OsString)> 
     Ok((parent, file_name))
 }
 
+/// Owned sibling advisory lock guard that explicitly invokes `flock(LOCK_UN)` before closing
+/// its file descriptor so concurrent `fork()` windows cannot hold the BSD flock past drop.
+pub(crate) struct SiblingLockGuard(File);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for SiblingLockGuard {
+    /// Explicitly unlocks the sibling advisory flock before dropping the underlying descriptor.
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.0` is an open owned file descriptor holding an advisory BSD flock.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Bounded buffered reader over one history file up to its opening byte length, holding an
 /// optional shared advisory lock for the lifetime of the read.
 pub struct ReportReader {
     reader: BufReader<Take<File>>,
     #[allow(dead_code)]
-    lock_guard: Option<File>,
+    lock_guard: Option<SiblingLockGuard>,
     opening_len: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for ReportReader {
+    /// Unlocks any fallback shared advisory lock placed on the history file descriptor itself.
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        if self.lock_guard.is_none() {
+            // SAFETY: underlying file descriptor is open and owned by `self.reader`.
+            let _ =
+                unsafe { libc::flock(self.reader.get_ref().get_ref().as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 impl ReportReader {
@@ -792,11 +819,12 @@ mod unix_impl {
     /// Opens or creates the stable sibling lock file `.<filename>.lock` and acquires `LOCK_EX | LOCK_NB`.
     ///
     /// Accepts `dir_fd: i32` and target `file_name: &std::ffi::OsStr`.
-    /// Returns the locked [`File`] handle (lock releases automatically on drop), or `WouldBlock` on contention.
+    /// Returns a [`SiblingLockGuard`] that explicitly calls `flock(LOCK_UN)` on drop before closing
+    /// the descriptor, or `WouldBlock` on contention.
     fn acquire_exclusive_sibling_lock(
         dir_fd: i32,
         file_name: &std::ffi::OsStr,
-    ) -> io::Result<File> {
+    ) -> io::Result<SiblingLockGuard> {
         let mut lock_bytes = Vec::with_capacity(file_name.len() + 6);
         lock_bytes.push(b'.');
         lock_bytes.extend_from_slice(file_name.as_bytes());
@@ -842,7 +870,7 @@ mod unix_impl {
             }
             return Err(err);
         }
-        Ok(lock_file)
+        Ok(SiblingLockGuard(lock_file))
     }
 
     /// Creates a brand-new `0600` regular history segment with `O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW`.
@@ -1095,7 +1123,7 @@ mod unix_impl {
                         ));
                     }
                 }
-                Some(lfile)
+                Some(SiblingLockGuard(lfile))
             } else {
                 None
             }
@@ -1411,6 +1439,62 @@ mod tests {
         let sym_err = append(&sym, &frame, None).expect_err("symlink must fail");
         assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for `final-history-flock-survives-guard-drop`: dropping [`SiblingLockGuard`]
+    /// explicitly invokes `flock(LOCK_UN)` BEFORE close so a duplicated open file description
+    /// (as occurs across a concurrent `fork()`) does NOT keep the lock held.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn final_history_sibling_lock_guard_unlocks_before_close_across_dup() {
+        use std::os::fd::AsRawFd;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sandbox")
+            .join(format!("history-flock-unlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let lock_path = dir.join(".sample.jsonl.lock");
+
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file");
+        // SAFETY: acquire exclusive nonblocking BSD flock on owned file descriptor.
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        // Duplicate the open file description (same semantics as concurrent `fork()` inheriting the FD).
+        let dup_held = lock_file.try_clone().expect("dup open file description");
+        let guard = SiblingLockGuard(lock_file);
+
+        // While guard is live, an independent open description cannot lock.
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open probe");
+        assert_ne!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "lock must be contended while guard is held"
+        );
+
+        // Drop guard while `dup_held` remains open -> explicit `LOCK_UN` releases the BSD flock!
+        drop(guard);
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "SiblingLockGuard::drop must explicitly call LOCK_UN so dup/fork cannot hold the flock"
+        );
+        let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+        drop(dup_held);
+        drop(probe);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

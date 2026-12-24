@@ -658,3 +658,102 @@ exit 0
     assert_eq!(first["kind"], "fleet");
     assert_eq!(first["hosts"][0]["id"], "fast-node");
 }
+
+/// Regression test for `final-fleet-select-drops-rule-inputs`: when `--select` hides a rule's
+/// target metric on a fleet host, the rule still evaluates against the full rebased evaluation view,
+/// fires (`exit 2`, `alerts[]` populated), and NEVER leaks the hidden metric into stdout `metrics`.
+#[cfg(unix)]
+#[test]
+fn final_fleet_select_hides_metric_yet_rule_still_fires() {
+    let sb = SandboxDir::new("select-rule-hidden");
+    let home = sb.path().join("home");
+    let bin_dir = sb.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Fake ssh returns a valid remote glassbox snapshot containing both L1:host and L2:temp (95C).
+    let fake_ssh = r#"#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{"schema":"glassbox.sysinfo/v1","schema_version":1,"kind":"snapshot","at":"2026-12-24T13:20:00Z","ok":true,"health":"ok","warnings":[],"error":null,"hosts":[{"id":"local","collector":"glassbox","status":"ok","at":"2026-12-24T13:20:00Z","boot_id":"b-hot","elapsed_ms":3,"metrics":[{"address":"hw:local:L1:host:local:agg:meta","field":"hostname","value":"hot-box","unit":"text","unavailable":null,"source":{"provider":"linux","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}},{"address":"hw:local:L2:temp:local:temp0:val","field":"temp_c","value":95.0,"unit":"celsius","unavailable":null,"source":{"provider":"sysfs:hwmon","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}],"error":null}],"alerts":[]}
+EOF
+exit 0
+"#;
+    sb.write_executable("bin/ssh", fake_ssh);
+
+    let rules_path = sb.path().join("rules.json");
+    fs::write(
+        &rules_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "rules": [
+                {
+                    "id": "hot-temp",
+                    "name": "Hot sensor",
+                    "select": "hw:adhoc:L2:temp:hot-box:*:val",
+                    "field": "temp_c",
+                    "kind": "threshold",
+                    "op": "ge",
+                    "value": 85.0,
+                    "unit": "celsius",
+                    "immediate": true
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rules_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let out = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args([
+            "sysinfo",
+            "--hosts",
+            "hot-box",
+            "--select",
+            "hw:adhoc:L1:host:hot-box:*",
+            "--rules",
+            rules_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+        .output()
+        .expect("run fleet with hidden rule metric");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "hidden rule metric must still fire and exit 2; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(parsed["health"], "degraded");
+    let alerts = parsed["alerts"].as_array().expect("alerts");
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a["rule_id"] == "hot-temp" && a["state"] == "firing"),
+        "expected hot-temp firing alert: {alerts:?}"
+    );
+    let vis_metrics = parsed["hosts"][0]["metrics"].as_array().expect("metrics");
+    assert!(
+        vis_metrics
+            .iter()
+            .any(|m| m["address"] == "hw:adhoc:L1:host:hot-box:agg:meta"),
+        "selected L1:host metric must be present"
+    );
+    assert!(
+        !vis_metrics
+            .iter()
+            .any(|m| m["address"].as_str().unwrap_or("").contains(":L2:temp:")),
+        "hidden L2:temp metric must NOT leak into stdout metrics: {vis_metrics:?}"
+    );
+}

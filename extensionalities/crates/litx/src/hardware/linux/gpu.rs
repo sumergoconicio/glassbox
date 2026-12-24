@@ -47,6 +47,36 @@ pub fn is_device_sleeping(runtime_status: Option<&str>, power_state: Option<&str
     })
 }
 
+/// Checks whether a PCI/DRM GPU device has positive confirmation of an awake state (`"active"` / `"D0"`).
+///
+/// Accepts optional `runtime_status` (from `power/runtime_status`) and `power_state` (from
+/// `power_state`). Returns `true` ONLY when at least one attribute positively confirms `"active"`
+/// or `"D0"` (case-insensitive) and neither attribute reports sleeping, unknown, or unreadable
+/// non-awake states. Performs no I/O and cannot fail.
+pub fn is_device_confirmed_awake(runtime_status: Option<&str>, power_state: Option<&str>) -> bool {
+    if is_device_sleeping(runtime_status, power_state) {
+        return false;
+    }
+    let rt_clean = runtime_status
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let ps_clean = power_state
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let rt_ok = match rt_clean.as_deref() {
+        Some("active") => true,
+        None => false,
+        Some(_) => return false,
+    };
+    let ps_ok = match ps_clean.as_deref() {
+        Some("d0") => true,
+        None => false,
+        Some(_) => return false,
+    };
+    rt_ok || ps_ok
+}
+
 /// Injectable read-only filesystem abstraction for Linux sysfs/procfs hardware discovery.
 pub trait SysfsReader {
     /// Reads a bounded UTF-8 text file from sysfs or procfs.
@@ -463,7 +493,7 @@ pub fn collect_linux_gpus_with_reader(
     let mut sleeping_pci_slots: BTreeSet<String> = BTreeSet::new();
     let mut warnings: Vec<(String, String)> = Vec::new();
     let mut truncated = false;
-    let mut any_nvidia_sleeping = false;
+    let mut any_nvidia_sleeping_or_uncertain = false;
     let mut has_nvidia_pci = false;
 
     let sysfs_prov = Provenance::observed("sysfs:drm_pci", at_unix_ms);
@@ -545,9 +575,14 @@ pub fn collect_linux_gpus_with_reader(
     // Enumerate PCI display/3D accelerators under /sys/bus/pci/devices (class 0x03xxxx).
     let (pci_entries, pci_trunc) = reader.read_dir_names(Path::new("/sys/bus/pci/devices"));
     truncated |= pci_trunc;
+    if pci_trunc {
+        // Truncated PCI inventory cannot guarantee no sleeping NVIDIA peer exists past the cap.
+        any_nvidia_sleeping_or_uncertain = true;
+    }
 
     for slot in pci_entries {
         if Instant::now() >= deadline {
+            any_nvidia_sleeping_or_uncertain = true;
             break;
         }
         let dev_dir = Path::new("/sys/bus/pci/devices").join(&slot);
@@ -579,14 +614,17 @@ pub fn collect_linux_gpus_with_reader(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let sleeping = is_device_sleeping(runtime_status.as_deref(), power_state.as_deref());
+        let confirmed_awake =
+            is_device_confirmed_awake(runtime_status.as_deref(), power_state.as_deref());
+        let nvidia_uncertain_power = vendor_id == Some(UMA_VENDOR_NVIDIA) && !confirmed_awake;
 
         if vendor_id == Some(UMA_VENDOR_NVIDIA) {
             has_nvidia_pci = true;
-            if sleeping {
-                any_nvidia_sleeping = true;
+            if sleeping || !confirmed_awake {
+                any_nvidia_sleeping_or_uncertain = true;
             }
         }
-        if sleeping {
+        if sleeping || nvidia_uncertain_power {
             sleeping_pci_slots.insert(norm_slot.clone());
         }
 
@@ -601,7 +639,7 @@ pub fn collect_linux_gpus_with_reader(
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             });
 
-        let default_reason = if sleeping {
+        let default_reason = if sleeping || nvidia_uncertain_power {
             Reason::GpuSleeping
         } else {
             Reason::NotPresent
@@ -634,8 +672,8 @@ pub fn collect_linux_gpus_with_reader(
             gpu.name = Reading::available("NVIDIA GB10".to_string(), sysfs_prov.clone());
         }
 
-        if sleeping {
-            // Do NOT touch VRAM sysfs, PCIe link config space, or hwmon on a sleeping GPU.
+        if sleeping || nvidia_uncertain_power {
+            // Do NOT touch VRAM sysfs, PCIe link config space, or hwmon on a sleeping or uncertain-power GPU.
             if gpu.class == GpuClass::Unknown {
                 gpu.class = match vendor_id {
                     Some(UMA_VENDOR_NVIDIA) => GpuClass::Discrete,
@@ -725,17 +763,52 @@ pub fn collect_linux_gpus_with_reader(
     }
 
     // NVML enrichment gate:
-    // 1. NEVER initialize NVML if ANY NVIDIA PCI peer is sleeping (global init can wake peers).
+    // 1. NEVER initialize NVML if ANY NVIDIA PCI peer is sleeping, has uncertain power state, or
+    //    PCI inventory was truncated/incomplete (global init can wake sleeping peers).
     // 2. Run NVML only when an awake NVIDIA PCI device is present or WSL2 `/dev/dxg` is present.
-    let should_query_nvml = !any_nvidia_sleeping
+    let should_query_nvml = !any_nvidia_sleeping_or_uncertain
         && (has_nvidia_pci || is_wsl2_with_dxg || is_linux_gb10_facts(host, &gpus))
         && Instant::now() < deadline;
 
-    if any_nvidia_sleeping {
+    if any_nvidia_sleeping_or_uncertain {
+        let skipped_reason = Reason::GpuSleeping;
+        for gpu in &mut gpus {
+            if gpu.vendor_id == Some(UMA_VENDOR_NVIDIA) {
+                for r in [
+                    &mut gpu.vram_total_bytes,
+                    &mut gpu.vram_used_bytes,
+                    &mut gpu.vram_free_bytes,
+                ] {
+                    if r.reason() == Some(Reason::NotPresent) {
+                        *r = Reading::unavailable(skipped_reason, sysfs_prov.clone());
+                    }
+                }
+                if gpu.compute_capability.reason() == Some(Reason::NotPresent) {
+                    gpu.compute_capability =
+                        Reading::unavailable(skipped_reason, sysfs_prov.clone());
+                }
+                for r in [
+                    &mut gpu.utilization_pct,
+                    &mut gpu.clock_mhz,
+                    &mut gpu.mem_clock_mhz,
+                    &mut gpu.temp_c,
+                    &mut gpu.fan_rpm,
+                    &mut gpu.power_w,
+                ] {
+                    if r.reason() == Some(Reason::NotPresent) {
+                        *r = Reading::unavailable(skipped_reason, sysfs_prov.clone());
+                    }
+                }
+            }
+        }
+        let reason_detail = if pci_trunc {
+            "Skipped NVML initialization because PCI inventory was truncated and sleeping NVIDIA peers cannot be ruled out."
+        } else {
+            "Skipped NVML initialization because an NVIDIA PCI peer is suspended, in D3cold, or has unconfirmed power state."
+        };
         warnings.push((
             "nvml_skipped_sleeping_peer".to_string(),
-            "Skipped NVML initialization because an NVIDIA PCI peer is suspended or in D3cold."
-                .to_string(),
+            reason_detail.to_string(),
         ));
     } else if should_query_nvml && let Some(backend) = nvml {
         match backend.query_devices(is_wsl2_with_dxg, at_unix_ms, deadline) {

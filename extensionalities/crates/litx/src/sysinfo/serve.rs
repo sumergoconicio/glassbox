@@ -1157,18 +1157,23 @@ pub async fn serve_unix_listener(
     }
 }
 
-/// Resolves `ServeConfig` from `sysinfo.json` ONLY when needed (non-loopback bind or omitted CLI `--bind`
-/// when `sysinfo.json` exists, or already loaded via `--rules`).
+/// Resolves `ServeConfig` from `sysinfo.json` whenever needed:
+/// - Always checks default `sysinfo.json` when CLI `--token-env` is omitted so an explicit
+///   loopback or `unix:` `--bind` NEVER silently disables operator-configured `serve.token_env`.
+/// - Also loads `sysinfo.json` when CLI `--bind` is omitted or non-loopback TCP (for tailnet
+///   transport/interface verification).
 fn load_optional_serve_config(
     preloaded_serve_cfg: Option<ServeConfig>,
     cli_bind: Option<&str>,
+    cli_token_env: Option<&str>,
 ) -> Result<Option<ServeConfig>, ServeStartupError> {
     if preloaded_serve_cfg.is_some() {
         return Ok(preloaded_serve_cfg);
     }
 
-    // Determine whether we need `sysinfo.json` for `serve` parameters.
-    let needs_config = match cli_bind {
+    // Load `sysinfo.json` whenever CLI `--token-env` is omitted (to preserve configured auth)
+    // OR when `--bind` is omitted / non-loopback TCP.
+    let bind_needs_config = match cli_bind {
         None => true,
         Some(raw) => {
             if raw.starts_with("unix:") {
@@ -1180,6 +1185,7 @@ fn load_optional_serve_config(
             }
         }
     };
+    let needs_config = cli_token_env.is_none() || bind_needs_config;
     if !needs_config {
         return Ok(None);
     }
@@ -1213,7 +1219,11 @@ pub fn run_serve(
     rules: Vec<Rule>,
     preloaded_serve_cfg: Option<ServeConfig>,
 ) -> Result<(), ServeStartupError> {
-    let serve_cfg = load_optional_serve_config(preloaded_serve_cfg, serve_args.bind.as_deref())?;
+    let serve_cfg = load_optional_serve_config(
+        preloaded_serve_cfg,
+        serve_args.bind.as_deref(),
+        serve_args.token_env.as_deref(),
+    )?;
 
     let raw_bind = serve_args
         .bind

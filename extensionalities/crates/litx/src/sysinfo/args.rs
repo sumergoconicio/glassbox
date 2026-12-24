@@ -234,7 +234,7 @@ pub struct Args {
     #[arg(long)]
     pub max_ring_mb: Option<u32>,
 
-    /// Opt-in append-only UTC JSONL history path (snapshot/watch only; local anchored `0600` file).
+    /// Opt-in append-only UTC JSONL history path (snapshot/watch/fleet/fit; local anchored `0600` file).
     #[arg(long)]
     pub record: Option<PathBuf>,
 
@@ -246,7 +246,7 @@ pub struct Args {
     #[arg(long, num_args = 0..=1, default_missing_value = RULES_DEFAULT_SENTINEL)]
     pub rules: Option<String>,
 
-    /// Opt-in locked atomic checkpoint file for scheduled one-shot rule continuity (snapshot/sample only).
+    /// Opt-in locked atomic checkpoint file for scheduled one-shot rule continuity (snapshot/sample/fleet).
     #[arg(long)]
     pub state_file: Option<PathBuf>,
 
@@ -1192,6 +1192,8 @@ impl Args {
                 || self.interval.is_some()
                 || self.window.is_some()
                 || self.max_ring_mb.is_some()
+                || self.record.is_some()
+                || self.max_file_mb.is_some()
                 || self.rules.is_some()
                 || self.state_file.is_some()
                 || self.alert_dir.is_some()
@@ -1200,7 +1202,7 @@ impl Args {
             {
                 return Err(UsageError::new(
                     "invalid_usage",
-                    "--export-profile cannot be combined with --watch, --sample, --rules, --state-file, alert sinks, or posture flags.",
+                    "--export-profile cannot be combined with --watch, --sample, --record, --max-file-mb, --rules, --state-file, alert sinks, or posture flags.",
                 ));
             }
         }
@@ -1565,10 +1567,13 @@ pub fn parse_duration(raw: &str) -> Result<Duration, UsageError> {
 /// parse errors must be emitted as a structured `glassbox.sysinfo/v1` JSON error object.
 ///
 /// Accepts the raw process argument slice `argv` (where `argv[0]` is the executable name).
-/// Returns `true` only when `argv[1]` is `"sysinfo"`, no help/version flag appears before
-/// literal `"--"`, and machine output is requested via `--json`, `--format=json`,
-/// `--format=jsonl`, split `--format json|jsonl`, `--export-profile`, or `--output-dir`
-/// (without explicit `--format text`/`--format=text`).
+/// Returns `true` whenever `argv[1]` is `"sysinfo"` and machine output is requested before
+/// literal `"--"` via `--json`, `--format=json`, `--format=jsonl`, split `--format json|jsonl`,
+/// `--export-profile`, or `--output-dir` (without explicit `--format text`/`--format=text`).
+/// Callers (`main.rs`) still let Clap handle genuine `ErrorKind::DisplayHelp` and
+/// `ErrorKind::DisplayVersion` exits (`0`) normally, while converting rejected combinations such
+/// as `sysinfo --format json --bogus --help` or `sysinfo --json --version` into sanitized JSON
+/// errors on stdout with exit `64`.
 /// Performs no I/O and cannot fail.
 pub fn preflight_machine_output(argv: &[OsString]) -> bool {
     if argv.get(1).and_then(|arg| arg.to_str()) != Some("sysinfo") {
@@ -1590,10 +1595,6 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
         }
 
         if let Some(arg) = os_arg.to_str() {
-            if matches!(arg, "-h" | "--help" | "-V" | "--version") {
-                return false;
-            }
-
             match arg {
                 "report" | "fleet" => {
                     saw_subcommand = true;
@@ -1773,20 +1774,25 @@ mod tests {
             "--format=text"
         ])));
 
-        // Help and version flags always preserve normal CLI help/version behavior.
-        assert!(!preflight_machine_output(&os_argv(&[
+        // Machine flags keep preflight true even when `-h`/`--help`/`-V`/`--version` appear in argv;
+        // `main.rs` lets genuine `DisplayHelp`/`DisplayVersion` exit 0 while formatting rejected
+        // invocations (for example `--format json --bogus --help` or `--json --version`) as JSON!
+        assert!(preflight_machine_output(&os_argv(&[
             "glassbox", "sysinfo", "--json", "--help"
         ])));
-        assert!(!preflight_machine_output(&os_argv(&[
+        assert!(preflight_machine_output(&os_argv(&[
             "glassbox", "sysinfo", "--json", "-h"
         ])));
-        assert!(!preflight_machine_output(&os_argv(&[
+        assert!(preflight_machine_output(&os_argv(&[
+            "glassbox", "sysinfo", "--format", "json", "--bogus", "--help"
+        ])));
+        assert!(preflight_machine_output(&os_argv(&[
             "glassbox",
             "sysinfo",
             "--json",
             "--version"
         ])));
-        assert!(!preflight_machine_output(&os_argv(&[
+        assert!(preflight_machine_output(&os_argv(&[
             "glassbox", "sysinfo", "--json", "-V"
         ])));
 

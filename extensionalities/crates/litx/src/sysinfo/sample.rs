@@ -12,6 +12,7 @@ use crate::sysinfo::plan::{Plan, compile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Minimum accepted `--sample` interval (`100ms`).
@@ -546,10 +547,10 @@ pub enum HelperError {
     ExecutionFailed,
 }
 
-/// Bounded supervisor isolating risky device reads in reaped child helpers (`<= 4` total, `1` per device, `64 KiB`, `<= 2s`).
+/// Bounded supervisor isolating risky device reads (`<= 4` total, `1` per device, `64 KiB`, `<= 2s`).
 #[derive(Debug, Default)]
 pub struct HelperSupervisor {
-    active_devices: BTreeSet<String>,
+    active_devices: Arc<Mutex<BTreeSet<String>>>,
     timed_out_total: u64,
     smu_backoff: SmuBackoffTracker,
 }
@@ -567,8 +568,13 @@ impl HelperSupervisor {
     ///
     /// Accepts monotonic `now: Instant`. Returns [`LeaseSummaryFact`]. Never exposes raw handles.
     pub fn lease_summary(&self, now: Instant) -> LeaseSummaryFact {
+        let active_leases = self
+            .active_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len() as u64;
         LeaseSummaryFact {
-            active_leases: self.active_devices.len() as u64,
+            active_leases,
             timed_out_total: self.timed_out_total,
             smu_backoff_active: self.smu_backoff.active_backoff_count(now) > 0,
         }
@@ -582,20 +588,111 @@ impl HelperSupervisor {
         if !self.smu_backoff.can_probe(device_key, now) {
             return Err(HelperError::BackedOff);
         }
-        if self.active_devices.contains(device_key)
-            || self.active_devices.len() >= MAX_SUPERVISED_HELPERS
-        {
+        let mut active = self
+            .active_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.contains(device_key) || active.len() >= MAX_SUPERVISED_HELPERS {
             return Err(HelperError::LeaseSaturated);
         }
-        self.active_devices.insert(device_key.to_string());
+        active.insert(device_key.to_string());
         Ok(())
     }
 
-    /// Releases a device lease ONLY after the associated child process has been reaped.
+    /// Releases a device lease ONLY after the associated child process or worker has finished.
     ///
     /// Accepts `device_key: &str`. Returns `()`. Performs no I/O.
     pub fn release_reaped_lease(&mut self, device_key: &str) {
-        self.active_devices.remove(device_key);
+        self.active_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(device_key);
+    }
+
+    /// Runs a bounded supervised device read (`<= min(remaining_deadline, 2s)`) on an isolated
+    /// worker thread with automatic RAII lease cleanup and exponential SMU backoff (`2s..120s`).
+    ///
+    /// If `read_fn` stalls past `budget` (for example a wedged AMD SMU / hwmon driver read),
+    /// returns `Err(HelperError::TimedOut)` immediately without blocking the watch tick or
+    /// shutdown, records exponential backoff for `device_key`, and retains the device lease until
+    /// the wedged worker exits so duplicate probes cannot pile up.
+    pub fn run_supervised_read<T, F>(
+        &mut self,
+        device_key: &str,
+        deadline: Instant,
+        is_smu_device: bool,
+        read_fn: F,
+    ) -> Result<T, HelperError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let now = Instant::now();
+        self.try_acquire_lease(device_key, now)?;
+
+        let remaining = deadline.saturating_duration_since(now);
+        let budget = remaining.min(MAX_HELPER_TIMEOUT);
+        if budget.is_zero() {
+            self.release_reaped_lease(device_key);
+            return Err(HelperError::TimedOut);
+        }
+
+        struct LeaseReleaseGuard {
+            active: Arc<Mutex<BTreeSet<String>>>,
+            key: String,
+        }
+        impl Drop for LeaseReleaseGuard {
+            fn drop(&mut self) {
+                self.active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.key);
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let active_clone = Arc::clone(&self.active_devices);
+        let key_owned = device_key.to_string();
+        let spawn_res = std::thread::Builder::new()
+            .name("gb-sensor-sup".to_string())
+            .spawn(move || {
+                let _lease_guard = LeaseReleaseGuard {
+                    active: active_clone,
+                    key: key_owned,
+                };
+                let result = read_fn();
+                let _ = tx.send(result);
+            });
+
+        if spawn_res.is_err() {
+            self.release_reaped_lease(device_key);
+            if is_smu_device {
+                self.smu_backoff.record_failure(device_key, Instant::now());
+            }
+            return Err(HelperError::ExecutionFailed);
+        }
+
+        match rx.recv_timeout(budget) {
+            Ok(val) => {
+                if is_smu_device {
+                    self.smu_backoff.record_success(device_key);
+                }
+                Ok(val)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.timed_out_total = self.timed_out_total.saturating_add(1);
+                if is_smu_device {
+                    self.smu_backoff.record_failure(device_key, Instant::now());
+                }
+                Err(HelperError::TimedOut)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if is_smu_device {
+                    self.smu_backoff.record_failure(device_key, Instant::now());
+                }
+                Err(HelperError::ExecutionFailed)
+            }
+        }
     }
 
     /// Executes one isolated child helper command under strict lease, `64 KiB` cap, and `<= 2s` deadline.

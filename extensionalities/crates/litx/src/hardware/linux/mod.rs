@@ -1102,9 +1102,180 @@ pub fn is_excluded_mount_fs(fs_type: &str, mount_source: &str) -> bool {
     if src.is_empty() || src.starts_with("//") || src.contains(':') {
         return true;
     }
+    if is_remote_block_source(src) {
+        return true;
+    }
     // Require local device-like backing (e.g. /dev/... or ZFS local pool without remote host).
     if fs != "zfs" && !src.starts_with('/') {
         return true;
+    }
+
+    false
+}
+
+/// Checks whether a mount backing device path matches a known remote or network block device prefix.
+///
+/// Accepts `mount_source`. Rejects `/dev/nbd*`, `/dev/rbd*`, `/dev/drbd*`, `/dev/aoe*`,
+/// `/dev/etherd*`, `/dev/iscsi*`, and `/dev/disk/*` symlinks carrying `-iscsi-`, `-fcoe-`,
+/// `-nbd-`, or `-rbd-` transport tags BEFORE any mount `open`/`fstatvfs`.
+/// Returns `true` when the source is remotely backed. Performs no I/O and cannot fail.
+pub fn is_remote_block_source(mount_source: &str) -> bool {
+    let lower = mount_source.trim().to_ascii_lowercase();
+    const REMOTE_DEV_PREFIXES: &[&str] = &[
+        "/dev/nbd",
+        "/dev/rbd",
+        "/dev/drbd",
+        "/dev/aoe",
+        "/dev/etherd",
+        "/dev/iscsi",
+    ];
+    if REMOTE_DEV_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if lower.starts_with("/dev/disk/")
+        && (lower.contains("-iscsi-")
+            || lower.contains("-fcoe-")
+            || lower.contains("-nbd-")
+            || lower.contains("-rbd-"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Checks whether a sysfs path component or driver/subsystem token indicates a remote block transport.
+fn token_indicates_remote_block_transport(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const REMOTE_TOKENS: &[&str] = &["iscsi", "nbd", "rbd", "ceph", "drbd", "aoe", "fcoe"];
+    if REMOTE_TOKENS.iter().any(|t| {
+        lower == *t
+            || lower.starts_with(&format!("{t}_"))
+            || lower.starts_with(&format!("{t}-"))
+            || lower.ends_with(&format!("_{t}"))
+            || lower.ends_with(&format!("-{t}"))
+            || lower.contains(&format!("_{t}_"))
+            || lower.contains(&format!("-{t}-"))
+    }) {
+        return true;
+    }
+    // Match numbered virtual/network block device names such as `nbd0`, `rbd1p1`, `drbd0`.
+    for prefix in ["nbd", "rbd", "drbd", "aoe", "iscsi", "fcoe"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects a single sysfs block node directory (and up to `depth` slave layers) for remote block transports.
+fn sysfs_block_node_is_remote(node_dir: &Path, depth: u8) -> bool {
+    // 1. Inspect canonical path components (catches `/devices/virtual/block/nbd0`, `.../iscsi_host/...`, `.../bus/rbd/...`).
+    let resolved = std::fs::canonicalize(node_dir).unwrap_or_else(|_| node_dir.to_path_buf());
+    for comp in resolved.iter().filter_map(|c| c.to_str()) {
+        if token_indicates_remote_block_transport(comp) {
+            return true;
+        }
+    }
+
+    // 2. Inspect `device/driver`, `device/subsystem`, `subsystem`, and `uevent` on this node and its partition parent.
+    let mut inspect_dirs = vec![resolved.clone()];
+    if resolved.join("partition").exists()
+        && let Some(parent) = resolved.parent()
+    {
+        inspect_dirs.push(parent.to_path_buf());
+    }
+
+    for dir in &inspect_dirs {
+        for link_rel in ["device/driver", "device/subsystem", "subsystem", "device"] {
+            if let Ok(target) = std::fs::read_link(dir.join(link_rel)) {
+                for comp in target.iter().filter_map(|c| c.to_str()) {
+                    if token_indicates_remote_block_transport(comp) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for uevent_rel in ["uevent", "device/uevent"] {
+            if let Ok(text) = read_bounded_text(&dir.join(uevent_rel), 4096) {
+                for line in text.lines() {
+                    if let Some((k, v)) = line.split_once('=')
+                        && matches!(
+                            k.trim(),
+                            "DRIVER" | "SUBSYSTEM" | "DEVNAME" | "MODALIAS" | "TRANSPORT"
+                        )
+                        && v.split(['/', ':', ',', ' ', '-'])
+                            .any(token_indicates_remote_block_transport)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Recurse into bounded `slaves/` (for dm-crypt / LVM / MD stacked on remote block devices).
+    if depth > 0 {
+        for dir in &inspect_dirs {
+            if let Ok(entries) = std::fs::read_dir(dir.join("slaves")) {
+                for entry in entries.flatten().take(16) {
+                    if let Some(name) = entry.file_name().to_str()
+                        && token_indicates_remote_block_transport(name)
+                    {
+                        return true;
+                    }
+                    if sysfs_block_node_is_remote(&entry.path(), depth - 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Verifies via `sys_root` (`/sys`) whether a mount's backing block device uses a remote transport
+/// (`iscsi`, `nbd`, `rbd`, `ceph`, `drbd`, `aoe`, `fcoe`) BEFORE opening or stat-ing the mountpoint.
+///
+/// Accepts `sys_root`, `mount_source`, and `major_minor` from `/proc/self/mountinfo`.
+/// Returns `true` when the backing device is confirmed remote/network-backed, else `false`.
+pub fn is_remote_sysfs_block_device_at(
+    sys_root: &Path,
+    mount_source: &str,
+    major_minor: &str,
+) -> bool {
+    if is_remote_block_source(mount_source) {
+        return true;
+    }
+
+    let trimmed_mm = major_minor.trim();
+    if !trimmed_mm.is_empty() && !trimmed_mm.starts_with("0:") {
+        let dev_block_node = sys_root.join("dev").join("block").join(trimmed_mm);
+        if std::fs::symlink_metadata(&dev_block_node).is_ok()
+            && sysfs_block_node_is_remote(&dev_block_node, 2)
+        {
+            return true;
+        }
+    }
+
+    if let Some(dev_rel) = mount_source.trim().strip_prefix("/dev/")
+        && !dev_rel.is_empty()
+        && !dev_rel.contains('/')
+    {
+        let class_block_node = sys_root.join("class").join("block").join(dev_rel);
+        if std::fs::symlink_metadata(&class_block_node).is_ok()
+            && sysfs_block_node_is_remote(&class_block_node, 2)
+        {
+            return true;
+        }
     }
 
     false
@@ -1701,6 +1872,14 @@ mod live {
         for (idx, entry) in entries.into_iter().enumerate() {
             if Instant::now() >= deadline {
                 break;
+            }
+            // Verify local block backing via sysfs BEFORE opening or calling fstatvfs on the mountpoint.
+            if is_remote_sysfs_block_device_at(
+                Path::new("/sys"),
+                &entry.mount_source,
+                &entry.major_minor,
+            ) {
+                continue;
             }
             let Ok(c_path) = CString::new(Path::new(&entry.mount_point).as_os_str().as_bytes())
             else {

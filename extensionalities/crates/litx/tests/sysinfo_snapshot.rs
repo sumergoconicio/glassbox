@@ -364,8 +364,30 @@ fn si_v_04_pre_clap_machine_errors_help_and_double_dash() {
         ],
         vec![
             "sysinfo",
+            "--format",
+            "json",
+            "--bogus-flag=TOP_SECRET_SENTINEL_999",
+            "--help",
+        ],
+        vec!["sysinfo", "--json", "--version"],
+        vec![
+            "sysinfo",
             "--export-profile",
             "--bogus-flag=TOP_SECRET_SENTINEL_999",
+        ],
+        vec![
+            "sysinfo",
+            "--export-profile",
+            "--record",
+            "/proc/glassbox-missing",
+        ],
+        vec![
+            "sysinfo",
+            "--hosts",
+            "node1",
+            "--export-profile",
+            "--record",
+            "/proc/glassbox-missing",
         ],
         vec![
             "sysinfo",
