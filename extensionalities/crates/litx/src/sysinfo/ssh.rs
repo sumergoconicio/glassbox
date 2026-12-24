@@ -1874,6 +1874,7 @@ pub fn reconstruct_facts_from_metrics(
                             default_prov.clone(),
                         ),
                         sleeping: false,
+                        pci_sleeping: false,
                         vram_total_bytes: Reading::unavailable(
                             Reason::NotPresent,
                             default_prov.clone(),

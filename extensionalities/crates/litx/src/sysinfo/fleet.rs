@@ -20,6 +20,7 @@ use crate::sysinfo::ssh::{
 use crate::sysinfo::watch::{
     BoundedRenderSlot, RenderSubmitError, Ring, WritableWait, WriteOutcome,
     advance_absolute_deadline, is_cancelled, point_from_facts, write_cancellable,
+    write_cancellable_stderr,
 };
 #[cfg(unix)]
 use crate::sysinfo::watch::{SignalGuard, TerminalGuard, wait_stdout_writable};
@@ -1070,12 +1071,18 @@ where
             }],
             None,
         );
-        if format == ResolvedFormat::Text {
-            let _ = render_text(&frame, None, true, out);
-        } else if let Ok(b) = encode_json(&frame, false) {
-            let _ = out.write_all(&b);
+        let encoded = if format == ResolvedFormat::Text {
+            let mut buf = Vec::with_capacity(512);
+            render_text(&frame, None, true, &mut buf).ok().map(|()| buf)
+        } else {
+            encode_json(&frame, false).ok()
+        };
+        if let Some(bytes) = encoded {
+            return match write_cancellable(out, &bytes, &cancel, &mut wait_ready) {
+                WriteOutcome::Completed | WriteOutcome::Cancelled => 0,
+                WriteOutcome::FatalIo => 1,
+            };
         }
-        let _ = out.flush();
         return 0;
     }
 
@@ -1284,9 +1291,12 @@ where
                     if let Some(mut res) = drained.completed {
                         round_warnings.extend(res.warnings);
                         if let Some(facts) = &res.facts {
-                            ring.push(point_from_facts(idx as u16, facts, mono_ms));
+                            let point = point_from_facts(idx as u16, facts, mono_ms);
+                            ring.push(point);
                             let slope = ring.oom_slope_for_host(
                                 idx as u16,
+                                mono_ms,
+                                point.boot_hash,
                                 cfg.interval,
                                 facts.collected_at_unix_ms,
                                 "ring:ols",
@@ -1373,9 +1383,13 @@ where
                     match rec.record_frame(&record_frame) {
                         Ok(rep) => frame.warnings.extend(rep.warnings),
                         Err(err) => {
-                            eprintln!(
-                                "error[history_invalid]: {}",
-                                sanitize_message(&err.to_string())
+                            write_cancellable_stderr(
+                                &format!(
+                                    "error[history_invalid]: {}",
+                                    sanitize_message(&err.to_string())
+                                ),
+                                &cancel_prod,
+                                false,
                             );
                             let _ = drain_and_teardown(
                                 &cancel_prod,
@@ -1406,8 +1420,10 @@ where
                             last_completed_exit = i32::from(frame.exit_code());
                         }
                         Err(RenderSubmitError::Backpressure) => {
-                            eprintln!(
-                                "warning[render_backpressure]: output writer stalled; dropped fleet watch frame"
+                            write_cancellable_stderr(
+                                "warning[render_backpressure]: output writer stalled; dropped fleet watch frame",
+                                &cancel_prod,
+                                true,
                             );
                         }
                         Err(RenderSubmitError::FatalIo) => {
@@ -2088,5 +2104,182 @@ mod tests {
         );
         assert_eq!(exit, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test for `r2-fleet-watch-replays-old-slope-on-missing-memory`: after 3 depleting
+    /// samples warm the fleet watch ring and arm a sustained `for:` slope rule, a 4th partial
+    /// snapshot with unavailable memory (and separately a reboot without fresh memory) MUST emit
+    /// unavailable `oom_slope` (`insufficient_samples`) and MUST NOT advance or fire the pending rule.
+    #[test]
+    fn r2_fleet_watch_missing_memory_or_reboot_does_not_replay_slope_or_advance_rule() {
+        use crate::hardware::facts::{Reading, Reason};
+        use crate::sysinfo::args::RunMode;
+        use crate::sysinfo::config::{RuleConfig, RuleKind, RuleOp};
+        use crate::sysinfo::plan::compile;
+        use crate::sysinfo::rules::compile_rules;
+        use std::sync::atomic::AtomicUsize;
+
+        let rules = compile_rules(&[RuleConfig {
+            id: "sustained-slope".to_string(),
+            name: "Sustained OOM slope".to_string(),
+            select: "hw:prod:L4:mem:node1:agg:oom_slope".to_string(),
+            field: "oom_slope".to_string(),
+            kind: RuleKind::Slope,
+            op: RuleOp::Ge,
+            value: serde_json::json!(0.5),
+            unit: "GiB/min".to_string(),
+            immediate: Some(false),
+            for_duration: Some("40ms".to_string()),
+            cooldown: None,
+            max_gap: Some("5m".to_string()),
+        }])
+        .expect("sustained slope rule");
+
+        let args = ValidatedArgs {
+            mode: RunMode::Watch,
+            format: ResolvedFormat::Jsonl,
+            pretty: false,
+            select: None,
+            output_dir: None,
+            sample: None,
+            top: None,
+            ports: false,
+            firewall: false,
+            external_ip: false,
+            watch: Some(WatchConfig {
+                interval: Duration::from_millis(60),
+                window: Duration::from_secs(30),
+                max_ring_mb: 1,
+            }),
+        };
+        let plan = compile(&args, &rules).expect("plan");
+        let host = Host {
+            fleet: "prod".to_string(),
+            id: "node1".to_string(),
+            tags: Vec::new(),
+            transport: HostTransportSpec::Ssh {
+                alias: "node1".to_string(),
+            },
+        };
+        let gib = 1024u64 * 1024 * 1024;
+
+        for (label, fourth_boot_id) in [
+            ("same-boot-partial", "boot-A"),
+            ("reboot-partial", "boot-B"),
+        ] {
+            let seq = Arc::new(AtomicUsize::new(0));
+            let boot4 = fourth_boot_id.to_string();
+            let poller: FleetPollerFn = Arc::new(move |h, _plan, _dl, _to, _opts| {
+                let step = seq.fetch_add(1, Ordering::SeqCst) as u64;
+                let boot4_cl = boot4.clone();
+                Box::pin(async move {
+                    let now_ms = now_utc_unix_ms();
+                    let at = format_utc_rfc3339(now_ms);
+                    let prov = Provenance::observed("test:fleet", now_ms);
+                    let mut facts =
+                        Facts::empty(now_ms, "linux", "x86_64", Reason::NotPresent, &prov);
+                    let boot = if step < 3 {
+                        "boot-A"
+                    } else {
+                        boot4_cl.as_str()
+                    };
+                    facts.host.boot_id = Reading::available(boot.to_string(), prov.clone());
+                    if step < 3 {
+                        let avail = 10u64.saturating_sub(step.saturating_mul(2)) * gib;
+                        facts.memory.available_bytes = Reading::available(avail, prov);
+                    } else {
+                        // Tick 4: partial snapshot with unavailable memory!
+                        facts.memory.available_bytes =
+                            Reading::unavailable(Reason::PermissionDenied, prov);
+                    }
+                    HostResult {
+                        host_id: h.id.clone(),
+                        frame: HostFrame {
+                            id: h.id,
+                            collector: CollectorKind::Glassbox,
+                            status: HostStatus::Ok,
+                            at,
+                            boot_id: Some(boot.to_string()),
+                            elapsed_ms: 1,
+                            metrics: Vec::new(),
+                            error: None,
+                        },
+                        eval_metrics: Vec::new(),
+                        facts: Some(facts),
+                        warnings: Vec::new(),
+                    }
+                })
+            });
+
+            let mut out = Vec::new();
+            let exit = run_fleet_watch_internal(
+                vec![host.clone()],
+                ResolvedFormat::Jsonl,
+                &plan,
+                args.watch.unwrap(),
+                Duration::from_millis(500),
+                None,
+                rules.clone(),
+                AlertSinks::default(),
+                Arc::new(AtomicBool::new(false)),
+                Some(4),
+                &mut out,
+                || false,
+                |_| WritableWait::Ready,
+                Some(poller),
+            );
+            assert!(
+                matches!(exit, 0 | 2),
+                "{label}: fleet watch must complete cleanly (subsecond warning may degrade health to 2); got {exit}"
+            );
+            let lines: Vec<serde_json::Value> = String::from_utf8(out)
+                .expect("utf8")
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("json"))
+                .collect();
+            assert_eq!(lines.len(), 4);
+            for (round_i, l) in lines.iter().enumerate() {
+                assert!(
+                    l["alerts"].as_array().expect("alerts").is_empty(),
+                    "{label}: round {round_i} must not fire sustained slope rule: {l}"
+                );
+            }
+
+            // Tick 3 warmed the ring with a valid positive slope (rule pending, not yet fired).
+            let tick3_slope = lines[2]["hosts"][0]["metrics"]
+                .as_array()
+                .expect("tick3 metrics")
+                .iter()
+                .find(|m| {
+                    m["address"] == "hw:prod:L4:mem:node1:agg:oom_slope"
+                        && m["field"] == "oom_slope"
+                })
+                .expect("tick 3 slope entry");
+            assert!(
+                tick3_slope["value"].as_f64().unwrap_or(0.0) > 0.5,
+                "{label}: tick 3 should establish a warm positive slope"
+            );
+
+            // Tick 4 has unavailable memory -> slope MUST be null / insufficient_samples and rule MUST NOT fire!
+            let tick4_slope = lines[3]["hosts"][0]["metrics"]
+                .as_array()
+                .expect("tick4 metrics")
+                .iter()
+                .find(|m| {
+                    m["address"] == "hw:prod:L4:mem:node1:agg:oom_slope"
+                        && m["field"] == "oom_slope"
+                })
+                .expect("tick 4 slope entry");
+            assert!(
+                tick4_slope["value"].is_null(),
+                "{label}: tick 4 must not replay old slope value: {tick4_slope}"
+            );
+            assert_eq!(tick4_slope["unavailable"], "insufficient_samples");
+            assert!(
+                lines[3]["alerts"].as_array().expect("alerts").is_empty(),
+                "{label}: missing memory must not advance/fire pending sustained slope rule: {}",
+                lines[3]
+            );
+        }
     }
 }

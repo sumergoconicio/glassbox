@@ -1146,6 +1146,24 @@ pub fn is_remote_block_source(mount_source: &str) -> bool {
     false
 }
 
+/// Reports whether `lower` starts with `prefix` immediately followed by one or more ASCII digits
+/// (optionally followed by `:digits`, e.g. `connection2:0`).
+fn is_numbered_sysfs_token(lower: &str, prefix: &str, allow_colon_suffix: bool) -> bool {
+    let Some(rest) = lower.strip_prefix(prefix) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    if allow_colon_suffix && let Some((a, b)) = rest.split_once(':') {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    rest.bytes().all(|c| c.is_ascii_digit())
+}
+
 /// Checks whether a sysfs path component or driver/subsystem token indicates a remote block transport.
 fn token_indicates_remote_block_transport(token: &str) -> bool {
     let lower = token.trim().to_ascii_lowercase();
@@ -1164,6 +1182,12 @@ fn token_indicates_remote_block_transport(token: &str) -> bool {
     }) {
         return true;
     }
+    // Match Open-iSCSI sysfs session/connection components (`session<digits>`, `connection<digits>[:<digits>]`).
+    if is_numbered_sysfs_token(&lower, "session", false)
+        || is_numbered_sysfs_token(&lower, "connection", true)
+    {
+        return true;
+    }
     // Match numbered virtual/network block device names such as `nbd0`, `rbd1p1`, `drbd0`.
     for prefix in ["nbd", "rbd", "drbd", "aoe", "iscsi", "fcoe"] {
         if let Some(rest) = lower.strip_prefix(prefix)
@@ -1176,13 +1200,37 @@ fn token_indicates_remote_block_transport(token: &str) -> bool {
 }
 
 /// Inspects a single sysfs block node directory (and up to `depth` slave layers) for remote block transports.
-fn sysfs_block_node_is_remote(node_dir: &Path, depth: u8) -> bool {
-    // 1. Inspect canonical path components (catches `/devices/virtual/block/nbd0`, `.../iscsi_host/...`, `.../bus/rbd/...`).
+fn sysfs_block_node_is_remote(sys_root: &Path, node_dir: &Path, depth: u8) -> bool {
+    // 1. Inspect canonical path components and ancestor directories (catches Open-iSCSI
+    //    `/devices/platform/host4/session2/target4:0:0/.../block/sda/sda1`, `/class/iscsi_host/hostN`,
+    //    `/devices/virtual/block/nbd0`, `.../iscsi_session/...`, `.../bus/rbd/...`).
     let resolved = std::fs::canonicalize(node_dir).unwrap_or_else(|_| node_dir.to_path_buf());
     for comp in resolved.iter().filter_map(|c| c.to_str()) {
         if token_indicates_remote_block_transport(comp) {
             return true;
         }
+        let lower = comp.to_ascii_lowercase();
+        if is_numbered_sysfs_token(&lower, "host", false) {
+            let iscsi_host_class = sys_root.join("class").join("iscsi_host").join(comp);
+            if std::fs::symlink_metadata(&iscsi_host_class).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    // Walk ancestor directories up to `sys_root` checking for `iscsi_session` or `iscsi_host` markers.
+    let canonical_root = std::fs::canonicalize(sys_root).unwrap_or_else(|_| sys_root.to_path_buf());
+    let mut cursor = resolved.parent();
+    while let Some(anc) = cursor {
+        for marker in ["iscsi_session", "iscsi_host", "iscsi_connection"] {
+            if std::fs::symlink_metadata(anc.join(marker)).is_ok() {
+                return true;
+            }
+        }
+        if anc == canonical_root || anc == sys_root {
+            break;
+        }
+        cursor = anc.parent();
     }
 
     // 2. Inspect `device/driver`, `device/subsystem`, `subsystem`, and `uevent` on this node and its partition parent.
@@ -1231,7 +1279,7 @@ fn sysfs_block_node_is_remote(node_dir: &Path, depth: u8) -> bool {
                     {
                         return true;
                     }
-                    if sysfs_block_node_is_remote(&entry.path(), depth - 1) {
+                    if sysfs_block_node_is_remote(sys_root, &entry.path(), depth - 1) {
                         return true;
                     }
                 }
@@ -1260,7 +1308,7 @@ pub fn is_remote_sysfs_block_device_at(
     if !trimmed_mm.is_empty() && !trimmed_mm.starts_with("0:") {
         let dev_block_node = sys_root.join("dev").join("block").join(trimmed_mm);
         if std::fs::symlink_metadata(&dev_block_node).is_ok()
-            && sysfs_block_node_is_remote(&dev_block_node, 2)
+            && sysfs_block_node_is_remote(sys_root, &dev_block_node, 2)
         {
             return true;
         }
@@ -1272,7 +1320,7 @@ pub fn is_remote_sysfs_block_device_at(
     {
         let class_block_node = sys_root.join("class").join("block").join(dev_rel);
         if std::fs::symlink_metadata(&class_block_node).is_ok()
-            && sysfs_block_node_is_remote(&class_block_node, 2)
+            && sysfs_block_node_is_remote(sys_root, &class_block_node, 2)
         {
             return true;
         }

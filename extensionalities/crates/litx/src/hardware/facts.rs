@@ -473,6 +473,10 @@ pub struct GpuDeviceFact {
     pub runtime_status: Reading<String>,
     /// True when the GPU was detected as sleeping and dynamic queries were skipped.
     pub sleeping: bool,
+    /// True strictly when this GPU's own PCI `runtime_status` or DRM `power_state` is sleeping or
+    /// unconfirmed (never inferred from global NVML suppression caused by another sleeping peer).
+    #[serde(default)]
+    pub pci_sleeping: bool,
     /// Total dedicated VRAM in bytes.
     pub vram_total_bytes: Reading<u64>,
     /// Used VRAM in bytes.

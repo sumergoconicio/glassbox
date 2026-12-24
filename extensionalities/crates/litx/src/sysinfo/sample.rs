@@ -12,7 +12,7 @@ use crate::sysinfo::plan::{Plan, compile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Minimum accepted `--sample` interval (`100ms`).
@@ -443,6 +443,17 @@ pub fn collect_sample_pair(plan: &Plan, sample_duration: Duration) -> (Facts, Fr
     base_req.families.external_ip = false;
 
     let t0 = Instant::now();
+    #[cfg(target_os = "macos")]
+    let (ior_session, ior_prev) = {
+        let need_ior = base_req.families.power || base_req.families.cpu || base_req.families.gpu;
+        if need_ior {
+            let sess = crate::hardware::macos::MacosIoReportSession::open();
+            let prev = sess.as_ref().and_then(|s| s.capture_sample());
+            (sess, prev)
+        } else {
+            (None, None)
+        }
+    };
     let facts_prev = crate::hardware::collect(&base_req, t0 + SAMPLED_COLLECT_BUDGET);
 
     let target_second = t0 + sample_duration;
@@ -455,6 +466,16 @@ pub fn collect_sample_pair(plan: &Plan, sample_duration: Duration) -> (Facts, Fr
     let t1 = Instant::now();
     let facts_now = crate::hardware::collect(&final_req, t1 + SAMPLED_COLLECT_BUDGET);
     let actual_elapsed = t1.saturating_duration_since(t0);
+
+    #[cfg(target_os = "macos")]
+    let mut facts_now = facts_now;
+    #[cfg(target_os = "macos")]
+    if let (Some(sess), Some(prev_s)) = (ior_session.as_ref(), ior_prev.as_ref())
+        && let Some(now_s) = sess.capture_sample()
+    {
+        let at_ms = facts_now.collected_at_unix_ms;
+        sess.apply_paired_delta(&mut facts_now, prev_s, &now_s, actual_elapsed, at_ms);
+    }
 
     derive_with_plan(Some(&facts_prev), &facts_now, actual_elapsed, plan)
 }
@@ -609,99 +630,13 @@ impl HelperSupervisor {
             .remove(device_key);
     }
 
-    /// Runs a bounded supervised device read (`<= min(remaining_deadline, 2s)`) on an isolated
-    /// worker thread with automatic RAII lease cleanup and exponential SMU backoff (`2s..120s`).
-    ///
-    /// If `read_fn` stalls past `budget` (for example a wedged AMD SMU / hwmon driver read),
-    /// returns `Err(HelperError::TimedOut)` immediately without blocking the watch tick or
-    /// shutdown, records exponential backoff for `device_key`, and retains the device lease until
-    /// the wedged worker exits so duplicate probes cannot pile up.
-    pub fn run_supervised_read<T, F>(
-        &mut self,
-        device_key: &str,
-        deadline: Instant,
-        is_smu_device: bool,
-        read_fn: F,
-    ) -> Result<T, HelperError>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        let now = Instant::now();
-        self.try_acquire_lease(device_key, now)?;
-
-        let remaining = deadline.saturating_duration_since(now);
-        let budget = remaining.min(MAX_HELPER_TIMEOUT);
-        if budget.is_zero() {
-            self.release_reaped_lease(device_key);
-            return Err(HelperError::TimedOut);
-        }
-
-        struct LeaseReleaseGuard {
-            active: Arc<Mutex<BTreeSet<String>>>,
-            key: String,
-        }
-        impl Drop for LeaseReleaseGuard {
-            fn drop(&mut self) {
-                self.active
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.key);
-            }
-        }
-
-        let (tx, rx) = mpsc::sync_channel(1);
-        let active_clone = Arc::clone(&self.active_devices);
-        let key_owned = device_key.to_string();
-        let spawn_res = std::thread::Builder::new()
-            .name("gb-sensor-sup".to_string())
-            .spawn(move || {
-                let _lease_guard = LeaseReleaseGuard {
-                    active: active_clone,
-                    key: key_owned,
-                };
-                let result = read_fn();
-                let _ = tx.send(result);
-            });
-
-        if spawn_res.is_err() {
-            self.release_reaped_lease(device_key);
-            if is_smu_device {
-                self.smu_backoff.record_failure(device_key, Instant::now());
-            }
-            return Err(HelperError::ExecutionFailed);
-        }
-
-        match rx.recv_timeout(budget) {
-            Ok(val) => {
-                if is_smu_device {
-                    self.smu_backoff.record_success(device_key);
-                }
-                Ok(val)
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.timed_out_total = self.timed_out_total.saturating_add(1);
-                if is_smu_device {
-                    self.smu_backoff.record_failure(device_key, Instant::now());
-                }
-                Err(HelperError::TimedOut)
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if is_smu_device {
-                    self.smu_backoff.record_failure(device_key, Instant::now());
-                }
-                Err(HelperError::ExecutionFailed)
-            }
-        }
-    }
-
     /// Executes one isolated child helper command under strict lease, `64 KiB` cap, and `<= 2s` deadline.
     ///
     /// Accepts `device_key`, `program`, `args`, `deadline`, and `is_smu_device`.
     /// Retains the device lease until the child is explicitly reaped via `wait()`, terminates and
     /// reaps on timeout while discarding any late stdout bytes, and updates [`SmuBackoffTracker`]
     /// when `is_smu_device` is `true`. Returns `Ok(Vec<u8>)` or `Err(HelperError)`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn run_helper(
         &mut self,
         device_key: &str,

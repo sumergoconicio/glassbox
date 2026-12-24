@@ -311,6 +311,7 @@ fn merge_gpu_record(base: &mut GpuDeviceFact, other: GpuDeviceFact) {
         base.class = other.class;
     }
     base.sleeping = base.sleeping || other.sleeping;
+    base.pci_sleeping = base.pci_sleeping || other.pci_sleeping;
     base.is_mobile = base.is_mobile || other.is_mobile;
 
     prefer_available(&mut base.name, other.name);

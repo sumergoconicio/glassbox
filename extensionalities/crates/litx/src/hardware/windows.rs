@@ -305,6 +305,7 @@ pub fn parse_windows_dxgi_adapter(
         driver: Reading::unavailable(Reason::NotPresent, prov.clone()),
         runtime_status: Reading::available("active".to_string(), prov.clone()),
         sleeping: false,
+        pci_sleeping: false,
         vram_total_bytes,
         // Per ADR-002: Windows process budgets cannot establish global free/used VRAM.
         vram_used_bytes: Reading::unavailable(Reason::UnsupportedOs, prov.clone()),

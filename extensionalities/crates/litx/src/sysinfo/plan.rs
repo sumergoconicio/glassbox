@@ -589,6 +589,28 @@ impl Plan {
                 ids.insert(idx);
             }
         }
+        // Close remote dependencies for controller-derived `L4:mem:*:agg:oom_slope`:
+        // the controller Ring requires numeric `L2:mem` (`available_bytes`), `L1:mem`, and
+        // `L1:host` (`boot_id`) from the remote snapshot while `plan.matches_metric` keeps
+        // unrequested dependencies strictly out of stdout `visible_metrics`.
+        let needs_oom_slope = ids.iter().any(|&idx| {
+            REGISTRY.get(idx).is_some_and(|leaf| {
+                leaf.layer == "L4" && leaf.noun == "mem" && leaf.sub_plane == "oom_slope"
+            })
+        });
+        if needs_oom_slope {
+            for (idx, &leaf) in REGISTRY.iter().enumerate() {
+                if !leaf.is_enabled(self.capabilities) {
+                    continue;
+                }
+                if (leaf.layer == "L2" && leaf.noun == "mem" && leaf.sub_plane == "val")
+                    || (leaf.layer == "L1" && leaf.noun == "mem" && leaf.sub_plane == "meta")
+                    || (leaf.layer == "L1" && leaf.noun == "host" && leaf.sub_plane == "meta")
+                {
+                    ids.insert(idx);
+                }
+            }
+        }
         Some(ids.into_iter().collect())
     }
 

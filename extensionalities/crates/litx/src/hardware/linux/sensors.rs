@@ -10,7 +10,7 @@ use crate::hardware::facts::{
     BatteryFact, FanSensorFact, PowerMeterFact, Provenance, Reading, Reason, TempSensorFact,
 };
 use crate::hardware::linux::gpu::{SysfsReader, is_device_sleeping};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -154,11 +154,257 @@ pub fn collect_linux_sensors_with_reader(
     out
 }
 
+/// Builds [`Reason::GpuSleeping`] sensor placeholders for a sleeping hwmon chip with ZERO file I/O.
+///
+/// Accepts `chip_dir_name`, `families`, and `at_unix_ms`. Returns [`LinuxSensorCollection`].
+/// Performs no I/O and cannot fail.
+pub fn make_sleeping_hwmon_facts(
+    chip_dir_name: &str,
+    families: &FamilyMask,
+    at_unix_ms: u64,
+) -> LinuxSensorCollection {
+    let mut out = LinuxSensorCollection::default();
+    let prov = Provenance::observed("sysfs:hwmon", at_unix_ms);
+    if families.temp {
+        out.temps.push(TempSensorFact {
+            entity_id: format!("temp:{chip_dir_name}"),
+            label: format!("{chip_dir_name} (sleeping GPU)"),
+            chip: chip_dir_name.to_string(),
+            temp_c: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+        });
+    }
+    if families.fan {
+        out.fans.push(FanSensorFact {
+            entity_id: format!("fan:{chip_dir_name}"),
+            label: format!("{chip_dir_name} (sleeping GPU)"),
+            chip: chip_dir_name.to_string(),
+            rpm: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+        });
+    }
+    if families.power {
+        out.power_meters.push(PowerMeterFact {
+            entity_id: format!("power:{chip_dir_name}"),
+            label: format!("{chip_dir_name} (sleeping GPU)"),
+            scope: "gpu".to_string(),
+            nested: true,
+            watts: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
+            energy_uj: Reading::unavailable(Reason::GpuSleeping, prov),
+            max_energy_range_uj: None,
+        });
+    }
+    out
+}
+
+/// Constant POSIX `/bin/sh` out-of-process hwmon reader script invoked strictly via
+/// `HelperSupervisor::run_helper` (isolated `setpgid(0, 0)` child, `<= 2s` deadline, `SIGKILL` +
+/// `waitpid` reap, `<= 64 KiB` stdout cap). Uses shell builtins only and re-checks PCI/DRM sleep
+/// state BEFORE opening any `temp*`/`fan*`/`power*` attribute.
+pub const HWMON_CHIP_HELPER_SCRIPT: &str = r#"set -u
+CHIP_DIR="$1"
+WANT_T="$2"
+WANT_F="$3"
+WANT_P="$4"
+[ -d "$CHIP_DIR" ] || exit 0
+if [ -r "$CHIP_DIR/device/power/runtime_status" ]; then
+  RS=""
+  read -r RS < "$CHIP_DIR/device/power/runtime_status" 2>/dev/null || true
+  case "$RS" in suspended|suspending) printf 'SLEEPING\n'; exit 0 ;; esac
+fi
+if [ -r "$CHIP_DIR/device/power_state" ]; then
+  PS=""
+  read -r PS < "$CHIP_DIR/device/power_state" 2>/dev/null || true
+  case "$PS" in D3*|D2|D1|unknown) printf 'SLEEPING\n'; exit 0 ;; esac
+fi
+if [ -r "$CHIP_DIR/name" ]; then
+  CN=""
+  read -r CN < "$CHIP_DIR/name" 2>/dev/null || true
+  [ -n "$CN" ] && printf 'NAME %s\n' "$CN"
+fi
+if [ "$WANT_T" = "1" ]; then
+  for f in "$CHIP_DIR"/temp*_input; do
+    [ -e "$f" ] || continue
+    base=${f##*/}
+    pfx=${base%_input}
+    val=""
+    if read -r val < "$f" 2>/dev/null || [ -n "$val" ]; then
+      printf 'TEMP %s %s\n' "$pfx" "$val"
+    fi
+    if [ -r "$CHIP_DIR/${pfx}_label" ]; then
+      lbl=""
+      read -r lbl < "$CHIP_DIR/${pfx}_label" 2>/dev/null || true
+      [ -n "$lbl" ] && printf 'TEMPL %s %s\n' "$pfx" "$lbl"
+    fi
+  done
+fi
+if [ "$WANT_F" = "1" ]; then
+  for f in "$CHIP_DIR"/fan*_input; do
+    [ -e "$f" ] || continue
+    base=${f##*/}
+    pfx=${base%_input}
+    val=""
+    if read -r val < "$f" 2>/dev/null || [ -n "$val" ]; then
+      printf 'FAN %s %s\n' "$pfx" "$val"
+    fi
+    if [ -r "$CHIP_DIR/${pfx}_label" ]; then
+      lbl=""
+      read -r lbl < "$CHIP_DIR/${pfx}_label" 2>/dev/null || true
+      [ -n "$lbl" ] && printf 'FANL %s %s\n' "$pfx" "$lbl"
+    fi
+  done
+fi
+if [ "$WANT_P" = "1" ]; then
+  for f in "$CHIP_DIR"/power*_average "$CHIP_DIR"/power*_input; do
+    [ -e "$f" ] || continue
+    base=${f##*/}
+    pfx=${base%_average}
+    pfx=${pfx%_input}
+    val=""
+    if read -r val < "$f" 2>/dev/null || [ -n "$val" ]; then
+      printf 'PWR %s %s\n' "$pfx" "$val"
+    fi
+    if [ -r "$CHIP_DIR/${pfx}_label" ]; then
+      lbl=""
+      read -r lbl < "$CHIP_DIR/${pfx}_label" 2>/dev/null || true
+      [ -n "$lbl" ] && printf 'PWRL %s %s\n' "$pfx" "$lbl"
+    fi
+  done
+fi
+"#;
+
+/// Parses bounded stdout produced by [`HWMON_CHIP_HELPER_SCRIPT`] into [`LinuxSensorCollection`].
+///
+/// Accepts `chip_dir_name`, `stdout`, `families`, and `at_unix_ms`. Handles `SLEEPING` markers
+/// cleanly and validates every temperature, fan RPM, and microwatt power reading with the same
+/// pure parsers as [`collect_linux_hwmon_chip_with_reader`]. Performs no I/O and cannot panic.
+pub fn parse_hwmon_helper_output(
+    chip_dir_name: &str,
+    stdout: &[u8],
+    families: &FamilyMask,
+    at_unix_ms: u64,
+) -> LinuxSensorCollection {
+    let text = String::from_utf8_lossy(stdout);
+    let mut chip_name = chip_dir_name.to_string();
+    let mut temp_vals: BTreeMap<String, String> = BTreeMap::new();
+    let mut temp_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut fan_vals: BTreeMap<String, String> = BTreeMap::new();
+    let mut fan_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut pwr_vals: BTreeMap<String, String> = BTreeMap::new();
+    let mut pwr_labels: BTreeMap<String, String> = BTreeMap::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line == "SLEEPING" {
+            return make_sleeping_hwmon_facts(chip_dir_name, families, at_unix_ms);
+        }
+        if let Some(name) = line.strip_prefix("NAME ") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                chip_name = trimmed.to_string();
+            }
+            continue;
+        }
+        let Some((tag, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((pfx, val)) = rest.split_once(' ') else {
+            continue;
+        };
+        let pfx = pfx.trim().to_string();
+        let val = val.trim().to_string();
+        if pfx.is_empty() || val.is_empty() {
+            continue;
+        }
+        match tag {
+            "TEMP" => {
+                temp_vals.entry(pfx).or_insert(val);
+            }
+            "TEMPL" => {
+                temp_labels.entry(pfx).or_insert(val);
+            }
+            "FAN" => {
+                fan_vals.entry(pfx).or_insert(val);
+            }
+            "FANL" => {
+                fan_labels.entry(pfx).or_insert(val);
+            }
+            "PWR" => {
+                pwr_vals.entry(pfx).or_insert(val);
+            }
+            "PWRL" => {
+                pwr_labels.entry(pfx).or_insert(val);
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = LinuxSensorCollection::default();
+    let prov = Provenance::observed("sysfs:hwmon:supervised", at_unix_ms);
+
+    if families.temp {
+        for (pfx, raw) in temp_vals {
+            let label = temp_labels
+                .get(&pfx)
+                .cloned()
+                .unwrap_or_else(|| format!("{chip_name}:{pfx}"));
+            let reading = match parse_hwmon_temp_millic(&raw) {
+                Some(val) => Reading::available(val, prov.clone()),
+                None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+            };
+            out.temps.push(TempSensorFact {
+                entity_id: format!("temp:{chip_dir_name}:{pfx}"),
+                label,
+                chip: chip_name.clone(),
+                temp_c: reading,
+            });
+        }
+    }
+
+    if families.fan {
+        for (pfx, raw) in fan_vals {
+            let label = fan_labels
+                .get(&pfx)
+                .cloned()
+                .unwrap_or_else(|| format!("{chip_name}:{pfx}"));
+            let reading = match parse_hwmon_fan_rpm(&raw) {
+                Some(val) => Reading::available(val, prov.clone()),
+                None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+            };
+            out.fans.push(FanSensorFact {
+                entity_id: format!("fan:{chip_dir_name}:{pfx}"),
+                label,
+                chip: chip_name.clone(),
+                rpm: reading,
+            });
+        }
+    }
+
+    if families.power {
+        for (pfx, raw) in pwr_vals {
+            let label = pwr_labels
+                .get(&pfx)
+                .cloned()
+                .unwrap_or_else(|| format!("{chip_name}:{pfx}"));
+            let watts = match parse_hwmon_power_microwatts(&raw) {
+                Some(val) => Reading::available(val, prov.clone()),
+                None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+            };
+            out.power_meters.push(PowerMeterFact {
+                entity_id: format!("power:{chip_dir_name}:{pfx}"),
+                label,
+                scope: "device".to_string(),
+                nested: true,
+                watts,
+                energy_uj: Reading::unavailable(Reason::NotPresent, prov.clone()),
+                max_energy_range_uj: None,
+            });
+        }
+    }
+
+    out
+}
+
 /// Collects sensor readings from ONE `/sys/class/hwmon/<chip_dir_name>` directory, honoring the
 /// anti-wake sleep gate before opening any attribute.
-///
-/// Used by both synchronous discovery and supervised `--watch` per-device reads so a wedged SMU
-/// or hwmon driver can be timed out and backed off without stalling other chips.
 pub fn collect_linux_hwmon_chip_with_reader(
     reader: &dyn SysfsReader,
     chip_dir_name: &str,
@@ -173,34 +419,7 @@ pub fn collect_linux_hwmon_chip_with_reader(
 
     // ANTI-WAKE GATE: check backing PCI/DRM sleep state BEFORE listing or opening any hwmon files.
     if is_hwmon_backing_device_sleeping(reader, &chip_path, sleeping_pci_slots) {
-        if families.temp {
-            out.temps.push(TempSensorFact {
-                entity_id: format!("temp:{chip_dir_name}"),
-                label: format!("{chip_dir_name} (sleeping GPU)"),
-                chip: chip_dir_name.to_string(),
-                temp_c: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-            });
-        }
-        if families.fan {
-            out.fans.push(FanSensorFact {
-                entity_id: format!("fan:{chip_dir_name}"),
-                label: format!("{chip_dir_name} (sleeping GPU)"),
-                chip: chip_dir_name.to_string(),
-                rpm: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-            });
-        }
-        if families.power {
-            out.power_meters.push(PowerMeterFact {
-                entity_id: format!("power:{chip_dir_name}"),
-                label: format!("{chip_dir_name} (sleeping GPU)"),
-                scope: "gpu".to_string(),
-                nested: true,
-                watts: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-                energy_uj: Reading::unavailable(Reason::GpuSleeping, prov.clone()),
-                max_energy_range_uj: None,
-            });
-        }
-        return out;
+        return make_sleeping_hwmon_facts(chip_dir_name, families, at_unix_ms);
     }
 
     let chip_name = reader

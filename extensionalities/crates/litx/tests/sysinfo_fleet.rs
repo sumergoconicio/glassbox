@@ -757,3 +757,418 @@ exit 0
         "hidden L2:temp metric must NOT leak into stdout metrics: {vis_metrics:?}"
     );
 }
+
+/// Regression test for `final-fleet-watch-ring-unused`: end-to-end `--hosts ... --watch` with
+/// slope-only `--select 'hw:*:L4:mem:*:agg:oom_slope'` (AND separately a hidden slope rule) over
+/// fake SSH MUST request `L2:mem` dependency (`19`) in `GB_IDS`, derive non-null positive
+/// `oom_slope` after 3 ticks in the controller Ring, and keep `L2:mem` strictly out of filtered stdout!
+#[cfg(unix)]
+#[test]
+fn final_fleet_watch_slope_only_select_requests_l2_mem_and_derives_oom_slope() {
+    let sb = SandboxDir::new("fleet-slope-e2e");
+    let home = sb.path().join("home");
+    let bin_dir = sb.path().join("bin");
+    let log_dir = sb.path().join("logs");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // Fake SSH script: ignores ControlMaster `-MN` / `exit`, logs remote stdin, verifies GB_IDS
+    // contains L2:mem (`19`) before emitting numeric `available_bytes` (decreasing by 2 GiB each poll),
+    // and simulates a real remote `glassbox` instant snapshot (where remote `oom_slope` is unavailable).
+    let fake_ssh = format!(
+        r#"#!/bin/sh
+LOG_DIR="{log_dir}"
+for arg in "$@"; do
+  if [ "$arg" = "-MN" ] || [ "$arg" = "exit" ]; then
+    exit 0
+  fi
+done
+SCRIPT=$(cat)
+SEQ_FILE="$LOG_DIR/seq"
+SEQ=0
+if [ -f "$SEQ_FILE" ]; then
+  SEQ=$(cat "$SEQ_FILE")
+fi
+NEXT=$((SEQ + 1))
+printf '%s\n' "$NEXT" > "$SEQ_FILE"
+printf '%s\n' "$SCRIPT" > "$LOG_DIR/stdin_${{NEXT}}.txt"
+
+FIRST_LINE=$(printf '%s\n' "$SCRIPT" | head -n 1)
+HAS_L2_MEM=0
+case " $FIRST_LINE " in
+  *" 19 "*|*'="19 '*|*' 19"'*|*'="19"'*) HAS_L2_MEM=1 ;;
+esac
+
+# Drop 2 GiB per poll (10 -> 8 -> 6 -> 4 GiB) when L2:mem was requested!
+AVAIL_GIB=$((12 - NEXT * 2))
+if [ "$AVAIL_GIB" -lt 1 ]; then AVAIL_GIB=1; fi
+AVAIL_BYTES=$((AVAIL_GIB * 1073741824))
+
+if [ "$HAS_L2_MEM" = "1" ]; then
+  METRICS='[{{"address":"hw:local:L1:host:local:agg:meta","field":"hostname","value":"slope-node","unit":"text","unavailable":null,"source":{{"provider":"linux","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}}},{{"address":"hw:local:L1:mem:local:agg:meta","field":"effective_total_bytes","value":17179869184,"unit":"bytes","unavailable":null,"source":{{"provider":"procfs","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}}},{{"address":"hw:local:L2:mem:local:agg:val","field":"available_bytes","value":'"$AVAIL_BYTES"',"unit":"bytes","unavailable":null,"source":{{"provider":"procfs","class":"observed","at":"2026-12-24T13:20:00Z","elapsed_ms":1,"sample_count":1,"estimated":false,"partial":false}}}},{{"address":"hw:local:L4:mem:local:agg:oom_slope","field":"oom_slope","value":null,"unit":"gib_per_min","unavailable":"insufficient_samples","source":{{"provider":"sysinfo:local","class":"derived","at":"2026-12-24T13:20:00Z","elapsed_ms":0,"sample_count":1,"estimated":false,"partial":false}}}}]'
+else
+  METRICS='[{{"address":"hw:local:L4:mem:local:agg:oom_slope","field":"oom_slope","value":null,"unit":"gib_per_min","unavailable":"insufficient_samples","source":{{"provider":"sysinfo:local","class":"derived","at":"2026-12-24T13:20:00Z","elapsed_ms":0,"sample_count":1,"estimated":false,"partial":false}}}}]'
+fi
+
+printf '{{"schema":"glassbox.sysinfo/v1","schema_version":1,"kind":"snapshot","at":"2026-12-24T13:20:00Z","ok":true,"health":"ok","warnings":[],"error":null,"hosts":[{{"id":"local","collector":"local","status":"ok","at":"2026-12-24T13:20:00Z","boot_id":"boot-slope-e2e","elapsed_ms":2,"metrics":%s,"error":null}}],"alerts":[]}}\n' "$METRICS"
+exit 0
+"#,
+        log_dir = log_dir.display()
+    );
+    sb.write_executable("bin/ssh", &fake_ssh);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let child = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args([
+            "sysinfo",
+            "--hosts",
+            "slope-node",
+            "--watch",
+            "--select",
+            "hw:*:L4:mem:*:agg:oom_slope",
+            "--format",
+            "jsonl",
+            "--interval",
+            "120ms",
+            "--timeout",
+            "500ms",
+        ])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fleet watch slope-only");
+
+    // Wait until at least 4 polls have completed (bounded to 4s).
+    let wait_dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_dl {
+        if let Ok(s) = fs::read_to_string(log_dir.join("seq"))
+            && s.trim().parse::<u32>().unwrap_or(0) >= 4
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let out = child.wait_with_output().expect("wait fleet watch");
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "expected clean exit 0/2, got {:?}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 1. Confirm remote stdin requested L2:mem (`19`), L1:mem (`9`), L1:host (`6`), and L4:mem:oom_slope (`32`).
+    let stdin_1 = fs::read_to_string(log_dir.join("stdin_1.txt")).expect("stdin_1 logged");
+    let first_line = stdin_1.lines().next().unwrap_or("");
+    assert!(first_line.starts_with("GB_IDS=\""), "got: {first_line}");
+    for req_id in ["6", "9", "19", "32"] {
+        assert!(
+            first_line
+                .trim_start_matches("GB_IDS=\"")
+                .trim_end_matches('"')
+                .split_ascii_whitespace()
+                .any(|id| id == req_id),
+            "remote GB_IDS must include dependency ID {req_id}; got {first_line}"
+        );
+    }
+
+    // 2. Confirm stdout has >= 3 JSONL rounds, non-null positive oom_slope by round 3, and ZERO L2:mem leakage!
+    let stdout = String::from_utf8(out.stdout).expect("utf8");
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("jsonl"))
+        .collect();
+    assert!(
+        lines.len() >= 3,
+        "expected >= 3 JSONL rounds, got {}",
+        lines.len()
+    );
+    for (idx, line) in lines.iter().enumerate() {
+        let metrics = line["hosts"][0]["metrics"].as_array().expect("metrics");
+        assert!(
+            !metrics.is_empty(),
+            "round {idx} must include L4:mem:oom_slope"
+        );
+        for m in metrics {
+            let addr = m["address"].as_str().unwrap_or("");
+            assert_eq!(
+                addr, "hw:adhoc:L4:mem:slope-node:agg:oom_slope",
+                "filtered stdout must contain ONLY L4:mem:oom_slope (never leak L2:mem or L1:mem): {m}"
+            );
+        }
+    }
+    let third_slope = lines[2]["hosts"][0]["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["field"] == "oom_slope")
+        .expect("round 3 oom_slope field");
+    assert!(
+        third_slope["value"].as_f64().is_some_and(|v| v > 0.0),
+        "controller Ring must derive non-null positive oom_slope after 3 ticks: {third_slope}"
+    );
+
+    // 3. Also verify narrow `--select 'hw:*:L1:host:*:agg:meta'` + hidden slope rule requests
+    //    `L2:mem` (`19`), fires the slope alert after 3 ticks, and NEVER leaks `L2:mem` or `L4:mem`!
+    let _ = fs::remove_file(log_dir.join("seq"));
+    let _ = fs::remove_file(log_dir.join("stdin_1.txt"));
+    let rules_path = sb.path().join("slope_rules.json");
+    fs::write(
+        &rules_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "rules": [
+                {
+                    "id": "hidden-oom-slope",
+                    "name": "Hidden OOM slope",
+                    "select": "hw:adhoc:L4:mem:slope-node:agg:oom_slope",
+                    "field": "oom_slope",
+                    "kind": "slope",
+                    "op": "ge",
+                    "value": 0.5,
+                    "unit": "GiB/min",
+                    "immediate": true
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rules_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let child2 = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+        .args([
+            "sysinfo",
+            "--hosts",
+            "slope-node",
+            "--watch",
+            "--select",
+            "hw:*:L1:host:*:agg:meta",
+            "--rules",
+            rules_path.to_str().unwrap(),
+            "--format",
+            "jsonl",
+            "--interval",
+            "120ms",
+            "--timeout",
+            "500ms",
+        ])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fleet watch hidden slope rule");
+
+    let wait_dl2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_dl2 {
+        if let Ok(s) = fs::read_to_string(log_dir.join("seq"))
+            && s.trim().parse::<u32>().unwrap_or(0) >= 4
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    unsafe {
+        libc::kill(child2.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let out2 = child2.wait_with_output().expect("wait hidden slope rule");
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "hidden slope rule must fire and degrade watch exit to 2; stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stdin_rule = fs::read_to_string(log_dir.join("stdin_1.txt")).expect("stdin_1 rule");
+    let first_rule_line = stdin_rule.lines().next().unwrap_or("");
+    for req_id in ["6", "9", "19", "32"] {
+        assert!(
+            first_rule_line
+                .trim_start_matches("GB_IDS=\"")
+                .trim_end_matches('"')
+                .split_ascii_whitespace()
+                .any(|id| id == req_id),
+            "hidden slope rule GB_IDS must include dependency ID {req_id}; got {first_rule_line}"
+        );
+    }
+    let lines2: Vec<Value> = String::from_utf8(out2.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("jsonl"))
+        .collect();
+    assert!(lines2.len() >= 3);
+    assert!(
+        lines2[2]["alerts"]
+            .as_array()
+            .expect("alerts")
+            .iter()
+            .any(|a| a["rule_id"] == "hidden-oom-slope" && a["state"] == "firing"),
+        "hidden slope rule must fire by round 3: {}",
+        lines2[2]
+    );
+    for m in lines2[2]["hosts"][0]["metrics"]
+        .as_array()
+        .expect("metrics")
+    {
+        let addr = m["address"].as_str().unwrap_or("");
+        assert_eq!(
+            addr, "hw:adhoc:L1:host:slope-node:agg:meta",
+            "hidden L2:mem / L4:mem metrics must NOT leak into stdout: {m}"
+        );
+    }
+}
+
+/// Helper creating a Unix pipe whose kernel buffer is completely filled (so the very next blocking
+/// write would stall without `poll` + cancellation). Returns `(read_fd_guard, write_fd)`.
+#[cfg(unix)]
+fn make_full_unix_pipe() -> (std::fs::File, std::fs::File) {
+    use std::os::unix::io::FromRawFd;
+
+    let mut fds = [0 as libc::c_int; 2];
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(rc, 0, "pipe() failed");
+
+    // Temporarily set write end non-blocking and fill until EAGAIN.
+    let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let chunk = [b'X'; 4096];
+    loop {
+        let n = unsafe { libc::write(fds[1], chunk.as_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+    // Restore blocking mode on write end so child inherits a normal full blocking pipe.
+    assert_eq!(unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags) }, 0);
+
+    let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    (read_end, write_end)
+}
+
+/// Regression tests for `final-fleet-watch-output-blocks-cancellation`: verifies `SIGTERM` exits
+/// cleanly within `< 2s` on BOTH (a) a full unread stdout pipe during empty-selection watch AND
+/// (b) a full combined stdout+stderr pipe during active fleet watch with backpressure warnings!
+#[cfg(unix)]
+#[test]
+fn final_fleet_watch_sigterm_exits_promptly_on_full_stdout_and_combined_pipes() {
+    let sb = SandboxDir::new("fleet-full-pipe");
+    let home = sb.path().join("home");
+    let bin_dir = sb.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let fake_ssh = r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-MN" ] || [ "$arg" = "exit" ]; then exit 0; fi
+done
+cat >/dev/null
+printf '%s\n' \
+  'GB_POSIX_V1' \
+  'K host.os Linux' \
+  'K host.arch x86_64' \
+  'K host.hostname fast-node' \
+  'K mem.total_kib 16777216' \
+  'K mem.avail_kib 8388608' \
+  'GB_POSIX_END'
+exit 0
+"#;
+    sb.write_executable("bin/ssh", fake_ssh);
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+
+    // Case (a): Empty selection with a 100% full unread stdout pipe.
+    {
+        let (_read_guard, write_stdout) = make_full_unix_pipe();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+            .args([
+                "sysinfo",
+                "--hosts",
+                "fast-node",
+                "--select",
+                "hw:other-fleet:L1:host:other-host:agg:meta",
+                "--watch",
+                "--format",
+                "jsonl",
+            ])
+            .env("HOME", &home)
+            .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(write_stdout))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn empty-selection full stdout pipe");
+
+        std::thread::sleep(Duration::from_millis(150));
+        let term_at = Instant::now();
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = child.wait().expect("wait empty-selection child");
+        assert!(
+            term_at.elapsed() < Duration::from_secs(2),
+            "empty-selection fleet watch stayed blocked after SIGTERM for {:?}",
+            term_at.elapsed()
+        );
+        assert_eq!(status.code(), Some(0));
+    }
+
+    // Case (b): Active fleet watch with stdout AND stderr merged into ONE 100% full pipe.
+    {
+        let (_read_guard, write_combined) = make_full_unix_pipe();
+        let write_stderr = write_combined.try_clone().expect("dup combined pipe fd");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_glassbox"))
+            .args([
+                "sysinfo",
+                "--hosts",
+                "fast-node",
+                "--watch",
+                "--format",
+                "jsonl",
+                "--interval",
+                "50ms",
+                "--timeout",
+                "500ms",
+            ])
+            .env("HOME", &home)
+            .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(write_combined))
+            .stderr(Stdio::from(write_stderr))
+            .spawn()
+            .expect("spawn combined stdout+stderr full pipe");
+
+        // Let multiple ticks execute so the producer hits backpressure and attempts stderr warning.
+        std::thread::sleep(Duration::from_millis(300));
+        let term_at = Instant::now();
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = child.wait().expect("wait combined-pipe child");
+        assert!(
+            term_at.elapsed() < Duration::from_secs(2),
+            "fleet watch with full combined stdout+stderr pipe stayed blocked after SIGTERM for {:?}",
+            term_at.elapsed()
+        );
+        assert!(
+            matches!(status.code(), Some(0 | 2)),
+            "expected clean exit 0/2 on SIGTERM, got {:?}",
+            status.code()
+        );
+    }
+}

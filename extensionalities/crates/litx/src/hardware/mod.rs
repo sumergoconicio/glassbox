@@ -1445,27 +1445,72 @@ mod tests {
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].mount_point, "/");
 
-        // Sysfs transport check catches a local-looking `/dev/sda1` backed by an iSCSI driver/subsystem.
+        // Realistic Open-iSCSI LUN exposed as generic `/dev/sda1` under `host4/session2` with
+        // NO synthetic `TRANSPORT=iscsi` uevent marker MUST be rejected before open/fstatvfs.
         let tmp_sys = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tests/hardware-remote-blk")
             .join(format!("{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_sys);
-        let iscsi_dev = tmp_sys.join("devices/platform/host3/session1/target3:0:0/block/sda");
-        std::fs::create_dir_all(iscsi_dev.join("device")).expect("create iscsi sysfs dir");
+        let iscsi_part =
+            tmp_sys.join("devices/platform/host4/session2/target4:0:0/4:0:0:0/block/sda/sda1");
+        let iscsi_disk = iscsi_part.parent().expect("sda parent");
+        std::fs::create_dir_all(&iscsi_part).expect("create iscsi partition dir");
+        std::fs::create_dir_all(iscsi_disk.join("device")).expect("create iscsi disk device dir");
+        std::fs::write(iscsi_part.join("partition"), "1\n").expect("write partition");
+        // Strictly generic SCSI uevent — zero `TRANSPORT=iscsi` marker!
         std::fs::write(
-            iscsi_dev.join("device/uevent"),
-            "DRIVER=sd\nSUBSYSTEM=scsi\nTRANSPORT=iscsi\n",
+            iscsi_disk.join("device/uevent"),
+            "DRIVER=sd\nSUBSYSTEM=scsi\nDEVTYPE=scsi_device\n",
         )
-        .expect("write iscsi uevent");
+        .expect("write generic scsi uevent");
         let dev_block_dir = tmp_sys.join("dev/block");
         std::fs::create_dir_all(&dev_block_dir).expect("create dev/block");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&iscsi_dev, dev_block_dir.join("8:0")).expect("symlink 8:0");
+            std::os::unix::fs::symlink(&iscsi_part, dev_block_dir.join("8:1"))
+                .expect("symlink 8:1");
         }
         assert!(
-            is_remote_sysfs_block_device_at(&tmp_sys, "/dev/sda", "8:0"),
-            "sysfs iSCSI backing must be rejected before open/fstatvfs"
+            is_remote_sysfs_block_device_at(&tmp_sys, "/dev/sda1", "8:1"),
+            "Open-iSCSI generic SCSI leaf beneath host4/session2 must be rejected before open/fstatvfs"
+        );
+
+        // Also verify `<sys_root>/class/iscsi_host/host5` catches an iSCSI host without a `sessionN` path segment.
+        let iscsi_host_part = tmp_sys
+            .join("devices/pci0000:00/0000:00:1c.0/host5/target5:0:0/5:0:0:0/block/sdb/sdb1");
+        std::fs::create_dir_all(&iscsi_host_part).expect("create iscsi_host part");
+        std::fs::create_dir_all(tmp_sys.join("class/iscsi_host/host5"))
+            .expect("create class/iscsi_host/host5");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&iscsi_host_part, dev_block_dir.join("8:17"))
+                .expect("symlink 8:17");
+        }
+        assert!(
+            is_remote_sysfs_block_device_at(&tmp_sys, "/dev/sdb1", "8:17"),
+            "SCSI device under /sys/class/iscsi_host/host5 must be rejected as remote"
+        );
+
+        // Local SATA/SCSI control `/dev/sda1` under `pci0000:00/0000:00:1f.2/ata1/host0/...` MUST be accepted.
+        let local_scsi_part = tmp_sys
+            .join("devices/pci0000:00/0000:00:1f.2/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1");
+        let local_scsi_disk = local_scsi_part.parent().expect("local sda parent");
+        std::fs::create_dir_all(&local_scsi_part).expect("create local scsi part");
+        std::fs::create_dir_all(local_scsi_disk.join("device")).expect("create local scsi dev");
+        std::fs::write(local_scsi_part.join("partition"), "1\n").expect("write local partition");
+        std::fs::write(
+            local_scsi_disk.join("device/uevent"),
+            "DRIVER=sd\nSUBSYSTEM=scsi\nDEVTYPE=scsi_device\n",
+        )
+        .expect("write local scsi uevent");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&local_scsi_part, dev_block_dir.join("8:33"))
+                .expect("symlink 8:33");
+        }
+        assert!(
+            !is_remote_sysfs_block_device_at(&tmp_sys, "/dev/sdc1", "8:33"),
+            "local PCI/ATA SCSI partition under host0 must be accepted as local"
         );
 
         let local_dev = tmp_sys.join("devices/pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1");
@@ -1522,6 +1567,7 @@ mod tests {
             driver: Reading::available("amdgpu".to_string(), prov.clone()),
             runtime_status: Reading::available("active".to_string(), prov.clone()),
             sleeping: false,
+            pci_sleeping: false,
             vram_total_bytes: Reading::available(512 * MIB, prov.clone()),
             vram_used_bytes: Reading::available(64 * MIB, prov.clone()),
             vram_free_bytes: Reading::available(448 * MIB, prov.clone()),
@@ -1601,5 +1647,143 @@ mod tests {
         let mut ui16_bytes = [0u8; 32];
         ui16_bytes[..2].copy_from_slice(&2u16.to_be_bytes());
         assert_eq!(decode_smc_value(*b"ui16", 2, &ui16_bytes), Some(2.0));
+    }
+
+    /// Regression test for `final-macos-native-vitals-unwired`: verifies `apply_macos_ioreport_delta`
+    /// feeds paired IOReport channels through `parse_macos_ioreport_delta` and frequency residency
+    /// parsers into `Facts` (`power_meters`, `gpus[0].power_w`, `gpus[0].utilization_pct`, `cpu.busy_pct`).
+    #[test]
+    fn final_macos_ioreport_apply_delta_populates_power_and_residency() {
+        use crate::hardware::macos::{
+            MacosIoReportChannel, MacosMetalInput, MacosSmcInput, MacosSysctlInput,
+            apply_macos_ioreport_delta, build_macos_facts_from_inputs,
+        };
+
+        let sysctl = MacosSysctlInput {
+            hostname: Some("m4-studio".to_string()),
+            os_release: Some("24.2.0".to_string()),
+            os_product_version: Some("15.2".to_string()),
+            arch: "aarch64".to_string(),
+            cpu_brand: Some("Apple M4 Max".to_string()),
+            physical_cpu: Some(16),
+            logical_cpu: Some(16),
+            memsize_bytes: Some(128 * GIB),
+            available_ram_bytes: Some(96 * GIB),
+            boot_time_unix_secs: Some(1_700_000_000),
+            now_unix_secs: 1_700_003_600,
+            ..MacosSysctlInput::default()
+        };
+        let metal = MacosMetalInput {
+            device_name: Some("Apple M4 Max".to_string()),
+            registry_id: Some(0x1000_0042),
+            has_unified_memory: true,
+            recommended_max_working_set_bytes: Some(96 * GIB),
+            current_allocated_bytes: Some(4 * GIB),
+        };
+        let smc = MacosSmcInput {
+            cpu_temp_c: Some(48.0),
+            gpu_temp_c: Some(45.0),
+            fans_rpm: vec![("Fan 0".to_string(), 1100.0)],
+            system_power_w: Some(28.5),
+        };
+        let at_ms = 1_700_003_600_000;
+        let mut facts = build_macos_facts_from_inputs(
+            &sysctl,
+            Some(&metal),
+            Some(&smc),
+            &[],
+            Vec::new(),
+            Vec::new(),
+            at_ms,
+        );
+
+        let prev = vec![
+            MacosIoReportChannel {
+                name: "CPU Energy".to_string(),
+                unit: "uJ".to_string(),
+                energy_value: 1_000_000,
+                residency_bins: Vec::new(),
+            },
+            MacosIoReportChannel {
+                name: "GPU Energy".to_string(),
+                unit: "mJ".to_string(),
+                energy_value: 5_000,
+                residency_bins: Vec::new(),
+            },
+            MacosIoReportChannel {
+                name: "CPU Stats".to_string(),
+                unit: "ticks".to_string(),
+                energy_value: 0,
+                residency_bins: vec![1_000, 500, 500],
+            },
+            MacosIoReportChannel {
+                name: "GPU Stats".to_string(),
+                unit: "ticks".to_string(),
+                energy_value: 0,
+                residency_bins: vec![2_000, 1_000],
+            },
+        ];
+        let now = vec![
+            MacosIoReportChannel {
+                name: "CPU Energy".to_string(),
+                unit: "uJ".to_string(),
+                energy_value: 5_000_000, // +4 J / 0.5 s = 8.0 W
+                residency_bins: Vec::new(),
+            },
+            MacosIoReportChannel {
+                name: "GPU Energy".to_string(),
+                unit: "mJ".to_string(),
+                energy_value: 11_000, // +6 J / 0.5 s = 12.0 W
+                residency_bins: Vec::new(),
+            },
+            MacosIoReportChannel {
+                name: "CPU Stats".to_string(),
+                unit: "ticks".to_string(),
+                energy_value: 0,
+                residency_bins: vec![1_500, 1_000, 1_500], // delta: idle=500, active=1500 -> 75%
+            },
+            MacosIoReportChannel {
+                name: "GPU Stats".to_string(),
+                unit: "ticks".to_string(),
+                energy_value: 0,
+                residency_bins: vec![2_200, 1_800], // delta: idle=200, active=800 -> 80%
+            },
+        ];
+
+        apply_macos_ioreport_delta(&mut facts, &prev, &now, Duration::from_millis(500), at_ms);
+
+        let cpu_pwr = facts
+            .power_meters
+            .iter()
+            .find(|m| m.entity_id == "power:ioreport:cpu")
+            .expect("cpu ioreport meter");
+        assert!(
+            cpu_pwr.nested,
+            "CPU component meter must be nested when whole-system SMC meter is present"
+        );
+        assert!((*cpu_pwr.watts.value().expect("cpu watts") - 8.0).abs() < 1e-6);
+
+        let gpu_pwr = facts
+            .power_meters
+            .iter()
+            .find(|m| m.entity_id == "power:ioreport:gpu")
+            .expect("gpu ioreport meter");
+        assert!(gpu_pwr.nested);
+        assert!((*gpu_pwr.watts.value().expect("gpu watts") - 12.0).abs() < 1e-6);
+        assert!((*facts.gpus[0].power_w.value().expect("gpu.power_w") - 12.0).abs() < 1e-6);
+        assert!(
+            (*facts.cpu.busy_pct.value().expect("cpu.busy_pct") - 75.0).abs() < 1e-6,
+            "expected 75% CPU residency busy_pct"
+        );
+        assert!(
+            (*facts.gpus[0]
+                .utilization_pct
+                .value()
+                .expect("gpu.utilization_pct")
+                - 80.0)
+                .abs()
+                < 1e-6,
+            "expected 80% GPU residency utilization_pct"
+        );
     }
 }

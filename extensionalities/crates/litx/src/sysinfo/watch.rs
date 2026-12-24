@@ -229,25 +229,57 @@ impl Ring {
 
     /// Computes the L4 OLS memory depletion slope (`oom_slope`, GiB/min, positive for depletion) for `host_idx`.
     ///
-    /// Accepts `&self`, `host_idx`, nominal `interval`, `at_unix_ms`, and `provider`.
+    /// Requires the latest retained point for `host_idx` to carry a fresh valid `available_bytes`
+    /// reading matching `current_mono_ms` and `current_boot_hash`. If the current round had
+    /// unavailable memory or crossed a boot change without fresh memory, returns
+    /// `Unavailable(Reason::InsufficientSamples)` instead of replaying an earlier run.
+    /// Accepts `&self`, `host_idx`, `current_mono_ms`, `current_boot_hash`, nominal `interval`, `at_unix_ms`, and `provider`.
     /// Returns [`OomSlopeFact`]. Performs no I/O.
     pub fn oom_slope_for_host(
         &self,
         host_idx: u16,
+        current_mono_ms: u64,
+        current_boot_hash: u64,
         interval: Duration,
         at_unix_ms: u64,
         provider: &str,
     ) -> OomSlopeFact {
         let pts = self.host_points(host_idx);
+        let Some(latest) = pts.last() else {
+            return OomSlopeFact {
+                slope_gib_per_min: Reading::unavailable(
+                    Reason::InsufficientSamples,
+                    Provenance::derived(provider, at_unix_ms),
+                ),
+                sample_count: 0,
+                span_secs: 0.0,
+                provider: provider.to_string(),
+            };
+        };
+        if !latest.has_available_bytes
+            || latest.monotonic_ms != current_mono_ms
+            || latest.boot_hash != current_boot_hash
+        {
+            return OomSlopeFact {
+                slope_gib_per_min: Reading::unavailable(
+                    Reason::InsufficientSamples,
+                    Provenance::derived(provider, at_unix_ms),
+                ),
+                sample_count: 0,
+                span_secs: 0.0,
+                provider: provider.to_string(),
+            };
+        }
         compute_oom_slope(&pts, interval, at_unix_ms, provider)
     }
 }
 
 /// Computes `L4 oom_slope` = negative OLS slope of effective available GiB over actual elapsed minutes.
 ///
-/// Requires at least 3 contiguous same-boot points with adjacent spacing `0 < dt <= 2 * interval`.
-/// Any boot change or gap exceeding `2 * interval` resets continuity so only the trailing
-/// contiguous run is fit. Positive values indicate depletion (`3 -> 2 -> 1 GiB` over `2 min` = `+1.0 GiB/min`).
+/// Requires the latest point to carry valid `available_bytes` and at least 3 contiguous same-boot
+/// points with adjacent spacing `0 < dt <= 2 * interval`. Any unavailable memory observation,
+/// boot change, or gap exceeding `2 * interval` resets continuity so stale runs are never replayed.
+/// Positive values indicate depletion (`3 -> 2 -> 1 GiB` over `2 min` = `+1.0 GiB/min`).
 /// Accepts chronological `points: &[Point]`, nominal `interval: Duration`, `at_unix_ms: u64`, and `provider: &str`.
 /// Returns [`OomSlopeFact`]. Performs no I/O and cannot panic.
 pub fn compute_oom_slope(
@@ -261,9 +293,8 @@ pub fn compute_oom_slope(
         .unwrap_or(u64::MAX)
         .saturating_mul(2);
 
-    // Filter to valid available-memory observations.
-    let valid: Vec<&Point> = points.iter().filter(|p| p.has_available_bytes).collect();
-    let Some(last) = valid.last().copied() else {
+    // Require the latest pushed observation itself to have valid available memory.
+    let Some(last) = points.last() else {
         return OomSlopeFact {
             slope_gib_per_min: Reading::unavailable(Reason::InsufficientSamples, base_prov),
             sample_count: 0,
@@ -271,12 +302,23 @@ pub fn compute_oom_slope(
             provider: provider.to_string(),
         };
     };
+    if !last.has_available_bytes {
+        return OomSlopeFact {
+            slope_gib_per_min: Reading::unavailable(Reason::InsufficientSamples, base_prov),
+            sample_count: 0,
+            span_secs: 0.0,
+            provider: provider.to_string(),
+        };
+    }
 
-    // Walk backwards from newest point to isolate the trailing contiguous same-boot run.
-    let mut start_idx = valid.len() - 1;
+    // Walk backwards from newest point to isolate the trailing contiguous same-boot valid run.
+    let mut start_idx = points.len() - 1;
     while start_idx > 0 {
-        let prev = valid[start_idx - 1];
-        let curr = valid[start_idx];
+        let prev = &points[start_idx - 1];
+        let curr = &points[start_idx];
+        if !prev.has_available_bytes {
+            break;
+        }
         if prev.boot_hash != last.boot_hash {
             break;
         }
@@ -290,7 +332,7 @@ pub fn compute_oom_slope(
         start_idx -= 1;
     }
 
-    let run = &valid[start_idx..];
+    let run = &points[start_idx..];
     let n = run.len();
     let span_ms = run
         .last()
@@ -859,6 +901,87 @@ where
     }
 }
 
+/// Writes a diagnostic message line to `stderr` without blocking cancellation or stalling a
+/// producer thread when `stderr` is merged into a full stalled `stdout` pipe.
+///
+/// On Unix, polls `STDERR_FILENO` for `POLLOUT` in 25 ms cancellable slices (bounded to 1 slice
+/// for best-effort warnings so backpressure never stalls watch cadence, or until cancellation on
+/// fatal errors) and writes directly via bounded `libc::write` chunks, dropping cleanly on cancel
+/// or full-pipe timeout. On non-Unix targets, falls back to `eprintln!`.
+pub(crate) fn write_cancellable_stderr(msg: &str, cancel: &AtomicBool, best_effort: bool) {
+    #[cfg(unix)]
+    {
+        let mut line = Vec::with_capacity(msg.len() + 1);
+        line.extend_from_slice(msg.as_bytes());
+        line.push(b'\n');
+
+        let mut offset = 0usize;
+        let max_wait_slices: u32 = if best_effort { 1 } else { 8 };
+        while offset < line.len() {
+            if is_cancelled(cancel, false) {
+                return;
+            }
+            let mut pfd = libc::pollfd {
+                fd: libc::STDERR_FILENO,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let mut ready = false;
+            for _ in 0..max_wait_slices {
+                if is_cancelled(cancel, false) {
+                    return;
+                }
+                pfd.revents = 0;
+                // SAFETY: bounded 25ms poll on STDERR_FILENO.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+                if is_cancelled(cancel, false) {
+                    return;
+                }
+                if rc > 0 {
+                    ready = (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0;
+                    break;
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return;
+                    }
+                }
+            }
+            if !ready {
+                // Pipe is full or broken; drop diagnostic cleanly rather than blocking producer teardown.
+                return;
+            }
+            let end = (offset + WATCH_WRITE_CHUNK_BYTES).min(line.len());
+            let slice = &line[offset..end];
+            // SAFETY: `slice` is a valid buffer of `slice.len()` bytes; STDERR_FILENO was just POLLOUT-ready.
+            let written =
+                unsafe { libc::write(libc::STDERR_FILENO, slice.as_ptr().cast(), slice.len()) };
+            if written > 0 {
+                offset += written as usize;
+            } else if written == 0 {
+                return;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    if is_cancelled(cancel, false) {
+                        return;
+                    }
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !is_cancelled(cancel, false) {
+            let _ = best_effort;
+            eprintln!("{msg}");
+        }
+    }
+}
+
 /// Executes the live `--watch` loop for `glassbox sysinfo`, handling `q`, `SIGINT`, and `SIGTERM`.
 ///
 /// Schedules absolute ticks, skips missed periods without catch-up, maintains a fixed-arena [`Ring`]
@@ -900,9 +1023,146 @@ pub fn run_watch_with_record(
     )
 }
 
+/// Collects Linux hwmon chips from `hwmon_root` strictly via out-of-process supervised helpers
+/// (`HelperSupervisor::run_helper` with `setpgid(0, 0)`, `<= 2s` deadline, `SIGKILL` + `waitpid`
+/// reap, and `2s..120s` SMU exponential backoff) while emitting zero-I/O [`Reason::GpuSleeping`]
+/// placeholders for chips backed by `sleeping_pci_slots` without ever falling back to synchronous
+/// sensor reads.
+#[cfg(target_os = "linux")]
+pub(crate) fn collect_supervised_hwmon_from_root(
+    reader: &dyn crate::hardware::linux::gpu::SysfsReader,
+    hwmon_root: &std::path::Path,
+    sleeping_pci_slots: &std::collections::BTreeSet<String>,
+    families: &crate::hardware::FamilyMask,
+    at_unix_ms: u64,
+    deadline: Instant,
+    supervisor: &mut HelperSupervisor,
+) -> (
+    crate::hardware::linux::sensors::LinuxSensorCollection,
+    Vec<(String, String)>,
+) {
+    use crate::hardware::facts::{FanSensorFact, PowerMeterFact, TempSensorFact};
+    use crate::hardware::linux::sensors::{
+        HWMON_CHIP_HELPER_SCRIPT, LinuxSensorCollection, is_hwmon_backing_device_sleeping,
+        make_sleeping_hwmon_facts, parse_hwmon_helper_output,
+    };
+
+    let mut out = LinuxSensorCollection::default();
+    let mut warnings = Vec::new();
+    let (chips, trunc) = reader.read_dir_names(hwmon_root);
+    if trunc {
+        out.truncated_families.push("hwmon".to_string());
+    }
+
+    let prov = Provenance::observed("sysfs:hwmon:supervised", at_unix_ms);
+    let want_t = if families.temp { "1" } else { "0" };
+    let want_f = if families.fan { "1" } else { "0" };
+    let want_p = if families.power { "1" } else { "0" };
+
+    for chip_dir_name in chips {
+        if Instant::now() >= deadline {
+            break;
+        }
+        // Reject any malformed path component before passing to out-of-process helper.
+        if chip_dir_name.is_empty()
+            || chip_dir_name.contains('/')
+            || chip_dir_name == "."
+            || chip_dir_name == ".."
+        {
+            continue;
+        }
+        let chip_path = hwmon_root.join(&chip_dir_name);
+        // ANTI-WAKE GATE: if sleeping, emit zero-I/O placeholders directly (NEVER fall back to
+        // synchronous hwmon collection that could race with a runtime power transition!).
+        if is_hwmon_backing_device_sleeping(reader, &chip_path, sleeping_pci_slots) {
+            let sleeping_col = make_sleeping_hwmon_facts(&chip_dir_name, families, at_unix_ms);
+            out.temps.extend(sleeping_col.temps);
+            out.fans.extend(sleeping_col.fans);
+            out.power_meters.extend(sleeping_col.power_meters);
+            continue;
+        }
+
+        let Some(chip_path_str) = chip_path.to_str() else {
+            continue;
+        };
+        let device_key = format!("hwmon:{chip_dir_name}");
+        let args = [
+            "-c",
+            HWMON_CHIP_HELPER_SCRIPT,
+            "gb-hwmon",
+            chip_path_str,
+            want_t,
+            want_f,
+            want_p,
+        ];
+        match supervisor.run_helper(&device_key, "/bin/sh", &args, deadline, true) {
+            Ok(stdout) => {
+                let chip_col =
+                    parse_hwmon_helper_output(&chip_dir_name, &stdout, families, at_unix_ms);
+                out.temps.extend(chip_col.temps);
+                out.fans.extend(chip_col.fans);
+                out.power_meters.extend(chip_col.power_meters);
+            }
+            Err(err) => {
+                let (warn_code, warn_msg) = match err {
+                    HelperError::BackedOff => (
+                        "smu_backoff_active",
+                        format!(
+                            "Skipped hwmon/SMU device '{chip_dir_name}' during active exponential backoff."
+                        ),
+                    ),
+                    HelperError::TimedOut => (
+                        "sensor_timeout",
+                        format!(
+                            "Supervised hwmon/SMU child for '{chip_dir_name}' timed out, was reaped, and entered backoff."
+                        ),
+                    ),
+                    _ => (
+                        "sensor_timeout",
+                        format!(
+                            "Supervised hwmon/SMU child for '{chip_dir_name}' could not complete."
+                        ),
+                    ),
+                };
+                warnings.push((warn_code.to_string(), warn_msg));
+                if families.temp {
+                    out.temps.push(TempSensorFact {
+                        entity_id: format!("temp:{chip_dir_name}"),
+                        label: chip_dir_name.clone(),
+                        chip: chip_dir_name.clone(),
+                        temp_c: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                    });
+                }
+                if families.fan {
+                    out.fans.push(FanSensorFact {
+                        entity_id: format!("fan:{chip_dir_name}"),
+                        label: chip_dir_name.clone(),
+                        chip: chip_dir_name.clone(),
+                        rpm: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                    });
+                }
+                if families.power {
+                    out.power_meters.push(PowerMeterFact {
+                        entity_id: format!("power:{chip_dir_name}"),
+                        label: chip_dir_name.clone(),
+                        scope: "device".to_string(),
+                        nested: true,
+                        watts: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                        energy_uj: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
+                        max_energy_range_uj: None,
+                    });
+                }
+            }
+        }
+    }
+
+    (out, warnings)
+}
+
 /// Collects one local `--watch` hardware snapshot while supervising Linux hwmon/SMU sensor chips
-/// through [`HelperSupervisor`] (`<= 2s` per device, exponential `2s..120s` backoff on stalled or
-/// timed-out SMU/hwmon chips) so a wedged sensor device cannot stall watch ticks or shutdown.
+/// through out-of-process [`HelperSupervisor::run_helper`] (`<= 2s` per device, `SIGKILL` +
+/// `waitpid` reap, exponential `2s..120s` backoff on stalled or timed-out SMU/hwmon chips) so a
+/// wedged kernel driver cannot stall watch ticks or keep the process alive on shutdown.
 fn collect_watch_supervised(
     req: &crate::hardware::Request,
     deadline: Instant,
@@ -910,12 +1170,8 @@ fn collect_watch_supervised(
 ) -> Facts {
     #[cfg(target_os = "linux")]
     {
-        use crate::hardware::facts::{FanSensorFact, PowerMeterFact, TempSensorFact};
-        use crate::hardware::linux::gpu::{RealSysfsReader, SysfsReader};
-        use crate::hardware::linux::sensors::{
-            LinuxSensorCollection, collect_linux_hwmon_chip_with_reader, collect_powercap_meters,
-            is_hwmon_backing_device_sleeping,
-        };
+        use crate::hardware::linux::gpu::RealSysfsReader;
+        use crate::hardware::linux::sensors::{LinuxSensorCollection, collect_powercap_meters};
         use std::collections::BTreeSet;
         use std::path::Path;
 
@@ -935,9 +1191,12 @@ fn collect_watch_supervised(
             return facts;
         }
 
+        // Build per-device sleeping slots STRICTLY from `gpu.pci_sleeping` so global NVML
+        // suppression caused by one sleeping NVIDIA peer never suppresses an awake NVIDIA peer's
+        // readable hwmon temperature, fan, or power attributes.
         let mut sleeping_pci_slots = BTreeSet::new();
         for gpu in &facts.gpus {
-            if (gpu.sleeping || gpu.temp_c.reason() == Some(Reason::GpuSleeping))
+            if gpu.pci_sleeping
                 && let Some(slot) = &gpu.pci_slot
             {
                 sleeping_pci_slots.insert(slot.clone());
@@ -946,104 +1205,22 @@ fn collect_watch_supervised(
 
         let reader = RealSysfsReader;
         let at_unix_ms = facts.collected_at_unix_ms;
-        let (chips, trunc) = reader.read_dir_names(Path::new("/sys/class/hwmon"));
-        if trunc {
-            facts.truncated_families.push("hwmon".to_string());
-        }
-
-        let prov = Provenance::observed("sysfs:hwmon:supervised", at_unix_ms);
-        for chip_dir_name in chips {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let chip_path = Path::new("/sys/class/hwmon").join(&chip_dir_name);
-            if is_hwmon_backing_device_sleeping(&reader, &chip_path, &sleeping_pci_slots) {
-                let sleeping_col = collect_linux_hwmon_chip_with_reader(
-                    &reader,
-                    &chip_dir_name,
-                    &sleeping_pci_slots,
-                    &req.families,
-                    at_unix_ms,
-                    deadline,
-                );
-                facts.temps.extend(sleeping_col.temps);
-                facts.fans.extend(sleeping_col.fans);
-                facts.power_meters.extend(sleeping_col.power_meters);
-                continue;
-            }
-
-            let device_key = format!("hwmon:{chip_dir_name}");
-            let chip_owned = chip_dir_name.clone();
-            let sleeping_owned = sleeping_pci_slots.clone();
-            let families_copy = req.families;
-            match supervisor.run_supervised_read(&device_key, deadline, true, move || {
-                let local_reader = RealSysfsReader;
-                collect_linux_hwmon_chip_with_reader(
-                    &local_reader,
-                    &chip_owned,
-                    &sleeping_owned,
-                    &families_copy,
-                    at_unix_ms,
-                    deadline,
-                )
-            }) {
-                Ok(chip_col) => {
-                    facts.temps.extend(chip_col.temps);
-                    facts.fans.extend(chip_col.fans);
-                    facts.power_meters.extend(chip_col.power_meters);
-                }
-                Err(err) => {
-                    let (warn_code, warn_msg) = match err {
-                        HelperError::BackedOff => (
-                            "smu_backoff_active",
-                            format!(
-                                "Skipped hwmon/SMU device '{chip_dir_name}' during active exponential backoff."
-                            ),
-                        ),
-                        HelperError::TimedOut => (
-                            "sensor_timeout",
-                            format!(
-                                "Supervised hwmon/SMU read for '{chip_dir_name}' timed out and entered backoff."
-                            ),
-                        ),
-                        _ => (
-                            "sensor_timeout",
-                            format!(
-                                "Supervised hwmon/SMU read for '{chip_dir_name}' was skipped due to lease saturation."
-                            ),
-                        ),
-                    };
-                    facts.warnings.push((warn_code.to_string(), warn_msg));
-                    if req.families.temp {
-                        facts.temps.push(TempSensorFact {
-                            entity_id: format!("temp:{chip_dir_name}"),
-                            label: chip_dir_name.clone(),
-                            chip: chip_dir_name.clone(),
-                            temp_c: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
-                        });
-                    }
-                    if req.families.fan {
-                        facts.fans.push(FanSensorFact {
-                            entity_id: format!("fan:{chip_dir_name}"),
-                            label: chip_dir_name.clone(),
-                            chip: chip_dir_name.clone(),
-                            rpm: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
-                        });
-                    }
-                    if req.families.power {
-                        facts.power_meters.push(PowerMeterFact {
-                            entity_id: format!("power:{chip_dir_name}"),
-                            label: chip_dir_name.clone(),
-                            scope: "device".to_string(),
-                            nested: true,
-                            watts: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
-                            energy_uj: Reading::unavailable(Reason::SensorTimeout, prov.clone()),
-                            max_energy_range_uj: None,
-                        });
-                    }
-                }
-            }
-        }
+        let (hwmon_col, hwmon_warnings) = collect_supervised_hwmon_from_root(
+            &reader,
+            Path::new("/sys/class/hwmon"),
+            &sleeping_pci_slots,
+            &req.families,
+            at_unix_ms,
+            deadline,
+            supervisor,
+        );
+        facts.temps.extend(hwmon_col.temps);
+        facts.fans.extend(hwmon_col.fans);
+        facts.power_meters.extend(hwmon_col.power_meters);
+        facts
+            .truncated_families
+            .extend(hwmon_col.truncated_families);
+        facts.warnings.extend(hwmon_warnings);
 
         if req.families.power && Instant::now() < deadline {
             let mut pc_out = LinuxSensorCollection::default();
@@ -1223,6 +1400,11 @@ where
             let start = Instant::now();
             let mut next_tick = start;
             let mut prev_sample: Option<(Instant, Facts)> = None;
+            #[cfg(target_os = "macos")]
+            let ioreport_session = crate::hardware::macos::MacosIoReportSession::open();
+            #[cfg(target_os = "macos")]
+            let mut prev_ioreport: Option<(Instant, crate::hardware::macos::MacosIoReportSample)> =
+                None;
             let mut round_idx: u64 = 0;
             let mut last_status: i32 = 0;
             let mut pending_backpressure_notice = false;
@@ -1269,11 +1451,26 @@ where
                     None => raw_facts.clone(),
                 };
 
+                // On macOS, apply paired native IOReport delta across consecutive watch ticks.
+                #[cfg(target_os = "macos")]
+                if let Some(sess) = ioreport_session.as_ref()
+                    && let Some(curr_io) = sess.capture_sample()
+                {
+                    if let Some((prev_io_at, prev_io)) = prev_ioreport.as_ref() {
+                        let io_elapsed = tick_start.saturating_duration_since(*prev_io_at);
+                        let at_ms = facts.collected_at_unix_ms;
+                        sess.apply_paired_delta(&mut facts, prev_io, &curr_io, io_elapsed, at_ms);
+                    }
+                    prev_ioreport = Some((tick_start, curr_io));
+                }
+
                 // Push into bounded fixed arena and compute L4 oom_slope + L5 summaries.
                 let point = point_from_facts(0, &facts, mono_ms);
                 ring.push(point);
                 let oom_slope = ring.oom_slope_for_host(
                     0,
+                    mono_ms,
+                    point.boot_hash,
                     cfg.interval,
                     facts.collected_at_unix_ms,
                     "ring:ols",
@@ -1326,7 +1523,11 @@ where
                                     let _ = slot_prod.try_submit(err_bytes);
                                 }
                             } else {
-                                eprintln!("error[{code}]: {msg}");
+                                write_cancellable_stderr(
+                                    &format!("error[{code}]: {msg}"),
+                                    &cancel_prod,
+                                    false,
+                                );
                             }
                             slot_prod.close();
                             return 1;
@@ -1385,7 +1586,11 @@ where
                                     let _ = slot_prod.try_submit(err_bytes);
                                 }
                             } else {
-                                eprintln!("error[{ERR_HISTORY_INVALID}]: {msg}");
+                                write_cancellable_stderr(
+                                    &format!("error[{ERR_HISTORY_INVALID}]: {msg}"),
+                                    &cancel_prod,
+                                    false,
+                                );
                             }
                             slot_prod.close();
                             return 1;
@@ -1406,8 +1611,10 @@ where
                         }
                         Err(RenderSubmitError::Backpressure) => {
                             pending_backpressure_notice = true;
-                            eprintln!(
-                                "warning[render_backpressure]: output writer stalled; dropped watch frame to enforce 1-frame bound"
+                            write_cancellable_stderr(
+                                "warning[render_backpressure]: output writer stalled; dropped watch frame to enforce 1-frame bound",
+                                &cancel_prod,
+                                true,
                             );
                         }
                         Err(RenderSubmitError::FatalIo) => {
@@ -1576,6 +1783,66 @@ mod tests {
             Some(Reason::InsufficientSamples)
         );
         assert_eq!(boot_res.sample_count, 2);
+
+        // Regression (`r2-fleet-watch-replays-old-slope-on-missing-memory`): a warm ring followed
+        // by an unavailable-memory point (same boot OR reboot) must NOT replay the earlier slope!
+        let mut ring = Ring::new(1, Duration::from_secs(600));
+        ring.push(mk(0, 5, 10));
+        ring.push(mk(1, 4, 10));
+        ring.push(mk(2, 3, 10));
+        let warm = ring.oom_slope_for_host(
+            0,
+            2 * 60_000,
+            10,
+            Duration::from_secs(60),
+            1_798_118_520_000,
+            "ring:ols",
+        );
+        assert!((*warm.slope_gib_per_min.value().expect("warm slope") - 1.0).abs() < 1e-9);
+
+        let missing_same_boot = Point {
+            host_idx: 0,
+            boot_hash: 10,
+            monotonic_ms: 3 * 60_000,
+            unix_ms: 1_798_118_580_000,
+            effective_available_bytes: 0,
+            has_available_bytes: false,
+        };
+        ring.push(missing_same_boot);
+        let after_missing = ring.oom_slope_for_host(
+            0,
+            3 * 60_000,
+            10,
+            Duration::from_secs(60),
+            1_798_118_580_000,
+            "ring:ols",
+        );
+        assert_eq!(
+            after_missing.slope_gib_per_min.reason(),
+            Some(Reason::InsufficientSamples)
+        );
+
+        let missing_reboot = Point {
+            host_idx: 0,
+            boot_hash: 99,
+            monotonic_ms: 4 * 60_000,
+            unix_ms: 1_798_118_640_000,
+            effective_available_bytes: 0,
+            has_available_bytes: false,
+        };
+        ring.push(missing_reboot);
+        let after_reboot_missing = ring.oom_slope_for_host(
+            0,
+            4 * 60_000,
+            99,
+            Duration::from_secs(60),
+            1_798_118_640_000,
+            "ring:ols",
+        );
+        assert_eq!(
+            after_reboot_missing.slope_gib_per_min.reason(),
+            Some(Reason::InsufficientSamples)
+        );
     }
 
     /// Verifies `SI-V-07`: absolute deadline skips missed ticks without catch-up and bounded 1-slot queue surfaces backpressure.
@@ -1722,11 +1989,41 @@ mod tests {
         );
     }
 
-    /// Regression test for `final-smu-supervision-unwired`: a simulated slow/wedged SMU sensor
-    /// times out inside `run_watch_internal`'s `HelperSupervisor`, enters exponential backoff, and
-    /// subsequent watch ticks skip the backed-off device immediately without stalling.
+    /// Regression test for `final-smu-supervision-unwired`: exercises the production out-of-process
+    /// `collect_supervised_hwmon_from_root` collector against a real FIFO-backed wedged hwmon sensor
+    /// and a healthy hwmon chip, proving the wedged helper child is killed (`SIGKILL`) & reaped
+    /// within the tick deadline (`active_leases == 0`), enters `2s..120s` exponential backoff, and
+    /// subsequent watch ticks + shutdown stay bounded while still reading healthy chips.
+    #[cfg(target_os = "linux")]
     #[test]
     fn final_watch_wedged_smu_sensor_triggers_backoff_and_keeps_ticks_moving() {
+        use crate::hardware::FamilyMask;
+        use crate::hardware::linux::gpu::RealSysfsReader;
+        use std::collections::BTreeSet;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sandbox")
+            .join(format!("watch-smu-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hwmon_ok = dir.join("hwmon0");
+        let hwmon_wedged = dir.join("hwmon1");
+        std::fs::create_dir_all(&hwmon_ok).expect("mkdir hwmon0");
+        std::fs::create_dir_all(&hwmon_wedged).expect("mkdir hwmon1");
+        std::fs::write(hwmon_ok.join("name"), "coretemp\n").expect("write ok name");
+        std::fs::write(hwmon_ok.join("temp1_input"), "45000\n").expect("write ok temp");
+        std::fs::write(hwmon_ok.join("temp1_label"), "Package id 0\n").expect("write ok label");
+        std::fs::write(hwmon_wedged.join("name"), "amdgpu\n").expect("write wedged name");
+
+        // Create a real blocking FIFO at `hwmon1/temp1_input` with no writer so opening/reading it
+        // wedges indefinitely in kernel open() — simulating a hung AMD SMU sysfs read!
+        let fifo_path = hwmon_wedged.join("temp1_input");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr fifo");
+        let mk_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(mk_rc, 0, "mkfifo failed for simulated wedged hwmon sensor");
+
         let args = ValidatedArgs {
             mode: RunMode::Watch,
             format: ResolvedFormat::Jsonl,
@@ -1739,7 +2036,7 @@ mod tests {
             firewall: false,
             external_ip: false,
             watch: Some(WatchConfig {
-                interval: Duration::from_millis(50),
+                interval: Duration::from_millis(80),
                 window: Duration::from_secs(10),
                 max_ring_mb: 1,
             }),
@@ -1748,10 +2045,7 @@ mod tests {
         let cfg = args.watch.unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut out = Vec::new();
-        let probe_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let probe_attempts_clone = Arc::clone(&probe_attempts);
-        let backoff_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let backoff_hits_clone = Arc::clone(&backoff_hits);
+        let hwmon_root = dir.clone();
         let started = Instant::now();
 
         let exit_code = run_watch_internal(
@@ -1767,79 +2061,296 @@ mod tests {
             || false,
             |_| WritableWait::Ready,
             move |deadline, supervisor| {
-                let prov = Provenance::observed("test:smu", 1_798_118_400_000);
-                let mut f = Facts::empty(
-                    1_798_118_400_000,
-                    "linux",
-                    "x86_64",
-                    Reason::NotPresent,
-                    &prov,
-                );
-                f.memory.available_bytes = Reading::available(8 * 1024 * 1024 * 1024, prov.clone());
+                let at_ms = 1_798_118_400_000;
+                let prov = Provenance::observed("test:smu", at_ms);
+                let mut f = Facts::empty(at_ms, "linux", "x86_64", Reason::NotPresent, &prov);
+                f.memory.available_bytes = Reading::available(8 * 1024 * 1024 * 1024, prov);
 
-                let attempts_ref = Arc::clone(&probe_attempts_clone);
-                match supervisor.run_supervised_read("hwmon:amdgpu0", deadline, true, move || {
-                    attempts_ref.fetch_add(1, Ordering::SeqCst);
-                    // Simulate a wedged SMU kernel read exceeding the 50ms tick deadline.
-                    std::thread::sleep(Duration::from_millis(250));
-                    42.0_f64
-                }) {
-                    Ok(_) => {}
-                    Err(HelperError::BackedOff) => {
-                        backoff_hits_clone.fetch_add(1, Ordering::SeqCst);
-                        f.warnings.push((
-                            "smu_backoff_active".to_string(),
-                            "Skipped wedged SMU device during backoff.".to_string(),
-                        ));
-                    }
-                    Err(HelperError::TimedOut) => {
-                        f.warnings.push((
-                            "sensor_timeout".to_string(),
-                            "SMU sensor timed out and entered backoff.".to_string(),
-                        ));
-                    }
-                    Err(_) => {}
-                }
+                let reader = RealSysfsReader;
+                let sleeping = BTreeSet::new();
+                let mut fam = FamilyMask::empty();
+                fam.temp = true;
+                let (col, warns) = collect_supervised_hwmon_from_root(
+                    &reader,
+                    &hwmon_root,
+                    &sleeping,
+                    &fam,
+                    at_ms,
+                    deadline,
+                    supervisor,
+                );
+                f.temps = col.temps;
+                f.warnings.extend(warns);
+                let lease = supervisor.lease_summary(Instant::now());
+                assert_eq!(
+                    lease.active_leases, 0,
+                    "reaped out-of-process helper must leave zero active leases"
+                );
                 f
             },
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(exit_code, 0 | 2),
             "watch loop must finish cleanly (0 or degraded 2), got {exit_code}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "watch loop must finish 3 rounds cleanly without stalling on wedged SMU"
-        );
-        assert_eq!(
-            probe_attempts.load(Ordering::SeqCst),
-            1,
-            "wedged SMU sensor must only be invoked once before entering 2s..120s backoff"
-        );
-        assert_eq!(
-            backoff_hits.load(Ordering::SeqCst),
-            2,
-            "rounds 2 and 3 must immediately hit HelperError::BackedOff"
+            started.elapsed() < Duration::from_secs(3),
+            "watch loop + out-of-process kill/reap must complete promptly; took {:?}",
+            started.elapsed()
         );
         let text = String::from_utf8(out).expect("utf8");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3);
         let r1: serde_json::Value = serde_json::from_str(lines[0]).expect("r1 json");
         let r2: serde_json::Value = serde_json::from_str(lines[1]).expect("r2 json");
+        let r3: serde_json::Value = serde_json::from_str(lines[2]).expect("r3 json");
         assert!(
             r1["warnings"]
                 .as_array()
                 .expect("r1 warnings")
                 .iter()
-                .any(|w| w["code"] == "sensor_timeout")
+                .any(|w| w["code"] == "sensor_timeout"),
+            "round 1 must timeout & reap wedged FIFO helper: {r1}"
         );
         assert!(
             r2["warnings"]
                 .as_array()
                 .expect("r2 warnings")
                 .iter()
-                .any(|w| w["code"] == "smu_backoff_active")
+                .any(|w| w["code"] == "smu_backoff_active"),
+            "round 2 must immediately back off wedged chip: {r2}"
         );
+        assert!(
+            r3["warnings"]
+                .as_array()
+                .expect("r3 warnings")
+                .iter()
+                .any(|w| w["code"] == "smu_backoff_active"),
+            "round 3 must stay backed off: {r3}"
+        );
+        // Healthy hwmon0 must still be read on every round!
+        for (i, r) in [&r1, &r2, &r3].iter().enumerate() {
+            let has_ok_temp = r["hosts"][0]["metrics"]
+                .as_array()
+                .expect("metrics")
+                .iter()
+                .any(|m| {
+                    m["address"] == "hw:local:L2:temp:local:temp.hwmon0.temp1:val"
+                        && m["field"] == "temp_c"
+                        && (m["value"].as_f64().unwrap_or(0.0) - 45.0).abs() < 1e-6
+                });
+            assert!(has_ok_temp, "round {i} must still read healthy hwmon0: {r}");
+        }
+    }
+
+    /// Regression test for `r2-watch-suppresses-awake-nvidia-hwmon`: 1 sleeping NVIDIA peer +
+    /// 1 awake NVIDIA GPU MUST suppress global NVML init (`init_calls == 0`) WITHOUT suppressing
+    /// the awake GPU's readable hwmon temperature, fan, and power attributes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r2_watch_asleep_nvidia_peer_suppresses_nvml_but_reads_awake_nvidia_hwmon() {
+        use crate::hardware::FamilyMask;
+        use crate::hardware::facts::HostIdentityFacts;
+        use crate::hardware::linux::gpu::{
+            NvmlBackend, NvmlDeviceTelemetry, RealSysfsReader, SysfsReader,
+            collect_linux_gpus_with_reader,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockTwoNvidiaSysfs {
+            files: BTreeMap<PathBuf, String>,
+            dirs: BTreeMap<PathBuf, Vec<String>>,
+        }
+        impl SysfsReader for MockTwoNvidiaSysfs {
+            fn read_text(&self, path: &Path) -> Option<String> {
+                self.files.get(path).cloned()
+            }
+            fn read_dir_names(&self, dir: &Path) -> (Vec<String>, bool) {
+                (self.dirs.get(dir).cloned().unwrap_or_default(), false)
+            }
+            fn read_link(&self, _path: &Path) -> Option<PathBuf> {
+                None
+            }
+            fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+                Some(path.to_path_buf())
+            }
+            fn path_exists(&self, path: &Path) -> bool {
+                self.files.contains_key(path) || self.dirs.contains_key(path)
+            }
+        }
+        struct CountingNvml {
+            init_calls: AtomicUsize,
+        }
+        impl NvmlBackend for CountingNvml {
+            fn query_devices(
+                &self,
+                _allow_wsl_dxg: bool,
+                _at_unix_ms: u64,
+                _deadline: Instant,
+            ) -> Result<Vec<NvmlDeviceTelemetry>, Reason> {
+                self.init_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        }
+
+        let mut files = BTreeMap::new();
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            PathBuf::from("/sys/bus/pci/devices"),
+            vec!["0000:01:00.0".to_string(), "0000:02:00.0".to_string()],
+        );
+        // Sleeping NVIDIA peer at 0000:01:00.0
+        let sleep_dev = PathBuf::from("/sys/bus/pci/devices/0000:01:00.0");
+        files.insert(sleep_dev.join("class"), "0x030000\n".to_string());
+        files.insert(sleep_dev.join("vendor"), "0x10de\n".to_string());
+        files.insert(sleep_dev.join("device"), "0x2684\n".to_string());
+        files.insert(
+            sleep_dev.join("power/runtime_status"),
+            "suspended\n".to_string(),
+        );
+        files.insert(sleep_dev.join("power_state"), "D3cold\n".to_string());
+
+        // Awake NVIDIA peer at 0000:02:00.0
+        let awake_dev = PathBuf::from("/sys/bus/pci/devices/0000:02:00.0");
+        files.insert(awake_dev.join("class"), "0x030000\n".to_string());
+        files.insert(awake_dev.join("vendor"), "0x10de\n".to_string());
+        files.insert(awake_dev.join("device"), "0x2684\n".to_string());
+        files.insert(
+            awake_dev.join("power/runtime_status"),
+            "active\n".to_string(),
+        );
+        files.insert(awake_dev.join("power_state"), "D0\n".to_string());
+
+        let sysfs = MockTwoNvidiaSysfs { files, dirs };
+        let nvml = CountingNvml {
+            init_calls: AtomicUsize::new(0),
+        };
+        let at_ms = 1_798_118_400_000;
+        let prov = Provenance::observed("test", at_ms);
+        let host = HostIdentityFacts::unavailable("linux", "x86_64", Reason::NotPresent, &prov);
+        let col = collect_linux_gpus_with_reader(
+            &sysfs,
+            Some(&nvml),
+            false,
+            &host,
+            at_ms,
+            Instant::now() + Duration::from_secs(2),
+        );
+
+        // 1. Global NVML MUST be skipped because GPU 0 is sleeping.
+        assert_eq!(nvml.init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(col.gpus.len(), 2);
+
+        let g_sleep = col
+            .gpus
+            .iter()
+            .find(|g| g.pci_slot.as_deref() == Some("0:01:00.0"))
+            .expect("sleeping gpu");
+        let g_awake = col
+            .gpus
+            .iter()
+            .find(|g| g.pci_slot.as_deref() == Some("0:02:00.0"))
+            .expect("awake gpu");
+
+        assert!(
+            g_sleep.pci_sleeping,
+            "sleeping GPU must have pci_sleeping=true"
+        );
+        assert!(
+            !g_awake.pci_sleeping,
+            "awake GPU must have pci_sleeping=false even when global NVML sets temp_c=GpuSleeping"
+        );
+        assert_eq!(g_awake.temp_c.reason(), Some(Reason::GpuSleeping));
+
+        // 2. Build sleeping_pci_slots strictly from `gpu.pci_sleeping` (matching watch.rs).
+        let mut sleeping_pci_slots = BTreeSet::new();
+        for gpu in &col.gpus {
+            if gpu.pci_sleeping
+                && let Some(slot) = &gpu.pci_slot
+            {
+                sleeping_pci_slots.insert(slot.clone());
+            }
+        }
+        assert!(sleeping_pci_slots.contains("0:01:00.0"));
+        assert!(!sleeping_pci_slots.contains("0:02:00.0"));
+
+        // 3. Create realistic temp hwmon directories for both GPUs and run supervised hwmon collector.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sandbox")
+            .join(format!("watch-awake-nv-hwmon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dev_sleep_dir = dir.join("pci/0000:01:00.0");
+        let dev_awake_dir = dir.join("pci/0000:02:00.0");
+        std::fs::create_dir_all(dev_sleep_dir.join("power")).expect("mkdir sleep dev");
+        std::fs::create_dir_all(dev_awake_dir.join("power")).expect("mkdir awake dev");
+        std::fs::write(dev_sleep_dir.join("power/runtime_status"), "suspended\n").unwrap();
+        std::fs::write(dev_sleep_dir.join("power_state"), "D3cold\n").unwrap();
+        std::fs::write(dev_awake_dir.join("power/runtime_status"), "active\n").unwrap();
+        std::fs::write(dev_awake_dir.join("power_state"), "D0\n").unwrap();
+
+        let hwmon_root = dir.join("hwmon");
+        let h_sleep = hwmon_root.join("hwmon0");
+        let h_awake = hwmon_root.join("hwmon1");
+        std::fs::create_dir_all(&h_sleep).unwrap();
+        std::fs::create_dir_all(&h_awake).unwrap();
+        std::os::unix::fs::symlink(&dev_sleep_dir, h_sleep.join("device")).unwrap();
+        std::os::unix::fs::symlink(&dev_awake_dir, h_awake.join("device")).unwrap();
+
+        // Populate attributes on awake GPU's hwmon1.
+        std::fs::write(h_awake.join("name"), "nvidia\n").unwrap();
+        std::fs::write(h_awake.join("temp1_input"), "62000\n").unwrap();
+        std::fs::write(h_awake.join("fan1_input"), "1850\n").unwrap();
+        std::fs::write(h_awake.join("power1_average"), "145000000\n").unwrap();
+
+        let mut fam = FamilyMask::empty();
+        fam.temp = true;
+        fam.fan = true;
+        fam.power = true;
+        let mut sup = HelperSupervisor::new();
+        let (sensors, _warns) = collect_supervised_hwmon_from_root(
+            &RealSysfsReader,
+            &hwmon_root,
+            &sleeping_pci_slots,
+            &fam,
+            at_ms,
+            Instant::now() + Duration::from_secs(2),
+            &mut sup,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Sleeping hwmon0 must emit GpuSleeping.
+        let t_sleep = sensors
+            .temps
+            .iter()
+            .find(|t| t.entity_id == "temp:hwmon0")
+            .expect("sleeping hwmon0 placeholder");
+        assert_eq!(t_sleep.temp_c.reason(), Some(Reason::GpuSleeping));
+
+        // Awake hwmon1 MUST still read temp, fan, and power!
+        let t_awake = sensors
+            .temps
+            .iter()
+            .find(|t| t.entity_id == "temp:hwmon1:temp1")
+            .expect("awake hwmon1 temp");
+        assert!((*t_awake.temp_c.value().expect("awake temp") - 62.0).abs() < 1e-6);
+
+        let f_awake = sensors
+            .fans
+            .iter()
+            .find(|f| f.entity_id == "fan:hwmon1:fan1")
+            .expect("awake hwmon1 fan");
+        assert!((*f_awake.rpm.value().expect("awake fan") - 1850.0).abs() < 1e-6);
+
+        let p_awake = sensors
+            .power_meters
+            .iter()
+            .find(|p| p.entity_id == "power:hwmon1:power1")
+            .expect("awake hwmon1 power");
+        assert!((*p_awake.watts.value().expect("awake power") - 145.0).abs() < 1e-6);
     }
 }

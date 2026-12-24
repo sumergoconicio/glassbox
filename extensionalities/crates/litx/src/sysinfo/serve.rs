@@ -861,9 +861,12 @@ impl ServeEngine {
                 };
                 active.prev_facts = Some((raw_facts, sample_time));
 
-                active.ring.push(point_from_facts(0, &derived, mono_ms));
+                let pt = point_from_facts(0, &derived, mono_ms);
+                active.ring.push(pt);
                 derived.oom_slope = Some(active.ring.oom_slope_for_host(
                     0,
+                    mono_ms,
+                    pt.boot_hash,
                     rcfg.interval,
                     derived.collected_at_unix_ms,
                     "serve:ring",

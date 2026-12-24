@@ -443,6 +443,7 @@ fn empty_gpu_fact(
         driver: Reading::unavailable(default_reason, prov.clone()),
         runtime_status: Reading::unavailable(default_reason, prov.clone()),
         sleeping: false,
+        pci_sleeping: false,
         vram_total_bytes: Reading::unavailable(default_reason, prov.clone()),
         vram_used_bytes: Reading::unavailable(default_reason, prov.clone()),
         vram_free_bytes: Reading::unavailable(default_reason, prov.clone()),
@@ -662,6 +663,7 @@ pub fn collect_linux_gpus_with_reader(
             gpu.runtime_status = Reading::available(rt, sysfs_prov.clone());
         }
         gpu.sleeping = sleeping;
+        gpu.pci_sleeping = sleeping || nvidia_uncertain_power;
 
         // Classify static vendor/device identity before deciding safe awake reads.
         let is_gb10_dev =

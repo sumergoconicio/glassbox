@@ -353,6 +353,7 @@ pub fn parse_macos_metal_info(metal: &MacosMetalInput, at_unix_ms: u64) -> Optio
         driver: Reading::available("metal".to_string(), prov.clone()),
         runtime_status: Reading::available("active".to_string(), prov.clone()),
         sleeping: false,
+        pci_sleeping: false,
         vram_total_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
         vram_used_bytes: vram_used,
         vram_free_bytes: Reading::unavailable(Reason::NotPresent, prov.clone()),
@@ -670,6 +671,170 @@ pub fn parse_macos_ioreport_delta(
         Reading::available(watts, p)
     } else {
         Reading::unavailable(Reason::InvalidData, prov)
+    }
+}
+
+/// Computes validated active utilization percentage (`0.0..=100.0`) from paired frequency-residency
+/// bin slices (`prev_bins`, `now_bins`) where bin `0` represents idle/off residency and bins `1..`
+/// represent active frequency states.
+///
+/// Accepts `prev_bins`, `now_bins`, `elapsed`, and `at_unix_ms`. Enforces `elapsed >= 100 ms`,
+/// matching length `>= 2`, and non-decreasing per-bin counters. Returns [`Reading<f64>`].
+/// Performs no I/O and cannot panic.
+#[allow(dead_code)]
+pub fn parse_macos_ioreport_residency_pct(
+    prev_bins: &[u64],
+    now_bins: &[u64],
+    elapsed: std::time::Duration,
+    at_unix_ms: u64,
+) -> Reading<f64> {
+    let prov = Provenance::derived("darwin:ioreport", at_unix_ms)
+        .with_elapsed_ms(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    if elapsed < std::time::Duration::from_millis(100) {
+        return Reading::unavailable(Reason::InsufficientSamples, prov);
+    }
+    if prev_bins.len() < 2 || prev_bins.len() != now_bins.len() {
+        return Reading::unavailable(Reason::InvalidData, prov);
+    }
+    let mut delta_total: u128 = 0;
+    let mut delta_active: u128 = 0;
+    for (idx, (&p, &n)) in prev_bins.iter().zip(now_bins.iter()).enumerate() {
+        if n < p {
+            return Reading::unavailable(Reason::CounterReset, prov);
+        }
+        let d = u128::from(n - p);
+        delta_total = delta_total.saturating_add(d);
+        if idx > 0 {
+            delta_active = delta_active.saturating_add(d);
+        }
+    }
+    if delta_total == 0 {
+        return Reading::unavailable(Reason::InsufficientSamples, prov);
+    }
+    let pct = ((delta_active as f64) / (delta_total as f64) * 100.0).clamp(0.0, 100.0);
+    if pct.is_finite() {
+        let mut p = prov;
+        p.sample_count = 2;
+        Reading::available(pct, p)
+    } else {
+        Reading::unavailable(Reason::InvalidData, prov)
+    }
+}
+
+/// Applies paired macOS `IOReport` channel snapshots to [`Facts`], computing validated watts via
+/// [`parse_macos_ioreport_delta`] and CPU/GPU active utilization from frequency-residency bins.
+///
+/// Accepts `facts`, `prev_channels`, `now_channels`, monotonic `elapsed`, and `at_unix_ms`.
+/// Enriches `facts.power_meters` (marking component meters `nested = true` when a whole-system
+/// power meter is already present), populates `facts.gpus[0].power_w` / `utilization_pct`, and
+/// updates `facts.cpu.busy_pct` when residency counters are valid. Performs no I/O and cannot panic.
+#[allow(dead_code)]
+pub fn apply_macos_ioreport_delta(
+    facts: &mut Facts,
+    prev_channels: &[MacosIoReportChannel],
+    now_channels: &[MacosIoReportChannel],
+    elapsed: std::time::Duration,
+    at_unix_ms: u64,
+) {
+    if prev_channels.is_empty() || now_channels.is_empty() {
+        return;
+    }
+
+    let has_system_power = facts
+        .power_meters
+        .iter()
+        .any(|m| m.scope == "system" && !m.nested);
+
+    for now_ch in now_channels {
+        let Some(prev_ch) = prev_channels.iter().find(|p| p.name == now_ch.name) else {
+            continue;
+        };
+        let lower = now_ch.name.trim().to_ascii_lowercase();
+
+        // 1. Energy Model channels (`nJ`, `uJ`, `mJ`) -> watts via `parse_macos_ioreport_delta`.
+        if matches!(now_ch.unit.as_str(), "nJ" | "uJ" | "mJ") {
+            let watts = parse_macos_ioreport_delta(prev_ch, now_ch, elapsed, at_unix_ms);
+            let (slug, label, scope, nested, is_gpu) = if lower.contains("gpu") {
+                (
+                    "gpu".to_string(),
+                    format!("{} (IOReport)", now_ch.name.trim()),
+                    "gpu".to_string(),
+                    true,
+                    true,
+                )
+            } else if lower.contains("cpu") {
+                (
+                    "cpu".to_string(),
+                    format!("{} (IOReport)", now_ch.name.trim()),
+                    "package".to_string(),
+                    has_system_power,
+                    false,
+                )
+            } else {
+                let clean_slug: String = lower
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                (
+                    clean_slug.trim_matches('_').to_string(),
+                    format!("{} (IOReport)", now_ch.name.trim()),
+                    "subdomain".to_string(),
+                    true,
+                    false,
+                )
+            };
+
+            let entity_id = format!("power:ioreport:{slug}");
+            let prov = watts.provenance().clone().with_scope(scope.clone());
+            if is_gpu
+                && watts.is_available()
+                && let Some(gpu) = facts.gpus.first_mut()
+                && !gpu.power_w.is_available()
+            {
+                gpu.power_w = watts.clone();
+            }
+
+            if let Some(existing) = facts
+                .power_meters
+                .iter_mut()
+                .find(|m| m.entity_id == entity_id)
+            {
+                existing.watts = watts;
+            } else {
+                facts.power_meters.push(PowerMeterFact {
+                    entity_id,
+                    label,
+                    scope,
+                    nested,
+                    watts,
+                    energy_uj: Reading::unavailable(Reason::NotPresent, prov),
+                    max_energy_range_uj: None,
+                });
+            }
+        }
+
+        // 2. Frequency-residency state channels (`CPU Stats` / `GPU Stats`) -> active utilization %.
+        if now_ch.residency_bins.len() >= 2
+            && prev_ch.residency_bins.len() == now_ch.residency_bins.len()
+        {
+            let busy = parse_macos_ioreport_residency_pct(
+                &prev_ch.residency_bins,
+                &now_ch.residency_bins,
+                elapsed,
+                at_unix_ms,
+            );
+            if busy.is_available() {
+                if lower.contains("gpu") {
+                    if let Some(gpu) = facts.gpus.first_mut()
+                        && !gpu.utilization_pct.is_available()
+                    {
+                        gpu.utilization_pct = busy;
+                    }
+                } else if lower.contains("cpu") && !facts.cpu.busy_pct.is_available() {
+                    facts.cpu.busy_pct = busy;
+                }
+            }
+        }
     }
 }
 
@@ -1773,7 +1938,555 @@ mod live {
         facts.monotonic_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         facts
     }
+
+    type FnCfRelease = unsafe extern "C" fn(*const c_void);
+    type FnCfStrCreate = unsafe extern "C" fn(*const c_void, *const c_char, u32) -> *const c_void;
+    type FnCfStrGetCStr = unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> bool;
+    type FnCfDictCreateMutableCopy =
+        unsafe extern "C" fn(*const c_void, isize, *const c_void) -> *mut c_void;
+    type FnIoReportCopyChannelsInGroup =
+        unsafe extern "C" fn(*const c_void, *const c_void, u64, u64, u64) -> *mut c_void;
+    type FnIoReportMergeChannels = unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void);
+    type FnIoReportCreateSubscription = unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_void,
+        u64,
+        *const c_void,
+    ) -> *mut c_void;
+    type FnIoReportCreateSamples =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *const c_void;
+    type FnIoReportCreateSamplesDelta =
+        unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void;
+    type FnIoReportIterate = unsafe extern "C" fn(*const c_void, *mut c_void);
+    type FnIoReportChannelGetStr = unsafe extern "C" fn(*const c_void) -> *const c_void;
+    type FnIoReportSimpleGetInt = unsafe extern "C" fn(*const c_void, i32) -> i64;
+    type FnIoReportStateGetCount = unsafe extern "C" fn(*const c_void) -> i32;
+    type FnIoReportStateGetName = unsafe extern "C" fn(*const c_void, i32) -> *const c_void;
+    type FnIoReportStateGetResidency = unsafe extern "C" fn(*const c_void, i32) -> u64;
+
+    /// RAII guard releasing a CoreFoundation reference (`CFRelease`) on drop.
+    struct IoCfGuard {
+        ptr: *const c_void,
+        release: FnCfRelease,
+    }
+
+    impl Drop for IoCfGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` is an owned CF reference matching `self.release`.
+                unsafe { (self.release)(self.ptr) };
+            }
+        }
+    }
+
+    /// ABI-compatible Clang Objective-C block descriptor for `IOReportIterate`.
+    #[repr(C)]
+    struct IoReportBlockDescriptor {
+        reserved: usize,
+        size: usize,
+    }
+
+    /// ABI-compatible Clang Objective-C stack block literal for `IOReportIterate`.
+    #[repr(C)]
+    struct IoReportBlockLiteral {
+        isa: *const c_void,
+        flags: c_int,
+        reserved: c_int,
+        invoke: unsafe extern "C" fn(*mut IoReportBlockLiteral, *const c_void) -> c_int,
+        descriptor: *const IoReportBlockDescriptor,
+        ctx: *mut IoReportIterCtx,
+    }
+
+    /// Context passed into the `IOReportIterate` block callback.
+    struct IoReportIterCtx {
+        cf_str_get_cstr: FnCfStrGetCStr,
+        get_name: FnIoReportChannelGetStr,
+        get_group: Option<FnIoReportChannelGetStr>,
+        get_unit: Option<FnIoReportChannelGetStr>,
+        simple_get_int: FnIoReportSimpleGetInt,
+        state_get_count: FnIoReportStateGetCount,
+        state_get_name: FnIoReportStateGetName,
+        state_get_residency: FnIoReportStateGetResidency,
+        out: Vec<MacosIoReportChannel>,
+    }
+
+    /// Reads a CoreFoundation `CFStringRef` into an owned Rust `String`.
+    unsafe fn cf_string_to_rust(cf_str: *const c_void, get_cstr: FnCfStrGetCStr) -> Option<String> {
+        const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        if cf_str.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid writable storage of `buf.len()` bytes.
+        let ok = unsafe {
+            get_cstr(
+                cf_str,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        CStr::from_bytes_until_nul(&buf)
+            .ok()
+            .and_then(|c| c.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Objective-C block trampoline invoked by `IOReportIterate` for every channel sample.
+    unsafe extern "C" fn ioreport_iterate_cb(
+        literal: *mut IoReportBlockLiteral,
+        channel: *const c_void,
+    ) -> c_int {
+        if literal.is_null() || channel.is_null() {
+            return 0;
+        }
+        // SAFETY: `literal` and `ctx` remain live on the stack for the duration of `IOReportIterate`.
+        let ctx = unsafe { &mut *(*literal).ctx };
+        let name = unsafe { cf_string_to_rust((ctx.get_name)(channel), ctx.cf_str_get_cstr) }
+            .unwrap_or_default();
+        if name.is_empty() {
+            return 0;
+        }
+        let group = ctx
+            .get_group
+            .and_then(|f| unsafe { cf_string_to_rust(f(channel), ctx.cf_str_get_cstr) })
+            .unwrap_or_default();
+        let unit_raw = ctx
+            .get_unit
+            .and_then(|f| unsafe { cf_string_to_rust(f(channel), ctx.cf_str_get_cstr) })
+            .unwrap_or_default();
+
+        let state_count = unsafe { (ctx.state_get_count)(channel) };
+        let mut residency_bins = Vec::new();
+        if state_count > 0 && state_count <= 256 {
+            let mut idle_residency: u64 = 0;
+            let mut active_bins: Vec<u64> = Vec::new();
+            for idx in 0..state_count {
+                let state_name = unsafe {
+                    cf_string_to_rust((ctx.state_get_name)(channel, idx), ctx.cf_str_get_cstr)
+                }
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+                let res = unsafe { (ctx.state_get_residency)(channel, idx) };
+                if state_name == "IDLE" || state_name == "OFF" || state_name == "DOWN" {
+                    idle_residency = idle_residency.saturating_add(res);
+                } else {
+                    active_bins.push(res);
+                }
+            }
+            if !active_bins.is_empty() {
+                residency_bins.push(idle_residency);
+                residency_bins.extend(active_bins);
+            }
+        }
+
+        let raw_int = unsafe { (ctx.simple_get_int)(channel, 0) };
+        let energy_value = u64::try_from(raw_int).unwrap_or(0);
+        let normalized_unit = match unit_raw.trim() {
+            "nJ" | "uJ" | "mJ" => unit_raw.trim().to_string(),
+            _ if group.eq_ignore_ascii_case("Energy Model") && raw_int >= 0 => "mJ".to_string(),
+            _ => "ticks".to_string(),
+        };
+
+        let qualified_name = if group.eq_ignore_ascii_case("GPU Stats")
+            && !name.to_ascii_lowercase().contains("gpu")
+        {
+            format!("GPU {name}")
+        } else if group.eq_ignore_ascii_case("CPU Stats")
+            && !name.to_ascii_lowercase().contains("cpu")
+        {
+            format!("CPU {name}")
+        } else {
+            name
+        };
+
+        ctx.out.push(MacosIoReportChannel {
+            name: qualified_name,
+            unit: normalized_unit,
+            energy_value,
+            residency_bins,
+        });
+        0
+    }
+
+    /// Captured raw macOS `IOReport` snapshot owning its `CFDictionaryRef` and parsed channels.
+    pub struct MacosIoReportSample {
+        raw: *const c_void,
+        cf_release: FnCfRelease,
+        pub channels: Vec<MacosIoReportChannel>,
+    }
+
+    // SAFETY: `raw` is an immutable `CFDictionaryRef` transferred only linearly across watch/sample steps.
+    unsafe impl Send for MacosIoReportSample {}
+
+    impl Drop for MacosIoReportSample {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` was created by `IOReportCreateSamples`.
+                unsafe { (self.cf_release)(self.raw) };
+            }
+        }
+    }
+
+    /// Dynamically loaded macOS `libIOReport.dylib` subscription session with RAII cleanup.
+    pub struct MacosIoReportSession {
+        _ior_lib: DlGuard,
+        _cf_lib: DlGuard,
+        _sys_lib: DlGuard,
+        cf_release: FnCfRelease,
+        cf_str_get_cstr: FnCfStrGetCStr,
+        stack_block_isa: *const c_void,
+        subscription: *mut c_void,
+        subbed_channels: *mut c_void,
+        create_samples: FnIoReportCreateSamples,
+        create_samples_delta: FnIoReportCreateSamplesDelta,
+        iterate: FnIoReportIterate,
+        get_name: FnIoReportChannelGetStr,
+        get_group: Option<FnIoReportChannelGetStr>,
+        get_unit: Option<FnIoReportChannelGetStr>,
+        simple_get_int: FnIoReportSimpleGetInt,
+        state_get_count: FnIoReportStateGetCount,
+        state_get_name: FnIoReportStateGetName,
+        state_get_residency: FnIoReportStateGetResidency,
+    }
+
+    // SAFETY: The session holds owned dylib handles and CF subscription objects accessed exclusively by `&self` on one thread at a time.
+    unsafe impl Send for MacosIoReportSession {}
+
+    impl Drop for MacosIoReportSession {
+        fn drop(&mut self) {
+            if !self.subbed_channels.is_null() {
+                // SAFETY: owned `CFMutableDictionaryRef` returned by `IOReportCreateSubscription`.
+                unsafe { (self.cf_release)(self.subbed_channels.cast_const()) };
+            }
+            if !self.subscription.is_null() {
+                // SAFETY: owned `IOReportSubscriptionRef` returned by `IOReportCreateSubscription`.
+                unsafe { (self.cf_release)(self.subscription.cast_const()) };
+            }
+        }
+    }
+
+    impl MacosIoReportSession {
+        /// Dynamically opens `/usr/lib/libIOReport.dylib` and `CoreFoundation.framework` and
+        /// subscribes to `"Energy Model"`, `"CPU Stats"`, and `"GPU Stats"`.
+        ///
+        /// Gracefully returns `None` when `libIOReport.dylib` is unavailable or sandboxed,
+        /// releasing all partial handles and CF references cleanly.
+        pub fn open() -> Option<Self> {
+            // SAFETY: trusted macOS system library paths with local symbol scope.
+            let ior_ptr = unsafe {
+                libc::dlopen(
+                    c"/usr/lib/libIOReport.dylib".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+            if ior_ptr.is_null() {
+                return None;
+            }
+            let ior_lib = DlGuard(ior_ptr);
+
+            let cf_ptr = unsafe {
+                libc::dlopen(
+                    c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+            if cf_ptr.is_null() {
+                return None;
+            }
+            let cf_lib = DlGuard(cf_ptr);
+
+            let sys_ptr = unsafe {
+                libc::dlopen(
+                    c"/usr/lib/libSystem.B.dylib".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+            if sys_ptr.is_null() {
+                return None;
+            }
+            let sys_lib = DlGuard(sys_ptr);
+
+            macro_rules! load_req {
+                ($lib:expr, $name:literal, $ty:ty) => {{
+                    let ptr = unsafe { libc::dlsym($lib, $name.as_ptr()) };
+                    if ptr.is_null() {
+                        return None;
+                    }
+                    unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+                }};
+            }
+            macro_rules! load_opt {
+                ($lib:expr, $name:literal, $ty:ty) => {{
+                    let ptr = unsafe { libc::dlsym($lib, $name.as_ptr()) };
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
+                    }
+                }};
+            }
+
+            let cf_release = load_req!(cf_ptr, c"CFRelease", FnCfRelease);
+            let cf_str_create = load_req!(cf_ptr, c"CFStringCreateWithCString", FnCfStrCreate);
+            let cf_str_get_cstr = load_req!(cf_ptr, c"CFStringGetCString", FnCfStrGetCStr);
+            let cf_dict_copy = load_req!(
+                cf_ptr,
+                c"CFDictionaryCreateMutableCopy",
+                FnCfDictCreateMutableCopy
+            );
+            let stack_block_isa =
+                unsafe { libc::dlsym(sys_ptr, c"_NSConcreteStackBlock".as_ptr()) };
+            if stack_block_isa.is_null() {
+                return None;
+            }
+
+            let copy_group = load_req!(
+                ior_ptr,
+                c"IOReportCopyChannelsInGroup",
+                FnIoReportCopyChannelsInGroup
+            );
+            let merge_channels =
+                load_opt!(ior_ptr, c"IOReportMergeChannels", FnIoReportMergeChannels);
+            let create_sub = load_req!(
+                ior_ptr,
+                c"IOReportCreateSubscription",
+                FnIoReportCreateSubscription
+            );
+            let create_samples =
+                load_req!(ior_ptr, c"IOReportCreateSamples", FnIoReportCreateSamples);
+            let create_samples_delta = load_req!(
+                ior_ptr,
+                c"IOReportCreateSamplesDelta",
+                FnIoReportCreateSamplesDelta
+            );
+            let iterate = load_req!(ior_ptr, c"IOReportIterate", FnIoReportIterate);
+            let get_name = load_req!(
+                ior_ptr,
+                c"IOReportChannelGetChannelName",
+                FnIoReportChannelGetStr
+            );
+            let get_group = load_opt!(ior_ptr, c"IOReportChannelGetGroup", FnIoReportChannelGetStr);
+            let get_unit = load_opt!(
+                ior_ptr,
+                c"IOReportChannelGetUnitLabel",
+                FnIoReportChannelGetStr
+            );
+            let simple_get_int = load_req!(
+                ior_ptr,
+                c"IOReportSimpleGetIntegerValue",
+                FnIoReportSimpleGetInt
+            );
+            let state_get_count =
+                load_req!(ior_ptr, c"IOReportStateGetCount", FnIoReportStateGetCount);
+            let state_get_name = load_req!(
+                ior_ptr,
+                c"IOReportStateGetNameForIndex",
+                FnIoReportStateGetName
+            );
+            let state_get_residency = load_req!(
+                ior_ptr,
+                c"IOReportStateGetResidency",
+                FnIoReportStateGetResidency
+            );
+
+            const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+            let mut merged: *mut c_void = std::ptr::null_mut();
+            let groups = [c"Energy Model", c"CPU Stats", c"GPU Stats"];
+
+            for grp_c in groups {
+                let cf_grp = unsafe {
+                    cf_str_create(std::ptr::null(), grp_c.as_ptr(), CF_STRING_ENCODING_UTF8)
+                };
+                if cf_grp.is_null() {
+                    continue;
+                }
+                let _grp_guard = IoCfGuard {
+                    ptr: cf_grp,
+                    release: cf_release,
+                };
+                let ch_dict = unsafe { copy_group(cf_grp, std::ptr::null(), 0, 0, 0) };
+                if ch_dict.is_null() {
+                    continue;
+                }
+                let _ch_guard = IoCfGuard {
+                    ptr: ch_dict.cast_const(),
+                    release: cf_release,
+                };
+                if merged.is_null() {
+                    merged = unsafe { cf_dict_copy(std::ptr::null(), 0, ch_dict.cast_const()) };
+                } else if let Some(merge_fn) = merge_channels {
+                    unsafe { merge_fn(merged, ch_dict.cast_const(), std::ptr::null()) };
+                }
+            }
+
+            if merged.is_null() {
+                return None;
+            }
+            let _merged_guard = IoCfGuard {
+                ptr: merged.cast_const(),
+                release: cf_release,
+            };
+
+            let mut subbed: *mut c_void = std::ptr::null_mut();
+            let sub =
+                unsafe { create_sub(std::ptr::null(), merged, &mut subbed, 0, std::ptr::null()) };
+            if sub.is_null() || subbed.is_null() {
+                if !subbed.is_null() {
+                    unsafe { cf_release(subbed.cast_const()) };
+                }
+                if !sub.is_null() {
+                    unsafe { cf_release(sub.cast_const()) };
+                }
+                return None;
+            }
+
+            Some(Self {
+                _ior_lib: ior_lib,
+                _cf_lib: cf_lib,
+                _sys_lib: sys_lib,
+                cf_release,
+                cf_str_get_cstr,
+                stack_block_isa: stack_block_isa.cast_const(),
+                subscription: sub,
+                subbed_channels: subbed,
+                create_samples,
+                create_samples_delta,
+                iterate,
+                get_name,
+                get_group,
+                get_unit,
+                simple_get_int,
+                state_get_count,
+                state_get_name,
+                state_get_residency,
+            })
+        }
+
+        /// Extracts [`MacosIoReportChannel`] entries from an `IOReport` sample dictionary via `IOReportIterate`.
+        fn extract_channels(&self, sample_dict: *const c_void) -> Vec<MacosIoReportChannel> {
+            if sample_dict.is_null() {
+                return Vec::new();
+            }
+            let mut ctx = IoReportIterCtx {
+                cf_str_get_cstr: self.cf_str_get_cstr,
+                get_name: self.get_name,
+                get_group: self.get_group,
+                get_unit: self.get_unit,
+                simple_get_int: self.simple_get_int,
+                state_get_count: self.state_get_count,
+                state_get_name: self.state_get_name,
+                state_get_residency: self.state_get_residency,
+                out: Vec::new(),
+            };
+            let desc = IoReportBlockDescriptor {
+                reserved: 0,
+                size: std::mem::size_of::<IoReportBlockLiteral>(),
+            };
+            let mut block = IoReportBlockLiteral {
+                isa: self.stack_block_isa,
+                flags: 0,
+                reserved: 0,
+                invoke: ioreport_iterate_cb,
+                descriptor: &desc,
+                ctx: &mut ctx,
+            };
+            // SAFETY: `block` matches the Clang stack block ABI and stays alive across `IOReportIterate`.
+            unsafe {
+                (self.iterate)(
+                    sample_dict,
+                    (&mut block as *mut IoReportBlockLiteral).cast(),
+                );
+            }
+            ctx.out
+        }
+
+        /// Captures one raw `IOReport` sample snapshot via `IOReportCreateSamples`.
+        pub fn capture_sample(&self) -> Option<MacosIoReportSample> {
+            let raw = unsafe {
+                (self.create_samples)(self.subscription, self.subbed_channels, std::ptr::null())
+            };
+            if raw.is_null() {
+                return None;
+            }
+            let channels = self.extract_channels(raw);
+            Some(MacosIoReportSample {
+                raw,
+                cf_release: self.cf_release,
+                channels,
+            })
+        }
+
+        /// Computes and applies a paired native `IOReport` delta between `prev` and `now` over `elapsed`.
+        ///
+        /// Validates the native `IOReportCreateSamplesDelta` dictionary (releasing it cleanly via
+        /// RAII) and feeds the paired channels through [`apply_macos_ioreport_delta`] and
+        /// [`parse_macos_ioreport_delta`].
+        pub fn apply_paired_delta(
+            &self,
+            facts: &mut Facts,
+            prev: &MacosIoReportSample,
+            now: &MacosIoReportSample,
+            elapsed: std::time::Duration,
+            at_unix_ms: u64,
+        ) {
+            let delta_raw =
+                unsafe { (self.create_samples_delta)(prev.raw, now.raw, std::ptr::null()) };
+            if !delta_raw.is_null() {
+                let _delta_guard = IoCfGuard {
+                    ptr: delta_raw,
+                    release: self.cf_release,
+                };
+                // Extract native delta channels; convert to zero-baseline pair so `parse_macos_ioreport_delta`
+                // validates window >= 100ms, unit scaling, and residency bin lengths uniformly.
+                let delta_ch = self.extract_channels(delta_raw);
+                if !delta_ch.is_empty() {
+                    let zero_prev: Vec<MacosIoReportChannel> = delta_ch
+                        .iter()
+                        .map(|c| MacosIoReportChannel {
+                            name: c.name.clone(),
+                            unit: c.unit.clone(),
+                            energy_value: 0,
+                            residency_bins: vec![0u64; c.residency_bins.len()],
+                        })
+                        .collect();
+                    apply_macos_ioreport_delta(facts, &zero_prev, &delta_ch, elapsed, at_unix_ms);
+                    return;
+                }
+            }
+            apply_macos_ioreport_delta(facts, &prev.channels, &now.channels, elapsed, at_unix_ms);
+        }
+    }
+
+    /// Convenience paired `IOReport` sampler capturing two snapshots separated by `duration` (`>= 100 ms`).
+    #[allow(dead_code)]
+    pub fn sample_ioreport_delta(
+        duration: std::time::Duration,
+        facts: &mut Facts,
+        at_unix_ms: u64,
+    ) -> bool {
+        let Some(session) = MacosIoReportSession::open() else {
+            return false;
+        };
+        let t0 = Instant::now();
+        let Some(prev) = session.capture_sample() else {
+            return false;
+        };
+        std::thread::sleep(duration);
+        let Some(now) = session.capture_sample() else {
+            return false;
+        };
+        let elapsed = t0.elapsed();
+        session.apply_paired_delta(facts, &prev, &now, elapsed, at_unix_ms);
+        true
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use live::collect_macos;
+pub use live::{MacosIoReportSample, MacosIoReportSession, collect_macos, sample_ioreport_delta};
