@@ -78,6 +78,11 @@ pub fn render_text(
     if frame.kind == FrameKind::Report {
         return render_report_text(frame, out);
     }
+    if frame.kind == FrameKind::Alert {
+        writeln!(out, "Alert Event: {}", frame.schema)?;
+        writeln!(out, "Time: {}  Health: {}", frame.at, frame.health.as_str())?;
+        return render_alerts_and_warnings(frame, out);
+    }
 
     let primary_host = frame.hosts.first();
     render_header(frame, primary_host, facts, out)?;

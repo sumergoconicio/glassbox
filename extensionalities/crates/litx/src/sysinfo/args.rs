@@ -61,7 +61,10 @@ pub struct ReportArgs {
     pub since: String,
 }
 
-/// CLI arguments for `glassbox sysinfo` (Slices 1A–1C).
+/// Internal sentinel inserted by Clap when bare `--rules` is passed without `=<PATH>`.
+const RULES_DEFAULT_SENTINEL: &str = "__GLASSBOX_DEFAULT_SYSINFO_CONFIG__";
+
+/// CLI arguments for `glassbox sysinfo` (Slices 1A–1D).
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct Args {
     /// Optional `sysinfo` subcommand (such as `report`).
@@ -127,6 +130,18 @@ pub struct Args {
     /// Optional per-segment size cap in MiB before exclusive rotation (requires `--record`).
     #[arg(long)]
     pub max_file_mb: Option<u64>,
+
+    /// Load declarative alert rules from default `sysinfo.json` or an explicit JSON file (`--rules[=<PATH>]`).
+    #[arg(long, num_args = 0..=1, default_missing_value = RULES_DEFAULT_SENTINEL)]
+    pub rules: Option<String>,
+
+    /// Opt-in locked atomic checkpoint file for scheduled one-shot rule continuity (snapshot/sample only).
+    #[arg(long)]
+    pub state_file: Option<PathBuf>,
+
+    /// Opt-in private directory (`0700`/`0600`) publishing one immutable transition JSON per event ID.
+    #[arg(long)]
+    pub alert_dir: Option<PathBuf>,
 
     /// Emit a bare `HardwareProfileRegistry` v1 JSON document for `glassbox calc modelfit`.
     #[arg(long, default_value_t = false)]
@@ -269,7 +284,27 @@ pub struct ValidatedReportArgs {
     pub since: Duration,
 }
 
-/// Complete validated `glassbox sysinfo` invocation combining core planner args with Slice 1C history/report config.
+/// Source of explicit declarative alert rules when `--rules[=<PATH>]` is passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesSource {
+    /// Load default `sysinfo.json` from the resolved Glassbox config directory.
+    DefaultConfig,
+    /// Load rules from an explicit user-supplied JSON file path.
+    ExplicitPath(PathBuf),
+}
+
+/// Validated Slice 1D alerting, checkpoint, and sink options.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlertConfig {
+    /// Optional explicit rules source (`--rules[=<PATH>]`).
+    pub rules: Option<RulesSource>,
+    /// Optional scheduled one-shot checkpoint path (`--state-file <PATH>`).
+    pub state_file: Option<PathBuf>,
+    /// Optional private transition publication directory (`--alert-dir <DIR>`).
+    pub alert_dir: Option<PathBuf>,
+}
+
+/// Complete validated `glassbox sysinfo` invocation combining core planner args with Slices 1C–1D options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedInvocation {
     /// Core HwRAM planner and rendering arguments.
@@ -278,6 +313,8 @@ pub struct ValidatedInvocation {
     pub record: Option<RecordConfig>,
     /// Offline report configuration when `core.mode == RunMode::Report`.
     pub report: Option<ValidatedReportArgs>,
+    /// Opt-in rules, scheduled state checkpoint, and alert sink configuration.
+    pub alerts: AlertConfig,
 }
 
 /// Validated configuration for `--watch`.
@@ -365,13 +402,16 @@ impl Args {
                 || self.max_ring_mb.is_some()
                 || self.record.is_some()
                 || self.max_file_mb.is_some()
+                || self.rules.is_some()
+                || self.state_file.is_some()
+                || self.alert_dir.is_some()
                 || self.export_profile
             {
                 return Err(UsageError::new(
                     "invalid_usage",
                     "`sysinfo report` accepts only --from, --since, --format, --json, --pretty, and --output-dir.",
                 )
-                .with_hint("Remove live collection, watch, selector, export, or recording flags."));
+                .with_hint("Remove live collection, watch, selector, rules, export, or recording flags."));
             }
 
             if rep.from.as_os_str().is_empty() {
@@ -427,6 +467,7 @@ impl Args {
                     from: rep.from.clone(),
                     since,
                 }),
+                alerts: AlertConfig::default(),
             });
         }
 
@@ -524,12 +565,52 @@ impl Args {
                 || self.max_ring_mb.is_some()
                 || self.record.is_some()
                 || self.max_file_mb.is_some()
+                || self.rules.is_some()
+                || self.state_file.is_some()
+                || self.alert_dir.is_some()
             {
                 return Err(UsageError::new(
                     "invalid_usage",
-                    "--export-profile cannot be combined with --watch, --sample, --record, or posture flags.",
+                    "--export-profile cannot be combined with --watch, --sample, --record, --rules, --state-file, --alert-dir, or posture flags.",
                 ));
             }
+        }
+
+        let rules_source = match self.rules.as_deref() {
+            None => None,
+            Some(RULES_DEFAULT_SENTINEL) => Some(RulesSource::DefaultConfig),
+            Some("") => {
+                return Err(
+                    UsageError::new("invalid_usage", "--rules path must not be empty.")
+                        .with_hint("Pass --rules for default sysinfo.json or --rules=<PATH>."),
+                );
+            }
+            Some(path) => Some(RulesSource::ExplicitPath(PathBuf::from(path))),
+        };
+
+        if let Some(sf) = &self.state_file {
+            if sf.as_os_str().is_empty() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--state-file must specify a non-empty checkpoint path.",
+                ));
+            }
+            if self.watch {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--state-file is for scheduled one-shot checkpoints only and cannot be combined with --watch.",
+                )
+                .with_hint("Remove --state-file; --watch retains monotonic rule state in memory."));
+            }
+        }
+
+        if let Some(ad) = &self.alert_dir
+            && ad.as_os_str().is_empty()
+        {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--alert-dir must specify a non-empty directory path.",
+            ));
         }
 
         if self.watch && sample_dur.is_some() {
@@ -669,6 +750,11 @@ impl Args {
             },
             record: record_cfg,
             report: None,
+            alerts: AlertConfig {
+                rules: rules_source,
+                state_file: self.state_file.clone(),
+                alert_dir: self.alert_dir.clone(),
+            },
         })
     }
 
@@ -823,9 +909,18 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
                     }
                 }
                 "--select" | "--sample" | "--top" | "--interval" | "--window" | "--max-ring-mb"
-                | "--record" | "--max-file-mb" | "--from" | "--since" => {
+                | "--record" | "--max-file-mb" | "--from" | "--since" | "--state-file"
+                | "--alert-dir" => {
                     if let Some(next) = argv.get(idx + 1)
                         && !next.as_encoded_bytes().starts_with(b"-")
+                    {
+                        idx += 1;
+                    }
+                }
+                "--rules" => {
+                    if let Some(next) = argv.get(idx + 1)
+                        && !next.as_encoded_bytes().starts_with(b"-")
+                        && next.to_str() != Some("report")
                     {
                         idx += 1;
                     }

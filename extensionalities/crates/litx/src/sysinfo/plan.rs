@@ -27,10 +27,8 @@ pub const AGG_ENTITY: &str = "agg";
 /// Uppercase hexadecimal digits used for canonical percent-encoding.
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Placeholder rule type reserved for Slice 1D declarative rule planning.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Rule;
+/// Compiled declarative alert rule type shared with [`crate::sysinfo::rules`].
+pub use crate::sysinfo::rules::Rule;
 
 /// Active probe capabilities for a `sysinfo` invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,7 +387,7 @@ impl SegmentPattern {
 
 /// Parsed and validated 7-segment `hw:` selector glob.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CompiledGlob {
+pub(crate) struct CompiledGlob {
     fleet: SegmentPattern,
     layer: SegmentPattern,
     noun: SegmentPattern,
@@ -404,7 +402,7 @@ impl CompiledGlob {
     /// Accepts `&self`.
     /// Returns `true` when both `fleet` and `host` match `"local"`.
     /// Cannot fail.
-    fn matches_local_host(&self) -> bool {
+    pub(crate) fn matches_local_host(&self) -> bool {
         self.fleet.matches(DEFAULT_FLEET) && self.host.matches(DEFAULT_HOST)
     }
 
@@ -440,7 +438,7 @@ impl CompiledGlob {
     /// Accepts `&self` and the six canonical address segments after `hw:`.
     /// Returns `true` when every segment matches case-sensitively.
     /// Cannot fail.
-    fn matches_metric(
+    pub(crate) fn matches_metric(
         &self,
         fleet: &str,
         layer: &str,
@@ -536,6 +534,22 @@ impl Plan {
         &self.disabled_leaves
     }
 
+    /// Returns an unfiltered view of this plan preserving exact capabilities for internal rule evaluation.
+    ///
+    /// Allows `rules::evaluate` to observe collected hidden rule dependencies without exposing
+    /// them in the user's `--select`-narrowed stdout [`Frame`](crate::sysinfo::frame::Frame).
+    /// Accepts `&self`. Returns [`Plan`]. Performs no I/O and cannot fail.
+    pub fn for_rule_evaluation(&self) -> Self {
+        Self {
+            capabilities: self.capabilities,
+            filtered: false,
+            matches_local_host: true,
+            families: self.families,
+            globs: Vec::new(),
+            disabled_leaves: Vec::new(),
+        }
+    }
+
     /// Reports whether an emitted metric address should be visible in the projected [`Frame`](crate::sysinfo::frame::Frame).
     ///
     /// Accepts `&self` and canonical `fleet`, `layer`, `noun`, `host`, `entity`, `sub_plane`.
@@ -593,14 +607,61 @@ pub fn encode_segment(raw: &str) -> String {
     out
 }
 
+/// Parses and validates a single `hw:` selector glob for a declarative rule definition.
+///
+/// Rejects comma-separated glob lists, self-referencing `L4:health`/`L4:alert` targets,
+/// internal `L5` summary targets, `L3`, `user:`, reserved nouns, and unsupported registry combos.
+/// Accepts `raw: &str`. Returns [`CompiledGlob`] or [`UsageError`]. Performs no I/O.
+pub(crate) fn parse_single_rule_glob(raw: &str) -> Result<CompiledGlob, UsageError> {
+    if raw.contains(',') {
+        return Err(UsageError::new(
+            "invalid_selector",
+            "Rule selector must be a single hw: glob without commas.",
+        ));
+    }
+    let compiled = parse_single_glob(raw, 0)?;
+
+    if compiled.layer.as_literal() == Some("L5") {
+        return Err(UsageError::new(
+            "invalid_selector",
+            "Rule selectors cannot reference internal L5 summary planes.",
+        ));
+    }
+    if matches!(
+        compiled.noun.as_literal(),
+        Some("health" | "alert" | "poll")
+    ) {
+        return Err(UsageError::new(
+            "invalid_selector",
+            "Rule selectors cannot self-reference health, alert, or poll status.",
+        ));
+    }
+
+    let matches_allowed = REGISTRY.iter().any(|&leaf| {
+        compiled.matches_leaf(leaf)
+            && leaf.layer != "L5"
+            && !(leaf.layer == "L4" && matches!(leaf.noun, "health" | "alert"))
+    });
+    if !matches_allowed {
+        return Err(UsageError::new(
+            "invalid_selector",
+            "Rule selector does not match any accessible telemetry leaf.",
+        ));
+    }
+
+    Ok(compiled)
+}
+
 /// Compiles validated CLI arguments and active rules into an executable [`Plan`].
 ///
-/// Accepts `args: &ValidatedArgs` and `_rules: &[Rule]` (reserved for Slice 1D rule inputs).
+/// Explicit rule selectors participate in hardware dependency closure intersected with
+/// invocation capabilities (never widening capabilities!) without adding hidden rule inputs
+/// to the visible `--select` stdout projection.
+/// Accepts `args: &ValidatedArgs` and `rules: &[Rule]`.
 /// Returns a [`Plan`] with minimal closed hardware dependencies on success.
 /// Returns [`UsageError`] with code `"invalid_selector"` on any HwRAM grammar, limit,
 /// L3, namespace, wildcard, or registry error before any hardware probes are admitted.
-#[allow(dead_code)]
-pub fn compile(args: &ValidatedArgs, _rules: &[Rule]) -> Result<Plan, UsageError> {
+pub fn compile(args: &ValidatedArgs, rules: &[Rule]) -> Result<Plan, UsageError> {
     let caps = Capabilities {
         passive_local: true,
         top_processes: args.top.is_some(),
@@ -608,7 +669,7 @@ pub fn compile(args: &ValidatedArgs, _rules: &[Rule]) -> Result<Plan, UsageError
         net_firewall: args.firewall,
         net_external_ip: args.external_ip,
     };
-    compile_with_capabilities(args, caps)
+    compile_with_capabilities(args, rules, caps)
 }
 
 /// Convenience wrapper compiling validated CLI arguments for local Slice 1A/1B execution with no rules.
@@ -621,13 +682,14 @@ pub fn compile_local(args: &ValidatedArgs) -> Result<Plan, UsageError> {
     compile(args, &[])
 }
 
-/// Compiles validated CLI arguments under an explicit [`Capabilities`] mask.
+/// Compiles validated CLI arguments and rules under an explicit [`Capabilities`] mask.
 ///
-/// Accepts `args: &ValidatedArgs` and `capabilities: Capabilities`.
+/// Accepts `args: &ValidatedArgs`, `rules: &[Rule]`, and `capabilities: Capabilities`.
 /// Returns a [`Plan`] on success or [`UsageError`] on invalid `--select`.
 /// Performs no I/O and rejects invalid selectors before probe scheduling.
 fn compile_with_capabilities(
     args: &ValidatedArgs,
+    rules: &[Rule],
     capabilities: Capabilities,
 ) -> Result<Plan, UsageError> {
     let Some(raw_select) = &args.select else {
@@ -671,6 +733,26 @@ fn compile_with_capabilities(
                     noun: leaf.noun,
                     sub_plane: leaf.sub_plane,
                 });
+            }
+        }
+    }
+
+    // Close rule dependencies once, intersected strictly with active invocation capabilities,
+    // without adding rule globs to the visible `--select` projection (`globs`).
+    for rule in rules {
+        if !rule.glob.matches_local_host() {
+            continue;
+        }
+        if rule.kind == crate::sysinfo::config::RuleKind::Slope && capabilities.passive_local {
+            families.memory = true;
+            families.host = true;
+        }
+        for &leaf in REGISTRY {
+            if !rule.glob.matches_leaf(leaf) {
+                continue;
+            }
+            if leaf.is_enabled(capabilities) {
+                expand_leaf_dependencies(leaf, args.top, &mut families);
             }
         }
     }
@@ -1485,5 +1567,64 @@ mod tests {
                 .expect("other fleet selector compiles");
         assert!(!other_fleet_plan.matches_local_host());
         assert_eq!(other_fleet_plan.family_mask(), FamilyMask::empty());
+    }
+
+    /// Verifies Wave 4 rule dependency closure: rule inputs join `FamilyMask` without leaking
+    /// into `--select` stdout projection and without widening disabled opt-in capabilities.
+    ///
+    /// Accepts no arguments. Panics on assertion failure.
+    #[test]
+    fn rule_dependency_closure_hides_inputs_and_never_widens_capabilities() {
+        use crate::sysinfo::config::{RuleConfig, RuleKind, RuleOp};
+        use crate::sysinfo::rules::compile_rules;
+
+        let rules = compile_rules(&[
+            RuleConfig {
+                id: "hot-temp".to_string(),
+                name: "Temp hot".to_string(),
+                select: "hw:*:L2:temp:*:*:val".to_string(),
+                field: "temp_c".to_string(),
+                kind: RuleKind::Threshold,
+                op: RuleOp::Gt,
+                value: serde_json::json!(85.0),
+                unit: "C".to_string(),
+                immediate: Some(true),
+                for_duration: None,
+                cooldown: None,
+                max_gap: None,
+            },
+            RuleConfig {
+                id: "optin-proc".to_string(),
+                name: "Proc rule".to_string(),
+                select: "hw:*:L2:proc:*:*:val".to_string(),
+                field: "rss_bytes".to_string(),
+                kind: RuleKind::Threshold,
+                op: RuleOp::Gt,
+                value: serde_json::json!(1024.0),
+                unit: "bytes".to_string(),
+                immediate: Some(true),
+                for_duration: None,
+                cooldown: None,
+                max_gap: None,
+            },
+        ])
+        .expect("rules compile");
+
+        let plan = compile(&args_with_select(Some("hw:local:L2:cpu:*")), &rules)
+            .expect("plan compiles with rules");
+        let mask = plan.family_mask();
+        // Selected cpu + hidden rule temp + gpu_sleep_check are enabled...
+        assert!(mask.cpu);
+        assert!(mask.temp);
+        assert!(mask.gpu_sleep_check);
+        // ...while disabled opt-in proc capability is NEVER widened by rule config!
+        assert!(mask.top_processes.is_none());
+        // Visible projection exposes cpu ONLY (hidden temp stays hidden!).
+        assert!(plan.matches_metric("local", "L2", "cpu", "local", "agg", "val"));
+        assert!(!plan.matches_metric("local", "L2", "temp", "local", "cpu0", "val"));
+        // Internal rule evaluation view can read hidden temp without widening proc.
+        let eval_plan = plan.for_rule_evaluation();
+        assert!(eval_plan.matches_metric("local", "L2", "temp", "local", "cpu0", "val"));
+        assert!(!eval_plan.matches_metric("local", "L2", "proc", "local", "p1", "val"));
     }
 }

@@ -493,6 +493,40 @@ fn validate_identifier(kind: &str, name: &str) -> Result<(), ModelsError> {
     Ok(())
 }
 
+/// Resolves the Glassbox configuration directory from the live process environment.
+///
+/// Accepts no arguments. Returns `$GLASSBOX_CONFIG_DIR`, otherwise
+/// `$XDG_CONFIG_HOME/glassbox`, otherwise `$HOME/.config/glassbox`.
+/// Returns [`ModelsError::Config`] when none of those environment variables are non-empty.
+pub fn resolve_config_dir() -> Result<PathBuf, ModelsError> {
+    resolve_config_dir_with(|key| std::env::var(key).ok())
+}
+
+/// Resolves the Glassbox configuration directory using a caller-supplied environment lookup.
+///
+/// Accepts an environment lookup closure `env(name) -> Option<String>`. Returns the
+/// first non-empty path following `$GLASSBOX_CONFIG_DIR` -> `$XDG_CONFIG_HOME/glassbox`
+/// -> `$HOME/.config/glassbox`. Returns [`ModelsError::Config`] when none of those
+/// variables are non-empty.
+pub fn resolve_config_dir_with<F>(env: F) -> Result<PathBuf, ModelsError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(dir) = non_empty_env(&env, ENV_CONFIG_DIR) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(xdg) = non_empty_env(&env, ENV_XDG_CONFIG_HOME) {
+        return Ok(PathBuf::from(xdg).join("glassbox"));
+    }
+    if let Some(home) = non_empty_env(&env, ENV_HOME) {
+        return Ok(PathBuf::from(home).join(".config").join("glassbox"));
+    }
+    Err(ModelsError::Config(
+        "cannot determine Glassbox config directory: set GLASSBOX_CONFIG_DIR, XDG_CONFIG_HOME, or HOME"
+            .to_string(),
+    ))
+}
+
 /// Resolves the persistent `models.json` path from the live process environment.
 ///
 /// Accepts no arguments. Returns `$GLASSBOX_CONFIG_DIR/models.json`, otherwise
@@ -512,22 +546,14 @@ pub fn resolve_models_path_with<F>(env: F) -> Result<PathBuf, ModelsError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(dir) = non_empty_env(&env, ENV_CONFIG_DIR) {
-        return Ok(PathBuf::from(dir).join("models.json"));
-    }
-    if let Some(xdg) = non_empty_env(&env, ENV_XDG_CONFIG_HOME) {
-        return Ok(PathBuf::from(xdg).join("glassbox").join("models.json"));
-    }
-    if let Some(home) = non_empty_env(&env, ENV_HOME) {
-        return Ok(PathBuf::from(home)
-            .join(".config")
-            .join("glassbox")
-            .join("models.json"));
-    }
-    Err(ModelsError::Config(
-        "cannot determine models.json path: set GLASSBOX_CONFIG_DIR, XDG_CONFIG_HOME, or HOME"
-            .to_string(),
-    ))
+    resolve_config_dir_with(env)
+        .map(|dir| dir.join("models.json"))
+        .map_err(|_| {
+            ModelsError::Config(
+                "cannot determine models.json path: set GLASSBOX_CONFIG_DIR, XDG_CONFIG_HOME, or HOME"
+                    .to_string(),
+            )
+        })
 }
 
 /// Loads `models.json` from the resolved environment config location.

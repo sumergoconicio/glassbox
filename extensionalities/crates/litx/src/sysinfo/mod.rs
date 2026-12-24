@@ -3,12 +3,16 @@
 //! Responsibility: Wire `sysinfo` CLI execution, pre-Clap machine error formatting, bounded passive hardware collection, bare `HardwareProfileRegistry` v1 export, and private `0700`/`0600` no-overwrite publication.
 
 pub mod args;
+pub mod config;
 pub mod frame;
 pub mod history;
 pub mod plan;
 pub mod render;
 pub mod report;
+pub mod rules;
 pub mod sample;
+pub mod sinks;
+pub mod state;
 pub mod watch;
 
 pub use args::{Args, preflight_machine_output};
@@ -169,15 +173,135 @@ fn sanitize_history_io_error(err: &std::io::Error) -> String {
     frame::sanitize_message(&raw)
 }
 
+/// Emits a structured [`config::ConfigError`] in machine JSON or plain-text stderr form.
+///
+/// Accepts `cfg_err`, `machine_out`, and `out`. Returns `64` for `invalid_token_name` or `1` for `invalid_config`.
+fn emit_config_error(cfg_err: &config::ConfigError, machine_out: bool, out: &mut dyn Write) -> i32 {
+    if machine_out {
+        emit_error_frame(cfg_err.code(), cfg_err.message(), out);
+    } else {
+        eprintln!("error[{}]: {}", cfg_err.code(), cfg_err.message());
+    }
+    cfg_err.exit_code()
+}
+
+/// Evaluates presets and explicit rules on one-shot `snapshot`/`sample` frames, persisting
+/// optional locked `--state-file` checkpoints before and after `--alert-dir` transition delivery.
+///
+/// Preserves `SI-AC-01` (zero disk writes when neither `--state-file` nor `--alert-dir` is passed).
+/// Returns `Ok(())` on success, or `Err(exit_code)` after emitting a structured operational error.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_and_deliver_oneshot(
+    compiled_plan: &plan::Plan,
+    facts: &crate::hardware::Facts,
+    out_frame: &mut frame::Frame,
+    compiled_rules: &[rules::Rule],
+    checkpoint_and_state: Option<(state::StateCheckpoint, rules::RuleState)>,
+    alert_sinks: &sinks::AlertSinks,
+    machine_out: bool,
+    out: &mut dyn Write,
+) -> Result<(), i32> {
+    let (mut checkpoint, mut rule_state) = match checkpoint_and_state {
+        Some((ckpt, st)) => (Some(ckpt), st),
+        None => (None, rules::RuleState::stateless()),
+    };
+
+    let transitions = if compiled_plan.is_filtered() && !compiled_rules.is_empty() {
+        let eval_plan = compiled_plan.for_rule_evaluation();
+        let eval_frame = frame::Frame::from_local_facts(facts, &eval_plan);
+        rules::evaluate_and_apply(&eval_frame, out_frame, compiled_rules, &mut rule_state)
+    } else {
+        let eval_snapshot = out_frame.clone();
+        rules::evaluate_and_apply(&eval_snapshot, out_frame, compiled_rules, &mut rule_state)
+    };
+
+    if let Some(ckpt) = checkpoint.as_mut() {
+        // Persist bounded pending delivery IDs BEFORE sink publication when any sink is configured.
+        if alert_sinks.has_any()
+            && let Err(queue_err) = rule_state.enqueue_pending_deliveries(&transitions)
+        {
+            return Err(emit_operational_error(
+                frame::ERR_DELIVERY_FAILED,
+                &queue_err,
+                machine_out,
+                out,
+            ));
+        }
+        if let Err(st_err) = ckpt.save(&rule_state) {
+            return Err(emit_operational_error(
+                st_err.code(),
+                st_err.message(),
+                machine_out,
+                out,
+            ));
+        }
+
+        if alert_sinks.has_any() && !rule_state.pending_deliveries().is_empty() {
+            let pending_snapshot: Vec<rules::PendingDelivery> =
+                rule_state.pending_deliveries().to_vec();
+            let mut acked = Vec::new();
+            let mut first_err: Option<sinks::SinkError> = None;
+
+            for item in &pending_snapshot {
+                match sinks::deliver_transition(alert_sinks, &item.transition) {
+                    Ok(()) => acked.push(item.event_id.clone()),
+                    Err(sink_err) => {
+                        rule_state.record_delivery_attempt(&item.event_id);
+                        if first_err.is_none() {
+                            first_err = Some(sink_err);
+                        }
+                    }
+                }
+            }
+
+            rule_state.acknowledge_deliveries(&acked);
+            if let Err(st_err) = ckpt.save(&rule_state) {
+                return Err(emit_operational_error(
+                    st_err.code(),
+                    st_err.message(),
+                    machine_out,
+                    out,
+                ));
+            }
+            if let Some(sink_err) = first_err {
+                return Err(emit_operational_error(
+                    sink_err.code(),
+                    sink_err.message(),
+                    machine_out,
+                    out,
+                ));
+            }
+        }
+    } else if alert_sinks.has_any() {
+        for tr in &transitions {
+            if tr.suppressed_by_cooldown {
+                continue;
+            }
+            if let Err(sink_err) = sinks::deliver_transition(alert_sinks, tr) {
+                return Err(emit_operational_error(
+                    sink_err.code(),
+                    sink_err.message(),
+                    machine_out,
+                    out,
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Executes `glassbox sysinfo` synchronously without config file reads, Tokio startup, or sleeps.
 ///
 /// Accepts parsed [`Args`] and output writer `out: &mut dyn Write`. Validates flag combinations,
-/// handles offline `report` without touching hardware, compiles the HwRAM execution plan for live
-/// modes, collects passive/sampled/watched facts, optionally records compact UTC JSONL history,
-/// and dispatches either bare `HardwareProfileRegistry` v1 export or a `glassbox.sysinfo/v1`
-/// envelope with optional private `--output-dir` publication.
-/// Returns a CLI exit code (`0` healthy, `1` operational/publication/history/write failure, `2`
-/// degraded, or `64` usage/selector error). Never panics on runtime I/O or validation errors.
+/// handles offline `report` without touching hardware, loads `sysinfo.json` ONLY when `--rules`
+/// is explicitly activated (`SI-AC-01`), compiles the HwRAM execution plan with rule dependencies,
+/// collects passive/sampled/watched facts, evaluates presets and explicit rules with explicit
+/// stateless/watch/`--state-file` lifetimes, delivers transitions to `--alert-dir`, optionally
+/// records compact UTC JSONL history, and dispatches either bare `HardwareProfileRegistry` v1
+/// export or a `glassbox.sysinfo/v1` envelope with optional private `--output-dir` publication.
+/// Returns a CLI exit code (`0` healthy, `1` operational/config/state/publication/history failure,
+/// `2` degraded or active alerts, or `64` usage/selector/token-name error).
 pub fn run(args: Args, out: &mut dyn Write) -> i32 {
     let machine_out = args.wants_machine_output();
 
@@ -194,9 +318,34 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
         return run_report(&validated, &rep_args, machine_out, out);
     }
 
-    let compiled_plan = match plan::compile(&validated, &[]) {
+    // SI-AC-01: NEVER read sysinfo.json, fleet.json, or models.json unless `--rules` is explicitly activated.
+    let compiled_rules = if let Some(rules_src) = &invocation.alerts.rules {
+        let cfg_path = match rules_src {
+            args::RulesSource::DefaultConfig => match config::resolve_sysinfo_config_path() {
+                Ok(path) => path,
+                Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+            },
+            args::RulesSource::ExplicitPath(path) => path.clone(),
+        };
+        let sysinfo_cfg = match config::load_sysinfo_config(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+        };
+        match rules::compile_rules(&sysinfo_cfg.rules) {
+            Ok(rules_vec) => rules_vec,
+            Err(cfg_err) => return emit_config_error(&cfg_err, machine_out, out),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let compiled_plan = match plan::compile(&validated, &compiled_rules) {
         Ok(compiled_plan) => compiled_plan,
         Err(usage_err) => return emit_usage_error(&usage_err, machine_out, out),
+    };
+
+    let alert_sinks = sinks::AlertSinks {
+        alert_dir: invocation.alerts.alert_dir.clone(),
     };
 
     match validated.mode {
@@ -205,20 +354,52 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let watch_cfg = validated
                 .watch
                 .expect("validated watch mode always carries WatchConfig");
-            watch::run_watch_with_record(
+            watch::run_watch_with_options(
                 &validated,
                 &compiled_plan,
                 watch_cfg,
                 invocation.record,
+                compiled_rules,
+                alert_sinks,
                 out,
             )
         }
         args::RunMode::Sample => {
+            // Acquire and validate `--state-file` lock BEFORE collection so contention/corruption fails fast.
+            let checkpoint_and_state = match invocation.alerts.state_file.as_deref() {
+                Some(path) => match state::StateCheckpoint::open(path) {
+                    Ok(pair) => Some(pair),
+                    Err(st_err) => {
+                        return emit_operational_error(
+                            st_err.code(),
+                            st_err.message(),
+                            machine_out,
+                            out,
+                        );
+                    }
+                },
+                None => None,
+            };
+
             let sample_dur = validated
                 .sample
                 .expect("validated sample mode always carries sample duration");
             let (derived_facts, mut sampled_frame) =
                 sample::collect_sample_pair(&compiled_plan, sample_dur);
+
+            if let Err(exit_code) = evaluate_and_deliver_oneshot(
+                &compiled_plan,
+                &derived_facts,
+                &mut sampled_frame,
+                &compiled_rules,
+                checkpoint_and_state,
+                &alert_sinks,
+                machine_out,
+                out,
+            ) {
+                return exit_code;
+            }
+
             if let Some(rec) = invocation.record.as_ref() {
                 let mut recorder = history::HistoryRecorder::new(
                     rec.path.clone(),
@@ -260,6 +441,22 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             run_export_profile(&validated, &facts, out)
         }
         args::RunMode::Snapshot => {
+            // Acquire and validate `--state-file` lock BEFORE collection so contention/corruption fails fast.
+            let checkpoint_and_state = match invocation.alerts.state_file.as_deref() {
+                Some(path) => match state::StateCheckpoint::open(path) {
+                    Ok(pair) => Some(pair),
+                    Err(st_err) => {
+                        return emit_operational_error(
+                            st_err.code(),
+                            st_err.message(),
+                            machine_out,
+                            out,
+                        );
+                    }
+                },
+                None => None,
+            };
+
             let has_opt_in_posture = validated.top.is_some()
                 || validated.ports
                 || validated.firewall
@@ -273,6 +470,20 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let request = compiled_plan.hardware_request();
             let facts = crate::hardware::collect(&request, deadline);
             let mut snapshot_frame = frame::Frame::from_local_facts(&facts, &compiled_plan);
+
+            if let Err(exit_code) = evaluate_and_deliver_oneshot(
+                &compiled_plan,
+                &facts,
+                &mut snapshot_frame,
+                &compiled_rules,
+                checkpoint_and_state,
+                &alert_sinks,
+                machine_out,
+                out,
+            ) {
+                return exit_code;
+            }
+
             if let Some(rec) = invocation.record.as_ref() {
                 let mut recorder =
                     history::HistoryRecorder::new(rec.path.clone(), rec.max_file_bytes, None);

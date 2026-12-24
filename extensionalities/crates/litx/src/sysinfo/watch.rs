@@ -8,7 +8,9 @@ use crate::sysinfo::frame::{ERR_HISTORY_INVALID, Frame, FrameWarning, sanitize_m
 use crate::sysinfo::history::HistoryRecorder;
 use crate::sysinfo::plan::Plan;
 use crate::sysinfo::render::{encode_json, render_text};
+use crate::sysinfo::rules::{Rule, RuleState, evaluate_and_apply};
 use crate::sysinfo::sample::{HelperSupervisor, derive_facts};
+use crate::sysinfo::sinks::{AlertSinks, deliver_transition};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -879,11 +881,40 @@ pub fn run_watch(
 ///
 /// Accepts `validated`, `plan`, `cfg`, optional `record: Option<RecordConfig>`, and `out`.
 /// Returns the last completed round's exit code (`0` or `2`), or `1` on fatal I/O or recording error.
+#[allow(dead_code)]
 pub fn run_watch_with_record(
     validated: &ValidatedArgs,
     plan: &Plan,
     cfg: WatchConfig,
     record: Option<RecordConfig>,
+    out: &mut dyn Write,
+) -> i32 {
+    run_watch_with_options(
+        validated,
+        plan,
+        cfg,
+        record,
+        Vec::new(),
+        AlertSinks::default(),
+        out,
+    )
+}
+
+/// Executes the live `--watch` loop with optional `--record`, explicit `--rules`, and `--alert-dir` sinks.
+///
+/// Retains monotonic [`RuleState`] in memory across ticks without writing state to disk. Active
+/// alerts degrade `frame.health` without terminating `--watch`, and transitions are published to
+/// configured sinks.
+/// Accepts `validated`, `plan`, `cfg`, `record`, `rules`, `sinks`, and `out`.
+/// Returns the last completed round's exit code (`0` or `2`), or `1` on fatal I/O, recording, or
+/// sink publication failure.
+pub fn run_watch_with_options(
+    validated: &ValidatedArgs,
+    plan: &Plan,
+    cfg: WatchConfig,
+    record: Option<RecordConfig>,
+    rules: Vec<Rule>,
+    sinks: AlertSinks,
     out: &mut dyn Write,
 ) -> i32 {
     #[cfg(unix)]
@@ -925,6 +956,8 @@ pub fn run_watch_with_record(
         plan,
         cfg,
         record,
+        rules,
+        sinks,
         Arc::clone(&cancel),
         out,
         None,
@@ -961,6 +994,8 @@ where
         plan,
         cfg,
         None,
+        Vec::new(),
+        AlertSinks::default(),
         cancel,
         out,
         max_rounds,
@@ -970,13 +1005,15 @@ where
     )
 }
 
-/// Internal watch driver combining bounded chunked writes, signal routing, and 1-slot backpressure.
+/// Internal watch driver combining bounded chunked writes, in-process rule state, signal routing, and 1-slot backpressure.
 #[allow(clippy::too_many_arguments)]
 fn run_watch_internal<F, Q, W>(
     format: ResolvedFormat,
     plan: &Plan,
     cfg: WatchConfig,
     record: Option<RecordConfig>,
+    rules: Vec<Rule>,
+    sinks: AlertSinks,
     cancel: Arc<AtomicBool>,
     out: &mut dyn Write,
     max_rounds: Option<u64>,
@@ -1010,6 +1047,8 @@ where
             let mut ring = Ring::new(cfg.max_ring_mb, cfg.window);
             let supervisor = HelperSupervisor::new();
             let interval_ms = u64::try_from(cfg.interval.as_millis()).ok();
+            let mut rule_state = RuleState::watch(interval_ms.unwrap_or(5_000));
+            let eval_plan = plan.for_rule_evaluation();
             let mut recorder = record.map(|rc| {
                 HistoryRecorder::new(rc.path, rc.max_file_bytes, interval_ms)
             });
@@ -1076,6 +1115,39 @@ where
                 facts.lease_summary = Some(supervisor.lease_summary(Instant::now()));
 
                 let mut frame = Frame::from_local_facts(&facts, plan);
+
+                // Evaluate presets and explicit rules with monotonic in-process continuity.
+                rule_state.set_monotonic_ms(mono_ms);
+                let transitions = if plan.is_filtered() && !rules.is_empty() {
+                    let eval_frame = Frame::from_local_facts(&facts, &eval_plan);
+                    evaluate_and_apply(&eval_frame, &mut frame, &rules, &mut rule_state)
+                } else {
+                    let eval_snapshot = frame.clone();
+                    evaluate_and_apply(&eval_snapshot, &mut frame, &rules, &mut rule_state)
+                };
+
+                // Deliver non-cooldown-suppressed transitions to configured sinks (`--alert-dir`).
+                if sinks.has_any() {
+                    for tr in &transitions {
+                        if tr.suppressed_by_cooldown {
+                            continue;
+                        }
+                        if let Err(sink_err) = deliver_transition(&sinks, tr) {
+                            let code = sink_err.code();
+                            let msg = sanitize_message(sink_err.message());
+                            if matches!(format, ResolvedFormat::Jsonl | ResolvedFormat::Json) {
+                                let err_frame = Frame::error(code, &msg, None, None, None);
+                                if let Ok(err_bytes) = encode_json(&err_frame, false) {
+                                    let _ = slot_prod.try_submit(err_bytes);
+                                }
+                            } else {
+                                eprintln!("error[{code}]: {msg}");
+                            }
+                            slot_prod.close();
+                            return 1;
+                        }
+                    }
+                }
 
                 // Attach watch-level warnings (subsecond interval, shortened retention, skipped ticks, backpressure).
                 if subsecond_warn {

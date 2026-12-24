@@ -626,6 +626,60 @@ impl Frame {
         }
     }
 
+    /// Builds a deterministic `glassbox.sysinfo/v1` `kind: "alert"` [`Frame`] for one transition event.
+    ///
+    /// Uses `transition.at` directly (never wall-clock `now`) so replaying the same transition
+    /// produces byte-identical JSON for crash-safe `--alert-dir` idempotency.
+    /// Accepts `transition: &crate::sysinfo::rules::Transition`.
+    /// Returns a [`Frame`] with `kind = FrameKind::Alert` and `alerts = vec![transition.to_alert_entry()]`.
+    pub fn from_transition(transition: &crate::sysinfo::rules::Transition) -> Self {
+        Self {
+            schema: SCHEMA_NAME.to_string(),
+            schema_version: SCHEMA_VERSION,
+            kind: FrameKind::Alert,
+            at: transition.at.clone(),
+            ok: true,
+            health: transition.health_status(),
+            warnings: Vec::new(),
+            error: None,
+            hosts: Vec::new(),
+            alerts: vec![transition.to_alert_entry()],
+            run_id: None,
+            sequence: None,
+            interval_ms: None,
+            report: None,
+        }
+    }
+
+    /// Attaches active firing alerts to this [`Frame`] and updates aggregate health and L4 status metrics.
+    ///
+    /// When `active_alerts` is non-empty, sets `self.health = HealthStatus::Degraded`, upgrades
+    /// affected `HostStatus::Ok` hosts to `HostStatus::Degraded`, and updates projected
+    /// `L4:health:status` (`"degraded"`) and `L4:alert:status` (`active_count`) entries in place.
+    /// Accepts `&mut self` and `active_alerts: Vec<AlertEntry>`. Returns `()`. Performs no I/O.
+    pub fn apply_active_alerts(&mut self, active_alerts: Vec<AlertEntry>) {
+        let has_alerts = !active_alerts.is_empty();
+        self.alerts = active_alerts;
+        if has_alerts && self.health == HealthStatus::Ok {
+            self.health = HealthStatus::Degraded;
+        }
+        for host in &mut self.hosts {
+            let host_alert_count = self.alerts.iter().filter(|a| a.host == host.id).count() as u64;
+            if host_alert_count > 0 && host.status == HostStatus::Ok {
+                host.status = HostStatus::Degraded;
+            }
+            for metric in &mut host.metrics {
+                if metric.address.contains(":L4:health:") && metric.field == "status" {
+                    metric.value = Some(MetricValue::Text(self.health.as_str().to_string()));
+                    metric.unavailable = None;
+                } else if metric.address.contains(":L4:alert:") && metric.field == "active_count" {
+                    metric.value = Some(MetricValue::Uint(host_alert_count));
+                    metric.unavailable = None;
+                }
+            }
+        }
+    }
+
     /// Converts a [`UsageError`] into a structured `glassbox.sysinfo/v1` error [`Frame`].
     ///
     /// Accepts `err: &UsageError`.
