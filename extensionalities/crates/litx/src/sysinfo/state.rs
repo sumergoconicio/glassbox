@@ -566,7 +566,7 @@ mod unix_state {
                 "{label} must have owner-only permissions (0600)."
             )));
         }
-        if u64::from(st.st_nlink) != 1 {
+        if st.st_nlink != 1 {
             return Err(StateError::conflict(format!(
                 "{label} must be a single-link regular file (nlink == 1)."
             )));

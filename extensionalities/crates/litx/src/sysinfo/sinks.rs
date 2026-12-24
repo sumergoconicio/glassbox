@@ -721,7 +721,7 @@ mod unix_replay {
         }
         // SAFETY: `geteuid` has no preconditions.
         let euid = unsafe { libc::geteuid() };
-        if st.st_uid != euid || (st.st_mode & 0o077) != 0 || u64::from(st.st_nlink) != 1 {
+        if st.st_uid != euid || (st.st_mode & 0o077) != 0 || st.st_nlink != 1 {
             return Err(SinkError::Publication(
                 "Existing alert file failed private ownership/permission/link checks.".to_string(),
             ));

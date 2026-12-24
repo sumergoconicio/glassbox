@@ -807,7 +807,7 @@ mod unix_impl {
                 format!("{label} must have owner-only permissions (0600)."),
             ));
         }
-        if u64::from(st.st_nlink) != 1 {
+        if st.st_nlink != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{label} must be a single-link regular file (nlink == 1)."),
