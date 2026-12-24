@@ -658,11 +658,11 @@
             "title": "Branch and merge policy"
           },
           {
-            "anchor": "weekly-upstream-synchronization",
+            "anchor": "daily-upstream-synchronization",
             "end_line": 262,
             "parent": "automation-and-directory-inventories",
             "start_line": 242,
-            "title": "Weekly upstream synchronization"
+            "title": "Daily upstream synchronization"
           },
           {
             "anchor": "one-time-activation-checklist",
@@ -686,7 +686,7 @@
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "d417e5da97c0c9d2c50f02522fa2021092fcbc730db4e690892ba33245064438",
+        "body_sha256": "73d6e36a731c53093da6eba9264e5bf6d805b4651cfa57eb44b6eb62e2d50932",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -697,8 +697,8 @@
         "features": [],
         "id": "01M8A8KCH84ZF509VHFNJB9PZT",
         "keywords": [
-          "checks",
           "glassbox",
+          "checks",
           "directory",
           "batch",
           "ci",
@@ -713,8 +713,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "ccd3d0ea0429b98a3cb535f487bac8dddc6a8ab68f4dc81a836e8cc0116023c5",
-        "size": 20115,
+        "sha256": "fe0c45d472827c6a36d2676d281cd16ed301021885a0491a6b49b9ad5a3759c5",
+        "size": 21017,
         "snippet": "Glassbox supports three scripted flows: JSONL batch mode, directory inventory, and offline `calc modelfit` checks.",
         "systems": [],
         "tags": [
@@ -1057,7 +1057,7 @@
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "c5f98c3dff82aba2ea07a1287eba410869a3f5edb709d507f42c633bda7a84f8",
+        "body_sha256": "a36a59c561834e43f61a78f4d628964daf7ec9b04c098268e6d39e206c644384",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1084,8 +1084,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "90e539956c310ed375099b88768e379e26893b693add0b228cf2a6c477e4c60e",
-        "size": 28619,
+        "sha256": "3fbfd7adf932e317f9f67c982ebfbd136aa7834d8a7b5b739165a9efd69dc39a",
+        "size": 28676,
         "snippet": "`glassbox extract` returns document content offline in pure Rust (`lopdf 0.42.0`, `pdf-inspector 1.14.2`, and pinned MIT `anydoc 0.2.5`) with zero PDFium, Tesseract, or LibreOffice dependency.",
         "systems": [],
         "tags": [
@@ -1337,7 +1337,7 @@
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "d77e1155ff0ab21c41bcedae122d92928422610b7c9c9c361a9fbaa8cabba52d",
+        "body_sha256": "fa756eba321bd50248cdca827c2db392d73bfb04fc47d8a6b947ef3a74883fa5",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1364,8 +1364,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "ac2dc92bfb38cf9f57d7f66eea74db0e272a8eadcc61dd1792ecdfe2628551db",
-        "size": 28771,
+        "sha256": "36e5092d4aeddcb054b9aa33d9af2dddc71cb50b7ecc643c52c46510ea18b38a",
+        "size": 29117,
         "snippet": "`glassbox inspect` reports what a file is without exposing content.",
         "systems": [],
         "tags": [
@@ -1743,7 +1743,7 @@
             "title": "Where to go next"
           }
         ],
-        "body_sha256": "d294f6a57fd89cbf37d875ea4123e3daf33b557453771b6657e37b024490fa8a",
+        "body_sha256": "f649361493453e9dfbcb42181e04b743f5f9b7999789576d3fe3791764dcf447",
         "body_start_line": 10,
         "canonical_tags": [],
         "classification": {},
@@ -1770,8 +1770,8 @@
         "primary_feature": null,
         "schema": "chai.metadata/v2",
         "section_tags": {},
-        "sha256": "7136a5b809626ad4729de77e06c48541522f2c4a1369a773c7d252d984bdc604",
-        "size": 43892,
+        "sha256": "1d9a0e4595f2b2e127bd7b8d93f44a297b67fea5e45228813fc6ed79adcbc9a2",
+        "size": 44052,
         "snippet": "Downstream inspection and extraction emit schema version 3 JSON reports (`schema_version: 3`).",
         "systems": [],
         "tags": [
@@ -2835,6 +2835,6 @@
       "extensionalities/docs/reports.md"
     ]
   },
-  "navigation_sha256": "cc9ed08ebab020bd3397ae1a37ee28616a431eb7006d2f7e2c8cd49e00e783f1",
-  "snapshot": "b35d73e4e40a5dd236086de84fb25054fee9ba932cda7780b73c373f169c0402"
+  "navigation_sha256": "a4c3f36b495b5f540762909697d40ffb83a1e5f88c0d01c49572fca701c26992",
+  "snapshot": "4530e7f9dbbf74ff470626eac0d5677576d6d1435dd8ab42f7c0bf08f1d61077"
 }

@@ -156,7 +156,7 @@ Explicit intervals preserve silent gaps. They do not expand to the next marker's
 Historical `<page no="X">...</page>` wrappers become untimed segments unless timing is verified.
 Their numbers never establish elapsed minutes or physical PDF pages by themselves.
 
-Glassbox emits the six document structure elements above and emits `<time start="HH:MM:SS.mmm" end="HH:MM:SS.mmm"/>` markers for `--asr` transcripts.
+Glassbox emits the document structure elements above and emits `<time start="HH:MM:SS.mmm" end="HH:MM:SS.mmm"/>` markers for `.vtt`/`.srt` subtitles and `--asr` transcripts.
 `--asr` Markdown also emits flat `schema: "glassbox:v1"` YAML frontmatter by default (`--no-frontmatter` omits it).
 Document extraction Markdown stays frontmatter-free.
 The reviewed historical import adapter emits `segment`; Glassbox does not emit `segment`.
@@ -261,7 +261,7 @@ Each entry in `content.units` records:
 - `source_part`: internal part or page identifier, when present.
 - `label`: verified printed PDF page label from `/PageLabels` (omitted when absent or unverified—never clipped or ambiguous) or verified worksheet name, when present.
 - `marker_index`: optional one-based source ordinal for DOCX, DOCM, DOTX, and DOTM `page-break` markers and Word, ODT, or RTF `table` markers, omitted when absent.
-- `start_ms`, `end_ms`: optional inclusive start and exclusive end milliseconds for `time_interval` ASR units, omitted for non-media units.
+- `start_ms`, `end_ms`: optional inclusive start and exclusive end milliseconds for `time_interval` subtitle (`.vtt`/`.srt`) and `--asr` units, omitted for non-timed units.
 - `status`: optional per-unit PDF extraction state (`"blank"` or `"ocr_needed"`), omitted for normal digital or non-PDF units.
 - `text` or `rows`: extracted payload (`text` is `null` and `rows` is `[]` on `ocr_needed` PDF units; `text` is `""` on verified `blank` PDF units).
 - `provenance`: reader, stage, fact source, and `origin` (`native`, `ocr`, `mixed`, or `derived_preview`; empty `[]` on `ocr_needed` PDF units).
