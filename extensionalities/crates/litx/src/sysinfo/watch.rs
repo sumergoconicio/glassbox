@@ -3,8 +3,9 @@
 //! Responsibility: Schedule absolute non-accumulating watch ticks, retain fixed-size numeric observations strictly below `--max-ring-mb * 2^20`, compute OLS memory depletion slope (`oom_slope`), enforce a 1-slot bounded render queue with visible backpressure, and perform clean `q`/`SIGINT`/`SIGTERM` teardown.
 
 use crate::hardware::facts::{Facts, OomSlopeFact, Provenance, Reading, Reason, RingSummaryFact};
-use crate::sysinfo::args::{ResolvedFormat, ValidatedArgs, WatchConfig};
-use crate::sysinfo::frame::{Frame, FrameWarning};
+use crate::sysinfo::args::{RecordConfig, ResolvedFormat, ValidatedArgs, WatchConfig};
+use crate::sysinfo::frame::{ERR_HISTORY_INVALID, Frame, FrameWarning, sanitize_message};
+use crate::sysinfo::history::HistoryRecorder;
 use crate::sysinfo::plan::Plan;
 use crate::sysinfo::render::{encode_json, render_text};
 use crate::sysinfo::sample::{HelperSupervisor, derive_facts};
@@ -864,10 +865,25 @@ where
 /// before the first round, `0`/`2` after completed rounds, or `1` on fatal I/O).
 /// Accepts `validated: &ValidatedArgs`, `plan: &Plan`, `cfg: WatchConfig`, and `out: &mut dyn Write`.
 /// Returns process exit code `i32`.
+#[allow(dead_code)]
 pub fn run_watch(
     validated: &ValidatedArgs,
     plan: &Plan,
     cfg: WatchConfig,
+    out: &mut dyn Write,
+) -> i32 {
+    run_watch_with_record(validated, plan, cfg, None, out)
+}
+
+/// Executes the live `--watch` loop with optional opt-in JSONL `--record <PATH>` persistence.
+///
+/// Accepts `validated`, `plan`, `cfg`, optional `record: Option<RecordConfig>`, and `out`.
+/// Returns the last completed round's exit code (`0` or `2`), or `1` on fatal I/O or recording error.
+pub fn run_watch_with_record(
+    validated: &ValidatedArgs,
+    plan: &Plan,
+    cfg: WatchConfig,
+    record: Option<RecordConfig>,
     out: &mut dyn Write,
 ) -> i32 {
     #[cfg(unix)]
@@ -908,6 +924,7 @@ pub fn run_watch(
         validated.format,
         plan,
         cfg,
+        record,
         Arc::clone(&cancel),
         out,
         None,
@@ -943,6 +960,7 @@ where
         format,
         plan,
         cfg,
+        None,
         cancel,
         out,
         max_rounds,
@@ -958,6 +976,7 @@ fn run_watch_internal<F, Q, W>(
     format: ResolvedFormat,
     plan: &Plan,
     cfg: WatchConfig,
+    record: Option<RecordConfig>,
     cancel: Arc<AtomicBool>,
     out: &mut dyn Write,
     max_rounds: Option<u64>,
@@ -990,6 +1009,10 @@ where
 
             let mut ring = Ring::new(cfg.max_ring_mb, cfg.window);
             let supervisor = HelperSupervisor::new();
+            let interval_ms = u64::try_from(cfg.interval.as_millis()).ok();
+            let mut recorder = record.map(|rc| {
+                HistoryRecorder::new(rc.path, rc.max_file_bytes, interval_ms)
+            });
             let start = Instant::now();
             let mut next_tick = start;
             let mut prev_sample: Option<(Instant, Facts)> = None;
@@ -1089,6 +1112,28 @@ where
                         host: Some("local".to_string()),
                     });
                     pending_backpressure_notice = false;
+                }
+
+                if let Some(rec) = recorder.as_mut() {
+                    match rec.record_frame(&frame) {
+                        Ok(rep) => {
+                            frame.warnings.extend(rep.warnings);
+                        }
+                        Err(err) => {
+                            let msg = sanitize_message(&err.to_string());
+                            if matches!(format, ResolvedFormat::Jsonl | ResolvedFormat::Json) {
+                                let err_frame =
+                                    Frame::error(ERR_HISTORY_INVALID, &msg, None, None, None);
+                                if let Ok(err_bytes) = encode_json(&err_frame, false) {
+                                    let _ = slot_prod.try_submit(err_bytes);
+                                }
+                            } else {
+                                eprintln!("error[{ERR_HISTORY_INVALID}]: {msg}");
+                            }
+                            slot_prod.close();
+                            return 1;
+                        }
+                    }
                 }
 
                 if let Ok(bytes) = encode_watch_round(

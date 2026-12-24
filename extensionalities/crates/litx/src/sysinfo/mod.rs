@@ -4,8 +4,10 @@
 
 pub mod args;
 pub mod frame;
+pub mod history;
 pub mod plan;
 pub mod render;
+pub mod report;
 pub mod sample;
 pub mod watch;
 
@@ -133,21 +135,64 @@ fn publish_sysinfo_artifact(dir: &Path, filename: &str, bytes: &[u8]) -> std::io
     }
 }
 
+/// Emits an operational error in machine JSON (`glassbox.sysinfo/v1`) or stderr plain-text form.
+///
+/// Accepts `code`, `message`, `machine_out`, and `out`. Returns exit code `1`.
+fn emit_operational_error(
+    code: &str,
+    message: &str,
+    machine_out: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    if machine_out {
+        emit_error_frame(code, message, out);
+    } else {
+        eprintln!("error[{code}]: {}", frame::sanitize_message(message));
+    }
+    1
+}
+
+/// Maps a history I/O failure into a sanitized diagnostic capped at 256 UTF-8 bytes.
+///
+/// Accepts `err: &std::io::Error`. Returns a sanitized [`String`]. Performs no I/O.
+fn sanitize_history_io_error(err: &std::io::Error) -> String {
+    let raw = match err.kind() {
+        std::io::ErrorKind::WouldBlock => {
+            "History file is currently locked by another writer.".to_string()
+        }
+        std::io::ErrorKind::NotFound => "History file does not exist.".to_string(),
+        std::io::ErrorKind::Unsupported => {
+            "Private anchored history storage is unsupported on this platform.".to_string()
+        }
+        _ => err.to_string(),
+    };
+    frame::sanitize_message(&raw)
+}
+
 /// Executes `glassbox sysinfo` synchronously without config file reads, Tokio startup, or sleeps.
 ///
 /// Accepts parsed [`Args`] and output writer `out: &mut dyn Write`. Validates flag combinations,
-/// compiles the HwRAM execution plan, collects passive hardware facts within a soft 40 ms budget,
+/// handles offline `report` without touching hardware, compiles the HwRAM execution plan for live
+/// modes, collects passive/sampled/watched facts, optionally records compact UTC JSONL history,
 /// and dispatches either bare `HardwareProfileRegistry` v1 export or a `glassbox.sysinfo/v1`
-/// snapshot with optional private `--output-dir` publication while always retaining stdout output.
-/// Returns a CLI exit code (`0` healthy, `1` operational/publication/write failure, `2` degraded,
-/// or `64` usage/selector error). Never panics on runtime I/O or validation errors.
+/// envelope with optional private `--output-dir` publication.
+/// Returns a CLI exit code (`0` healthy, `1` operational/publication/history/write failure, `2`
+/// degraded, or `64` usage/selector error). Never panics on runtime I/O or validation errors.
 pub fn run(args: Args, out: &mut dyn Write) -> i32 {
     let machine_out = args.wants_machine_output();
 
-    let validated = match args.validate() {
-        Ok(validated) => validated,
+    let invocation = match args.validate_full() {
+        Ok(invocation) => invocation,
         Err(usage_err) => return emit_usage_error(&usage_err, machine_out, out),
     };
+    let validated = invocation.core;
+
+    if validated.mode == args::RunMode::Report {
+        let rep_args = invocation
+            .report
+            .expect("validated report mode always carries ValidatedReportArgs");
+        return run_report(&validated, &rep_args, machine_out, out);
+    }
 
     let compiled_plan = match plan::compile(&validated, &[]) {
         Ok(compiled_plan) => compiled_plan,
@@ -155,18 +200,43 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
     };
 
     match validated.mode {
+        args::RunMode::Report => unreachable!("handled above"),
         args::RunMode::Watch => {
             let watch_cfg = validated
                 .watch
                 .expect("validated watch mode always carries WatchConfig");
-            watch::run_watch(&validated, &compiled_plan, watch_cfg, out)
+            watch::run_watch_with_record(
+                &validated,
+                &compiled_plan,
+                watch_cfg,
+                invocation.record,
+                out,
+            )
         }
         args::RunMode::Sample => {
             let sample_dur = validated
                 .sample
                 .expect("validated sample mode always carries sample duration");
-            let (derived_facts, sampled_frame) =
+            let (derived_facts, mut sampled_frame) =
                 sample::collect_sample_pair(&compiled_plan, sample_dur);
+            if let Some(rec) = invocation.record.as_ref() {
+                let mut recorder = history::HistoryRecorder::new(
+                    rec.path.clone(),
+                    rec.max_file_bytes,
+                    u64::try_from(sample_dur.as_millis()).ok(),
+                );
+                match recorder.record_frame(&sampled_frame) {
+                    Ok(rep) => sampled_frame.warnings.extend(rep.warnings),
+                    Err(io_err) => {
+                        return emit_operational_error(
+                            frame::ERR_HISTORY_INVALID,
+                            &sanitize_history_io_error(&io_err),
+                            machine_out,
+                            out,
+                        );
+                    }
+                }
+            }
             emit_snapshot_or_sample(
                 &validated,
                 &compiled_plan,
@@ -202,10 +272,144 @@ pub fn run(args: Args, out: &mut dyn Write) -> i32 {
             let deadline = Instant::now() + budget;
             let request = compiled_plan.hardware_request();
             let facts = crate::hardware::collect(&request, deadline);
-            let snapshot_frame = frame::Frame::from_local_facts(&facts, &compiled_plan);
+            let mut snapshot_frame = frame::Frame::from_local_facts(&facts, &compiled_plan);
+            if let Some(rec) = invocation.record.as_ref() {
+                let mut recorder =
+                    history::HistoryRecorder::new(rec.path.clone(), rec.max_file_bytes, None);
+                match recorder.record_frame(&snapshot_frame) {
+                    Ok(rep) => snapshot_frame.warnings.extend(rep.warnings),
+                    Err(io_err) => {
+                        return emit_operational_error(
+                            frame::ERR_HISTORY_INVALID,
+                            &sanitize_history_io_error(&io_err),
+                            machine_out,
+                            out,
+                        );
+                    }
+                }
+            }
             emit_snapshot_or_sample(&validated, &compiled_plan, &facts, &snapshot_frame, out)
         }
     }
+}
+
+/// Runs offline `glassbox sysinfo report --from <PATH> --since <DUR>` without touching hardware.
+///
+/// Opens the named history file up to its opening length under a shared lock when available,
+/// streams a bounded-memory rollup, and either publishes `report.{txt,json,jsonl}` privately via
+/// `--output-dir` (printing the saved path for text or keeping machine payload on stdout) or
+/// renders directly to `out`.
+/// Accepts `validated`, `rep_args`, `machine_out`, and `out`.
+/// Returns `0` on success or `1` on history/publication/write failure.
+fn run_report(
+    validated: &args::ValidatedArgs,
+    rep_args: &args::ValidatedReportArgs,
+    machine_out: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    let reader = match history::open_for_report(&rep_args.from) {
+        Ok(reader) => reader,
+        Err(io_err) => {
+            return emit_operational_error(
+                frame::ERR_HISTORY_INVALID,
+                &sanitize_history_io_error(&io_err),
+                machine_out,
+                out,
+            );
+        }
+    };
+
+    let now_ms = frame::now_utc_unix_ms();
+    let since_dur_ms = u64::try_from(rep_args.since.as_millis()).unwrap_or(u64::MAX);
+    let since_ms = now_ms.saturating_sub(since_dur_ms);
+
+    let summary = match report::rollup_until(reader, since_ms, Some(now_ms)) {
+        Ok(summary) => summary,
+        Err(rep_err) => {
+            return emit_operational_error(rep_err.code, &rep_err.message, machine_out, out);
+        }
+    };
+
+    let report_frame = summary.into_frame();
+
+    if let Some(dir) = validated.output_dir.as_deref() {
+        let (filename, bytes) = match validated.format {
+            args::ResolvedFormat::Text => {
+                let mut buf = Vec::with_capacity(2048);
+                if render::render_text(&report_frame, None, false, &mut buf).is_err() {
+                    return emit_operational_error(
+                        frame::ERR_PUBLICATION_FAILED,
+                        "Failed to render text report payload.",
+                        machine_out,
+                        out,
+                    );
+                }
+                ("report.txt", buf)
+            }
+            args::ResolvedFormat::Json => {
+                let encoded = match render::encode_json(&report_frame, validated.pretty) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return emit_operational_error(
+                            frame::ERR_PUBLICATION_FAILED,
+                            "Failed to encode JSON report payload.",
+                            machine_out,
+                            out,
+                        );
+                    }
+                };
+                ("report.json", encoded)
+            }
+            args::ResolvedFormat::Jsonl => {
+                let encoded = match render::encode_json(&report_frame, false) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return emit_operational_error(
+                            frame::ERR_PUBLICATION_FAILED,
+                            "Failed to encode JSONL report payload.",
+                            machine_out,
+                            out,
+                        );
+                    }
+                };
+                ("report.jsonl", encoded)
+            }
+        };
+
+        let published = match publish_sysinfo_artifact(dir, filename, &bytes) {
+            Ok(path) => path,
+            Err(io_err) => {
+                return emit_operational_error(
+                    frame::ERR_PUBLICATION_FAILED,
+                    &sanitize_io_pub_error(&io_err),
+                    machine_out,
+                    out,
+                );
+            }
+        };
+
+        let write_ok = match validated.format {
+            args::ResolvedFormat::Text => writeln!(out, "{}", published.display()).is_ok(),
+            args::ResolvedFormat::Json | args::ResolvedFormat::Jsonl => {
+                out.write_all(&bytes).is_ok()
+            }
+        };
+        if !write_ok || out.flush().is_err() {
+            return 1;
+        }
+        return i32::from(report_frame.exit_code());
+    }
+
+    let write_res = match validated.format {
+        args::ResolvedFormat::Json => render::render_json(&report_frame, validated.pretty, out),
+        args::ResolvedFormat::Jsonl => render::render_jsonl(&report_frame, out),
+        args::ResolvedFormat::Text => render::render_text(&report_frame, None, false, out),
+    };
+    if write_res.is_err() || out.flush().is_err() {
+        return 1;
+    }
+
+    i32::from(report_frame.exit_code())
 }
 
 /// Builds, validates, optionally publishes, and writes a bare `HardwareProfileRegistry` v1 document.

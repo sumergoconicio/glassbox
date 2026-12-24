@@ -265,6 +265,100 @@ pub struct HostFrame {
     pub error: Option<FrameError>,
 }
 
+/// Single summarized numeric series emitted inside [`ReportPayload::series`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportSeries {
+    /// Host identifier that emitted the metric.
+    pub host: String,
+    /// Canonical HwRAM address (field group identity).
+    pub address: String,
+    /// Stable metric field name.
+    pub field: String,
+    /// Canonical metric unit string.
+    pub unit: String,
+    /// Number of finite numeric samples observed within the report window.
+    pub count: u64,
+    /// Minimum observed value.
+    pub min: f64,
+    /// Compensated arithmetic mean (Neumaier sum divided by `count`).
+    pub avg: f64,
+    /// Maximum observed value.
+    pub max: f64,
+    /// Lower bound of the approximate nearest-rank 95th-percentile magnitude bin.
+    pub p95_lower: f64,
+    /// Upper bound of the approximate nearest-rank 95th-percentile magnitude bin.
+    pub p95_upper: f64,
+    /// Always `true`, marking `p95_lower..=p95_upper` as a bounded histogram estimate.
+    pub p95_estimated: bool,
+    /// True when the nearest-rank p95 bin absorbed values outside the unclamped `[-2^32, 2^32]` or underflow range.
+    pub p95_overflow: bool,
+}
+
+/// Collection failure and timeline continuity summary emitted inside [`ReportPayload::gaps`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportGaps {
+    /// Number of recorded host rows indicating failed or offline collection.
+    pub failed_collections: u64,
+    /// Number of timestamp decreases observed on consecutive host records.
+    pub timestamp_reversals: u64,
+    /// Number of host `boot_id` transitions observed between consecutive records.
+    pub boot_changes: u64,
+    /// Number of inter-sample spans exceeding twice the nominal or provisional cadence.
+    pub gap_count: u64,
+    /// True when an incomplete trailing line without LF was ignored with a warning.
+    pub truncated_tail: bool,
+    /// True when nominal cadence was inferred provisionally from the first positive spacing.
+    pub provisional_cadence: bool,
+}
+
+/// Estimated energy consumption integrated across adjacent same-scope power readings (`watts`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportEnergy {
+    /// Host identifier owning the power meter.
+    pub host: String,
+    /// Canonical HwRAM address of the power meter.
+    pub address: String,
+    /// Power metric field name (`"watts"` or `"power_w"`).
+    pub field: String,
+    /// Measurement scope qualifier (for example `"package"` or `"board"`).
+    pub scope: String,
+    /// Integrated energy in kilowatt-hours (`trapezoid W * s / 3_600_000.0`).
+    pub kwh: f64,
+    /// Total elapsed seconds integrated across valid contiguous spans.
+    pub covered_seconds: f64,
+    /// Requested lookback duration in seconds.
+    pub requested_seconds: f64,
+    /// Number of adjacent spans excluded due to gaps (`> 2x cadence`), reversals, or boot changes.
+    pub skipped_spans: u64,
+    /// Number of finite power readings seen for this meter within the report window.
+    pub sample_count: u64,
+    /// Always `true`, disclosing trapezoidal estimation from discrete samples.
+    pub estimated: bool,
+    /// True when gap detection for this meter relied on a provisional first positive spacing.
+    pub provisional_cadence: bool,
+}
+
+/// Offline history rollup payload carried on [`Frame::report`] when `kind == FrameKind::Report`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportPayload {
+    /// UTC RFC3339 lower cutoff applied to the report window.
+    pub since: String,
+    /// Requested lookback duration in seconds.
+    pub requested_seconds: f64,
+    /// Total complete JSONL records validated from the input stream.
+    pub records_read: u64,
+    /// Complete JSONL records whose timestamp was at or after `since`.
+    pub records_matched: u64,
+    /// True when distinct series exceeded the 4096-series memory bound.
+    pub series_truncated: bool,
+    /// Deterministically sorted numeric series summaries (at most 4096 entries).
+    pub series: Vec<ReportSeries>,
+    /// Continuity, failure, and gap counters across matched records.
+    pub gaps: ReportGaps,
+    /// Deterministically sorted per-meter trapezoidal energy estimates.
+    pub energy: Vec<ReportEnergy>,
+}
+
 /// Top-level `glassbox.sysinfo/v1` telemetry and error envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
@@ -288,6 +382,18 @@ pub struct Frame {
     pub hosts: Vec<HostFrame>,
     /// Ordered active or transitioning alert entries.
     pub alerts: Vec<AlertEntry>,
+    /// Optional recording run identifier present on persisted JSONL history lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Optional monotonic sequence number within a recording run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    /// Optional nominal collection interval in milliseconds when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    /// Offline history rollup payload present only when `kind == FrameKind::Report`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportPayload>,
 }
 
 /// Formats Unix epoch milliseconds as a deterministic UTC RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -318,17 +424,135 @@ pub fn format_utc_rfc3339(unix_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Returns the current wall-clock UTC time as Unix epoch milliseconds.
+///
+/// Accepts no arguments.
+/// Returns `u64` milliseconds since `1970-01-01T00:00:00Z` (falling back to `0` before epoch).
+/// Performs a single system clock read and cannot fail.
+pub fn now_utc_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// Returns the current wall-clock UTC time formatted as RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 ///
 /// Accepts no arguments.
 /// Returns a UTC RFC3339 timestamp string (falling back to Unix epoch if system time precedes 1970).
 /// Performs a single system clock read and cannot fail.
 pub fn now_utc_rfc3339() -> String {
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    format_utc_rfc3339(unix_ms)
+    format_utc_rfc3339(now_utc_unix_ms())
+}
+
+/// Parses an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into UTC Unix milliseconds.
+///
+/// Uses Howard Hinnant's `days_from_civil` calendar conversion and validates leap years, month
+/// lengths, clock component bounds, and non-negative Unix epoch range without external crates.
+/// Accepts `raw: &str`.
+/// Returns `Some(u64)` milliseconds since Unix epoch on valid input, or `None` on malformed input.
+/// Performs no I/O and cannot panic.
+pub fn parse_utc_rfc3339_ms(raw: &str) -> Option<u64> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let parse_u32 = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+
+    let year = parse_u32(&bytes[0..4])? as i64;
+    let month = parse_u32(&bytes[5..7])?;
+    let day = parse_u32(&bytes[8..10])?;
+    let hour = parse_u32(&bytes[11..13])?;
+    let minute = parse_u32(&bytes[14..16])?;
+    let second = parse_u32(&bytes[17..19])?;
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    let mut millis: i64 = 0;
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        let mut scale = 100i64;
+        for &b in &bytes[frac_start..pos.min(frac_start + 3)] {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+    }
+
+    let tz = &bytes[pos..];
+    let offset_secs: i64 = match tz {
+        [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let oh = parse_u32(&[*h1, *h2])?;
+            let om = parse_u32(&[*m1, *m2])?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let total = i64::from(oh) * 3_600 + i64::from(om) * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+
+    // Howard Hinnant's days_from_civil: days since 1970-01-01.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+
+    let secs_local = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    let secs_utc = secs_local.checked_sub(offset_secs)?;
+    if secs_utc < 0 {
+        return None;
+    }
+    let ms = secs_utc.checked_mul(1_000)?.checked_add(millis)?;
+    u64::try_from(ms).ok()
 }
 
 /// Sanitizes diagnostic or vendor strings by removing control characters and newlines,
@@ -371,6 +595,34 @@ impl Frame {
             }),
             hosts: Vec::new(),
             alerts: Vec::new(),
+            run_id: None,
+            sequence: None,
+            interval_ms: None,
+            report: None,
+        }
+    }
+
+    /// Builds a `glassbox.sysinfo/v1` offline report [`Frame`] carrying a [`ReportPayload`].
+    ///
+    /// Accepts `payload: ReportPayload` and non-fatal `warnings: Vec<FrameWarning>`.
+    /// Returns a [`Frame`] with `kind = FrameKind::Report`, `ok = true`, and `health = HealthStatus::Ok`.
+    /// Performs only a wall-clock read for `at` and cannot fail.
+    pub fn from_report(payload: ReportPayload, warnings: Vec<FrameWarning>) -> Self {
+        Self {
+            schema: SCHEMA_NAME.to_string(),
+            schema_version: SCHEMA_VERSION,
+            kind: FrameKind::Report,
+            at: now_utc_rfc3339(),
+            ok: true,
+            health: HealthStatus::Ok,
+            warnings,
+            error: None,
+            hosts: Vec::new(),
+            alerts: Vec::new(),
+            run_id: None,
+            sequence: None,
+            interval_ms: None,
+            report: Some(payload),
         }
     }
 
@@ -2167,6 +2419,10 @@ impl Frame {
                 error: None,
             }],
             alerts: Vec::new(),
+            run_id: None,
+            sequence: None,
+            interval_ms: None,
+            report: None,
         }
     }
 }
@@ -2943,5 +3199,33 @@ mod tests {
         assert_eq!(usage_frame.exit_code(), 64);
         let op_frame = Frame::error(ERR_COLLECTION_FAILED, "probe failed", None, None, None);
         assert_eq!(op_frame.exit_code(), 1);
+    }
+
+    /// Verifies UTC RFC3339 round-trip parsing, fractional milliseconds, timezone offsets, and invalid dates.
+    ///
+    /// Accepts no arguments. Panics on assertion failure.
+    #[test]
+    fn parse_utc_rfc3339_ms_roundtrip_and_bounds() {
+        for &unix_ms in &[
+            0u64,
+            1_000,
+            951_782_400_000,   // 2000-02-29T00:00:00Z (leap year)
+            1_709_164_800_000, // 2024-02-29T00:00:00Z (leap year)
+            1_798_118_400_000, // 2026-12-24T13:20:00Z
+        ] {
+            let formatted = format_utc_rfc3339(unix_ms);
+            assert_eq!(
+                parse_utc_rfc3339_ms(&formatted),
+                Some(unix_ms),
+                "for {formatted}"
+            );
+        }
+        assert_eq!(
+            parse_utc_rfc3339_ms("2026-12-24T14:20:00.250+01:00"),
+            Some(1_798_118_400_250)
+        );
+        assert_eq!(parse_utc_rfc3339_ms("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_utc_rfc3339_ms("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_utc_rfc3339_ms("not-a-timestamp"), None);
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::hardware::{Facts, Reading};
 use crate::sysinfo::frame::{
-    Frame, FrameError, HostFrame, MetricEntry, MetricValue, sanitize_message,
+    Frame, FrameError, FrameKind, HostFrame, MetricEntry, MetricValue, sanitize_message,
 };
 use std::io::{self, Write};
 
@@ -75,6 +75,10 @@ pub fn render_text(
         return writeln!(out, "error[unknown]: operation failed");
     }
 
+    if frame.kind == FrameKind::Report {
+        return render_report_text(frame, out);
+    }
+
     let primary_host = frame.hosts.first();
     render_header(frame, primary_host, facts, out)?;
     render_alerts_and_warnings(frame, out)?;
@@ -92,6 +96,98 @@ pub fn render_text(
             out,
             "\nHint: rate metrics require two samples; use --sample 200ms when supported."
         )?;
+    }
+
+    Ok(())
+}
+
+/// Renders a `FrameKind::Report` offline history rollup in deterministic plain text.
+///
+/// Displays report metadata, non-fatal warnings, timeline gaps/continuity counters, trapezoidal
+/// power energy estimates, and bounded per-series statistics with nearest-rank p95 bin bounds.
+/// Accepts `frame: &Frame` and `out: &mut dyn Write`.
+/// Returns `Ok(())` on success or propagates any [`io::Error`] from `out`.
+fn render_report_text(frame: &Frame, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(out, "Report: {}", frame.schema)?;
+    writeln!(out, "Time: {}  Health: {}", frame.at, frame.health.as_str())?;
+
+    if !frame.warnings.is_empty() {
+        writeln!(out, "Warnings ({}):", frame.warnings.len())?;
+        for warn in &frame.warnings {
+            writeln!(out, "  - [{}] {}", warn.code, warn.message)?;
+        }
+    }
+
+    let Some(rep) = &frame.report else {
+        return writeln!(out, "\n(no report payload)");
+    };
+
+    writeln!(
+        out,
+        "Since: {}  Window: {:.1}s  Records: {}/{}",
+        rep.since, rep.requested_seconds, rep.records_matched, rep.records_read
+    )?;
+
+    writeln!(out, "\n[Gaps]")?;
+    writeln!(
+        out,
+        "  Failed Collections: {}  Reversals: {}  Boot Changes: {}  Gaps (>2x cadence): {}",
+        rep.gaps.failed_collections,
+        rep.gaps.timestamp_reversals,
+        rep.gaps.boot_changes,
+        rep.gaps.gap_count
+    )?;
+    writeln!(
+        out,
+        "  Truncated Tail: {}  Provisional Cadence: {}  Series Truncated: {}",
+        rep.gaps.truncated_tail, rep.gaps.provisional_cadence, rep.series_truncated
+    )?;
+
+    if !rep.energy.is_empty() {
+        writeln!(out, "\n[Energy]")?;
+        for e in &rep.energy {
+            let prov_tag = if e.provisional_cadence {
+                ", provisional_cadence"
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "  {} {} {} (scope {}): {:.6} kWh [estimated{prov_tag}]  covered {:.1}s / {:.1}s  skipped_spans {}  samples {}",
+                e.host,
+                e.address,
+                e.field,
+                e.scope,
+                e.kwh,
+                e.covered_seconds,
+                e.requested_seconds,
+                e.skipped_spans,
+                e.sample_count
+            )?;
+        }
+    }
+
+    writeln!(out, "\n[Series ({})]", rep.series.len())?;
+    if rep.series.is_empty() {
+        writeln!(out, "  (no numeric series in window)")?;
+    } else {
+        for s in &rep.series {
+            let ovf_tag = if s.p95_overflow { ", overflow" } else { "" };
+            writeln!(
+                out,
+                "  {} {} {} ({}): count={} min={:.3} avg={:.3} max={:.3} p95=[{:.3}, {:.3}] [estimated{ovf_tag}]",
+                s.host,
+                s.address,
+                s.field,
+                s.unit,
+                s.count,
+                s.min,
+                s.avg,
+                s.max,
+                s.p95_lower,
+                s.p95_upper
+            )?;
+        }
     }
 
     Ok(())

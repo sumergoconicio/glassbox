@@ -42,19 +42,42 @@ pub enum FormatArg {
     Jsonl,
 }
 
-/// CLI arguments for `glassbox sysinfo` (Slices 1A–1B).
+/// CLI subcommands under `glassbox sysinfo`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum SysinfoCommand {
+    /// Generate an offline bounded-memory summary report from a recorded JSONL history file.
+    Report(ReportArgs),
+}
+
+/// CLI arguments for `glassbox sysinfo report`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ReportArgs {
+    /// Recorded JSONL history file path to summarize offline.
+    #[arg(long)]
+    pub from: PathBuf,
+
+    /// Lookback duration window (`ms`, `s`, `m`, `h`, or `d` through `365d`).
+    #[arg(long)]
+    pub since: String,
+}
+
+/// CLI arguments for `glassbox sysinfo` (Slices 1A–1C).
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct Args {
+    /// Optional `sysinfo` subcommand (such as `report`).
+    #[command(subcommand)]
+    pub command: Option<SysinfoCommand>,
+
     /// Explicit output format (`text`, `json`, or `jsonl`).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, global = true)]
     pub format: Option<FormatArg>,
 
     /// Shorthand alias for `--format json`.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, global = true)]
     pub json: bool,
 
     /// Pretty-print a single JSON document (invalid with text or jsonl output).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, global = true)]
     pub pretty: bool,
 
     /// Comma-separated HwRAM selector globs (`hw:<fleet>:<layer>:<noun>:<host>[:<entity>[:<sub_plane>]]`).
@@ -97,12 +120,20 @@ pub struct Args {
     #[arg(long)]
     pub max_ring_mb: Option<u32>,
 
+    /// Opt-in append-only UTC JSONL history path (snapshot/watch only; local anchored `0600` file).
+    #[arg(long)]
+    pub record: Option<PathBuf>,
+
+    /// Optional per-segment size cap in MiB before exclusive rotation (requires `--record`).
+    #[arg(long)]
+    pub max_file_mb: Option<u64>,
+
     /// Emit a bare `HardwareProfileRegistry` v1 JSON document for `glassbox calc modelfit`.
     #[arg(long, default_value_t = false)]
     pub export_profile: bool,
 
-    /// Publish one-shot JSON output privately (`0700`/`0600`, no overwrite) into this directory.
-    #[arg(long)]
+    /// Publish one-shot snapshot JSON, profile registry, or report privately (`0700`/`0600`, no overwrite).
+    #[arg(long, global = true)]
     pub output_dir: Option<PathBuf>,
 }
 
@@ -216,6 +247,37 @@ pub enum RunMode {
     Watch,
     /// Bare `HardwareProfileRegistry` v1 export.
     ExportProfile,
+    /// Offline history rollup report (`report --from <PATH> --since <DUR>`).
+    Report,
+}
+
+/// Validated recording configuration for `--record <PATH>` and optional `--max-file-mb <N>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordConfig {
+    /// Target JSONL history path.
+    pub path: PathBuf,
+    /// Optional positive segment byte ceiling (`max_file_mb * 2^20`).
+    pub max_file_bytes: Option<u64>,
+}
+
+/// Validated arguments for `glassbox sysinfo report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedReportArgs {
+    /// Recorded JSONL history file path.
+    pub from: PathBuf,
+    /// Validated lookback window (`1ms..=365d`).
+    pub since: Duration,
+}
+
+/// Complete validated `glassbox sysinfo` invocation combining core planner args with Slice 1C history/report config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedInvocation {
+    /// Core HwRAM planner and rendering arguments.
+    pub core: ValidatedArgs,
+    /// Opt-in history recording configuration (snapshot/sample/watch only).
+    pub record: Option<RecordConfig>,
+    /// Offline report configuration when `core.mode == RunMode::Report`.
+    pub report: Option<ValidatedReportArgs>,
 }
 
 /// Validated configuration for `--watch`.
@@ -270,15 +332,18 @@ impl Args {
         {
             return true;
         }
+        if matches!(self.command, Some(SysinfoCommand::Report(_))) {
+            return false;
+        }
         self.output_dir.is_some() && self.format != Some(FormatArg::Text)
     }
 
-    /// Validates flag combinations, duration/integer bounds, and resolves effective mode and output format.
+    /// Validates all CLI arguments and subcommands, returning [`ValidatedInvocation`] (core args plus Slice 1C options).
     ///
     /// Accepts `&self`.
-    /// Returns [`ValidatedArgs`] on success.
+    /// Returns [`ValidatedInvocation`] on success.
     /// Returns [`UsageError`] with code `"invalid_usage"` on any conflict or out-of-range parameter.
-    pub fn validate(&self) -> Result<ValidatedArgs, UsageError> {
+    pub fn validate_full(&self) -> Result<ValidatedInvocation, UsageError> {
         if self.json && matches!(self.format, Some(FormatArg::Text | FormatArg::Jsonl)) {
             return Err(UsageError::new(
                 "invalid_usage",
@@ -286,6 +351,125 @@ impl Args {
             )
             .with_hint("Remove --json or pass --format json."));
         }
+
+        if let Some(SysinfoCommand::Report(rep)) = &self.command {
+            if self.select.is_some()
+                || self.sample.is_some()
+                || self.top.is_some()
+                || self.ports
+                || self.firewall
+                || self.external_ip
+                || self.watch
+                || self.interval.is_some()
+                || self.window.is_some()
+                || self.max_ring_mb.is_some()
+                || self.record.is_some()
+                || self.max_file_mb.is_some()
+                || self.export_profile
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "`sysinfo report` accepts only --from, --since, --format, --json, --pretty, and --output-dir.",
+                )
+                .with_hint("Remove live collection, watch, selector, export, or recording flags."));
+            }
+
+            if rep.from.as_os_str().is_empty() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--from must specify a non-empty history file path.",
+                ));
+            }
+
+            let since = parse_duration(&rep.since)?;
+
+            if let Some(dir) = &self.output_dir
+                && dir.as_os_str().is_empty()
+            {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--output-dir must specify a non-empty directory path.",
+                ));
+            }
+
+            let format = if self.format == Some(FormatArg::Jsonl) {
+                ResolvedFormat::Jsonl
+            } else if self.json || self.format == Some(FormatArg::Json) {
+                ResolvedFormat::Json
+            } else {
+                ResolvedFormat::Text
+            };
+
+            if self.pretty && format != ResolvedFormat::Json {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--pretty requires single JSON output (not text or jsonl).",
+                )
+                .with_hint("Pass --json or --format json alongside --pretty."));
+            }
+
+            return Ok(ValidatedInvocation {
+                core: ValidatedArgs {
+                    mode: RunMode::Report,
+                    format,
+                    pretty: self.pretty,
+                    select: None,
+                    output_dir: self.output_dir.clone(),
+                    sample: None,
+                    top: None,
+                    ports: false,
+                    firewall: false,
+                    external_ip: false,
+                    watch: None,
+                },
+                record: None,
+                report: Some(ValidatedReportArgs {
+                    from: rep.from.clone(),
+                    since,
+                }),
+            });
+        }
+
+        if self.max_file_mb.is_some() && self.record.is_none() {
+            return Err(UsageError::new(
+                "invalid_usage",
+                "--max-file-mb requires --record <PATH>.",
+            )
+            .with_hint("Specify --record <PATH> alongside --max-file-mb."));
+        }
+
+        let record_cfg = if let Some(path) = &self.record {
+            if path.as_os_str().is_empty() {
+                return Err(UsageError::new(
+                    "invalid_usage",
+                    "--record must specify a non-empty history file path.",
+                ));
+            }
+            let max_file_bytes = match self.max_file_mb {
+                Some(0) => {
+                    return Err(UsageError::new(
+                        "invalid_usage",
+                        "--max-file-mb must be a positive integer.",
+                    ));
+                }
+                Some(mb) => match mb.checked_mul(1_048_576) {
+                    Some(bytes) => Some(bytes),
+                    None => {
+                        return Err(UsageError::new(
+                            "invalid_usage",
+                            "--max-file-mb exceeds supported u64 byte range.",
+                        ));
+                    }
+                },
+                None => None,
+            };
+            Some(RecordConfig {
+                path: path.clone(),
+                max_file_bytes,
+            })
+        } else {
+            None
+        };
 
         if let Some(top_n) = self.top
             && !(1..=100).contains(&top_n)
@@ -338,10 +522,12 @@ impl Args {
                 || self.interval.is_some()
                 || self.window.is_some()
                 || self.max_ring_mb.is_some()
+                || self.record.is_some()
+                || self.max_file_mb.is_some()
             {
                 return Err(UsageError::new(
                     "invalid_usage",
-                    "--export-profile cannot be combined with --watch, --sample, or posture flags.",
+                    "--export-profile cannot be combined with --watch, --sample, --record, or posture flags.",
                 ));
             }
         }
@@ -467,19 +653,33 @@ impl Args {
             RunMode::Snapshot
         };
 
-        Ok(ValidatedArgs {
-            mode,
-            format,
-            pretty: self.pretty,
-            select: self.select.clone(),
-            output_dir: self.output_dir.clone(),
-            sample: sample_dur,
-            top: self.top.map(|n| n as usize),
-            ports: self.ports,
-            firewall: self.firewall,
-            external_ip: self.external_ip,
-            watch: watch_cfg,
+        Ok(ValidatedInvocation {
+            core: ValidatedArgs {
+                mode,
+                format,
+                pretty: self.pretty,
+                select: self.select.clone(),
+                output_dir: self.output_dir.clone(),
+                sample: sample_dur,
+                top: self.top.map(|n| n as usize),
+                ports: self.ports,
+                firewall: self.firewall,
+                external_ip: self.external_ip,
+                watch: watch_cfg,
+            },
+            record: record_cfg,
+            report: None,
         })
+    }
+
+    /// Validates flag combinations, duration/integer bounds, and resolves effective mode and output format.
+    ///
+    /// Accepts `&self`.
+    /// Returns [`ValidatedArgs`] on success.
+    /// Returns [`UsageError`] with code `"invalid_usage"` on any conflict or out-of-range parameter.
+    #[allow(dead_code)]
+    pub fn validate(&self) -> Result<ValidatedArgs, UsageError> {
+        self.validate_full().map(|inv| inv.core)
     }
 }
 
@@ -574,6 +774,7 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
     let mut explicit_machine = false;
     let mut saw_output_dir = false;
     let mut explicit_text = false;
+    let mut saw_report_subcommand = false;
 
     let mut idx = 2;
     while idx < argv.len() {
@@ -590,6 +791,9 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
             }
 
             match arg {
+                "report" => {
+                    saw_report_subcommand = true;
+                }
                 "--json" | "--export-profile" | "--format=json" | "--format=jsonl" => {
                     explicit_machine = true;
                 }
@@ -618,7 +822,8 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
                         idx += 1;
                     }
                 }
-                "--select" | "--sample" | "--top" | "--interval" | "--window" | "--max-ring-mb" => {
+                "--select" | "--sample" | "--top" | "--interval" | "--window" | "--max-ring-mb"
+                | "--record" | "--max-file-mb" | "--from" | "--since" => {
                     if let Some(next) = argv.get(idx + 1)
                         && !next.as_encoded_bytes().starts_with(b"-")
                     {
@@ -638,7 +843,7 @@ pub fn preflight_machine_output(argv: &[OsString]) -> bool {
         idx += 1;
     }
 
-    explicit_machine || (saw_output_dir && !explicit_text)
+    explicit_machine || (saw_output_dir && !explicit_text && !saw_report_subcommand)
 }
 
 /// Sanitizes diagnostic text by collapsing ASCII control characters into spaces,
@@ -950,5 +1155,113 @@ mod tests {
             assert_eq!(err.code, "invalid_usage");
             assert!(err.message.len() <= MAX_DIAGNOSTIC_BYTES);
         }
+    }
+
+    /// Verifies Slice 1C `--record`, `--max-file-mb`, and `report` validation rules and preflight checks.
+    ///
+    /// Accepts no arguments. Panics on assertion failure.
+    #[test]
+    fn slice_1c_record_and_report_validation_matrix() {
+        // `--max-file-mb` without `--record` fails with exit 64 (`invalid_usage`).
+        let err = Args {
+            max_file_mb: Some(1),
+            ..Args::default()
+        }
+        .validate_full()
+        .expect_err("max-file-mb without record must fail");
+        assert_eq!(err.code, "invalid_usage");
+
+        // `--max-file-mb 0` and overflow fail.
+        for bad_mb in [0u64, u64::MAX] {
+            let err = Args {
+                record: Some(PathBuf::from("/tmp/h.jsonl")),
+                max_file_mb: Some(bad_mb),
+                ..Args::default()
+            }
+            .validate_full()
+            .expect_err("invalid max-file-mb must fail");
+            assert_eq!(err.code, "invalid_usage");
+        }
+
+        // Valid snapshot + `--record` + `--max-file-mb 1`.
+        let inv = Args {
+            record: Some(PathBuf::from("/tmp/h.jsonl")),
+            max_file_mb: Some(1),
+            ..Args::default()
+        }
+        .validate_full()
+        .expect("valid record config");
+        assert_eq!(inv.core.mode, RunMode::Snapshot);
+        assert_eq!(
+            inv.record.as_ref().and_then(|r| r.max_file_bytes),
+            Some(1_048_576)
+        );
+
+        // `report --from PATH --since 1d` accepts text/json/jsonl and `--output-dir` for all three.
+        let rep_text_out = Args {
+            command: Some(SysinfoCommand::Report(ReportArgs {
+                from: PathBuf::from("/tmp/h.jsonl"),
+                since: "1d".to_string(),
+            })),
+            output_dir: Some(PathBuf::from("/tmp/out")),
+            ..Args::default()
+        };
+        assert!(!rep_text_out.wants_machine_output());
+        let inv_rep = rep_text_out
+            .validate_full()
+            .expect("valid text report with output-dir");
+        assert_eq!(inv_rep.core.mode, RunMode::Report);
+        assert_eq!(inv_rep.core.format, ResolvedFormat::Text);
+
+        let rep_jsonl_out = Args {
+            command: Some(SysinfoCommand::Report(ReportArgs {
+                from: PathBuf::from("/tmp/h.jsonl"),
+                since: "24h".to_string(),
+            })),
+            format: Some(FormatArg::Jsonl),
+            output_dir: Some(PathBuf::from("/tmp/out")),
+            ..Args::default()
+        };
+        assert!(rep_jsonl_out.wants_machine_output());
+        let inv_jsonl = rep_jsonl_out.validate_full().expect("valid jsonl report");
+        assert_eq!(inv_jsonl.core.format, ResolvedFormat::Jsonl);
+
+        // `report` rejects live/watch/record flags.
+        let bad_rep = Args {
+            command: Some(SysinfoCommand::Report(ReportArgs {
+                from: PathBuf::from("/tmp/h.jsonl"),
+                since: "1d".to_string(),
+            })),
+            watch: true,
+            ..Args::default()
+        }
+        .validate_full()
+        .expect_err("report + watch must fail");
+        assert_eq!(bad_rep.code, "invalid_usage");
+
+        // Preflight for `report --output-dir` stays text unless JSON/JSONL explicitly requested.
+        assert!(!preflight_machine_output(&os_argv(&[
+            "glassbox",
+            "sysinfo",
+            "report",
+            "--from",
+            "/tmp/h.jsonl",
+            "--since",
+            "1d",
+            "--output-dir",
+            "/tmp/out"
+        ])));
+        assert!(preflight_machine_output(&os_argv(&[
+            "glassbox",
+            "sysinfo",
+            "report",
+            "--from",
+            "/tmp/h.jsonl",
+            "--since",
+            "1d",
+            "--format",
+            "json",
+            "--watch"
+        ])));
     }
 }
