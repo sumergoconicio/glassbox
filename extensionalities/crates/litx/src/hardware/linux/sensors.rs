@@ -24,6 +24,32 @@ pub fn is_amd_smu_chip(chip_name: &str) -> bool {
     lower == "amdgpu" || lower == "amd_energy"
 }
 
+/// Classifies an unparsed or sentinel hwmon temperature attribute into [`Reason::NotPresent`]
+/// (empty attribute or unpopulated ACPI absolute-zero sentinel `<= -273_000` m°C) vs
+/// [`Reason::InvalidData`] (malformed or out-of-range reading).
+fn hwmon_temp_unavailable_reason(raw: &str) -> Reason {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .parse::<i64>()
+            .is_ok_and(|millic| millic <= -273_000)
+    {
+        Reason::NotPresent
+    } else {
+        Reason::InvalidData
+    }
+}
+
+/// Classifies an empty sysfs numeric attribute as [`Reason::NotPresent`] vs [`Reason::InvalidData`]
+/// for malformed non-empty strings.
+fn empty_or_invalid_reason(raw: &str) -> Reason {
+    if raw.trim().is_empty() {
+        Reason::NotPresent
+    } else {
+        Reason::InvalidData
+    }
+}
+
 /// Parses a Linux hwmon millidegree Celsius reading into degrees Celsius.
 ///
 /// Accepts `raw`. Validates finite range `-100.0..=250.0` °C and returns `Some(celsius)` or `None`
@@ -348,7 +374,7 @@ pub fn parse_hwmon_helper_output(
                 .unwrap_or_else(|| format!("{chip_name}:{pfx}"));
             let reading = match parse_hwmon_temp_millic(&raw) {
                 Some(val) => Reading::available(val, prov.clone()),
-                None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                None => Reading::unavailable(hwmon_temp_unavailable_reason(&raw), prov.clone()),
             };
             out.temps.push(TempSensorFact {
                 entity_id: format!("temp:{chip_dir_name}:{pfx}"),
@@ -367,7 +393,7 @@ pub fn parse_hwmon_helper_output(
                 .unwrap_or_else(|| format!("{chip_name}:{pfx}"));
             let reading = match parse_hwmon_fan_rpm(&raw) {
                 Some(val) => Reading::available(val, prov.clone()),
-                None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                None => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
             };
             out.fans.push(FanSensorFact {
                 entity_id: format!("fan:{chip_dir_name}:{pfx}"),
@@ -386,7 +412,7 @@ pub fn parse_hwmon_helper_output(
                 .unwrap_or_else(|| format!("{chip_name}:{pfx}"));
             let watts = match parse_hwmon_power_microwatts(&raw) {
                 Some(val) => Reading::available(val, prov.clone()),
-                None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                None => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
             };
             out.power_meters.push(PowerMeterFact {
                 entity_id: format!("power:{chip_dir_name}:{pfx}"),
@@ -446,7 +472,7 @@ pub fn collect_linux_hwmon_chip_with_reader(
             let reading = match reader.read_text(&chip_path.join(attr)) {
                 Some(raw) => match parse_hwmon_temp_millic(&raw) {
                     Some(val) => Reading::available(val, prov.clone()),
-                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                    None => Reading::unavailable(hwmon_temp_unavailable_reason(&raw), prov.clone()),
                 },
                 None => Reading::unavailable(Reason::NotPresent, prov.clone()),
             };
@@ -468,7 +494,7 @@ pub fn collect_linux_hwmon_chip_with_reader(
             let reading = match reader.read_text(&chip_path.join(attr)) {
                 Some(raw) => match parse_hwmon_fan_rpm(&raw) {
                     Some(val) => Reading::available(val, prov.clone()),
-                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                    None => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
                 },
                 None => Reading::unavailable(Reason::NotPresent, prov.clone()),
             };
@@ -497,7 +523,7 @@ pub fn collect_linux_hwmon_chip_with_reader(
             let watts = match reader.read_text(&chip_path.join(attr)) {
                 Some(raw) => match parse_hwmon_power_microwatts(&raw) {
                     Some(val) => Reading::available(val, prov.clone()),
-                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                    None => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
                 },
                 None => Reading::unavailable(Reason::NotPresent, prov.clone()),
             };
@@ -601,7 +627,7 @@ pub fn collect_powercap_meters(
         let energy_uj = match reader.read_text(&zone_dir.join("energy_uj")) {
             Some(raw) => match raw.trim().parse::<u64>() {
                 Ok(val) => Reading::available(val, prov.clone().with_scope(scope.clone())),
-                Err(_) => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                Err(_) => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
             },
             None => Reading::unavailable(Reason::PermissionDenied, prov.clone()),
         };
@@ -669,7 +695,7 @@ fn collect_batteries(
         let capacity_pct = match reader.read_text(&dir.join("capacity")) {
             Some(raw) => match raw.trim().parse::<u64>() {
                 Ok(pct) if pct <= 100 => Reading::available(pct as f64, prov.clone()),
-                _ => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                _ => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
             },
             None => Reading::unavailable(Reason::NotPresent, prov.clone()),
         };
@@ -689,7 +715,7 @@ fn collect_batteries(
         let cycle_count = match reader.read_text(&dir.join("cycle_count")) {
             Some(raw) => match raw.trim().parse::<u64>() {
                 Ok(cycles) => Reading::available(cycles, prov.clone()),
-                Err(_) => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                Err(_) => Reading::unavailable(empty_or_invalid_reason(&raw), prov.clone()),
             },
             None => Reading::unavailable(Reason::NotPresent, prov.clone()),
         };
@@ -745,28 +771,32 @@ fn collect_batteries(
                         Reading::unavailable(Reason::InvalidData, prov.clone())
                     }
                 }
-                Err(_) => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                Err(_) => Reading::unavailable(empty_or_invalid_reason(&raw_pw), prov.clone()),
             }
         } else if let (Some(raw_v), Some(raw_i)) = (
             reader.read_text(&dir.join("voltage_now")),
             reader.read_text(&dir.join("current_now")),
         ) {
-            match (raw_v.trim().parse::<i64>(), raw_i.trim().parse::<i64>()) {
-                (Ok(uv), Ok(ua)) => {
-                    let mut watts = ((uv as f64) * (ua as f64)) / 1_000_000_000_000.0;
-                    if is_discharging && watts > 0.0 {
-                        watts = -watts;
+            if raw_v.trim().is_empty() || raw_i.trim().is_empty() {
+                Reading::unavailable(Reason::NotPresent, prov.clone())
+            } else {
+                match (raw_v.trim().parse::<i64>(), raw_i.trim().parse::<i64>()) {
+                    (Ok(uv), Ok(ua)) => {
+                        let mut watts = ((uv as f64) * (ua as f64)) / 1_000_000_000_000.0;
+                        if is_discharging && watts > 0.0 {
+                            watts = -watts;
+                        }
+                        if watts.is_finite() {
+                            Reading::available(
+                                watts,
+                                Provenance::derived("sysfs:power_supply:computed", at_unix_ms),
+                            )
+                        } else {
+                            Reading::unavailable(Reason::InvalidData, prov.clone())
+                        }
                     }
-                    if watts.is_finite() {
-                        Reading::available(
-                            watts,
-                            Provenance::derived("sysfs:power_supply:computed", at_unix_ms),
-                        )
-                    } else {
-                        Reading::unavailable(Reason::InvalidData, prov.clone())
-                    }
+                    _ => Reading::unavailable(Reason::InvalidData, prov.clone()),
                 }
-                _ => Reading::unavailable(Reason::InvalidData, prov.clone()),
             }
         } else {
             Reading::unavailable(Reason::NotPresent, prov.clone())

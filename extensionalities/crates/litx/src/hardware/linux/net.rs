@@ -230,10 +230,23 @@ pub fn collect_linux_rdma_with_reader(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Unknown".to_string());
             let rate_gbps = match reader.read_text(&port_dir.join("rate")) {
-                Some(raw) => match parse_rdma_port_rate_gbps(&raw) {
-                    Some(gbps) => Reading::available(gbps, prov.clone()),
-                    None => Reading::unavailable(Reason::InvalidData, prov.clone()),
-                },
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    let first_token = trimmed.split_whitespace().next().unwrap_or("");
+                    let is_absent_or_unnegotiated = !active
+                        || trimmed.is_empty()
+                        || first_token == "0"
+                        || first_token.parse::<f64>().is_ok_and(|v| v == 0.0)
+                        || first_token.eq_ignore_ascii_case("unknown")
+                        || trimmed.eq_ignore_ascii_case("unknown");
+                    match parse_rdma_port_rate_gbps(&raw) {
+                        Some(gbps) => Reading::available(gbps, prov.clone()),
+                        None if is_absent_or_unnegotiated => {
+                            Reading::unavailable(Reason::NotPresent, prov.clone())
+                        }
+                        None => Reading::unavailable(Reason::InvalidData, prov.clone()),
+                    }
+                }
                 None => Reading::unavailable(Reason::NotPresent, prov.clone()),
             };
 
@@ -382,17 +395,26 @@ pub fn collect_linux_net_with_reader(
 
         let link_speed_mbps = if link_is_up {
             match reader.read_text(&iface_dir.join("speed")) {
-                Some(raw) => match raw.trim().parse::<i64>() {
-                    Ok(raw_mbps) => match validate_link_speed_mbps(
-                        raw_mbps,
-                        operstate_str.as_deref(),
-                        carrier_val,
-                    ) {
-                        Some(mbps) => Reading::available(mbps, sysfs_prov.clone()),
-                        None => Reading::unavailable(Reason::NotPresent, sysfs_prov.clone()),
-                    },
-                    Err(_) => Reading::unavailable(Reason::InvalidData, sysfs_prov.clone()),
-                },
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+                        Reading::unavailable(Reason::NotPresent, sysfs_prov.clone())
+                    } else {
+                        match trimmed.parse::<i64>() {
+                            Ok(raw_mbps) => match validate_link_speed_mbps(
+                                raw_mbps,
+                                operstate_str.as_deref(),
+                                carrier_val,
+                            ) {
+                                Some(mbps) => Reading::available(mbps, sysfs_prov.clone()),
+                                None => {
+                                    Reading::unavailable(Reason::NotPresent, sysfs_prov.clone())
+                                }
+                            },
+                            Err(_) => Reading::unavailable(Reason::InvalidData, sysfs_prov.clone()),
+                        }
+                    }
+                }
                 None => Reading::unavailable(Reason::NotPresent, sysfs_prov.clone()),
             }
         } else {

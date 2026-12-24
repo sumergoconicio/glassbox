@@ -298,7 +298,8 @@ fn si_v_01_plain_snapshot_offline_hostile_config_and_both_aliases() {
         assert_eq!(
             text_out.status.code(),
             Some(0),
-            "plain text snapshot failed for {bin}: stderr={}",
+            "plain text snapshot failed for {bin}: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&text_out.stdout),
             String::from_utf8_lossy(&text_out.stderr)
         );
         assert!(
@@ -314,7 +315,8 @@ fn si_v_01_plain_snapshot_offline_hostile_config_and_both_aliases() {
         assert_eq!(
             json_out.status.code(),
             Some(0),
-            "JSON snapshot failed for {bin}: stderr={}",
+            "JSON snapshot failed for {bin}: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&json_out.stdout),
             String::from_utf8_lossy(&json_out.stderr)
         );
         assert!(json_out.stderr.is_empty());
@@ -738,7 +740,13 @@ fn si_v_05_export_profile_private_output_dir_and_calc_modelfit_roundtrip() {
     let snap_dir = sandbox.path().join("snap_private");
     let snap_dir_arg = snap_dir.display().to_string();
     let snap_out = run_isolated(bin, &["sysinfo", "--output-dir", &snap_dir_arg], &sandbox);
-    assert_eq!(snap_out.status.code(), Some(0));
+    assert_eq!(
+        snap_out.status.code(),
+        Some(0),
+        "snapshot --output-dir failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&snap_out.stdout),
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
     let snap_file = snap_dir.join("sysinfo.json");
     assert!(snap_file.exists(), "sysinfo.json must exist");
     let snap_bytes = fs::read(&snap_file).unwrap();

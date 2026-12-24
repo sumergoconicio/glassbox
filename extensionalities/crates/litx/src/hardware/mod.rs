@@ -1921,4 +1921,206 @@ mod tests {
             "zero ioreport_elapsed must not emit power meters"
         );
     }
+
+    /// Regression test for Azure/cloud virtual-VM sysfs attributes: inactive/unnegotiated RDMA VF
+    /// rates (`"0 Gb/sec"`, `"Unknown"`, empty, or `!active`), empty/`"unknown"` NIC `speed`,
+    /// empty hwmon/powercap/battery attributes, and ACPI absolute-zero temperature sentinels
+    /// (`<= -273_000` m°C) must map to `Reason::NotPresent` (healthy exit `0`) while genuinely
+    /// malformed non-zero attributes on active devices still map to `Reason::InvalidData`.
+    #[test]
+    fn cloud_vm_inactive_and_sentinel_sysfs_attributes_map_to_not_present_not_invalid_data() {
+        use crate::hardware::linux::sensors::parse_hwmon_helper_output;
+
+        let at_ms = 1_700_000_000_000;
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // 1. RDMA VF ports: inactive, "0 Gb/sec", "Unknown", empty -> NotPresent; malformed active -> InvalidData.
+        let mut rdma_reader = MockSysfsReader::new();
+        rdma_reader
+            .dir("/sys/class/infiniband", &["mlx5_0"])
+            .dir(
+                "/sys/class/infiniband/mlx5_0/ports",
+                &["1", "2", "3", "4", "5"],
+            )
+            .file("/sys/class/infiniband/mlx5_0/ports/1/state", "1: DOWN\n")
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/1/link_layer",
+                "Ethernet\n",
+            )
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/1/rate",
+                "bogus-while-down\n",
+            )
+            .file("/sys/class/infiniband/mlx5_0/ports/2/state", "4: ACTIVE\n")
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/2/link_layer",
+                "Ethernet\n",
+            )
+            .file("/sys/class/infiniband/mlx5_0/ports/2/rate", "0 Gb/sec\n")
+            .file("/sys/class/infiniband/mlx5_0/ports/3/state", "4: ACTIVE\n")
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/3/link_layer",
+                "Ethernet\n",
+            )
+            .file("/sys/class/infiniband/mlx5_0/ports/3/rate", "Unknown\n")
+            .file("/sys/class/infiniband/mlx5_0/ports/4/state", "4: ACTIVE\n")
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/4/link_layer",
+                "Ethernet\n",
+            )
+            .file("/sys/class/infiniband/mlx5_0/ports/4/rate", "   \n")
+            .file("/sys/class/infiniband/mlx5_0/ports/5/state", "4: ACTIVE\n")
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/5/link_layer",
+                "Ethernet\n",
+            )
+            .file(
+                "/sys/class/infiniband/mlx5_0/ports/5/rate",
+                "corrupt Gb/sec\n",
+            );
+
+        let (rdma_ports, _) = collect_linux_rdma_with_reader(&rdma_reader, at_ms, deadline);
+        assert_eq!(rdma_ports.len(), 5);
+        for port_num in 1..=4u32 {
+            let p = rdma_ports
+                .iter()
+                .find(|r| r.port == port_num)
+                .expect("rdma port");
+            assert_eq!(
+                p.rate_gbps.reason(),
+                Some(Reason::NotPresent),
+                "port {port_num} should be NotPresent"
+            );
+        }
+        let p5 = rdma_ports
+            .iter()
+            .find(|r| r.port == 5)
+            .expect("rdma port 5");
+        assert_eq!(p5.rate_gbps.reason(), Some(Reason::InvalidData));
+
+        // 2. Virtual NIC speed: empty & "unknown" -> NotPresent; malformed non-numeric -> InvalidData.
+        let mut net_reader = MockSysfsReader::new();
+        net_reader
+            .dir("/sys/class/net", &["eth0", "eth1", "eth2"])
+            .file("/sys/class/net/eth0/operstate", "up\n")
+            .file("/sys/class/net/eth0/carrier", "1\n")
+            .file("/sys/class/net/eth0/type", "1\n")
+            .file("/sys/class/net/eth0/speed", "\n")
+            .file("/sys/class/net/eth1/operstate", "up\n")
+            .file("/sys/class/net/eth1/carrier", "1\n")
+            .file("/sys/class/net/eth1/type", "1\n")
+            .file("/sys/class/net/eth1/speed", "Unknown\n")
+            .file("/sys/class/net/eth2/operstate", "up\n")
+            .file("/sys/class/net/eth2/carrier", "1\n")
+            .file("/sys/class/net/eth2/type", "1\n")
+            .file("/sys/class/net/eth2/speed", "not-a-speed\n");
+        let net_col = collect_linux_net_with_reader(&net_reader, &BTreeMap::new(), at_ms, deadline);
+        let iface_reason = |name: &str| {
+            net_col
+                .interfaces
+                .iter()
+                .find(|i| i.name == name)
+                .expect("iface")
+                .link_speed_mbps
+                .reason()
+        };
+        assert_eq!(iface_reason("eth0"), Some(Reason::NotPresent));
+        assert_eq!(iface_reason("eth1"), Some(Reason::NotPresent));
+        assert_eq!(iface_reason("eth2"), Some(Reason::InvalidData));
+
+        // 3. Hwmon empty attrs + ACPI absolute-zero sentinel (-273150 mC) -> NotPresent; bogus -> InvalidData.
+        let mut sensor_reader = MockSysfsReader::new();
+        sensor_reader
+            .dir("/sys/class/hwmon", &["hwmon0"])
+            .dir(
+                "/sys/class/hwmon/hwmon0",
+                &[
+                    "name",
+                    "temp1_input",
+                    "temp2_input",
+                    "temp3_input",
+                    "fan1_input",
+                    "fan2_input",
+                    "power1_input",
+                    "power2_input",
+                ],
+            )
+            .file("/sys/class/hwmon/hwmon0/name", "acpitz\n")
+            .file("/sys/class/hwmon/hwmon0/temp1_input", "-273150\n")
+            .file("/sys/class/hwmon/hwmon0/temp2_input", "   \n")
+            .file("/sys/class/hwmon/hwmon0/temp3_input", "999000\n")
+            .file("/sys/class/hwmon/hwmon0/fan1_input", "\n")
+            .file("/sys/class/hwmon/hwmon0/fan2_input", "-5\n")
+            .file("/sys/class/hwmon/hwmon0/power1_input", "\n")
+            .file("/sys/class/hwmon/hwmon0/power2_input", "bad_uw\n")
+            .dir("/sys/class/powercap", &["intel-rapl:0"])
+            .file("/sys/class/powercap/intel-rapl:0/name", "package-0\n")
+            .file("/sys/class/powercap/intel-rapl:0/energy_uj", "\n")
+            .dir("/sys/class/power_supply", &["BAT0"])
+            .file("/sys/class/power_supply/BAT0/type", "Battery\n")
+            .file("/sys/class/power_supply/BAT0/capacity", "\n")
+            .file("/sys/class/power_supply/BAT0/cycle_count", "\n")
+            .file("/sys/class/power_supply/BAT0/power_now", "\n");
+
+        let scol = collect_linux_sensors_with_reader(
+            &sensor_reader,
+            &std::collections::BTreeSet::new(),
+            &FamilyMask::all_instant(),
+            at_ms,
+            deadline,
+        );
+        let temp_reason = |id: &str| {
+            scol.temps
+                .iter()
+                .find(|t| t.entity_id == id)
+                .expect("temp")
+                .temp_c
+                .reason()
+        };
+        assert_eq!(temp_reason("temp:hwmon0:temp1"), Some(Reason::NotPresent));
+        assert_eq!(temp_reason("temp:hwmon0:temp2"), Some(Reason::NotPresent));
+        assert_eq!(temp_reason("temp:hwmon0:temp3"), Some(Reason::InvalidData));
+        let fan_reason = |id: &str| {
+            scol.fans
+                .iter()
+                .find(|f| f.entity_id == id)
+                .expect("fan")
+                .rpm
+                .reason()
+        };
+        assert_eq!(fan_reason("fan:hwmon0:fan1"), Some(Reason::NotPresent));
+        assert_eq!(fan_reason("fan:hwmon0:fan2"), Some(Reason::InvalidData));
+        let pwr_reason = |id: &str| {
+            scol.power_meters
+                .iter()
+                .find(|p| p.entity_id == id)
+                .expect("pwr")
+                .watts
+                .reason()
+        };
+        assert_eq!(pwr_reason("power:hwmon0:power1"), Some(Reason::NotPresent));
+        assert_eq!(pwr_reason("power:hwmon0:power2"), Some(Reason::InvalidData));
+        let rapl = scol
+            .power_meters
+            .iter()
+            .find(|p| p.entity_id == "powercap:intel-rapl:0")
+            .expect("rapl");
+        assert_eq!(rapl.energy_uj.reason(), Some(Reason::NotPresent));
+        assert_eq!(
+            scol.batteries[0].capacity_pct.reason(),
+            Some(Reason::NotPresent)
+        );
+        assert_eq!(
+            scol.batteries[0].cycle_count.reason(),
+            Some(Reason::NotPresent)
+        );
+        assert_eq!(scol.batteries[0].power_w.reason(), Some(Reason::NotPresent));
+
+        // 4. Supervised hwmon helper parser matches the same ACPI absolute-zero sentinel rule.
+        let helper_out = b"NAME acpitz\nTEMP temp1 -273200\nTEMP temp2 999000\n";
+        let hcol =
+            parse_hwmon_helper_output("hwmon0", helper_out, &FamilyMask::all_instant(), at_ms);
+        assert_eq!(hcol.temps[0].temp_c.reason(), Some(Reason::NotPresent));
+        assert_eq!(hcol.temps[1].temp_c.reason(), Some(Reason::InvalidData));
+    }
 }

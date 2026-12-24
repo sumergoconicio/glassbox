@@ -214,7 +214,13 @@ fn si_v06_opt_in_posture_isolation_and_no_sudo_firewall_honesty() {
     // 1. Plain `sysinfo` MUST NOT emit proc, ports, firewall, or external_ip metrics.
     for bin in [env!("CARGO_BIN_EXE_glassbox"), env!("CARGO_BIN_EXE_litx")] {
         let plain = run_isolated(bin, &["sysinfo", "--format", "json"], &sandbox, "");
-        assert_eq!(plain.status.code(), Some(0));
+        assert_eq!(
+            plain.status.code(),
+            Some(0),
+            "plain JSON snapshot failed for {bin}: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&plain.stdout),
+            String::from_utf8_lossy(&plain.stderr)
+        );
         let val: Value = serde_json::from_slice(&plain.stdout).expect("plain json");
         let metrics = val["hosts"][0]["metrics"].as_array().expect("metrics");
         for m in metrics {
