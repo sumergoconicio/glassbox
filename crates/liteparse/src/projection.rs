@@ -4920,6 +4920,11 @@ fn xy_find_column_cut(
         // formula fragment (numbers and table markers aside)
         let mut starts = vec![0usize; n];
         let mut formula_starts = vec![0usize; n];
+        // Per-column content shape for distinguishing 2-column `(Label, PageNum, Label, PageNum)`
+        // indexes/TOCs from 4-column data tables.
+        let mut col_page_num_bands = vec![0usize; n];
+        let mut col_alpha_bands = vec![0usize; n];
+        let mut col_max_x = vec![f32::NEG_INFINITY; n];
         let mut kk = 0;
         while kk < sorted.len() {
             let by = items[sorted[kk]].item.y;
@@ -5009,6 +5014,19 @@ fn xy_find_column_cut(
                         }
                         if all_formula[c] {
                             formula_bands[c] += 1;
+                        }
+                        col_max_x[c] = col_max_x[c].max(hi_x[c]);
+                        if let Some(idx) = first[c] {
+                            let t = items[idx].item.text.trim();
+                            if (1..=4).contains(&t.len())
+                                && t.bytes().all(|b| b.is_ascii_digit())
+                                && spans[c].len() == 1
+                            {
+                                col_page_num_bands[c] += 1;
+                            }
+                            if t.chars().filter(|ch| ch.is_alphabetic()).count() >= 2 {
+                                col_alpha_bands[c] += 1;
+                            }
                         }
                     }
                 }
@@ -5126,6 +5144,25 @@ fn xy_find_column_cut(
                     avg_fill = if wn > 0.0 { wsum / wn } else { f32::INFINITY };
                 }
             }
+        }
+        // A 4-column repeating `(Label, PageNum, Label, PageNum)` layout with a
+        // clear vertical gutter between column 1 and column 2 is a two-column
+        // alphabetical index or table of contents, not a 4-column data table.
+        // Cut down the center gutter so each half reads top-to-bottom.
+        if n == 4
+            && (0..4).all(|c| band_count[c] >= 5)
+            && col_alpha_bands[0] * 10 >= band_count[0] * 8
+            && col_alpha_bands[2] * 10 >= band_count[2] * 8
+            && col_page_num_bands[1] * 10 >= band_count[1] * 8
+            && col_page_num_bands[3] * 10 >= band_count[3] * 8
+            && col_max_x[1].is_finite()
+            && peaks[2].0 - col_max_x[1] >= median_h * 1.2
+        {
+            return Some(CutCandidate {
+                axis: CutAxis::Vertical,
+                position: (col_max_x[1] + peaks[2].0) * 0.5,
+                score: 2.0e9,
+            });
         }
         // The min-floor catches ≥3-col tables whose narrow numeric column is
         // diluted out of the weighted average by wide neighbors. With only 2
@@ -5472,7 +5509,10 @@ fn xy_cut_rec(
     let mut region_tabular = false;
     let column_full = xy_find_column_cut(items, &idxs, &bbox, median_h, &mut region_tabular);
     let effective_tabular = region_tabular || (inherited_tabular && column_full.is_none());
-    let column = if v.is_none() && h.is_none() {
+    let is_index_cut = column_full
+        .as_ref()
+        .is_some_and(|c| (c.score - 2.0e9).abs() < 1.0);
+    let column = if is_index_cut || (v.is_none() && h.is_none()) {
         column_full
     } else {
         None
@@ -5578,7 +5618,8 @@ fn xy_cut_rec(
         // Density V-cuts (white-space valleys) still use centroid: they only
         // fire where a real text-free vertical band exists, so an item that
         // crosses a density cut is genuinely wider than the column.
-        let is_histogram_v_cut = cut.axis == CutAxis::Vertical && (cut.score - 1.0e9).abs() < 1.0;
+        let is_histogram_v_cut = cut.axis == CutAxis::Vertical
+            && ((cut.score - 1.0e9).abs() < 1.0 || (cut.score - 2.0e9).abs() < 1.0);
         if is_histogram_v_cut {
             // Sort by y then x so items on one baseline cluster together.
             let mut sorted_idxs: Vec<usize> = idxs.clone();
@@ -5748,6 +5789,29 @@ fn xy_cut_rec(
             }
         }
 
+        // A 2-column index cut already splits the page into two `(Label, PageNum)`
+        // columns; keep each half as a leaf so its wide name-to-page-number gap is
+        // not sliced vertically into separate name and number lists.
+        if is_index_cut && cut.axis == CutAxis::Vertical && (cut.score - 2.0e9).abs() < 1.0 {
+            return Region {
+                bbox,
+                kind: RegionKind::Split {
+                    axis: CutAxis::Vertical,
+                    children: vec![
+                        Region {
+                            bbox: left_bbox,
+                            kind: RegionKind::Leaf { item_indices: left },
+                        },
+                        Region {
+                            bbox: right_bbox,
+                            kind: RegionKind::Leaf {
+                                item_indices: right,
+                            },
+                        },
+                    ],
+                },
+            };
+        }
         let child_inherited_tabular = effective_tabular && cut.axis == CutAxis::Horizontal;
         let left_region = xy_cut_rec(
             items,
@@ -6086,7 +6150,23 @@ pub(crate) fn build_projected_lines(
             // diff=6.4pt vs 14.9*0.5=7.45 tolerance — too permissive).
             let height_mismatch = raw_h > Y_BAND_HEIGHT_CAP && raw_h > current_h * 2.0;
             let tol_factor = if height_mismatch { 0.3 } else { 0.5 };
-            let same = (y - current_y).abs() < current_h.min(h) * tol_factor;
+            // Vertically stacked OCR line boxes that overlap horizontally (e.g.
+            // tightly-leaded scans around a drop-cap whose y-delta is under
+            // `h * 0.5`) can never share one visual line; merging them would
+            // sort the lower line ahead of the indented upper line by x.
+            // Scoped to OCR items (`confidence.is_some()`) so tight native PDF
+            // glyphs (superscripts, accents, form fields) stay untouched.
+            let x_collides = current.iter().any(|&ci| {
+                let a = &items[ci].item;
+                let b = &items[idx].item;
+                if a.confidence.is_none() || b.confidence.is_none() || (b.y - a.y).abs() < 1.5 {
+                    return false;
+                }
+                let overlap = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let min_w = a.width.min(b.width);
+                overlap > 4.0 && overlap > min_w * 0.25
+            });
+            let same = !x_collides && (y - current_y).abs() < current_h.min(h) * tol_factor;
             if same {
                 current.push(idx);
                 current_y = current_y.min(y);
@@ -8389,5 +8469,62 @@ mod tests {
         }
         seen.sort_unstable();
         assert_eq!(seen, (0..page.text_items.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tightly_leaded_overlapping_lines_do_not_merge_or_swap_by_x() {
+        // Simulates a drop-cap paragraph on a tightly-leaded scan where line 1
+        // is indented right (x=137) and line 2 is at the left margin (x=113),
+        // only 7.3pt below line 1 while item height is 19.7pt (< h * 0.5).
+        let text_items = vec![
+            TextItem {
+                text: "Maine began to shed some of its".into(),
+                x: 137.4,
+                y: 534.0,
+                width: 138.5,
+                height: 19.7,
+                confidence: Some(0.95),
+                ..Default::default()
+            },
+            TextItem {
+                text: "lightly used branchlines. The Claremont".into(),
+                x: 113.5,
+                y: 541.3,
+                width: 163.3,
+                height: 19.7,
+                confidence: Some(0.95),
+                ..Default::default()
+            },
+        ];
+        let page = Page {
+            page_number: 1,
+            page_label: None,
+            page_width: 1224.0,
+            page_height: 790.0,
+            content_bounds: None,
+            text_items,
+            graphics: Vec::new(),
+            vector_graphics: None,
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            ocr_deskew: None,
+            auto_upright_turns: 0,
+        };
+        let page = project_pages_to_grid(vec![page]).remove(0);
+        let texts: Vec<&str> = page
+            .projected_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Maine began to shed some of its",
+                "lightly used branchlines. The Claremont",
+            ]
+        );
     }
 }

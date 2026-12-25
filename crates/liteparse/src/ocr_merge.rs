@@ -517,6 +517,53 @@ fn invisible_text_share(page_obj: &pdfium::Page) -> f32 {
     }
 }
 
+/// Small text-height raster images (e.g. rasterized section numbers `1.4.1.`
+/// or inline equations) that sit below `MIN_IMAGE_SIZE_PT` on height but align
+/// vertically with native text lines and do not overlap any native text.
+/// Requires at least two such rasters on the page so a single tiny logo/icon
+/// does not trigger OCR on an otherwise born-digital page.
+fn text_aligned_small_images(page_obj: &pdfium::Page, page: &Page) -> Vec<ImageBounds> {
+    if page.text_items.is_empty() {
+        return Vec::new();
+    }
+    let small: Vec<ImageBounds> = page_obj
+        .image_bounds(6.0, f32::INFINITY)
+        .into_iter()
+        .filter(|b| {
+            (b.width < MIN_IMAGE_SIZE_PT || b.height < MIN_IMAGE_SIZE_PT)
+                && b.width >= 12.0
+                && b.height >= 6.0
+                && b.height < MIN_IMAGE_SIZE_PT
+                && b.width > b.height * 1.2
+        })
+        .filter(|b| {
+            let bx1 = b.x + b.width;
+            let by1 = b.y + b.height;
+            let mut aligned = false;
+            for it in &page.text_items {
+                if it.text.trim().is_empty() || it.height <= 0.0 || it.width <= 0.0 {
+                    continue;
+                }
+                let ix1 = it.x + it.width;
+                let iy1 = it.y + it.height;
+                let v_overlap = by1.min(iy1) - b.y.max(it.y);
+                if v_overlap <= 0.0 {
+                    continue;
+                }
+                let h_overlap = bx1.min(ix1) - b.x.max(it.x);
+                if h_overlap > 1.0 {
+                    return false;
+                }
+                if b.height >= it.height * 0.45 && b.height <= it.height * 1.5 {
+                    aligned = true;
+                }
+            }
+            aligned
+        })
+        .collect();
+    if small.len() >= 2 { small } else { Vec::new() }
+}
+
 pub(crate) fn calculate_page_complexity(
     page: &Page,
     page_obj: &pdfium::Page,
@@ -541,6 +588,7 @@ pub(crate) fn calculate_page_complexity(
     let pw = page.page_width;
     let ph = page.page_height;
     let all_images = page_obj.image_bounds(MIN_IMAGE_SIZE_PT, f32::INFINITY);
+    let small_text_images = text_aligned_small_images(page_obj, page);
     let is_full_page = |b: &ImageBounds| {
         b.width > pw * MAX_IMAGE_PAGE_COVERAGE && b.height > ph * MAX_IMAGE_PAGE_COVERAGE
     };
@@ -554,7 +602,11 @@ pub(crate) fn calculate_page_complexity(
             .form_image_bounds(MIN_IMAGE_SIZE_PT)
             .iter()
             .any(is_full_page);
-    let image_bounds: Vec<&ImageBounds> = all_images.iter().filter(|b| !is_full_page(b)).collect();
+    let image_bounds: Vec<&ImageBounds> = all_images
+        .iter()
+        .filter(|b| !is_full_page(b))
+        .chain(small_text_images.iter())
+        .collect();
     let has_images = !image_bounds.is_empty();
 
     let page_area = pw * ph;
@@ -1348,6 +1400,7 @@ pub(crate) fn render_pages_for_ocr_capped(
                         !(b.width > pw * MAX_IMAGE_PAGE_COVERAGE
                             && b.height > ph * MAX_IMAGE_PAGE_COVERAGE)
                     })
+                    .chain(text_aligned_small_images(&page_obj, page))
                     .map(|b| Rect {
                         x: b.x,
                         y: b.y,
@@ -1682,15 +1735,27 @@ fn merge_ocr_outcomes(
         // Kept native items an OCR line superseded on a partial page (see `partial`).
         let mut superseded = vec![false; native_count];
         let debug_ocr = std::env::var_os("LITEPARSE_DEBUG_OCR").is_some();
-        // A skewed scan: when all of the page's text is OCR, rotate the items upright about the
-        // page centre. Axis-aligned boxes of tilted lines overlap the lines above and below,
-        // and the projection then merges and reorders them. The tilt is recorded on the page
-        // and the output boxes are rotated back after layout (`stages::rotate_back_ocr_deskew`).
-        let deskew = if native_count == 0 {
-            ocr_page_skew(&ocr_results)
-        } else {
-            None
-        };
+        // A skewed scan: when all (or nearly all, >=90%) of the page's text is OCR
+        // (e.g. a full-page scan carrying a stray native page-number stamp or header),
+        // rotate the items upright about the page centre. Axis-aligned boxes of tilted
+        // lines overlap the lines above and below, and the projection then merges and
+        // reorders them. The tilt is recorded on the page and the output boxes are
+        // rotated back after layout (`stages::rotate_back_ocr_deskew`).
+        let native_chars: usize = page
+            .text_items
+            .iter()
+            .map(|it| it.text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        let ocr_chars: usize = ocr_results
+            .iter()
+            .map(|r| r.text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        let deskew =
+            if native_count == 0 || (ocr_results.len() >= 5 && native_chars * 10 <= ocr_chars) {
+                ocr_page_skew(&ocr_results)
+            } else {
+                None
+            };
         page.ocr_deskew = deskew;
         let (cx, cy) = (page.page_width / 2.0, page.page_height / 2.0);
         let upright = |x: f32, y: f32| -> (f32, f32) {
@@ -1699,6 +1764,18 @@ fn merge_ocr_outcomes(
                 None => (x, y),
             }
         };
+        if deskew.is_some() && native_count > 0 {
+            for it in &mut page.text_items {
+                let (mx, my) = upright(it.x + it.width / 2.0, it.y + it.height / 2.0);
+                it.x = mx - it.width / 2.0;
+                it.y = my - it.height / 2.0;
+                for w in &mut it.words {
+                    let (wmx, wmy) = upright(w.x + w.width / 2.0, w.y + w.height / 2.0);
+                    w.x = wmx - w.width / 2.0;
+                    w.y = wmy - w.height / 2.0;
+                }
+            }
+        }
         // An axis-aligned pixel box in page points. Under a deskew the box moves with its
         // centre and keeps its size, so rotating the centre back restores it (parser.rs).
         let to_page = |b: [f32; 4]| -> (f32, f32, f32, f32) {
@@ -2287,6 +2364,9 @@ fn garbled_scope(page: &Page) -> GarbledScope {
     // Glyphs with no mapping at all (see `unmapped_chars`).
     let mut per_font_unmapped: HashMap<Option<&str>, (usize, usize)> = HashMap::new();
     let (mut total_unmapped, mut total_visible) = (0usize, 0usize);
+    // Literal U+FFFD replacement characters per base font (never legitimate text,
+    // even when PDFium flagged `has_unicode_map_error` on a subset).
+    let mut per_base_fffd: HashMap<Option<&str>, (usize, usize)> = HashMap::new();
     // Misread glyphs (see `misread_glyphs`), per base font: intruding char -> its distinct words
     // and the distinct tails it opens.
     let mut per_base_misread: HashMap<Option<&str>, MisreadByChar> = HashMap::new();
@@ -2327,6 +2407,13 @@ fn garbled_scope(page: &Page) -> GarbledScope {
                 .or_insert((0, 0));
             e.0 += u;
             e.1 += n;
+            let fffd = it.text.chars().filter(|&c| c == '\u{FFFD}').count();
+            let vis = it.text.chars().filter(|c| !c.is_whitespace()).count();
+            let fb = per_base_fffd
+                .entry(it.font_name.as_deref().map(base_font_name))
+                .or_insert((0, 0));
+            fb.0 += fffd;
+            fb.1 += vis;
             let (j, m) = malformed_tokens(&it.text);
             total_judged += j;
             total_malformed += m;
@@ -2449,6 +2536,24 @@ fn garbled_scope(page: &Page) -> GarbledScope {
             page.text_items
                 .iter()
                 .filter(|it| misread_bases.contains(&it.font_name.as_deref().map(base_font_name)))
+                .map(|it| it.font_name.clone()),
+        );
+    }
+    // Literal U+FFFD is never valid text: when a base font emits a cluster of
+    // replacement characters across its subsets (even a small cluster like 4-9
+    // missing letters in a partially broken CMap), condemn every subset of that
+    // base font so OCR recovers the missing glyphs.
+    const FFFD_BASE_MIN: usize = 4;
+    let fffd_bases: HashSet<Option<&str>> = per_base_fffd
+        .into_iter()
+        .filter(|&(_, (fffd, _vis))| fffd >= FFFD_BASE_MIN)
+        .map(|(base, _)| base)
+        .collect();
+    if !fffd_bases.is_empty() {
+        fonts.extend(
+            page.text_items
+                .iter()
+                .filter(|it| fffd_bases.contains(&it.font_name.as_deref().map(base_font_name)))
                 .map(|it| it.font_name.clone()),
         );
     }
@@ -5005,5 +5110,108 @@ mod tests {
         };
         let stats = calculate_native_page_complexity(&page, &[], 0, 1);
         assert!(stats.text_coverage.is_sign_positive());
+    }
+
+    #[test]
+    fn fffd_in_subset_condemns_all_subsets_of_base_font() {
+        let mut items: Vec<(&str, &str)> = vec![
+            ("UbisoftSans-Bold", "CONTENTS CORPORATE GOVERNANCE"),
+            (
+                "AAAAAB+font000000002f485375",
+                "Their extensive knowledge of the Group at March\u{FFFD} 1, 2025 is a ma\u{FFFD}or asset.",
+            ),
+            (
+                "AAAAAD+font000000002f485375",
+                "Gove\u{FFFD}\u{FFFD}fl\u{FFFD}\u{FFFD}e st\u{FFFD}u\u{FFFD}tu\u{FFFD}e \u{FFFD}\u{FFFD}\u{FFFD}",
+            ),
+        ];
+        // Healthy font stays untouched.
+        for t in HEALTHY_PARAGRAPH {
+            items.push(("Helvetica", t));
+        }
+        let mut page = make_font_page(&items);
+        // Simulate PDFium setting has_unicode_map_error on items containing U+FFFD.
+        for it in &mut page.text_items {
+            if it.text.contains('\u{FFFD}') {
+                it.has_unicode_map_error = true;
+            }
+        }
+        match garbled_scope(&page) {
+            GarbledScope::Fonts(f) => {
+                assert!(f.contains(&Some("AAAAAB+font000000002f485375".to_string())));
+                assert!(f.contains(&Some("AAAAAD+font000000002f485375".to_string())));
+                assert!(!f.contains(&Some("Helvetica".to_string())));
+                assert!(!f.contains(&Some("UbisoftSans-Bold".to_string())));
+            }
+            other => panic!(
+                "expected GarbledScope::Fonts, got {:?}",
+                matches!(other, GarbledScope::WholePage)
+            ),
+        }
+    }
+
+    #[test]
+    fn ocr_dominant_skewed_scan_deskews_with_stray_native_stamp() {
+        let page = Page {
+            page_number: 1,
+            page_width: 612.0,
+            page_height: 792.0,
+            text_items: vec![TextItem {
+                text: "Page 3 of 28".to_string(),
+                x: 495.0,
+                y: 75.0,
+                width: 55.0,
+                height: 12.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let deg: f32 = 3.0;
+        let rad = deg.to_radians();
+        let mut results = Vec::new();
+        for i in 0..6 {
+            let x0 = 200.0_f32;
+            let y0 = 400.0 + i as f32 * 50.0;
+            let len = 800.0_f32;
+            let h = 24.0_f32;
+            let dx = len * rad.cos();
+            let dy = len * rad.sin();
+            let nx = -h * rad.sin();
+            let ny = h * rad.cos();
+            let poly = [
+                [x0, y0],
+                [x0 + dx, y0 + dy],
+                [x0 + dx + nx, y0 + dy + ny],
+                [x0 + nx, y0 + ny],
+            ];
+            let x_min = poly.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let y_min = poly.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let x_max = poly.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            let y_max = poly.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+            results.push(OcrResult {
+                text: format!("Line {i} of a skewed scanned document with plenty of text"),
+                bbox: [x_min, y_min, x_max, y_max],
+                confidence: 0.99,
+                polygon: Some(poly),
+                words: Vec::new(),
+                faint: false,
+                rotation: Some(0.0),
+            });
+        }
+        let mut pages = vec![page];
+        let outcomes = vec![PageOcrOutcome {
+            page_number: 1,
+            dpi: 250.0,
+            has_native_text: true,
+            image_rects: Vec::new(),
+            replace_native: false,
+            results,
+            error: None,
+        }];
+        merge_ocr_results(&mut pages, outcomes, true, false).unwrap();
+        let angle = pages[0]
+            .ocr_deskew
+            .expect("OCR-dominant skewed scan with 1 stray native stamp must deskew");
+        assert!((angle - deg).abs() < 0.2, "got angle {angle}");
     }
 }
