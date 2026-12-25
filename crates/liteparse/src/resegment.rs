@@ -37,6 +37,38 @@ fn numeric_token(t: &str) -> bool {
         })
 }
 
+/// A single-symbol list bullet or marker ("•", "▪", "-", "*", or PUA Wingdings/Symbol glyphs like
+/// `\u{F0B7}`). Narrow blocks holding only these beside body text are list markers, not a column.
+fn bullet_marker_token(t: &str) -> bool {
+    let mut chars = t.chars();
+    let Some(c) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    matches!(
+        c,
+        '\u{2022}'
+            | '\u{2023}'
+            | '\u{2043}'
+            | '\u{2219}'
+            | '\u{25AA}'..='\u{25CF}'
+            | '\u{25E6}'
+            | '\u{2713}'..='\u{2718}'
+            | '\u{27A2}'..='\u{27A4}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '-'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '*'
+            | '+'
+            | '>'
+            | '\u{00BB}'
+            | '\u{00B7}'
+    )
+}
+
 fn union(a: &Rect, b: &Rect) -> Rect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (x1, y1) = (
@@ -101,7 +133,7 @@ pub(crate) fn resegment_by_model_blocks(page: &mut ParsedPage) -> usize {
             if let Some(k) = a {
                 for w in sp.text.split_whitespace() {
                     words[*k].0 += 1;
-                    words[*k].1 += numeric_token(w) as usize;
+                    words[*k].1 += (numeric_token(w) || bullet_marker_token(w)) as usize;
                 }
             }
         }
@@ -429,17 +461,55 @@ pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
             first[b] = first[b].min(k);
         }
     }
+    // On a strictly single-column page (no two active blocks sit side-by-side
+    // in distinct horizontal columns), top-to-bottom `y` order is already exact.
+    // Skip model reordering so a noisy `prec` head cannot hoist a narrow wrap
+    // line above a centered heading or invert a single-column RTL page.
+    let has_side_by_side = (0..nbk).any(|a| {
+        if first[a] == usize::MAX {
+            return false;
+        }
+        let ba = &blocks[a].bbox;
+        ((a + 1)..nbk).any(|b| {
+            if first[b] == usize::MAX {
+                return false;
+            }
+            let bb = &blocks[b].bbox;
+            let v_overlap = (ba.y + ba.height).min(bb.y + bb.height) - ba.y.max(bb.y);
+            let min_h = ba.height.min(bb.height).max(1.0);
+            let h_disjoint = ba.x + ba.width <= bb.x + 4.0 || bb.x + bb.width <= ba.x + 4.0;
+            v_overlap >= 0.2 * min_h && h_disjoint
+        })
+    });
+    if !has_side_by_side {
+        return 0;
+    }
     let mut wins = vec![0i32; nbk];
     for a in 0..nbk {
         for b in (a + 1)..nbk {
             if first[a] == usize::MAX || first[b] == usize::MAX {
                 continue;
             }
-            let p = blocks[a].prec.get(b).copied().unwrap_or(0.0);
-            let a_first = if p.abs() > ORDER_CONFIDENCE_TAU {
-                p > 0.0
+            // Two blocks stacked vertically in the same column (overlapping
+            // horizontally by at least half the narrower block and disjoint
+            // vertically) always read top-to-bottom in every upright script
+            // (LTR and RTL alike). Enforcing this prevents a confused order
+            // head from inverting a single-column page upside down.
+            let ba = &blocks[a].bbox;
+            let bb = &blocks[b].bbox;
+            let h_overlap = (ba.x + ba.width).min(bb.x + bb.width) - ba.x.max(bb.x);
+            let min_w = ba.width.min(bb.width).max(1.0);
+            let same_col_stacked = h_overlap >= 0.5 * min_w
+                && (ba.y + ba.height <= bb.y + 2.0 || bb.y + bb.height <= ba.y + 2.0);
+            let a_first = if same_col_stacked {
+                ba.y < bb.y
             } else {
-                first[a] < first[b]
+                let p = blocks[a].prec.get(b).copied().unwrap_or(0.0);
+                if p.abs() > ORDER_CONFIDENCE_TAU {
+                    p > 0.0
+                } else {
+                    first[a] < first[b]
+                }
             };
             if a_first {
                 wins[a] += 1;
@@ -517,7 +587,7 @@ pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{numeric_token, reorder_by_model_order};
+    use super::{bullet_marker_token, numeric_token, reorder_by_model_order};
     use crate::markdown_layout::test_helpers::{line as th_line, page as th_page};
     use crate::table_model::ModelBlock;
     use crate::types::{ParsedPage, ProjectedLine, Rect};
@@ -634,6 +704,91 @@ mod tests {
         }
         for t in ["Abstract", "a", "pm", "Room", "7F", "COVID-19", "-", "..."] {
             assert!(!numeric_token(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn order_head_preserves_top_to_bottom_in_single_column() {
+        // Two blocks stacked vertically in the same column with inverted model
+        // precedence must still read top-to-bottom (prevents upside-down RTL
+        // single-column inversions).
+        let top = ModelBlock {
+            bbox: Rect {
+                x: 50.0,
+                y: 50.0,
+                width: 400.0,
+                height: 100.0,
+            },
+            class: 0,
+            text: "Top".into(),
+            prec: vec![0.0, -4.0],
+        };
+        let bot = ModelBlock {
+            bbox: Rect {
+                x: 50.0,
+                y: 200.0,
+                width: 400.0,
+                height: 100.0,
+            },
+            class: 0,
+            text: "Bot".into(),
+            prec: vec![4.0, 0.0],
+        };
+        let mut p = mk_page(
+            vec![
+                mk_line("Top heading", 60.0, 60.0, vec![0]),
+                mk_line("Bottom paragraph", 60.0, 210.0, vec![0]),
+            ],
+            vec![top, bot],
+        );
+        assert_eq!(reorder_by_model_order(&mut p), 0);
+        let texts: Vec<&str> = p.projected_lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["Top heading", "Bottom paragraph"]);
+
+        // Centered header + short left-aligned wrap line (no horizontal overlap,
+        // no vertical overlap): still single-column, must not hoist wrap line.
+        let hdr = ModelBlock {
+            bbox: Rect {
+                x: 300.0,
+                y: 30.0,
+                width: 240.0,
+                height: 12.0,
+            },
+            class: 0,
+            text: "Header".into(),
+            prec: vec![0.0, -4.0],
+        };
+        let wrap = ModelBlock {
+            bbox: Rect {
+                x: 100.0,
+                y: 85.0,
+                width: 180.0,
+                height: 12.0,
+            },
+            class: 0,
+            text: "who acquire access.".into(),
+            prec: vec![4.0, 0.0],
+        };
+        let mut p2 = mk_page(
+            vec![
+                mk_line("Header", 305.0, 32.0, vec![0]),
+                mk_line("who acquire access.", 105.0, 86.0, vec![0]),
+            ],
+            vec![hdr, wrap],
+        );
+        assert_eq!(reorder_by_model_order(&mut p2), 0);
+    }
+
+    #[test]
+    fn bullet_markers_are_marginal() {
+        for tok in ["\u{f0b7}", "•", "▪", "-", "*", "»"] {
+            assert!(bullet_marker_token(tok), "expected bullet marker: {tok:?}");
+        }
+        for tok in ["A", "1.", "word", "--", "•x"] {
+            assert!(
+                !bullet_marker_token(tok),
+                "expected non-bullet token: {tok:?}"
+            );
         }
     }
 }
