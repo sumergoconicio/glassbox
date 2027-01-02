@@ -598,9 +598,15 @@ pub struct LayoutCell {
 #[serde(rename_all = "camelCase")]
 pub struct LayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`, `caption`.
     pub kind: String,
-    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
+    /// Zero-based index of the linked table or figure in this page's blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
+    /// Zero-based index of the linked caption in this page's blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<usize>,
+    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`, `caption`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text
     /// in `lines`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -682,6 +688,8 @@ impl LayoutBlock {
         };
         Self {
             kind: block.kind.to_string(),
+            target: block.target,
+            caption: block.caption,
             text: block.text.clone(),
             level: block.level,
             bold: block.bold,
@@ -847,6 +855,33 @@ impl StructureTreeElement {
     }
 }
 
+/// One bookmark with a destination in the source document.
+#[derive(Serialize, Tsify)]
+#[tsify(into_wasm_abi)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineTarget {
+    /// One-based nesting depth.
+    pub level: u8,
+    pub title: String,
+    /// Zero-based source-document page index.
+    pub page_index: i32,
+    /// Vertical destination in PDF coordinates (bottom-left origin); absent
+    /// when the destination has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_pdf: Option<f32>,
+}
+
+impl OutlineTarget {
+    fn from_rust(entry: &liteparse::types::OutlineTarget) -> Self {
+        OutlineTarget {
+            level: entry.level,
+            title: entry.title.clone(),
+            page_index: entry.page_index,
+            y_pdf: entry.y_pdf,
+        }
+    }
+}
+
 #[derive(Serialize, Tsify)]
 #[tsify(into_wasm_abi)]
 #[serde(rename_all = "camelCase")]
@@ -854,6 +889,9 @@ pub struct ParseResult {
     /// Total source-document pages before target/max-page filtering.
     pub total_pages: u32,
     pub pages: Vec<ParsedPage>,
+    /// Document bookmarks in tree order, including pages outside any
+    /// selection. Empty when there are no resolved bookmark destinations.
+    pub outline: Vec<OutlineTarget>,
     pub text: String,
     pub images: Vec<ExtractedImage>,
     /// Page screenshots encoded as PNG. Empty unless `extractScreenshots`
@@ -1780,6 +1818,11 @@ fn to_js_result(
     ParseResult {
         total_pages: result.total_pages,
         pages,
+        outline: result
+            .outline
+            .iter()
+            .map(OutlineTarget::from_rust)
+            .collect(),
         text: result.text.clone(),
         images,
         screenshots,
